@@ -1,0 +1,987 @@
+//! QuickJS runtime worker and host bindings for an individual MySpoti extension.
+
+use std::collections::{HashMap, VecDeque};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock, Weak};
+use std::time::{Duration, Instant};
+
+use base64::Engine as _;
+use crossbeam_channel::{Receiver, Sender, unbounded};
+use hmac::{Hmac, Mac};
+use md5::{Digest as _, Md5};
+use rquickjs::{Context, Function, Runtime};
+use sha1::Sha1;
+use sha2::Sha256;
+use tokio::sync::oneshot;
+
+const PRELUDE: &str = include_str!("prelude.js");
+const MAX_LOGS_PER_EXT: usize = 80;
+const MAX_GLOBAL_LOGS: usize = 250;
+const DEFAULT_HTTP_TIMEOUT_MS: u64 = 8_000;
+const MAX_HTTP_TIMEOUT_MS: u64 = 30_000;
+const BOOT_TIMEOUT: Duration = Duration::from_secs(6);
+const RACE_LANE_TIMEOUT: Duration = Duration::from_secs(12);
+
+#[derive(Clone, Debug)]
+#[allow(dead_code)]
+pub struct ExtLogEntry {
+    pub timestamp: String,
+    pub ext_id: String,
+    pub ext_name: String,
+    pub message: String,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct AuthUiState {
+    pub in_flight: bool,
+    pub active_url: Option<String>,
+    pub needs_auth: Option<String>,
+    pub last_error: Option<String>,
+}
+
+pub struct ExtShared {
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    pub script: Arc<String>,
+    pub storage_path: PathBuf,
+    pub webview_profile: PathBuf,
+    pub storage: Arc<Mutex<serde_json::Map<String, serde_json::Value>>>,
+    pub settings: Arc<RwLock<HashMap<String, serde_json::Value>>>,
+    pub status_text: Arc<RwLock<String>>,
+    pub auth_state: Arc<Mutex<AuthUiState>>,
+    pub auth_seq: AtomicU64,
+    pub logs: Mutex<VecDeque<ExtLogEntry>>,
+    pub global_logs: Arc<Mutex<VecDeque<ExtLogEntry>>>,
+    pub rt_handle: tokio::runtime::Handle,
+    pub http: reqwest::Client,
+    pub catalog: Arc<crate::catalog::Client>,
+    pub wake: Arc<dyn Fn() + Send + Sync>,
+    pub notify_cb: Arc<dyn Fn(String, String) + Send + Sync>,
+    pub save_settings_cb: Arc<dyn Fn() + Send + Sync>,
+    pub on_auth_verified: Arc<dyn Fn(&str) + Send + Sync>,
+}
+
+impl ExtShared {
+    pub fn push_log(&self, message: &str) {
+        let trimmed = message.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        log::info!("[ext:{}] {}", self.id, trimmed);
+        let entry = ExtLogEntry {
+            timestamp: now_hms(),
+            ext_id: self.id.clone(),
+            ext_name: self.name.clone(),
+            message: trimmed.to_owned(),
+        };
+        {
+            let mut logs = self.logs.lock().unwrap();
+            if logs.len() >= MAX_LOGS_PER_EXT {
+                logs.pop_front();
+            }
+            logs.push_back(entry.clone());
+        }
+        {
+            let mut global = self.global_logs.lock().unwrap();
+            if global.len() >= MAX_GLOBAL_LOGS {
+                global.pop_front();
+            }
+            global.push_back(entry);
+        }
+        (self.wake)();
+    }
+
+    pub fn recent_logs(&self) -> Vec<ExtLogEntry> {
+        self.logs.lock().unwrap().iter().cloned().collect()
+    }
+
+    pub fn persist_storage(&self) {
+        let snapshot = {
+            let map = self.storage.lock().unwrap();
+            serde_json::to_string_pretty(&*map).ok()
+        };
+        if let Some(json) = snapshot {
+            if let Some(parent) = self.storage_path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let tmp = self.storage_path.with_extension("json.tmp");
+            if std::fs::write(&tmp, &json).is_ok() {
+                if std::fs::rename(&tmp, &self.storage_path).is_err() {
+                    let _ = std::fs::write(&self.storage_path, json);
+                }
+            } else {
+                let _ = std::fs::write(&self.storage_path, json);
+            }
+        }
+    }
+}
+
+pub enum VmJob {
+    Boot,
+    Dispatch {
+        hook: String,
+        arg_json: String,
+        deadline: Instant,
+        abort: Arc<AtomicBool>,
+        reply: oneshot::Sender<anyhow::Result<Option<String>>>,
+    },
+    Emit {
+        event: String,
+        arg_json: String,
+        timeout: Duration,
+    },
+}
+
+pub struct ExtWorker {
+    pub shared: Arc<ExtShared>,
+    tx: Arc<Mutex<Option<Sender<VmJob>>>>,
+}
+
+impl ExtWorker {
+    pub fn new(shared: Arc<ExtShared>) -> Arc<Self> {
+        Arc::new(Self {
+            shared,
+            tx: Arc::new(Mutex::new(None)),
+        })
+    }
+
+    pub fn start(&self) {
+        let _ = self.send_job(VmJob::Boot);
+    }
+
+    pub fn stop(&self) {
+        *self.tx.lock().unwrap() = None;
+    }
+
+    pub async fn dispatch(
+        &self,
+        hook: &str,
+        arg_json: String,
+        timeout: Duration,
+    ) -> anyhow::Result<Option<String>> {
+        let (tx, rx) = oneshot::channel();
+        let abort = Arc::new(AtomicBool::new(false));
+        let deadline = Instant::now() + timeout;
+        self.send_job(VmJob::Dispatch {
+            hook: hook.to_owned(),
+            arg_json,
+            deadline,
+            abort: abort.clone(),
+            reply: tx,
+        })?;
+        match tokio::time::timeout(timeout + Duration::from_millis(250), rx).await {
+            Ok(Ok(res)) => res,
+            Ok(Err(_)) => anyhow::bail!("extension worker stopped unexpectedly"),
+            Err(_) => {
+                abort.store(true, Ordering::Release);
+                anyhow::bail!("extension {hook} timed out after {:?}", timeout);
+            }
+        }
+    }
+
+    pub fn emit(&self, event: &str, arg_json: String, timeout: Duration) {
+        let _ = self.send_job(VmJob::Emit {
+            event: event.to_owned(),
+            arg_json,
+            timeout,
+        });
+    }
+
+    fn send_job(&self, mut job: VmJob) -> anyhow::Result<()> {
+        let mut guard = self.tx.lock().unwrap();
+        if let Some(tx) = guard.as_ref() {
+            match tx.send(job) {
+                Ok(()) => return Ok(()),
+                Err(e) => job = e.0,
+            }
+        }
+        let (tx, rx) = unbounded();
+        let shared = self.shared.clone();
+        let tx_weak = Arc::downgrade(&self.tx);
+        std::thread::Builder::new()
+            .name(format!("ext-{}", shared.id))
+            .spawn(move || run_vm_loop(shared, tx_weak, rx))?;
+        tx.send(job)
+            .map_err(|_| anyhow::anyhow!("failed to queue job on extension thread"))?;
+        *guard = Some(tx);
+        Ok(())
+    }
+}
+
+fn run_vm_loop(
+    shared: Arc<ExtShared>,
+    tx_weak: Weak<Mutex<Option<Sender<VmJob>>>>,
+    rx: Receiver<VmJob>,
+) {
+    let mut vm = match boot_context(&shared, &tx_weak, true, true) {
+        Ok(pair) => Some(pair),
+        Err(e) => {
+            shared.push_log(&format!("Failed to load extension script: {e:#}"));
+            None
+        }
+    };
+
+    while let Ok(job) = rx.recv() {
+        if vm.is_none() {
+            match boot_context(&shared, &tx_weak, true, true) {
+                Ok(pair) => vm = Some(pair),
+                Err(e) => {
+                    shared.push_log(&format!("Reload failed: {e:#}"));
+                    if let VmJob::Dispatch { reply, .. } = job {
+                        let _ = reply.send(Err(e));
+                    }
+                    continue;
+                }
+            }
+        }
+        let (rt, ctx) = vm.as_ref().unwrap();
+        match job {
+            VmJob::Boot => {}
+            VmJob::Dispatch {
+                hook,
+                arg_json,
+                deadline,
+                abort,
+                reply,
+            } => {
+                let res = call_hook(rt, ctx, &hook, &arg_json, deadline, abort);
+                let _ = reply.send(res);
+            }
+            VmJob::Emit {
+                event,
+                arg_json,
+                timeout,
+            } => {
+                let abort = Arc::new(AtomicBool::new(false));
+                if let Err(e) = call_emit(rt, ctx, &event, &arg_json, Instant::now() + timeout, abort) {
+                    shared.push_log(&format!("Event {event} error: {e:#}"));
+                }
+            }
+        }
+    }
+}
+
+fn boot_context(
+    shared: &Arc<ExtShared>,
+    tx_weak: &Weak<Mutex<Option<Sender<VmJob>>>>,
+    has_race: bool,
+    can_auth: bool,
+) -> anyhow::Result<(Runtime, Context)> {
+    let rt = Runtime::new()?;
+    rt.set_max_stack_size(32 << 20);
+    let ctx = Context::full(&rt)?;
+    let abort = Arc::new(AtomicBool::new(false));
+    set_watchdog(&rt, Instant::now() + BOOT_TIMEOUT, abort);
+
+    let init_res = ctx.with(|ctx| -> anyhow::Result<()> {
+        install_host_bindings(&ctx, shared, tx_weak, has_race, can_auth)
+            .map_err(|e| js_err(&ctx, e))?;
+        ctx.eval::<(), _>(PRELUDE).map_err(|e| js_err(&ctx, e))?;
+        ctx.eval::<(), _>(shared.script.as_str()).map_err(|e| js_err(&ctx, e))?;
+        Ok(())
+    });
+
+    clear_watchdog(&rt);
+    init_res?;
+    Ok((rt, ctx))
+}
+
+fn call_hook(
+    rt: &Runtime,
+    ctx: &Context,
+    hook: &str,
+    arg_json: &str,
+    deadline: Instant,
+    abort: Arc<AtomicBool>,
+) -> anyhow::Result<Option<String>> {
+    set_watchdog(rt, deadline, abort);
+    let res = ctx.with(|ctx| -> anyhow::Result<Option<String>> {
+        let code = format!(
+            "__myspotiDispatch({}, {})",
+            serde_json::to_string(hook)?,
+            serde_json::to_string(arg_json)?
+        );
+        let out: String = ctx.eval(code.as_str()).map_err(|e| js_err(&ctx, e))?;
+        Ok((!out.is_empty()).then_some(out))
+    });
+    clear_watchdog(rt);
+    res
+}
+
+fn call_emit(
+    rt: &Runtime,
+    ctx: &Context,
+    event: &str,
+    arg_json: &str,
+    deadline: Instant,
+    abort: Arc<AtomicBool>,
+) -> anyhow::Result<()> {
+    set_watchdog(rt, deadline, abort);
+    let res = ctx.with(|ctx| -> anyhow::Result<()> {
+        let code = format!(
+            "__myspotiEmit({}, {})",
+            serde_json::to_string(event)?,
+            serde_json::to_string(arg_json)?
+        );
+        ctx.eval::<(), _>(code.as_str()).map_err(|e| js_err(&ctx, e))?;
+        Ok(())
+    });
+    clear_watchdog(rt);
+    res
+}
+
+fn set_watchdog(rt: &Runtime, deadline: Instant, abort: Arc<AtomicBool>) {
+    rt.set_interrupt_handler(Some(Box::new(move || {
+        abort.load(Ordering::Relaxed) || Instant::now() >= deadline
+    })));
+}
+
+fn clear_watchdog(rt: &Runtime) {
+    rt.set_interrupt_handler(None);
+}
+
+fn js_err(ctx: &rquickjs::Ctx<'_>, e: rquickjs::Error) -> anyhow::Error {
+    if matches!(e, rquickjs::Error::Exception) {
+        let ex = ctx.catch();
+        let msg = ex
+            .as_exception()
+            .map(|x| x.to_string())
+            .or_else(|| ex.as_string().and_then(|s| s.to_string().ok()));
+        anyhow::anyhow!("js: {}", msg.unwrap_or_else(|| "exception".into()))
+    } else {
+        anyhow::anyhow!("js: {e}")
+    }
+}
+
+fn install_host_bindings(
+    ctx: &rquickjs::Ctx<'_>,
+    shared: &Arc<ExtShared>,
+    tx_weak: &Weak<Mutex<Option<Sender<VmJob>>>>,
+    has_race: bool,
+    can_auth: bool,
+) -> rquickjs::Result<()> {
+    let g = ctx.globals();
+
+    let id = shared.id.clone();
+    g.set("__extId", Function::new(ctx.clone(), move || id.clone())?)?;
+    let name = shared.name.clone();
+    g.set("__extName", Function::new(ctx.clone(), move || name.clone())?)?;
+    let version = shared.version.clone();
+    g.set("__extVersion", Function::new(ctx.clone(), move || version.clone())?)?;
+    g.set("__hostHasRace", Function::new(ctx.clone(), move || has_race)?)?;
+    g.set("__hostCanAuth", Function::new(ctx.clone(), move || can_auth)?)?;
+
+    let s_log = shared.clone();
+    g.set(
+        "__hostLog",
+        Function::new(ctx.clone(), move |msg: String| {
+            s_log.push_log(&msg);
+        })?,
+    )?;
+
+    let s_notify = shared.clone();
+    g.set(
+        "__hostNotify",
+        Function::new(ctx.clone(), move |msg: String| {
+            let trimmed = msg.trim().to_owned();
+            if !trimmed.is_empty() {
+                s_notify.push_log(&format!("Notice: {trimmed}"));
+                (s_notify.notify_cb)(s_notify.name.clone(), trimmed);
+            }
+        })?,
+    )?;
+
+    let s_sg = shared.clone();
+    g.set(
+        "__hostStorageGet",
+        Function::new(ctx.clone(), move |key: String| -> String {
+            s_sg.storage
+                .lock()
+                .unwrap()
+                .get(&key)
+                .and_then(|v| serde_json::to_string(v).ok())
+                .unwrap_or_default()
+        })?,
+    )?;
+
+    let s_ss = shared.clone();
+    g.set(
+        "__hostStorageSet",
+        Function::new(ctx.clone(), move |key: String, json: String| {
+            let val: serde_json::Value = serde_json::from_str(&json).unwrap_or(serde_json::Value::Null);
+            s_ss.storage.lock().unwrap().insert(key, val);
+            s_ss.persist_storage();
+        })?,
+    )?;
+
+    let s_sr = shared.clone();
+    g.set(
+        "__hostStorageRemove",
+        Function::new(ctx.clone(), move |key: String| {
+            if s_sr.storage.lock().unwrap().remove(&key).is_some() {
+                s_sr.persist_storage();
+            }
+        })?,
+    )?;
+
+    let s_sk = shared.clone();
+    g.set(
+        "__hostStorageKeys",
+        Function::new(ctx.clone(), move || -> String {
+            let keys: Vec<String> = s_sk.storage.lock().unwrap().keys().cloned().collect();
+            serde_json::to_string(&keys).unwrap_or_else(|_| "[]".into())
+        })?,
+    )?;
+
+    let s_stg = shared.clone();
+    g.set(
+        "__hostSettingsGet",
+        Function::new(ctx.clone(), move |key: String| -> String {
+            s_stg
+                .settings
+                .read()
+                .unwrap()
+                .get(&key)
+                .and_then(|v| serde_json::to_string(v).ok())
+                .unwrap_or_default()
+        })?,
+    )?;
+
+    let s_sts = shared.clone();
+    g.set(
+        "__hostSettingsSet",
+        Function::new(ctx.clone(), move |key: String, json: String| {
+            let val: serde_json::Value = serde_json::from_str(&json).unwrap_or(serde_json::Value::Null);
+            s_sts.settings.write().unwrap().insert(key, val);
+            (s_sts.save_settings_cb)();
+            (s_sts.wake)();
+        })?,
+    )?;
+
+    let s_sta = shared.clone();
+    g.set(
+        "__hostSettingsAll",
+        Function::new(ctx.clone(), move || -> String {
+            serde_json::to_string(&*s_sta.settings.read().unwrap()).unwrap_or_else(|_| "{}".into())
+        })?,
+    )?;
+
+    let s_st_set = shared.clone();
+    g.set(
+        "__hostStatusSet",
+        Function::new(ctx.clone(), move |text: String| {
+            *s_st_set.status_text.write().unwrap() = text.trim().to_owned();
+            (s_st_set.wake)();
+        })?,
+    )?;
+
+    let s_st_get = shared.clone();
+    g.set(
+        "__hostStatusGet",
+        Function::new(ctx.clone(), move || -> String {
+            s_st_get.status_text.read().unwrap().clone()
+        })?,
+    )?;
+
+    let s_http = shared.clone();
+    g.set(
+        "__hostHttpRequest",
+        Function::new(ctx.clone(), move |req_json: String| -> String {
+            let req: HttpReqInput = match serde_json::from_str(&req_json) {
+                Ok(r) => r,
+                Err(e) => return serde_json::json!({ "error": e.to_string() }).to_string(),
+            };
+            let reply = s_http.rt_handle.block_on(execute_http(&s_http.http, req));
+            serde_json::to_string(&reply).unwrap_or_else(|e| serde_json::json!({ "error": e.to_string() }).to_string())
+        })?,
+    )?;
+
+    let s_http_all = shared.clone();
+    g.set(
+        "__hostHttpAll",
+        Function::new(ctx.clone(), move |reqs_json: String| -> String {
+            let reqs: Vec<HttpReqInput> = match serde_json::from_str(&reqs_json) {
+                Ok(r) => r,
+                Err(_) => return "[]".into(),
+            };
+            let replies = s_http_all.rt_handle.block_on(execute_http_all(&s_http_all.http, reqs));
+            serde_json::to_string(&replies).unwrap_or_else(|_| "[]".into())
+        })?,
+    )?;
+
+    let s_cat = shared.clone();
+    g.set(
+        "__hostCatalogLookup",
+        Function::new(ctx.clone(), move |query_json: String| -> String {
+            let q: crate::catalog::TrackQuery = match serde_json::from_str(&query_json) {
+                Ok(q) => q,
+                Err(_) => return String::new(),
+            };
+            match s_cat.rt_handle.block_on(s_cat.catalog.lookup(&q)) {
+                Ok(Some(meta)) => serde_json::to_string(&meta).unwrap_or_default(),
+                _ => String::new(),
+            }
+        })?,
+    )?;
+
+    let s_auth = shared.clone();
+    let tx_auth = tx_weak.clone();
+    g.set(
+        "__hostAuthOpen",
+        Function::new(ctx.clone(), move |url: String, callback: String, hidden: bool| -> String {
+            spawn_auth_window(&s_auth, &tx_auth, url, callback, hidden)
+        })?,
+    )?;
+
+    let s_online = shared.clone();
+    let tx_online = tx_weak.clone();
+    g.set(
+        "__hostWhenOnline",
+        Function::new(ctx.clone(), move || {
+            let tx_w = tx_online.clone();
+            let wake_fn = s_online.wake.clone();
+            let rt = s_online.rt_handle.clone();
+            rt.spawn(async move {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                if let Some(arc) = tx_w.upgrade()
+                    && let Some(sender) = arc.lock().unwrap().clone()
+                {
+                    let _ = sender.send(VmJob::Emit {
+                        event: "online".into(),
+                        arg_json: "{}".into(),
+                        timeout: Duration::from_secs(30),
+                    });
+                    (wake_fn)();
+                }
+            });
+        })?,
+    )?;
+
+    let s_race = shared.clone();
+    g.set(
+        "__hostRace",
+        Function::new(ctx.clone(), move |hook: String, query_json: String, lanes_json: String| -> String {
+            if !has_race {
+                return String::new();
+            }
+            let lanes: Vec<String> = serde_json::from_str(&lanes_json).unwrap_or_default();
+            run_source_lanes(&s_race, &hook, &query_json, &lanes).unwrap_or_default()
+        })?,
+    )?;
+
+    let s_ui = shared.clone();
+    g.set(
+        "__hostUiRefresh",
+        Function::new(ctx.clone(), move || {
+            (s_ui.wake)();
+        })?,
+    )?;
+
+    let s_page = shared.clone();
+    g.set(
+        "__hostPagePost",
+        Function::new(ctx.clone(), move |payload_json: String| {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&payload_json)
+                && let Some(msg) = v["message"].as_str().filter(|m| !m.trim().is_empty())
+            {
+                s_page.push_log(msg);
+            }
+        })?,
+    )?;
+
+    g.set(
+        "__hostHash",
+        Function::new(ctx.clone(), |alg: String, input: String| -> String {
+            match alg.as_str() {
+                "md5" => format!("{:x}", Md5::digest(input.as_bytes())),
+                "sha1" => format!("{:x}", Sha1::digest(input.as_bytes())),
+                "sha256" => format!("{:x}", Sha256::digest(input.as_bytes())),
+                _ => String::new(),
+            }
+        })?,
+    )?;
+
+    g.set(
+        "__hostHmacSha256",
+        Function::new(ctx.clone(), |key: String, msg: String| -> String {
+            type HmacSha256 = Hmac<Sha256>;
+            let Ok(mut mac) = HmacSha256::new_from_slice(key.as_bytes()) else {
+                return String::new();
+            };
+            mac.update(msg.as_bytes());
+            let bytes = mac.finalize().into_bytes();
+            bytes.iter().map(|b| format!("{b:02x}")).collect()
+        })?,
+    )?;
+
+    g.set(
+        "__hostBase64Encode",
+        Function::new(ctx.clone(), |s: String| -> String {
+            base64::engine::general_purpose::STANDARD.encode(s.as_bytes())
+        })?,
+    )?;
+
+    g.set(
+        "__hostBase64Decode",
+        Function::new(ctx.clone(), |s: String| -> String {
+            decode_b64_tolerant(&s)
+                .map(|b| String::from_utf8_lossy(&b).into_owned())
+                .unwrap_or_default()
+        })?,
+    )?;
+
+    g.set(
+        "__hostBase64EncodeRaw",
+        Function::new(ctx.clone(), |s: String| -> String {
+            let raw: Vec<u8> = s.chars().map(|c| c as u8).collect();
+            base64::engine::general_purpose::STANDARD.encode(raw)
+        })?,
+    )?;
+
+    g.set(
+        "__hostBase64DecodeRaw",
+        Function::new(ctx.clone(), |s: String| -> String {
+            decode_b64_tolerant(&s)
+                .map(|b| b.into_iter().map(char::from).collect())
+                .unwrap_or_default()
+        })?,
+    )?;
+
+    g.set(
+        "__hostSleep",
+        Function::new(ctx.clone(), |ms: f64| {
+            let clamped = ms.clamp(0.0, 10_000.0) as u64;
+            if clamped > 0 {
+                std::thread::sleep(Duration::from_millis(clamped));
+            }
+        })?,
+    )?;
+
+    Ok(())
+}
+
+fn spawn_auth_window(
+    shared: &Arc<ExtShared>,
+    tx_weak: &Weak<Mutex<Option<Sender<VmJob>>>>,
+    url: String,
+    callback: String,
+    hidden: bool,
+) -> String {
+    let seq = shared.auth_seq.fetch_add(1, Ordering::Relaxed) + 1;
+    let auth_id = format!("auth-{seq}");
+
+    {
+        let mut st = shared.auth_state.lock().unwrap();
+        if st.in_flight {
+            shared.push_log("Authentication window is already open");
+            return auth_id;
+        }
+        st.in_flight = true;
+        st.active_url = Some(url.clone());
+        st.last_error = None;
+    }
+    shared.push_log(&format!("Opening verification popup ({})", if hidden { "auto" } else { "interactive" }));
+    (shared.wake)();
+
+    let shared_bg = shared.clone();
+    let tx_bg = tx_weak.clone();
+    let id_bg = auth_id.clone();
+    std::thread::Builder::new()
+        .name(format!("ext-auth-{}", shared.id))
+        .spawn(move || {
+            let outcome = crate::ext_auth::obtain(
+                shared_bg.webview_profile.clone(),
+                &url,
+                &callback,
+                hidden,
+                &format!("{} — Verification", shared_bg.name),
+            );
+            let event_json = match outcome {
+                Ok(crate::ext_auth::AuthOutcome::Callback(cb_url)) => {
+                    let mut st = shared_bg.auth_state.lock().unwrap();
+                    st.in_flight = false;
+                    st.active_url = None;
+                    st.needs_auth = None;
+                    st.last_error = None;
+                    drop(st);
+                    (shared_bg.on_auth_verified)(&shared_bg.id);
+                    shared_bg.push_log("Verification callback captured automatically");
+                    serde_json::json!({ "id": id_bg, "url": cb_url }).to_string()
+                }
+                Ok(crate::ext_auth::AuthOutcome::Cancelled) => {
+                    let mut st = shared_bg.auth_state.lock().unwrap();
+                    st.in_flight = false;
+                    st.active_url = None;
+                    st.last_error = Some("cancelled".into());
+                    drop(st);
+                    shared_bg.push_log("Verification window closed before completion");
+                    serde_json::json!({ "id": id_bg, "error": "cancelled" }).to_string()
+                }
+                Err(e) => {
+                    let msg = format!("{e:#}");
+                    let mut st = shared_bg.auth_state.lock().unwrap();
+                    st.in_flight = false;
+                    st.active_url = None;
+                    st.last_error = Some(msg.clone());
+                    drop(st);
+                    shared_bg.push_log(&format!("Verification error: {msg}"));
+                    serde_json::json!({ "id": id_bg, "error": msg }).to_string()
+                }
+            };
+            if let Some(arc) = tx_bg.upgrade()
+                && let Some(sender) = arc.lock().unwrap().clone()
+            {
+                let _ = sender.send(VmJob::Emit {
+                    event: "auth".into(),
+                    arg_json: event_json,
+                    timeout: Duration::from_secs(25),
+                });
+            }
+            (shared_bg.wake)();
+        })
+        .ok();
+
+    auth_id
+}
+
+fn run_source_lanes(
+    shared: &Arc<ExtShared>,
+    hook: &str,
+    query_json: &str,
+    lanes: &[String],
+) -> Option<String> {
+    if lanes.is_empty() {
+        return None;
+    }
+    let query_val: serde_json::Value = serde_json::from_str(query_json).unwrap_or(serde_json::Value::Object(Default::default()));
+    let budget_ms = query_val
+        .get("_sourceBudgetMs")
+        .and_then(|v| v.as_u64())
+        .filter(|&v| v > 0)
+        .map(|v| Duration::from_millis(v.min(25_000)))
+        .unwrap_or(RACE_LANE_TIMEOUT);
+
+    let (tx, rx) = unbounded::<Option<String>>();
+    let deadline = Instant::now() + budget_ms;
+    let total = lanes.len();
+
+    for lane in lanes {
+        let mut lane_query = query_val.clone();
+        if let Some(obj) = lane_query.as_object_mut() {
+            obj.insert("source".into(), serde_json::Value::String(lane.clone()));
+        }
+        let payload = serde_json::to_string(&lane_query).unwrap_or_else(|_| "{}".into());
+        let s = shared.clone();
+        let h = hook.to_owned();
+        let tx = tx.clone();
+        let _ = std::thread::Builder::new()
+            .name(format!("race-{lane}"))
+            .spawn(move || {
+                let dummy_weak = Weak::new();
+                let res = boot_context(&s, &dummy_weak, false, false).and_then(|(rt, ctx)| {
+                    let abort = Arc::new(AtomicBool::new(false));
+                    call_hook(&rt, &ctx, &h, &payload, deadline, abort)
+                });
+                let _ = tx.send(res.ok().flatten());
+            });
+    }
+    drop(tx);
+
+    if hook == "download-source" {
+        let mut merged = Vec::new();
+        for _ in 0..total {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let Ok(item) = rx.recv_timeout(left) else { break };
+            if let Some(json_str) = item
+                && let Ok(v) = serde_json::from_str::<serde_json::Value>(&json_str)
+            {
+                if let Some(arr) = v.as_array() {
+                    merged.extend(arr.iter().cloned());
+                } else if v.is_object() {
+                    merged.push(v);
+                }
+            }
+        }
+        serde_json::to_string(&merged).ok()
+    } else {
+        for _ in 0..total {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let Ok(item) = rx.recv_timeout(left) else { break };
+            if let Some(json_str) = item {
+                let is_hit = serde_json::from_str::<serde_json::Value>(&json_str)
+                    .ok()
+                    .is_some_and(|v| v.is_object() && (v.get("url").is_some() || v.get("manifest").is_some()));
+                if is_hit {
+                    return Some(json_str);
+                }
+            }
+        }
+        None
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct HttpReqInput {
+    url: String,
+    #[serde(default)]
+    method: Option<String>,
+    #[serde(default)]
+    headers: Option<HashMap<String, serde_json::Value>>,
+    #[serde(default)]
+    body: Option<String>,
+    #[serde(default)]
+    timeout: Option<u64>,
+    #[serde(default, rename = "timeoutMs")]
+    timeout_ms: Option<u64>,
+}
+
+#[derive(serde::Serialize)]
+struct HttpReplyOut {
+    status: u16,
+    ok: bool,
+    headers: HashMap<String, String>,
+    body: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+}
+
+async fn execute_http_all(http: &reqwest::Client, reqs: Vec<HttpReqInput>) -> Vec<HttpReplyOut> {
+    let mut set = tokio::task::JoinSet::new();
+    for (idx, req) in reqs.into_iter().enumerate() {
+        let client = http.clone();
+        set.spawn(async move { (idx, execute_http(&client, req).await) });
+    }
+    let mut indexed = Vec::new();
+    while let Some(res) = set.join_next().await {
+        if let Ok(pair) = res {
+            indexed.push(pair);
+        }
+    }
+    indexed.sort_by_key(|(idx, _)| *idx);
+    indexed.into_iter().map(|(_, r)| r).collect()
+}
+
+async fn execute_http(http: &reqwest::Client, input: HttpReqInput) -> HttpReplyOut {
+    let Ok(parsed) = reqwest::Url::parse(&input.url) else {
+        return HttpReplyOut {
+            status: 0,
+            ok: false,
+            headers: HashMap::new(),
+            body: String::new(),
+            error: Some("invalid url".into()),
+        };
+    };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return HttpReplyOut {
+            status: 0,
+            ok: false,
+            headers: HashMap::new(),
+            body: String::new(),
+            error: Some("unsupported scheme".into()),
+        };
+    }
+
+    let method = input
+        .method
+        .as_deref()
+        .unwrap_or("GET")
+        .trim()
+        .to_ascii_uppercase();
+    let req_method = method.parse::<reqwest::Method>().unwrap_or(reqwest::Method::GET);
+    let timeout_ms = input
+        .timeout_ms
+        .or(input.timeout)
+        .unwrap_or(DEFAULT_HTTP_TIMEOUT_MS)
+        .clamp(400, MAX_HTTP_TIMEOUT_MS);
+
+    let mut req = http.request(req_method, parsed).timeout(Duration::from_millis(timeout_ms));
+    let mut has_ua = false;
+    if let Some(headers) = input.headers {
+        for (k, v) in headers {
+            let val = match v {
+                serde_json::Value::String(s) => s,
+                serde_json::Value::Number(n) => n.to_string(),
+                serde_json::Value::Bool(b) => b.to_string(),
+                _ => continue,
+            };
+            if k.eq_ignore_ascii_case("user-agent") {
+                has_ua = true;
+            }
+            if let (Ok(hn), Ok(hv)) = (
+                reqwest::header::HeaderName::from_bytes(k.as_bytes()),
+                reqwest::header::HeaderValue::from_str(&val),
+            ) {
+                req = req.header(hn, hv);
+            }
+        }
+    }
+    if !has_ua {
+        req = req.header(
+            reqwest::header::USER_AGENT,
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36",
+        );
+    }
+    if let Some(body) = input.body {
+        req = req.body(body);
+    }
+
+    match req.send().await {
+        Ok(resp) => {
+            let status = resp.status().as_u16();
+            let ok = resp.status().is_success();
+            let mut headers = HashMap::new();
+            for (k, v) in resp.headers() {
+                if let Ok(s) = v.to_str() {
+                    headers.insert(k.as_str().to_ascii_lowercase(), s.to_owned());
+                }
+            }
+            let body = match resp.bytes().await {
+                Ok(b) => String::from_utf8_lossy(&b).into_owned(),
+                Err(e) => {
+                    return HttpReplyOut {
+                        status,
+                        ok: false,
+                        headers,
+                        body: String::new(),
+                        error: Some(e.to_string()),
+                    };
+                }
+            };
+            HttpReplyOut {
+                status,
+                ok,
+                headers,
+                body,
+                error: None,
+            }
+        }
+        Err(e) => HttpReplyOut {
+            status: 0,
+            ok: false,
+            headers: HashMap::new(),
+            body: String::new(),
+            error: Some(e.to_string()),
+        },
+    }
+}
+
+fn decode_b64_tolerant(input: &str) -> Option<Vec<u8>> {
+    let cleaned: String = input.chars().filter(|c| !c.is_whitespace()).collect();
+    if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(&cleaned) {
+        return Some(bytes);
+    }
+    let normalized = cleaned.replace('-', "+").replace('_', "/");
+    base64::engine::general_purpose::STANDARD_NO_PAD
+        .decode(normalized.trim_end_matches('='))
+        .ok()
+}
+
+fn now_hms() -> String {
+    let secs = crate::unix_secs() % 86400;
+    let h = secs / 3600;
+    let m = (secs % 3600) / 60;
+    let s = secs % 60;
+    format!("{h:02}:{m:02}:{s:02}")
+}

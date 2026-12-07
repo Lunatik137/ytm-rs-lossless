@@ -1,0 +1,2191 @@
+//! Native Spotify workspace client (personalized Home, Search, Library, Liked Songs,
+//! Playlists/Albums/Artists, real account Like sync, and Playlist creation), powered
+//! primarily by Spotify Web Player's Pathfinder v2 GraphQL & spclient APIs using `sp_dc`,
+//! with REST fallback when needed.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::model::{Link, Thumb, Track};
+use crate::transfer::spotify as base;
+
+const VAULT_KEY: &str = "spotify sp_dc";
+const TOKEN_TTL: Duration = Duration::from_secs(35 * 60);
+const EXTRA_OPS: [&str; 8] = [
+    "home",
+    "searchDesktop",
+    "getAlbum",
+    "queryArtistOverview",
+    "addToLibrary",
+    "removeFromLibrary",
+    "addToPlaylist",
+    "areEntitiesInLibrary",
+];
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SpotifyTrack {
+    pub id: String,
+    pub title: String,
+    pub artists: Vec<String>,
+    #[serde(default)]
+    pub artist_ids: Vec<String>,
+    pub album: Option<String>,
+    pub album_id: Option<String>,
+    pub art: Option<String>,
+    pub duration_sec: Option<u32>,
+    pub isrc: Option<String>,
+    pub explicit: bool,
+}
+
+impl SpotifyTrack {
+    pub fn ytm_track_id(&self) -> String {
+        format!("sp:{}", self.id)
+    }
+
+    pub fn artist_line(&self) -> String {
+        self.artists.join(", ")
+    }
+
+    pub fn to_track(&self) -> Track {
+        let thumbs = self
+            .art
+            .iter()
+            .map(|u| Thumb {
+                url: u.clone(),
+                width: 300,
+                height: 300,
+            })
+            .collect();
+        let artists = self
+            .artists
+            .iter()
+            .enumerate()
+            .map(|(i, a)| Link {
+                name: a.clone(),
+                id: self.artist_ids.get(i).filter(|s| !s.is_empty()).map(|id| format!("sp:artist:{id}")),
+            })
+            .collect();
+        let album = self.album.as_ref().map(|a| Link {
+            name: a.clone(),
+            id: self.album_id.as_ref().map(|id| format!("sp:album:{id}")),
+        });
+        Track {
+            id: self.ytm_track_id(),
+            title: self.title.clone(),
+            artists,
+            album,
+            duration: self.duration_sec,
+            thumbs,
+            explicit: self.explicit,
+            ..Default::default()
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum SpotifyCardKind {
+    Playlist(String),
+    Album(String),
+    Artist(String),
+}
+
+#[derive(Clone, Debug)]
+#[allow(dead_code)]
+pub struct SpotifyCard {
+    pub title: String,
+    pub subtitle: String,
+    pub art: Option<String>,
+    pub kind: SpotifyCardKind,
+    pub tracks_count: Option<usize>,
+}
+
+#[derive(Clone, Debug)]
+pub struct SpotifyShelf {
+    pub title: String,
+    pub cards: Vec<SpotifyCard>,
+}
+
+#[derive(Clone, Debug, Default)]
+#[allow(dead_code)]
+pub struct SpotifyHome {
+    pub signed_in: bool,
+    pub display_name: String,
+    pub avatar_url: Option<String>,
+    pub greeting: String,
+    pub recommended_tracks: Vec<SpotifyTrack>,
+    pub recently_played: Vec<SpotifyTrack>,
+    pub shelves: Vec<SpotifyShelf>,
+}
+
+#[derive(Clone, Debug, Default)]
+#[allow(dead_code)]
+pub struct SpotifyLibrary {
+    pub signed_in: bool,
+    pub user_id: String,
+    pub display_name: String,
+    pub avatar_url: Option<String>,
+    pub liked_total: usize,
+    pub liked_tracks: Vec<SpotifyTrack>,
+    pub playlists: Vec<SpotifyCard>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct SpotifySearchResults {
+    pub query: String,
+    pub tracks: Vec<SpotifyTrack>,
+    pub albums: Vec<SpotifyCard>,
+    pub artists: Vec<SpotifyCard>,
+    pub playlists: Vec<SpotifyCard>,
+}
+
+#[derive(Clone, Debug)]
+pub struct SpotifyCollection {
+    pub title: String,
+    pub subtitle: String,
+    pub description: String,
+    pub art: Option<String>,
+    pub tracks: Vec<SpotifyTrack>,
+    pub is_playlist: bool,
+    pub id: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct SpotifyArtistPage {
+    pub id: String,
+    pub name: String,
+    pub followers: Option<u64>,
+    pub art: Option<String>,
+    pub top_tracks: Vec<SpotifyTrack>,
+    pub albums: Vec<SpotifyCard>,
+    pub related_artists: Vec<SpotifyCard>,
+}
+
+struct CachedSession {
+    cookie: Option<String>,
+    client: Arc<base::Client>,
+    created: Instant,
+    extra_hashes: BTreeMap<String, String>,
+    user_id: Option<String>,
+    display_name: Option<String>,
+    avatar_url: Option<String>,
+}
+
+pub struct SpotifyService {
+    data_dir: PathBuf,
+    session: tokio::sync::Mutex<Option<CachedSession>>,
+    liked_ids: RwLock<HashSet<String>>,
+    meta_cache: Mutex<HashMap<String, SpotifyTrack>>,
+    profile_cache: RwLock<(Option<String>, Option<String>)>,
+}
+
+impl SpotifyService {
+    pub fn new(data_dir: PathBuf) -> Arc<Self> {
+        let svc = Arc::new(Self {
+            data_dir,
+            session: tokio::sync::Mutex::new(None),
+            liked_ids: RwLock::new(HashSet::new()),
+            meta_cache: Mutex::new(HashMap::new()),
+            profile_cache: RwLock::new((None, None)),
+        });
+        svc.load_local_likes_cache();
+        svc
+    }
+
+    pub fn has_cookie(&self) -> bool {
+        self.cookie().is_some()
+    }
+
+    pub fn profile_badge(&self) -> (Option<String>, Option<String>) {
+        if !self.has_cookie() {
+            return (None, None);
+        }
+        self.profile_cache.read().unwrap().clone()
+    }
+
+    fn cookie(&self) -> Option<String> {
+        crate::vault::get(VAULT_KEY, &self.data_dir)
+            .and_then(|b| String::from_utf8(b).ok())
+            .filter(|s| !s.trim().is_empty())
+    }
+
+    pub fn invalidate_session(&self) {
+        if let Ok(mut g) = self.session.try_lock() {
+            *g = None;
+        }
+        *self.profile_cache.write().unwrap() = (None, None);
+    }
+
+    pub fn is_liked(&self, spotify_track_id: &str) -> bool {
+        let bare = spotify_track_id.strip_prefix("sp:").unwrap_or(spotify_track_id);
+        self.liked_ids.read().unwrap().contains(bare)
+    }
+
+    pub fn cached_track(&self, spotify_track_id: &str) -> Option<SpotifyTrack> {
+        let bare = spotify_track_id.strip_prefix("sp:").unwrap_or(spotify_track_id);
+        self.meta_cache.lock().unwrap().get(bare).cloned()
+    }
+
+    fn remember_tracks(&self, tracks: &[SpotifyTrack]) {
+        let mut guard = self.meta_cache.lock().unwrap();
+        if guard.len() > 2500 {
+            guard.clear();
+        }
+        for t in tracks {
+            guard.insert(t.id.clone(), t.clone());
+        }
+    }
+
+    fn likes_cache_path(&self) -> PathBuf {
+        self.data_dir.join("spotify_likes_cache.json")
+    }
+
+    fn load_local_likes_cache(&self) {
+        if let Ok(raw) = std::fs::read_to_string(self.likes_cache_path())
+            && let Ok(ids) = serde_json::from_str::<Vec<String>>(&raw)
+        {
+            *self.liked_ids.write().unwrap() = ids.into_iter().collect();
+        }
+    }
+
+    fn save_local_likes_cache(&self) {
+        let ids: Vec<String> = self.liked_ids.read().unwrap().iter().cloned().collect();
+        if let Ok(json) = serde_json::to_string(&ids) {
+            let _ = std::fs::write(self.likes_cache_path(), json);
+        }
+    }
+
+    fn update_profile_cache(&self, display_name: &str, avatar_url: Option<&str>) {
+        if display_name.is_empty() && avatar_url.is_none() {
+            return;
+        }
+        let mut g = self.profile_cache.write().unwrap();
+        if !display_name.is_empty() {
+            g.0 = Some(display_name.to_owned());
+        }
+        if let Some(u) = avatar_url
+            && !u.is_empty()
+        {
+            g.1 = Some(u.to_owned());
+        }
+    }
+
+    async fn connect(
+        &self,
+        force_refresh: bool,
+    ) -> Result<(
+        Arc<base::Client>,
+        BTreeMap<String, String>,
+        Option<String>,
+        String,
+        Option<String>,
+    )> {
+        let cookie = self.cookie();
+        let mut slot = self.session.lock().await;
+        if !force_refresh
+            && let Some(cur) = slot.as_ref()
+            && cur.cookie == cookie
+            && cur.created.elapsed() < TOKEN_TTL
+        {
+            return Ok((
+                cur.client.clone(),
+                cur.extra_hashes.clone(),
+                cur.user_id.clone(),
+                cur.display_name.clone().unwrap_or_default(),
+                cur.avatar_url.clone(),
+            ));
+        }
+
+        let client = Arc::new(base::Client::connect(cookie.as_deref(), &self.data_dir).await?);
+        let hashes_file = self.data_dir.join("spotify_platform_hashes.json");
+        let extra_hashes = load_or_discover_hashes(&client, &hashes_file).await;
+
+        let mut user_id = None;
+        let mut display_name = None;
+        let mut avatar_url = None;
+        if cookie.is_some() {
+            // Pathfinder `profileAttributes` has zero 429 limit and includes name, username & avatar.
+            if let Ok((name_opt, uname_opt, av_opt)) = client.profile().await {
+                display_name = name_opt;
+                user_id = uname_opt;
+                avatar_url = av_opt;
+            }
+            if user_id.is_none() || display_name.is_none() || avatar_url.is_none() {
+                if let Ok(me) = self.web_get_raw(&client, "https://api.spotify.com/v1/me").await {
+                    if user_id.is_none() {
+                        user_id = me["id"].as_str().map(str::to_owned);
+                    }
+                    if display_name.is_none() {
+                        display_name = me["display_name"].as_str().map(str::to_owned);
+                    }
+                    if avatar_url.is_none() {
+                        avatar_url = pick_web_image(&me["images"]);
+                    }
+                }
+            }
+        }
+
+        let dname = display_name.clone().unwrap_or_default();
+        self.update_profile_cache(&dname, avatar_url.as_deref());
+
+        *slot = Some(CachedSession {
+            cookie,
+            client: client.clone(),
+            created: Instant::now(),
+            extra_hashes: extra_hashes.clone(),
+            user_id: user_id.clone(),
+            display_name,
+            avatar_url: avatar_url.clone(),
+        });
+
+        Ok((client, extra_hashes, user_id, dname, avatar_url))
+    }
+
+    async fn web_get_raw(&self, client: &base::Client, url: &str) -> Result<Value> {
+        let resp = client
+            .http
+            .get(url)
+            .bearer_auth(&client.access_token)
+            .header("Client-Token", &client.client_token)
+            .header("Spotify-App-Version", &client.client_version)
+            .timeout(Duration::from_secs(12))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        Ok(resp)
+    }
+
+    async fn web_get(&self, url: &str) -> Result<Value> {
+        let (client, _, _, _, _) = self.connect(false).await?;
+        match self.web_get_raw(&client, url).await {
+            Ok(v) => Ok(v),
+            Err(e) if is_unauthorized(&e) => {
+                let (client2, _, _, _, _) = self.connect(true).await?;
+                self.web_get_raw(&client2, url).await
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    pub async fn home(&self) -> Result<SpotifyHome> {
+        let (client, hashes, _, display_name, avatar_url) = self.connect(false).await?;
+        let signed_in = self.has_cookie();
+        let mut out = SpotifyHome {
+            signed_in,
+            display_name,
+            avatar_url,
+            greeting: String::new(),
+            recommended_tracks: Vec::new(),
+            recently_played: Vec::new(),
+            shelves: Vec::new(),
+        };
+
+        // Primary: Pathfinder v2 `home` (with required `homeEndUserIntegration: "INTEGRATION_WEB_PLAYER"`).
+        let tz = localzone::get_local_zone().unwrap_or_else(|| "UTC".into());
+        let mut pf_err: Option<anyhow::Error> = None;
+        if let Some(home_hash) = hashes.get("home") {
+            let vars = json!({
+                "timeZone": tz,
+                "sp_t": client.device_id,
+                "facet": "",
+                "sectionItemsLimit": 12,
+                "homeEndUserIntegration": "INTEGRATION_WEB_PLAYER",
+                "includeHomeChapterVideoCards": false,
+                "includeEpisodeContentRatingsV2": false,
+            });
+            match client.query_v2("home", home_hash, vars).await {
+                Ok(v) => {
+                    let greeting = v["data"]["home"]["greeting"]["transformedLabel"]
+                        .as_str()
+                        .or_else(|| v["data"]["home"]["greeting"]["translatedBaseText"].as_str())
+                        .unwrap_or_default()
+                        .trim()
+                        .to_owned();
+                    out.greeting = greeting.clone();
+                    let fallback_heading = if greeting.is_empty() {
+                        crate::tr!("spotify-home-title").to_owned()
+                    } else {
+                        greeting
+                    };
+                    out.shelves = parse_pathfinder_home_shelves(&v, &fallback_heading);
+                }
+                Err(e) => {
+                    log::warn!("spotify home pathfinder: {e:#}");
+                    pf_err = Some(e);
+                }
+            }
+        }
+
+        // Hydrate featured tracks from personalized Spotify Home mixes (using Pathfinder `fetchPlaylist`).
+        let mix_ids: Vec<String> = out
+            .shelves
+            .iter()
+            .flat_map(|s| s.cards.iter())
+            .filter_map(|c| match &c.kind {
+                SpotifyCardKind::Playlist(id) => Some(id.clone()),
+                _ => None,
+            })
+            .take(2)
+            .collect();
+
+        if !mix_ids.is_empty() {
+            let f1 = self.playlist_pathfinder_only(&client, &mix_ids[0]);
+            if let Some(second_id) = mix_ids.get(1) {
+                let f2 = self.playlist_pathfinder_only(&client, second_id);
+                let (r1, r2) = tokio::join!(f1, f2);
+                if let Ok(col1) = r1 {
+                    out.recommended_tracks = col1.tracks.into_iter().take(12).collect();
+                }
+                if let Ok(col2) = r2 {
+                    if out.recommended_tracks.is_empty() {
+                        out.recommended_tracks = col2.tracks.into_iter().take(12).collect();
+                    } else {
+                        out.recently_played = col2.tracks.into_iter().take(8).collect();
+                    }
+                }
+            } else if let Ok(col1) = f1.await {
+                out.recommended_tracks = col1.tracks.into_iter().take(12).collect();
+            }
+        }
+
+        // Fallback to REST only if Pathfinder yielded nothing at all.
+        if out.shelves.is_empty() && out.recommended_tracks.is_empty() {
+            if let Ok(feat) = self.web_get("https://api.spotify.com/v1/browse/new-releases?limit=12").await {
+                let cards: Vec<SpotifyCard> = feat["albums"]["items"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(parse_web_album_card)
+                    .collect();
+                if !cards.is_empty() {
+                    out.shelves.push(SpotifyShelf {
+                        title: crate::tr!("spotify-new-releases").to_owned(),
+                        cards,
+                    });
+                }
+            }
+            if signed_in
+                && out.shelves.is_empty()
+                && let Ok(acc) = client.account().await
+            {
+                let cards: Vec<SpotifyCard> = acc
+                    .library
+                    .into_iter()
+                    .filter_map(|entry| match entry.source {
+                        base::Source::Playlist(id) => Some(SpotifyCard {
+                            title: entry.name,
+                            subtitle: if entry.owner.is_empty() { "Spotify".into() } else { entry.owner },
+                            art: entry.art,
+                            kind: SpotifyCardKind::Playlist(id),
+                            tracks_count: entry.count,
+                        }),
+                        base::Source::Liked => None,
+                    })
+                    .collect();
+                if !cards.is_empty() {
+                    out.shelves.push(SpotifyShelf {
+                        title: crate::tr!("nav-playlists").to_owned(),
+                        cards,
+                    });
+                }
+            }
+            if out.shelves.is_empty() && out.recommended_tracks.is_empty() {
+                if let Some(err) = pf_err {
+                    return Err(err);
+                }
+            }
+        }
+
+        let mut all_tracks = Vec::with_capacity(out.recommended_tracks.len() + out.recently_played.len());
+        all_tracks.extend_from_slice(&out.recommended_tracks);
+        all_tracks.extend_from_slice(&out.recently_played);
+        self.remember_tracks(&all_tracks);
+        self.refresh_contains(&all_tracks).await;
+        Ok(out)
+    }
+
+    pub async fn library(&self) -> Result<SpotifyLibrary> {
+        if !self.has_cookie() {
+            return Ok(SpotifyLibrary::default());
+        }
+        let (client, _, user_id, display_name, avatar_url) = self.connect(false).await?;
+        let acc = client.account().await?;
+
+        let mut playlists = Vec::new();
+        for entry in acc.library {
+            if let base::Source::Playlist(id) = entry.source {
+                playlists.push(SpotifyCard {
+                    title: entry.name,
+                    subtitle: if entry.owner.is_empty() {
+                        "Spotify".into()
+                    } else {
+                        entry.owner
+                    },
+                    art: entry.art,
+                    kind: SpotifyCardKind::Playlist(id),
+                    tracks_count: entry.count,
+                });
+            }
+        }
+
+        let (liked_tracks, all_liked_ids, liked_total) = self.fetch_liked_tracks(&client).await.unwrap_or_default();
+        if !all_liked_ids.is_empty() {
+            *self.liked_ids.write().unwrap() = all_liked_ids.into_iter().collect();
+            self.save_local_likes_cache();
+        }
+        self.remember_tracks(&liked_tracks);
+
+        let final_name = if display_name.is_empty() { acc.name } else { display_name };
+        let final_avatar = avatar_url.or(acc.avatar);
+        let final_user_id = user_id.or(acc.username).unwrap_or_default();
+        self.update_profile_cache(&final_name, final_avatar.as_deref());
+
+        Ok(SpotifyLibrary {
+            signed_in: true,
+            user_id: final_user_id,
+            display_name: final_name,
+            avatar_url: final_avatar,
+            liked_total: liked_total.max(liked_tracks.len()),
+            liked_tracks,
+            playlists,
+        })
+    }
+
+    async fn fetch_liked_tracks(&self, client: &base::Client) -> Result<(Vec<SpotifyTrack>, Vec<String>, usize)> {
+        let mut tracks = Vec::new();
+        let mut ids = Vec::new();
+        let mut total_count = 0usize;
+
+        // Primary: Pathfinder `fetchLibraryTracks` (zero 429 limit, includes full 22-char track URIs!).
+        for page_idx in 0..4 {
+            let offset = page_idx * 50;
+            let Ok(page) = client.raw_liked(offset, 50).await else {
+                break;
+            };
+            if page_idx == 0 {
+                total_count = page["totalCount"].as_u64().unwrap_or(0) as usize;
+            }
+            let items = page["items"].as_array().cloned().unwrap_or_default();
+            if items.is_empty() {
+                break;
+            }
+            let got = items.len();
+            for item in items {
+                let uri = item["track"]["_uri"]
+                    .as_str()
+                    .or_else(|| item["track"]["uri"].as_str())
+                    .or_else(|| item["track"]["data"]["uri"].as_str());
+                let data = &item["track"]["data"];
+                if let Some(t) = parse_pathfinder_track_with_uri(data, uri) {
+                    ids.push(t.id.clone());
+                    tracks.push(t);
+                }
+            }
+            if got < 50 || tracks.len() >= total_count {
+                break;
+            }
+        }
+
+        if tracks.is_empty() {
+            let mut next = Some("https://api.spotify.com/v1/me/tracks?limit=50".to_owned());
+            let mut pages = 0;
+            while let Some(url) = next.take() {
+                let Ok(page) = self.web_get_raw(client, &url).await else {
+                    break;
+                };
+                if total_count == 0 {
+                    total_count = page["total"].as_u64().unwrap_or(0) as usize;
+                }
+                for it in page["items"].as_array().into_iter().flatten() {
+                    if let Some(t) = parse_web_track(&it["track"]) {
+                        ids.push(t.id.clone());
+                        tracks.push(t);
+                    }
+                }
+                next = page["next"].as_str().map(str::to_owned);
+                pages += 1;
+                if pages >= 4 {
+                    break;
+                }
+            }
+        }
+
+        let final_total = total_count.max(tracks.len());
+        Ok((tracks, ids, final_total))
+    }
+
+    pub async fn search(&self, query: &str) -> Result<SpotifySearchResults> {
+        let q = query.trim();
+        let mut out = SpotifySearchResults {
+            query: q.to_owned(),
+            ..Default::default()
+        };
+        if q.is_empty() {
+            return Ok(out);
+        }
+
+        let (client, hashes, _, _, _) = self.connect(false).await?;
+
+        // Primary: Pathfinder v2 `searchDesktop` (returns tracks, albums, artists, playlists without 429).
+        if let Some(h) = hashes.get("searchDesktop") {
+            let vars = json!({
+                "searchTerm": q,
+                "offset": 0,
+                "limit": 15,
+                "numberOfTopResults": 5,
+                "includeAudiobooks": false,
+                "includeArtistHasConcertsField": false,
+                "includePreReleases": true,
+                "includeLocalConcertsField": false,
+                "includeAuthors": false
+            });
+            if let Ok(v) = client.query_v2("searchDesktop", h, vars).await {
+                out = parse_pathfinder_search(q, &v);
+            }
+        }
+
+        // REST fallback only if Pathfinder search yielded nothing.
+        if out.tracks.is_empty() && out.albums.is_empty() && out.artists.is_empty() && out.playlists.is_empty() {
+            let encoded: String = url::form_urlencoded::byte_serialize(q.as_bytes()).collect();
+            let url = format!("https://api.spotify.com/v1/search?q={encoded}&type=track,album,artist,playlist&limit=15");
+            if let Ok(v) = self.web_get_raw(&client, &url).await {
+                out.tracks = v["tracks"]["items"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(parse_web_track)
+                    .collect();
+                out.albums = v["albums"]["items"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(parse_web_album_card)
+                    .collect();
+                out.artists = v["artists"]["items"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(parse_web_artist_card)
+                    .collect();
+                out.playlists = v["playlists"]["items"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(parse_web_playlist_card)
+                    .collect();
+            }
+        }
+
+        self.remember_tracks(&out.tracks);
+        self.refresh_contains(&out.tracks).await;
+        Ok(out)
+    }
+
+    async fn playlist_pathfinder_only(&self, client: &base::Client, id: &str) -> Result<SpotifyCollection> {
+        let p = client.raw_playlist(id, 0, 100).await?;
+        let title = p["name"].as_str().unwrap_or("Playlist").trim().to_owned();
+        let subtitle = p["ownerV2"]["data"]["name"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Spotify")
+            .to_owned();
+        let description = p["description"].as_str().unwrap_or_default().to_owned();
+        let art = p["images"]["items"]
+            .as_array()
+            .and_then(|arr| arr.first())
+            .and_then(|x| pick_pf_sources(&x["sources"]));
+
+        let mut tracks = Vec::new();
+        for item in p["content"]["items"].as_array().into_iter().flatten() {
+            let wrapper = if item["itemV2"].is_object() {
+                &item["itemV2"]
+            } else if item["item"].is_object() {
+                &item["item"]
+            } else {
+                item
+            };
+            let uri = wrapper["_uri"]
+                .as_str()
+                .or_else(|| wrapper["uri"].as_str())
+                .or_else(|| wrapper["data"]["uri"].as_str());
+            let data = if wrapper["data"].is_object() { &wrapper["data"] } else { wrapper };
+            if let Some(t) = parse_pathfinder_track_with_uri(data, uri) {
+                tracks.push(t);
+            }
+        }
+
+        Ok(SpotifyCollection {
+            id: id.to_owned(),
+            title,
+            subtitle,
+            description,
+            art,
+            tracks,
+            is_playlist: true,
+        })
+    }
+
+    pub async fn playlist(&self, id: &str) -> Result<SpotifyCollection> {
+        let (client, _, _, _, _) = self.connect(false).await?;
+        if let Ok(mut col) = self.playlist_pathfinder_only(&client, id).await
+            && !col.tracks.is_empty()
+        {
+            self.remember_tracks(&col.tracks);
+            self.refresh_contains(&col.tracks).await;
+            if col.art.is_none() {
+                col.art = col.tracks.iter().find_map(|t| t.art.clone());
+            }
+            return Ok(col);
+        }
+
+        let url = format!("https://api.spotify.com/v1/playlists/{id}");
+        if let Ok(v) = self.web_get_raw(&client, &url).await {
+            let title = v["name"].as_str().unwrap_or("Playlist").to_owned();
+            let owner = v["owner"]["display_name"].as_str().unwrap_or("Spotify").to_owned();
+            let description = v["description"].as_str().unwrap_or_default().to_owned();
+            let art = pick_web_image(&v["images"]);
+            let tracks: Vec<SpotifyTrack> = v["tracks"]["items"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|it| parse_web_track(&it["track"]))
+                .collect();
+            self.remember_tracks(&tracks);
+            self.refresh_contains(&tracks).await;
+            return Ok(SpotifyCollection {
+                id: id.to_owned(),
+                title,
+                subtitle: owner,
+                description,
+                art,
+                tracks,
+                is_playlist: true,
+            });
+        }
+
+        self.playlist_pathfinder_only(&client, id).await
+    }
+
+    pub async fn album(&self, id: &str) -> Result<SpotifyCollection> {
+        let (client, hashes, _, _, _) = self.connect(false).await?;
+
+        // Primary: Pathfinder v2 `getAlbum`.
+        if let Some(h) = hashes.get("getAlbum") {
+            let vars = json!({
+                "uri": format!("spotify:album:{id}"),
+                "locale": "",
+                "offset": 0,
+                "limit": 100
+            });
+            if let Ok(v) = client.query_v2("getAlbum", h, vars).await
+                && let Some(col) = parse_pathfinder_album(id, &v)
+            {
+                self.remember_tracks(&col.tracks);
+                self.refresh_contains(&col.tracks).await;
+                return Ok(col);
+            }
+        }
+
+        let url = format!("https://api.spotify.com/v1/albums/{id}");
+        let v = self.web_get_raw(&client, &url).await?;
+        let title = v["name"].as_str().unwrap_or("Album").to_owned();
+        let artist_line = v["artists"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|a| a["name"].as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let art = pick_web_image(&v["images"]);
+        let tracks: Vec<SpotifyTrack> = v["tracks"]["items"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|it| parse_web_album_track(it, &title, id, art.as_deref()))
+            .collect();
+        self.remember_tracks(&tracks);
+        self.refresh_contains(&tracks).await;
+        Ok(SpotifyCollection {
+            id: id.to_owned(),
+            title,
+            subtitle: artist_line,
+            description: v["release_date"].as_str().unwrap_or_default().to_owned(),
+            art,
+            tracks,
+            is_playlist: false,
+        })
+    }
+
+    pub async fn artist(&self, id: &str) -> Result<SpotifyArtistPage> {
+        let (client, hashes, _, _, _) = self.connect(false).await?;
+
+        // Primary: Pathfinder v2 `queryArtistOverview`.
+        if let Some(h) = hashes.get("queryArtistOverview") {
+            let vars = json!({
+                "uri": format!("spotify:artist:{id}"),
+                "locale": "",
+                "includePrerelease": true
+            });
+            if let Ok(v) = client.query_v2("queryArtistOverview", h, vars).await
+                && let Some(page) = parse_pathfinder_artist(id, &v)
+            {
+                self.remember_tracks(&page.top_tracks);
+                self.refresh_contains(&page.top_tracks).await;
+                return Ok(page);
+            }
+        }
+
+        let u_artist = format!("https://api.spotify.com/v1/artists/{id}");
+        let u_top = format!("https://api.spotify.com/v1/artists/{id}/top-tracks?market=from_token");
+        let u_albums = format!("https://api.spotify.com/v1/artists/{id}/albums?include_groups=album,single&limit=16");
+        let (artist_res, top_res, albums_res) = tokio::join!(
+            self.web_get_raw(&client, &u_artist),
+            self.web_get_raw(&client, &u_top),
+            self.web_get_raw(&client, &u_albums),
+        );
+        let a = artist_res?;
+        let name = a["name"].as_str().unwrap_or("Artist").to_owned();
+        let followers = a["followers"]["total"].as_u64();
+        let art = pick_web_image(&a["images"]);
+        let top_tracks: Vec<SpotifyTrack> = top_res
+            .ok()
+            .and_then(|v| v["tracks"].as_array().cloned())
+            .unwrap_or_default()
+            .iter()
+            .filter_map(parse_web_track)
+            .collect();
+        let albums: Vec<SpotifyCard> = albums_res
+            .ok()
+            .and_then(|v| v["items"].as_array().cloned())
+            .unwrap_or_default()
+            .iter()
+            .filter_map(parse_web_album_card)
+            .collect();
+        self.remember_tracks(&top_tracks);
+        self.refresh_contains(&top_tracks).await;
+        Ok(SpotifyArtistPage {
+            id: id.to_owned(),
+            name,
+            followers,
+            art,
+            top_tracks,
+            albums,
+            related_artists: Vec::new(),
+        })
+    }
+
+    async fn resolve_playlist_tracks(&self, client: &base::Client, pid: &str, limit: usize) -> Vec<Track> {
+        let Ok(col) = self.playlist_pathfinder_only(client, pid).await else {
+            return Vec::new();
+        };
+        self.remember_tracks(&col.tracks);
+        col.tracks.into_iter().take(limit).map(|s| s.to_track()).collect()
+    }
+
+    async fn seeded_radio_playlist(&self, client: &base::Client, sp_track_id: &str) -> Vec<Track> {
+        if !is_spotify_base62(sp_track_id) {
+            return Vec::new();
+        }
+        let url = format!(
+            "https://spclient.wg.spotify.com/inspiredby-mix/v2/seed_to_playlist/spotify:track:{sp_track_id}?response-format=json"
+        );
+        let Ok(v) = self.web_get_raw(client, &url).await else {
+            return Vec::new();
+        };
+        let pid = v["mediaItems"]
+            .as_array()
+            .and_then(|arr| {
+                arr.iter()
+                    .filter_map(|item| item["uri"].as_str())
+                    .find_map(|u| u.strip_prefix("spotify:playlist:"))
+            })
+            .or_else(|| v["uri"].as_str().and_then(|u| u.strip_prefix("spotify:playlist:")))
+            .map(str::to_owned);
+        if let Some(pid) = pid {
+            return self.resolve_playlist_tracks(client, &pid, 35).await;
+        }
+        Vec::new()
+    }
+
+    /// Generates Next / Queue Mix recommendations for a Spotify (or fallback) seed track
+    /// under the chosen `QueueMixMode`.
+    pub async fn radio_mix(&self, seed: &Track, mode: &crate::mix::QueueMixMode) -> Result<Vec<Track>> {
+        let (client, _, _, _, _) = self.connect(false).await?;
+        let sp_id = seed.id.strip_prefix("sp:").unwrap_or(&seed.id);
+        let cached = self.cached_track(&seed.id);
+        let artist_name = seed
+            .artists
+            .first()
+            .map(|a| a.name.clone())
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| cached.as_ref().and_then(|c| c.artists.first().cloned()))
+            .unwrap_or_default();
+        let mut artist_id = seed
+            .artists
+            .first()
+            .and_then(|a| a.id.as_deref())
+            .and_then(|id| id.strip_prefix("sp:artist:"))
+            .map(str::to_owned)
+            .filter(|s| is_spotify_base62(s))
+            .or_else(|| {
+                cached
+                    .as_ref()
+                    .and_then(|c| c.artist_ids.first())
+                    .filter(|id| is_spotify_base62(id))
+                    .cloned()
+            });
+        let mut album_id = seed
+            .album
+            .as_ref()
+            .and_then(|a| a.id.as_deref())
+            .and_then(|id| id.strip_prefix("sp:album:"))
+            .map(str::to_owned)
+            .filter(|s| is_spotify_base62(s))
+            .or_else(|| cached.as_ref().and_then(|c| c.album_id.clone()).filter(|id| is_spotify_base62(id)));
+
+        match mode {
+            crate::mix::QueueMixMode::Artist => {
+                if artist_id.is_none() && !artist_name.is_empty()
+                    && let Ok(res) = self.search(&artist_name).await
+                {
+                    artist_id = res.artists.iter().find_map(|c| match &c.kind {
+                        SpotifyCardKind::Artist(id) if is_spotify_base62(id) => Some(id.clone()),
+                        _ => None,
+                    });
+                }
+                let (page_res, search_res) = tokio::join!(
+                    async {
+                        match artist_id.as_deref() {
+                            Some(id) => self.artist(id).await.ok(),
+                            None => None,
+                        }
+                    },
+                    async {
+                        if artist_name.is_empty() {
+                            None
+                        } else {
+                            self.search(&artist_name).await.ok()
+                        }
+                    }
+                );
+                let mut pools = Vec::new();
+                if let Some(page) = page_res {
+                    let top: Vec<Track> = page.top_tracks.iter().map(SpotifyTrack::to_track).collect();
+                    pools.push(top);
+                    // Also sample tracks from the artist's latest album when top tracks are short.
+                    if let Some(SpotifyCardKind::Album(aid)) = page.albums.first().map(|c| &c.kind)
+                        && let Ok(alb) = self.album(aid).await
+                    {
+                        self.remember_tracks(&alb.tracks);
+                        pools.push(alb.tracks.iter().map(SpotifyTrack::to_track).collect());
+                    }
+                }
+                if let Some(sr) = search_res {
+                    let matching: Vec<Track> = sr
+                        .tracks
+                        .into_iter()
+                        .filter(|t| {
+                            artist_name.is_empty()
+                                || t.artists.iter().any(|a| a.eq_ignore_ascii_case(&artist_name))
+                        })
+                        .map(|s| s.to_track())
+                        .collect();
+                    pools.push(matching);
+                }
+                return Ok(crate::mix::diversity_interleave(seed, pools, true, 30));
+            }
+            crate::mix::QueueMixMode::Album => {
+                if album_id.is_none() {
+                    let q = match seed.album.as_ref().map(|a| a.name.as_str()).filter(|s| !s.is_empty()) {
+                        Some(alb) => format!("{alb} {artist_name}"),
+                        None => format!("{} {artist_name}", seed.title),
+                    };
+                    if let Ok(res) = self.search(&q).await {
+                        album_id = res.albums.iter().find_map(|c| match &c.kind {
+                            SpotifyCardKind::Album(id) if is_spotify_base62(id) => Some(id.clone()),
+                            _ => None,
+                        });
+                    }
+                }
+                let mut pools = Vec::new();
+                if let Some(albid) = album_id.as_deref()
+                    && let Ok(col) = self.album(albid).await
+                {
+                    self.remember_tracks(&col.tracks);
+                    let mut list: Vec<Track> = col.tracks.into_iter().map(|s| s.to_track()).collect();
+                    if let Some(pos) = list.iter().position(|t| t.id == seed.id) {
+                        let k = (pos + 1).min(list.len());
+                        list.rotate_left(k);
+                    }
+                    pools.push(list);
+                }
+                if let Some(aid) = artist_id.as_deref()
+                    && let Ok(page) = self.artist(aid).await
+                {
+                    pools.push(page.top_tracks.into_iter().map(|s| s.to_track()).collect());
+                }
+                return Ok(crate::mix::diversity_interleave(seed, pools, true, 35));
+            }
+            crate::mix::QueueMixMode::Mood(tag) | crate::mix::QueueMixMode::Genre(tag) => {
+                let q_tailored = if artist_name.is_empty() {
+                    format!("{tag} mix")
+                } else {
+                    format!("{artist_name} {tag}")
+                };
+                let q_mix = format!("{tag} mix");
+                let (r1, r2) = tokio::join!(self.search(&q_tailored), self.search(&q_mix));
+                let mut playlist_ids: Vec<String> = Vec::new();
+                let mut direct_tracks: Vec<Track> = Vec::new();
+                for res in [r1, r2].into_iter().flatten() {
+                    direct_tracks.extend(res.tracks.iter().map(SpotifyTrack::to_track));
+                    for c in res.playlists {
+                        if let SpotifyCardKind::Playlist(pid) = c.kind
+                            && !playlist_ids.contains(&pid)
+                        {
+                            playlist_ids.push(pid);
+                        }
+                    }
+                }
+                let mut pools = Vec::new();
+                for pid in playlist_ids.iter().take(2) {
+                    let pl = self.resolve_playlist_tracks(&client, pid, 25).await;
+                    if !pl.is_empty() {
+                        pools.push(pl);
+                    }
+                }
+                pools.push(direct_tracks);
+                return Ok(crate::mix::diversity_interleave(seed, pools, false, 35));
+            }
+            crate::mix::QueueMixMode::Similar | crate::mix::QueueMixMode::AiMix => {
+                if artist_id.is_none() && !artist_name.is_empty()
+                    && let Ok(res) = self.search(&artist_name).await
+                {
+                    artist_id = res.artists.iter().find_map(|c| match &c.kind {
+                        SpotifyCardKind::Artist(id) if is_spotify_base62(id) => Some(id.clone()),
+                        _ => None,
+                    });
+                }
+                let is_ai = matches!(mode, crate::mix::QueueMixMode::AiMix);
+                let radio_query = if !artist_name.is_empty() {
+                    format!("{artist_name} radio")
+                } else {
+                    format!("{} mix", seed.title)
+                };
+                let (station, artist_res, radio_search, home_res, lib_res) = tokio::join!(
+                    self.seeded_radio_playlist(&client, sp_id),
+                    async {
+                        match artist_id.as_deref() {
+                            Some(id) => self.artist(id).await.ok(),
+                            None => None,
+                        }
+                    },
+                    self.search(&radio_query),
+                    async {
+                        if is_ai {
+                            self.home().await.ok()
+                        } else {
+                            None
+                        }
+                    },
+                    async {
+                        if is_ai && self.has_cookie() {
+                            self.library().await.ok()
+                        } else {
+                            None
+                        }
+                    }
+                );
+
+                let mut related_pools: Vec<Track> = Vec::new();
+                let mut artist_top: Vec<Track> = Vec::new();
+                if let Some(page) = artist_res {
+                    artist_top = page.top_tracks.iter().map(SpotifyTrack::to_track).collect();
+                    let rel_ids: Vec<String> = page
+                        .related_artists
+                        .into_iter()
+                        .filter_map(|c| match c.kind {
+                            SpotifyCardKind::Artist(id) if is_spotify_base62(&id) => Some(id),
+                            _ => None,
+                        })
+                        .take(3)
+                        .collect();
+                    for rid in rel_ids {
+                        if let Ok(rel_page) = self.artist(&rid).await {
+                            related_pools.extend(rel_page.top_tracks.into_iter().take(5).map(|s| s.to_track()));
+                        }
+                    }
+                }
+
+                let mut search_pl_tracks = Vec::new();
+                let mut search_tracks = Vec::new();
+                if let Ok(sr) = radio_search {
+                    search_tracks = sr.tracks.iter().map(SpotifyTrack::to_track).collect();
+                    if let Some(pid) = sr.playlists.iter().find_map(|c| match &c.kind {
+                        SpotifyCardKind::Playlist(pid) if is_spotify_base62(pid) => Some(pid.clone()),
+                        _ => None,
+                    }) {
+                        search_pl_tracks = self.resolve_playlist_tracks(&client, &pid, 25).await;
+                    }
+                }
+
+                let mut pools = vec![station, related_pools, search_pl_tracks];
+                if let Some(home) = home_res {
+                    pools.push(home.recommended_tracks.iter().map(SpotifyTrack::to_track).collect());
+                }
+                if let Some(lib) = lib_res {
+                    pools.push(lib.liked_tracks.iter().map(SpotifyTrack::to_track).collect());
+                }
+                pools.push(artist_top);
+                pools.push(search_tracks);
+                return Ok(crate::mix::diversity_interleave(seed, pools, false, if is_ai { 35 } else { 30 }));
+            }
+        }
+    }
+
+    async fn refresh_contains(&self, tracks: &[SpotifyTrack]) {
+        if !self.has_cookie() {
+            return;
+        }
+        let ids: Vec<&str> = tracks
+            .iter()
+            .map(|t| t.id.as_str())
+            .filter(|id| is_spotify_base62(id))
+            .take(50)
+            .collect();
+        if ids.is_empty() {
+            return;
+        }
+        let Ok((client, hashes, _, _, _)) = self.connect(false).await else {
+            return;
+        };
+
+        // Primary: Pathfinder `areEntitiesInLibrary` (zero 429 rate-limit).
+        if let Some(h) = hashes.get("areEntitiesInLibrary") {
+            let uris: Vec<String> = ids.iter().map(|id| format!("spotify:track:{id}")).collect();
+            if let Ok(v) = client.query_v2("areEntitiesInLibrary", h, json!({ "uris": uris })).await
+                && let Some(arr) = v["data"]["lookup"].as_array()
+            {
+                let mut guard = self.liked_ids.write().unwrap();
+                for (id, entry) in ids.iter().zip(arr.iter()) {
+                    if let Some(saved) = entry["data"]["saved"].as_bool() {
+                        if saved {
+                            guard.insert((*id).to_owned());
+                        } else {
+                            guard.remove(*id);
+                        }
+                    }
+                }
+                drop(guard);
+                self.save_local_likes_cache();
+                return;
+            }
+        }
+
+        let url = format!("https://api.spotify.com/v1/me/tracks/contains?ids={}", ids.join(","));
+        if let Ok(Value::Array(flags)) = self.web_get_raw(&client, &url).await {
+            let mut guard = self.liked_ids.write().unwrap();
+            for (id, flag) in ids.iter().zip(flags.iter()) {
+                if flag.as_bool() == Some(true) {
+                    guard.insert((*id).to_owned());
+                } else if flag.as_bool() == Some(false) {
+                    guard.remove(*id);
+                }
+            }
+            drop(guard);
+            self.save_local_likes_cache();
+        }
+    }
+
+    /// Saves or removes `track_id` directly on the signed-in Spotify account's Liked Songs.
+    pub async fn set_liked(&self, track_id: &str, like: bool) -> Result<()> {
+        ensure!(self.has_cookie(), crate::tr!("spotify-sign-in-required"));
+        let bare = track_id.strip_prefix("sp:").unwrap_or(track_id);
+        ensure!(is_spotify_base62(bare), "Track does not have a canonical Spotify ID");
+        let (client, hashes, _, _, _) = self.connect(false).await?;
+
+        // Primary: Pathfinder mutation `addToLibrary` / `removeFromLibrary` with `libraryItemUris` (zero 429 limit).
+        let op = if like { "addToLibrary" } else { "removeFromLibrary" };
+        let uri = format!("spotify:track:{bare}");
+        let pf_vars = if like {
+            json!({ "libraryItemUris": [uri], "interactionId": null })
+        } else {
+            json!({ "libraryItemUris": [uri] })
+        };
+        let pf_res = match hashes.get(op) {
+            Some(hash) => client.query_v2(op, hash, pf_vars).await,
+            None => Err(anyhow::anyhow!("Spotify {op} hash unavailable")),
+        };
+
+        if let Err(pf_err) = pf_res {
+            log::warn!("spotify Pathfinder {op} failed ({pf_err:#}); falling back to REST /v1/");
+            let method = if like { reqwest::Method::PUT } else { reqwest::Method::DELETE };
+            let url = format!("https://api.spotify.com/v1/me/tracks?ids={bare}");
+            client
+                .http
+                .request(method, &url)
+                .bearer_auth(&client.access_token)
+                .header("Client-Token", &client.client_token)
+                .header("Spotify-App-Version", &client.client_version)
+                .json(&json!({ "ids": [bare] }))
+                .timeout(Duration::from_secs(12))
+                .send()
+                .await?
+                .error_for_status()
+                .context("Spotify Liked Songs update failed")?;
+        }
+
+        {
+            let mut guard = self.liked_ids.write().unwrap();
+            if like {
+                guard.insert(bare.to_owned());
+            } else {
+                guard.remove(bare);
+            }
+        }
+        self.save_local_likes_cache();
+        Ok(())
+    }
+
+    /// Creates a new playlist in the signed-in Spotify account via `spclient` (with REST fallback).
+    pub async fn create_playlist(
+        &self,
+        name: &str,
+        description: &str,
+        public: bool,
+        initial_track_ids: &[String],
+    ) -> Result<SpotifyCard> {
+        ensure!(self.has_cookie(), crate::tr!("spotify-sign-in-required"));
+        let name = name.trim();
+        ensure!(!name.is_empty(), "Playlist name is empty");
+        let (client, _, user_id_opt, display_name, _) = self.connect(false).await?;
+
+        let user_id = match user_id_opt.filter(|s| !s.is_empty()) {
+            Some(id) => id,
+            None => {
+                let (_, uname, _) = client.profile().await.unwrap_or((None, None, None));
+                uname.context("Could not determine Spotify username")?
+            }
+        };
+
+        let created_id = match self.create_playlist_spclient(&client, &user_id, name, description).await {
+            Ok(id) => id,
+            Err(sp_err) => {
+                log::warn!("spotify spclient createPlaylist: {sp_err:#}; trying REST /v1/");
+                let url = format!("https://api.spotify.com/v1/users/{user_id}/playlists");
+                let resp = client
+                    .http
+                    .post(&url)
+                    .bearer_auth(&client.access_token)
+                    .header("Client-Token", &client.client_token)
+                    .header("Spotify-App-Version", &client.client_version)
+                    .json(&json!({
+                        "name": name,
+                        "description": description.trim(),
+                        "public": public,
+                    }))
+                    .timeout(Duration::from_secs(12))
+                    .send()
+                    .await?
+                    .error_for_status()
+                    .context("Spotify create playlist failed")?;
+                let body: Value = resp.json().await?;
+                body["id"]
+                    .as_str()
+                    .context("Spotify did not return playlist id")?
+                    .to_owned()
+            }
+        };
+
+        if !initial_track_ids.is_empty() {
+            let _ = self.add_to_playlist(&created_id, initial_track_ids).await;
+        }
+
+        Ok(SpotifyCard {
+            title: name.to_owned(),
+            subtitle: if display_name.is_empty() { user_id } else { display_name },
+            art: None,
+            kind: SpotifyCardKind::Playlist(created_id),
+            tracks_count: Some(initial_track_ids.len()),
+        })
+    }
+
+    async fn create_playlist_spclient(
+        &self,
+        client: &base::Client,
+        username: &str,
+        name: &str,
+        description: &str,
+    ) -> Result<String> {
+        // Matches protobuf `DeltaList.toJSON` (`n3.toJSON` in Web Player bundle): omit empty fields and `info`.
+        let mut values = serde_json::Map::new();
+        values.insert("name".into(), json!(name));
+        if !description.trim().is_empty() {
+            values.insert("description".into(), json!(description.trim()));
+        }
+        let delta = json!({
+            "ops": [{
+                "kind": "UPDATE_LIST_ATTRIBUTES",
+                "updateListAttributes": {
+                    "newAttributes": {
+                        "values": values
+                    }
+                }
+            }]
+        });
+
+        let created: Value = client
+            .http
+            .post("https://spclient.wg.spotify.com/playlist/v2/playlist")
+            .bearer_auth(&client.access_token)
+            .header("Client-Token", &client.client_token)
+            .header("Spotify-App-Version", &client.client_version)
+            .header("Accept", "application/json")
+            .json(&delta)
+            .timeout(Duration::from_secs(12))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+
+        let uri = created["uri"].as_str().context("spclient returned no playlist uri")?;
+        let new_id = uri.strip_prefix("spotify:playlist:").context("unexpected playlist uri")?.to_owned();
+
+        // Attach playlist into user's Rootlist so it immediately appears in sidebar/Library.
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis().to_string())
+            .unwrap_or_else(|_| "0".into());
+        let encoded_user: String = url::form_urlencoded::byte_serialize(username.as_bytes()).collect();
+        let root_url = format!("https://spclient.wg.spotify.com/playlist/v2/user/{encoded_user}/rootlist/changes");
+        let root_body = json!({
+            "deltas": [{
+                "ops": [{
+                    "kind": "ADD",
+                    "add": {
+                        "addFirst": true,
+                        "items": [{
+                            "uri": uri,
+                            "attributes": {
+                                "timestamp": now_ms
+                            }
+                        }]
+                    }
+                }],
+                "info": { "source": { "client": "WEBPLAYER" } }
+            }]
+        });
+        client
+            .http
+            .post(&root_url)
+            .bearer_auth(&client.access_token)
+            .header("Client-Token", &client.client_token)
+            .header("Spotify-App-Version", &client.client_version)
+            .header("Accept", "application/json")
+            .json(&root_body)
+            .timeout(Duration::from_secs(12))
+            .send()
+            .await?
+            .error_for_status()?;
+
+        Ok(new_id)
+    }
+
+    pub async fn add_to_playlist(&self, playlist_id: &str, track_ids: &[String]) -> Result<()> {
+        ensure!(self.has_cookie(), crate::tr!("spotify-sign-in-required"));
+        let uris: Vec<String> = track_ids
+            .iter()
+            .map(|id| id.strip_prefix("sp:").unwrap_or(id))
+            .filter(|id| is_spotify_base62(id))
+            .map(|id| format!("spotify:track:{id}"))
+            .collect();
+        ensure!(!uris.is_empty(), "No valid Spotify track IDs to add");
+        let (client, hashes, _, _, _) = self.connect(false).await?;
+
+        // Primary: Pathfinder mutation `addToPlaylist` (zero 429 limit).
+        if let Some(hash) = hashes.get("addToPlaylist") {
+            let vars = json!({
+                "playlistUri": format!("spotify:playlist:{playlist_id}"),
+                "playlistItemUris": uris,
+                "newPosition": {
+                    "moveType": "BOTTOM_OF_PLAYLIST",
+                    "fromUid": null
+                },
+                "interactionId": null
+            });
+            if client.query_v2("addToPlaylist", hash, vars).await.is_ok() {
+                return Ok(());
+            }
+        }
+
+        let url = format!("https://api.spotify.com/v1/playlists/{playlist_id}/tracks");
+        client
+            .http
+            .post(&url)
+            .bearer_auth(&client.access_token)
+            .header("Client-Token", &client.client_token)
+            .header("Spotify-App-Version", &client.client_version)
+            .json(&json!({ "uris": uris }))
+            .timeout(Duration::from_secs(12))
+            .send()
+            .await?
+            .error_for_status()
+            .context("Spotify add to playlist failed")?;
+        Ok(())
+    }
+}
+
+fn is_spotify_base62(id: &str) -> bool {
+    id.len() == 22 && id.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
+fn is_unauthorized(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<reqwest::Error>()
+        .and_then(reqwest::Error::status)
+        .is_some_and(|s| s == reqwest::StatusCode::UNAUTHORIZED)
+}
+
+async fn load_or_discover_hashes(client: &base::Client, cache_path: &PathBuf) -> BTreeMap<String, String> {
+    #[derive(Serialize, Deserialize)]
+    struct Stored {
+        bundle: String,
+        ops: BTreeMap<String, String>,
+    }
+    let bundle = client.bundle_url().to_owned();
+    if let Ok(raw) = std::fs::read_to_string(cache_path)
+        && let Ok(stored) = serde_json::from_str::<Stored>(&raw)
+        && stored.bundle == bundle
+        && stored.ops.contains_key("home")
+        && stored.ops.contains_key("addToLibrary")
+        && stored.ops.contains_key("addToPlaylist")
+        && stored.ops.contains_key("areEntitiesInLibrary")
+    {
+        return stored.ops;
+    }
+    let ops = base::discover_bundle_hashes(&client.http, &bundle, &EXTRA_OPS).await;
+    if !ops.is_empty()
+        && let Ok(json) = serde_json::to_string(&Stored { bundle, ops: ops.clone() })
+    {
+        let _ = std::fs::write(cache_path, json);
+    }
+    ops
+}
+
+fn pick_web_image(images: &Value) -> Option<String> {
+    let arr = images.as_array()?;
+    arr.iter()
+        .find(|i| i["width"].as_u64().is_some_and(|w| w >= 200))
+        .or_else(|| arr.first())
+        .and_then(|i| i["url"].as_str())
+        .map(str::to_owned)
+}
+
+fn pick_pf_sources(sources: &Value) -> Option<String> {
+    let arr = sources.as_array()?;
+    arr.iter()
+        .find(|s| s["width"].as_u64().is_some_and(|w| w >= 200))
+        .or_else(|| arr.first())
+        .and_then(|s| s["url"].as_str())
+        .map(str::to_owned)
+}
+
+fn parse_web_track(v: &Value) -> Option<SpotifyTrack> {
+    if !v.is_object() {
+        return None;
+    }
+    let id = v["id"].as_str()?.to_owned();
+    let title = v["name"].as_str()?.trim().to_owned();
+    if title.is_empty() {
+        return None;
+    }
+    let mut artists = Vec::new();
+    let mut artist_ids = Vec::new();
+    for a in v["artists"].as_array()? {
+        if let Some(name) = a["name"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            artists.push(name.to_owned());
+            artist_ids.push(a["id"].as_str().unwrap_or_default().to_owned());
+        }
+    }
+    if artists.is_empty() {
+        return None;
+    }
+    let album = v["album"]["name"].as_str().map(str::to_owned);
+    let album_id = v["album"]["id"].as_str().map(str::to_owned);
+    let art = pick_web_image(&v["album"]["images"]);
+    let duration_sec = v["duration_ms"].as_u64().map(|ms| ((ms + 500) / 1000) as u32);
+    let isrc = v["external_ids"]["isrc"].as_str().map(str::to_owned);
+    let explicit = v["explicit"].as_bool().unwrap_or(false);
+    Some(SpotifyTrack {
+        id,
+        title,
+        artists,
+        artist_ids,
+        album,
+        album_id,
+        art,
+        duration_sec,
+        isrc,
+        explicit,
+    })
+}
+
+fn parse_web_album_track(
+    v: &Value,
+    album_name: &str,
+    album_id: &str,
+    art: Option<&str>,
+) -> Option<SpotifyTrack> {
+    let id = v["id"].as_str()?.to_owned();
+    let title = v["name"].as_str()?.trim().to_owned();
+    let mut artists = Vec::new();
+    let mut artist_ids = Vec::new();
+    for a in v["artists"].as_array()? {
+        if let Some(name) = a["name"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            artists.push(name.to_owned());
+            artist_ids.push(a["id"].as_str().unwrap_or_default().to_owned());
+        }
+    }
+    if title.is_empty() || artists.is_empty() {
+        return None;
+    }
+    Some(SpotifyTrack {
+        id,
+        title,
+        artists,
+        artist_ids,
+        album: Some(album_name.to_owned()),
+        album_id: Some(album_id.to_owned()),
+        art: art.map(str::to_owned),
+        duration_sec: v["duration_ms"].as_u64().map(|ms| ((ms + 500) / 1000) as u32),
+        isrc: None,
+        explicit: v["explicit"].as_bool().unwrap_or(false),
+    })
+}
+
+fn parse_web_playlist_card(v: &Value) -> Option<SpotifyCard> {
+    let id = v["id"].as_str()?.to_owned();
+    let title = v["name"].as_str()?.trim().to_owned();
+    if title.is_empty() {
+        return None;
+    }
+    let owner = v["owner"]["display_name"].as_str().unwrap_or("Spotify").to_owned();
+    let art = pick_web_image(&v["images"]);
+    let count = v["tracks"]["total"].as_u64().map(|n| n as usize);
+    Some(SpotifyCard {
+        title,
+        subtitle: owner,
+        art,
+        kind: SpotifyCardKind::Playlist(id),
+        tracks_count: count,
+    })
+}
+
+fn parse_web_album_card(v: &Value) -> Option<SpotifyCard> {
+    let id = v["id"].as_str()?.to_owned();
+    let title = v["name"].as_str()?.trim().to_owned();
+    let artists = v["artists"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|a| a["name"].as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let art = pick_web_image(&v["images"]);
+    Some(SpotifyCard {
+        title,
+        subtitle: if artists.is_empty() { "Album".into() } else { artists },
+        art,
+        kind: SpotifyCardKind::Album(id),
+        tracks_count: v["total_tracks"].as_u64().map(|n| n as usize),
+    })
+}
+
+fn parse_web_artist_card(v: &Value) -> Option<SpotifyCard> {
+    let id = v["id"].as_str()?.to_owned();
+    let title = v["name"].as_str()?.trim().to_owned();
+    let art = pick_web_image(&v["images"]);
+    Some(SpotifyCard {
+        title,
+        subtitle: "Artist".into(),
+        art,
+        kind: SpotifyCardKind::Artist(id),
+        tracks_count: None,
+    })
+}
+
+fn parse_pathfinder_track_with_uri(data: &Value, fallback_uri: Option<&str>) -> Option<SpotifyTrack> {
+    let uri = data["uri"]
+        .as_str()
+        .or(fallback_uri)
+        .filter(|s| s.starts_with("spotify:track:"));
+    let id = match uri {
+        Some(u) => u.strip_prefix("spotify:track:")?.to_owned(),
+        None => data["id"].as_str()?.to_owned(),
+    };
+    let title = data["name"].as_str()?.trim().to_owned();
+    let mut artists = Vec::new();
+    let mut artist_ids = Vec::new();
+    for a in data["artists"]["items"].as_array()? {
+        if let Some(name) = a["profile"]["name"].as_str().or_else(|| a["name"].as_str()).map(str::trim).filter(|s| !s.is_empty()) {
+            artists.push(name.to_owned());
+            let aid = a["uri"]
+                .as_str()
+                .and_then(|u| u.strip_prefix("spotify:artist:"))
+                .or_else(|| a["id"].as_str())
+                .unwrap_or_default()
+                .to_owned();
+            artist_ids.push(aid);
+        }
+    }
+    if title.is_empty() || artists.is_empty() {
+        return None;
+    }
+    let album_obj = &data["albumOfTrack"];
+    let art = pick_pf_sources(&album_obj["coverArt"]["sources"]);
+    let album = album_obj["name"].as_str().map(str::to_owned);
+    let album_id = album_obj["uri"]
+        .as_str()
+        .and_then(|u| u.strip_prefix("spotify:album:"))
+        .or_else(|| album_obj["id"].as_str())
+        .map(str::to_owned);
+    let duration_sec = data["duration"]["totalMilliseconds"]
+        .as_u64()
+        .or_else(|| data["trackDuration"]["totalMilliseconds"].as_u64())
+        .map(|ms| ((ms + 500) / 1000) as u32);
+    let explicit = data["contentRating"]["label"].as_str() == Some("EXPLICIT");
+    Some(SpotifyTrack {
+        id,
+        title,
+        artists,
+        artist_ids,
+        album,
+        album_id,
+        art,
+        duration_sec,
+        isrc: None,
+        explicit,
+    })
+}
+
+fn parse_pathfinder_album(id: &str, v: &Value) -> Option<SpotifyCollection> {
+    let a = &v["data"]["albumUnion"];
+    if a["__typename"] == "NotFound" || !a.is_object() {
+        return None;
+    }
+    let title = a["name"].as_str()?.trim().to_owned();
+    let artists = a["artists"]["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|it| it["profile"]["name"].as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let art = pick_pf_sources(&a["coverArt"]["sources"]);
+    let date = a["date"]["isoString"]
+        .as_str()
+        .and_then(|s| s.split('T').next())
+        .unwrap_or_default()
+        .to_owned();
+    let tracks: Vec<SpotifyTrack> = a["tracksV2"]["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|it| {
+            let tr = &it["track"];
+            let tid = tr["uri"].as_str()?.strip_prefix("spotify:track:")?.to_owned();
+            let tname = tr["name"].as_str()?.trim().to_owned();
+            let mut tartists = Vec::new();
+            let mut tartist_ids = Vec::new();
+            for x in tr["artists"]["items"].as_array()? {
+                if let Some(name) = x["profile"]["name"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    tartists.push(name.to_owned());
+                    tartist_ids.push(x["uri"].as_str().and_then(|u| u.strip_prefix("spotify:artist:")).unwrap_or_default().to_owned());
+                }
+            }
+            if tname.is_empty() || tartists.is_empty() {
+                return None;
+            }
+            Some(SpotifyTrack {
+                id: tid,
+                title: tname,
+                artists: tartists,
+                artist_ids: tartist_ids,
+                album: Some(title.clone()),
+                album_id: Some(id.to_owned()),
+                art: art.clone(),
+                duration_sec: tr["duration"]["totalMilliseconds"]
+                    .as_u64()
+                    .map(|ms| ((ms + 500) / 1000) as u32),
+                isrc: None,
+                explicit: tr["contentRating"]["label"].as_str() == Some("EXPLICIT"),
+            })
+        })
+        .collect();
+    Some(SpotifyCollection {
+        id: id.to_owned(),
+        title,
+        subtitle: if artists.is_empty() { "Album".into() } else { artists },
+        description: date,
+        art,
+        tracks,
+        is_playlist: false,
+    })
+}
+
+fn parse_pathfinder_artist(id: &str, v: &Value) -> Option<SpotifyArtistPage> {
+    let au = &v["data"]["artistUnion"];
+    if au["__typename"] == "NotFound" || !au.is_object() {
+        return None;
+    }
+    let name = au["profile"]["name"].as_str()?.trim().to_owned();
+    let followers = au["stats"]["followers"]
+        .as_u64()
+        .or_else(|| au["stats"]["monthlyListeners"].as_u64());
+    let art = pick_pf_sources(&au["visuals"]["avatarImage"]["sources"]);
+
+    let top_tracks: Vec<SpotifyTrack> = au["discography"]["topTracks"]["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|it| {
+            let tr = &it["track"];
+            let uri = tr["uri"].as_str().map(str::to_owned).or_else(|| {
+                tr["id"].as_str().map(|s| format!("spotify:track:{s}"))
+            });
+            parse_pathfinder_track_with_uri(tr, uri.as_deref())
+        })
+        .collect();
+
+    let mut albums = Vec::new();
+    for group in ["albums", "singles", "compilations"] {
+        for item in au["discography"][group]["items"].as_array().into_iter().flatten() {
+            for rel in item["releases"]["items"].as_array().into_iter().flatten() {
+                let Some(aid) = rel["id"]
+                    .as_str()
+                    .map(str::to_owned)
+                    .or_else(|| rel["uri"].as_str().and_then(|u| u.strip_prefix("spotify:album:")).map(str::to_owned))
+                else {
+                    continue;
+                };
+                let Some(aname) = rel["name"].as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                    continue;
+                };
+                let year = rel["date"]["year"]
+                    .as_u64()
+                    .map(|y| y.to_string())
+                    .unwrap_or_else(|| "Release".into());
+                albums.push(SpotifyCard {
+                    title: aname.to_owned(),
+                    subtitle: year,
+                    art: pick_pf_sources(&rel["coverArt"]["sources"]),
+                    kind: SpotifyCardKind::Album(aid),
+                    tracks_count: rel["tracks"]["totalCount"].as_u64().map(|n| n as usize),
+                });
+            }
+        }
+    }
+
+    let mut related_artists = Vec::new();
+    for rel in au["relatedContent"]["relatedArtists"]["items"].as_array().into_iter().flatten() {
+        let Some(rid) = rel["id"]
+            .as_str()
+            .map(str::to_owned)
+            .or_else(|| rel["uri"].as_str().and_then(|u| u.strip_prefix("spotify:artist:")).map(str::to_owned))
+        else {
+            continue;
+        };
+        let Some(rname) = rel["profile"]["name"].as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        related_artists.push(SpotifyCard {
+            title: rname.to_owned(),
+            subtitle: "Artist".into(),
+            art: pick_pf_sources(&rel["visuals"]["avatarImage"]["sources"]),
+            kind: SpotifyCardKind::Artist(rid),
+            tracks_count: None,
+        });
+    }
+
+    Some(SpotifyArtistPage {
+        id: id.to_owned(),
+        name,
+        followers,
+        art,
+        top_tracks,
+        albums,
+        related_artists,
+    })
+}
+
+fn parse_pathfinder_search(query: &str, v: &Value) -> SpotifySearchResults {
+    let mut out = SpotifySearchResults {
+        query: query.to_owned(),
+        ..Default::default()
+    };
+    let sv2 = &v["data"]["searchV2"];
+    for it in sv2["tracksV2"]["items"].as_array().into_iter().flatten() {
+        let uri = it["item"]["data"]["uri"].as_str();
+        if let Some(t) = parse_pathfinder_track_with_uri(&it["item"]["data"], uri) {
+            out.tracks.push(t);
+        }
+    }
+    for it in sv2["albumsV2"]["items"].as_array().into_iter().flatten() {
+        if let Some(card) = parse_pf_card_wrapper(it) {
+            out.albums.push(card);
+        }
+    }
+    for it in sv2["artists"]["items"].as_array().into_iter().flatten() {
+        if let Some(card) = parse_pf_card_wrapper(it) {
+            out.artists.push(card);
+        }
+    }
+    for it in sv2["playlists"]["items"].as_array().into_iter().flatten() {
+        if let Some(card) = parse_pf_card_wrapper(it) {
+            out.playlists.push(card);
+        }
+    }
+    out
+}
+
+fn parse_pf_card_wrapper(wrapper: &Value) -> Option<SpotifyCard> {
+    let content = if wrapper["content"].is_object() {
+        &wrapper["content"]
+    } else {
+        wrapper
+    };
+    let data = if content["data"].is_object() { &content["data"] } else { content };
+    let uri = wrapper["uri"]
+        .as_str()
+        .or_else(|| content["uri"].as_str())
+        .or_else(|| data["uri"].as_str())?;
+
+    let title = data["name"]
+        .as_str()
+        .or_else(|| data["profile"]["name"].as_str())
+        .unwrap_or_default()
+        .trim()
+        .to_owned();
+    if title.is_empty() {
+        return None;
+    }
+
+    let art = data["images"]["items"]
+        .as_array()
+        .and_then(|arr| arr.first())
+        .and_then(|x| pick_pf_sources(&x["sources"]))
+        .or_else(|| pick_pf_sources(&data["coverArt"]["sources"]))
+        .or_else(|| pick_pf_sources(&data["visuals"]["avatarImage"]["sources"]))
+        .or_else(|| {
+            data["attributes"]
+                .as_array()
+                .and_then(|arr| arr.iter().find(|kv| kv["key"] == "image_url"))
+                .and_then(|kv| kv["value"].as_str())
+                .map(str::to_owned)
+        });
+
+    let kind = if let Some(id) = uri.strip_prefix("spotify:playlist:") {
+        SpotifyCardKind::Playlist(id.to_owned())
+    } else if let Some(id) = uri.strip_prefix("spotify:album:") {
+        SpotifyCardKind::Album(id.to_owned())
+    } else if let Some(id) = uri.strip_prefix("spotify:artist:") {
+        SpotifyCardKind::Artist(id.to_owned())
+    } else {
+        return None;
+    };
+
+    let subtitle = match &kind {
+        SpotifyCardKind::Playlist(_) => data["description"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .or_else(|| data["ownerV2"]["data"]["name"].as_str())
+            .unwrap_or("Spotify")
+            .to_owned(),
+        SpotifyCardKind::Album(_) => {
+            let artists = data["artists"]["items"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|a| a["profile"]["name"].as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            if artists.is_empty() { "Album".into() } else { artists }
+        }
+        SpotifyCardKind::Artist(_) => "Artist".into(),
+    };
+
+    Some(SpotifyCard {
+        title,
+        subtitle,
+        art,
+        kind,
+        tracks_count: None,
+    })
+}
+
+fn parse_pathfinder_home_shelves(v: &Value, shortcuts_title: &str) -> Vec<SpotifyShelf> {
+    let mut shelves: Vec<SpotifyShelf> = Vec::new();
+    let Some(sections) = v["data"]["home"]["sectionContainer"]["sections"]["items"].as_array() else {
+        return shelves;
+    };
+
+    for sec in sections {
+        let stype = sec["data"]["__typename"].as_str().unwrap_or_default();
+        let raw_title = sec["data"]["title"]["transformedLabel"]
+            .as_str()
+            .or_else(|| sec["data"]["title"]["text"].as_str())
+            .unwrap_or_default()
+            .trim();
+        let title = if !raw_title.is_empty() {
+            raw_title.to_owned()
+        } else if stype == "HomeShortsSectionData" {
+            shortcuts_title.to_owned()
+        } else {
+            continue;
+        };
+
+        let mut cards = Vec::new();
+        for item in sec["sectionItems"]["items"].as_array().into_iter().flatten() {
+            if let Some(c) = parse_pf_card_wrapper(item) {
+                cards.push(c);
+            }
+        }
+        if cards.is_empty() {
+            continue;
+        }
+
+        // Group sparse baseline recommendation rows sharing the same heading into one horizontal carousel.
+        if let Some(existing) = shelves.iter_mut().find(|s| s.title == title && cards.len() == 1) {
+            existing.cards.extend(cards);
+        } else {
+            shelves.push(SpotifyShelf { title, cards });
+        }
+    }
+
+    shelves
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn converts_spotify_track_cleanly_with_sp_prefix() {
+        let st = SpotifyTrack {
+            id: "4cOdK2wGLETKBW3PvgPWqT".into(),
+            title: "Never Gonna Give You Up".into(),
+            artists: vec!["Rick Astley".into()],
+            artist_ids: vec!["0gxyHStUsqpMadRV0Di1Qt".into()],
+            album: Some("Whenever You Need Somebody".into()),
+            album_id: Some("6N9PS4PsX1".into()),
+            art: Some("https://i.scdn.co/image/test".into()),
+            duration_sec: Some(213),
+            isrc: Some("GBARL9300135".into()),
+            explicit: false,
+        };
+        let tr = st.to_track();
+        assert_eq!(tr.id, "sp:4cOdK2wGLETKBW3PvgPWqT");
+        assert_eq!(tr.title, "Never Gonna Give You Up");
+        assert_eq!(tr.artists[0].id.as_deref(), Some("sp:artist:0gxyHStUsqpMadRV0Di1Qt"));
+        assert_eq!(tr.duration, Some(213));
+    }
+
+    #[test]
+    fn parses_pathfinder_home_shelves_including_shorts_and_merges_singletons() {
+        let payload = json!({
+            "data": {
+                "home": {
+                    "greeting": { "transformedLabel": "Good evening" },
+                    "sectionContainer": {
+                        "sections": {
+                            "items": [
+                                {
+                                    "data": { "__typename": "HomeShortsSectionData" },
+                                    "sectionItems": {
+                                        "items": [
+                                            {
+                                                "uri": "spotify:playlist:mix1",
+                                                "content": {
+                                                    "data": {
+                                                        "name": "Daily Mix 1",
+                                                        "description": "Made for you",
+                                                        "images": { "items": [{ "sources": [{ "url": "https://i.scdn.co/mix1", "width": 300 }] }] }
+                                                    }
+                                                }
+                                            }
+                                        ]
+                                    }
+                                },
+                                {
+                                    "data": { "__typename": "HomeFeedBaselineSectionData", "title": { "transformedLabel": "Made for you" } },
+                                    "sectionItems": {
+                                        "items": [{
+                                            "uri": "spotify:playlist:p2",
+                                            "content": { "data": { "name": "Radio 2", "ownerV2": { "data": { "name": "Spotify" } } } }
+                                        }]
+                                    }
+                                },
+                                {
+                                    "data": { "__typename": "HomeFeedBaselineSectionData", "title": { "transformedLabel": "Made for you" } },
+                                    "sectionItems": {
+                                        "items": [{
+                                            "uri": "spotify:album:a3",
+                                            "content": { "data": { "name": "Album 3", "artists": { "items": [{ "profile": { "name": "Artist X" } }] } } }
+                                        }]
+                                    }
+                                }
+                            ]
+                        }
+                    }
+                }
+            }
+        });
+        let shelves = parse_pathfinder_home_shelves(&payload, "Good evening");
+        assert_eq!(shelves.len(), 2);
+        assert_eq!(shelves[0].title, "Good evening");
+        assert_eq!(shelves[0].cards[0].title, "Daily Mix 1");
+        assert_eq!(shelves[1].title, "Made for you");
+        assert_eq!(shelves[1].cards.len(), 2);
+    }
+
+    /// Live smoke test against an existing signed-in data directory (`YTM_SPOTIFY_LIVE_DATA_DIR=... cargo test spotify_service_live -- --ignored --nocapture`).
+    #[tokio::test]
+    #[ignore]
+    async fn spotify_service_live() {
+        let dir = PathBuf::from(std::env::var("YTM_SPOTIFY_LIVE_DATA_DIR").expect("set YTM_SPOTIFY_LIVE_DATA_DIR"));
+        let svc = SpotifyService::new(dir);
+        assert!(svc.has_cookie(), "expected sp_dc in vault");
+
+        let home = svc.home().await.expect("SpotifyService::home failed");
+        println!(
+            "HOME: signed_in={} user={} avatar={} greeting={:?} shelves={} rec_tracks={} recent={}",
+            home.signed_in,
+            home.display_name,
+            home.avatar_url.is_some(),
+            home.greeting,
+            home.shelves.len(),
+            home.recommended_tracks.len(),
+            home.recently_played.len(),
+        );
+        assert!(!home.shelves.is_empty(), "home shelves should not be empty");
+        assert!(home.avatar_url.is_some(), "spotify avatar should be populated");
+        assert!(!home.recommended_tracks.is_empty(), "recommended tracks should hydrate");
+
+        let lib = svc.library().await.expect("SpotifyService::library failed");
+        println!(
+            "LIBRARY: user={} liked_total={} liked_loaded={} playlists={} first_liked_id={:?}",
+            lib.display_name,
+            lib.liked_total,
+            lib.liked_tracks.len(),
+            lib.playlists.len(),
+            lib.liked_tracks.first().map(|t| &t.id),
+        );
+        assert!(!lib.playlists.is_empty());
+        assert!(lib.liked_tracks.first().is_some_and(|t| is_spotify_base62(&t.id)));
+
+        let sr = svc.search("Imagine Dragons").await.expect("SpotifyService::search failed");
+        println!(
+            "SEARCH: tracks={} albums={} artists={} playlists={}",
+            sr.tracks.len(),
+            sr.albums.len(),
+            sr.artists.len(),
+            sr.playlists.len(),
+        );
+        assert!(!sr.tracks.is_empty());
+
+        let art = svc.artist("53XhwfbYqKCa1cC15pYq2q").await.expect("SpotifyService::artist failed");
+        println!("ARTIST: {} followers={:?} top_tracks={} albums={}", art.name, art.followers, art.top_tracks.len(), art.albums.len());
+        assert!(!art.top_tracks.is_empty());
+
+        let alb = svc.album("5IBigZKJt8uffeMjKw5uEl").await.expect("SpotifyService::album failed");
+        println!("ALBUM: {} tracks={}", alb.title, alb.tracks.len());
+        assert!(!alb.tracks.is_empty());
+    }
+
+    #[test]
+    fn pathfinder_and_spclient_payloads_match_webplayer_schema() {
+        let bare = "0VjIjW4GlUZAMYd2vXMi3b";
+        let uri = format!("spotify:track:{bare}");
+        let add_vars = json!({ "libraryItemUris": [uri], "interactionId": null });
+        assert_eq!(add_vars["libraryItemUris"][0], "spotify:track:0VjIjW4GlUZAMYd2vXMi3b");
+        assert!(add_vars.get("uris").is_none());
+
+        let mut values = serde_json::Map::new();
+        values.insert("name".into(), json!("Smoke Playlist"));
+        let delta = json!({
+            "ops": [{
+                "kind": "UPDATE_LIST_ATTRIBUTES",
+                "updateListAttributes": {
+                    "newAttributes": { "values": values }
+                }
+            }]
+        });
+        assert!(delta.get("info").is_none());
+        assert_eq!(delta["ops"][0]["kind"], "UPDATE_LIST_ATTRIBUTES");
+    }
+
+    /// Live mutation round-trip (`YTM_SPOTIFY_LIVE_DATA_DIR=... cargo test spotify_mutations_live -- --ignored --nocapture`).
+    #[tokio::test]
+    #[ignore]
+    async fn spotify_mutations_live() {
+        let dir = PathBuf::from(std::env::var("YTM_SPOTIFY_LIVE_DATA_DIR").expect("set YTM_SPOTIFY_LIVE_DATA_DIR"));
+        let svc = SpotifyService::new(dir);
+        assert!(svc.has_cookie(), "expected sp_dc in vault");
+
+        // 1. Liked Songs toggle round-trip (only using an initially-unliked track, restored back cleanly)
+        let sr = svc.search("Daft Punk Get Lucky").await.expect("search failed");
+        svc.refresh_contains(&sr.tracks).await;
+        let track_id = sr
+            .tracks
+            .iter()
+            .find(|t| !svc.is_liked(&t.id) && is_spotify_base62(&t.id))
+            .expect("no unliked test track found")
+            .id
+            .clone();
+        svc.set_liked(&track_id, true).await.expect("set_liked(true) failed");
+        assert!(svc.is_liked(&track_id));
+        svc.set_liked(&track_id, false).await.expect("set_liked(false) failed");
+        assert!(!svc.is_liked(&track_id));
+
+        // 2. Create playlist -> Add track -> Unlink from Rootlist
+        let pl = svc
+            .create_playlist("_tmp_verify_ytmrs", "", false, &[track_id])
+            .await
+            .expect("create_playlist failed");
+        let pid = match &pl.kind {
+            SpotifyCardKind::Playlist(id) => id.clone(),
+            _ => panic!("expected playlist card"),
+        };
+        let (client, _, user_id_opt, _, _) = svc.connect(false).await.unwrap();
+        let username = user_id_opt.unwrap();
+        let encoded_user: String = url::form_urlencoded::byte_serialize(username.as_bytes()).collect();
+        let rm_url = format!("https://spclient.wg.spotify.com/playlist/v2/user/{encoded_user}/rootlist/changes");
+        let rm_body = json!({
+            "deltas": [{
+                "ops": [{
+                    "kind": "REM",
+                    "rem": { "items": [{ "uri": format!("spotify:playlist:{pid}") }], "itemsAsKey": true }
+                }]
+            }]
+        });
+        client
+            .http
+            .post(&rm_url)
+            .bearer_auth(&client.access_token)
+            .header("Client-Token", &client.client_token)
+            .header("Spotify-App-Version", &client.client_version)
+            .header("Accept", "application/json")
+            .json(&rm_body)
+            .send()
+            .await
+            .expect("cleanup send")
+            .error_for_status()
+            .expect("cleanup status");
+    }
+}

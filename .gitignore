@@ -1,0 +1,56 @@
+# Rust / Cargo build outputs
+/target/
+**/target/
+*.rs.bk
+*.pdb
+
+# Windows packaging & binary artifacts (publish via GitHub Releases instead)
+/installer_win/payload.zip
+/installer/Output/
+/dist/
+*.exe
+*.msi
+*.zip
+*.dll
+WebView2Loader.dll
+
+# Runtime user data, credentials, logs, webview profiles & caches (NEVER commit)
+data/
+/data/
+*.log
+*.prev.log
+*.ron
+app.ron
+downloads.json
+extensions.json
+ext_health.json
+home.json
+catalog.json
+lyrics_health.json
+lyrics_jwt
+ytmapi.json
+source.json
+spotify_*.json
+storage.json
+vault
+cookies*
+webview*/
+EBWebView/
+extensions/
+starter_extensions/
+portable.txt
+
+# Environment & secrets
+.env
+.env.*
+*.pem
+*.key
+
+# Editor / tooling / temporary staging folders
+.claude/
+.playwright-cli/
+.vscode/
+.idea/
+_tmp_*/
+target-bisect/
+result
