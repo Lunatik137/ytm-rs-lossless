@@ -116,8 +116,6 @@ Switch how **Up Next** mixes tracks on the fly for both **YouTube Music** and **
 
 ## Screenshots
 
-> Replace the placeholder images under [`docs/screenshots/`](docs/screenshots/) with your own app captures (same filenames) and they will appear here automatically.
-
 <table>
   <tr>
     <td align="center" width="50%">
@@ -151,7 +149,7 @@ Switch how **Up Next** mixes tracks on the fly for both **YouTube Music** and **
 
 ## Installation
 
-Precompiled Windows packages are published on **[Releases](https://github.com/vtungo7/ytm-rs-lossless/releases)** (built cleanly outside Git commit history):
+Precompiled Windows packages are available on **[Releases](https://github.com/vtungo7/ytm-rs-lossless/releases)**:
 
 - **Windows Installer (`ytm-rs-exp-setup-0.4.1-win64.exe`):** Per-user install without admin rights, adds Start Menu & optional Desktop shortcuts, registers cleanly in Windows Apps & Features (`--silent`, `--uninstall` supported), and stores runtime data under `%APPDATA%\ytm-rs\data`.
 - **Portable Bundle (`ytm-rs-exp-portable-0.4.1-win64.zip`):** Extract anywhere and run `ytm-rs.exe`; uses `portable.txt` to store settings and caches inside its own local `data/` folder.
@@ -163,28 +161,17 @@ Precompiled Windows packages are published on **[Releases](https://github.com/vt
 
 ## Building from Source
 
-### Prerequisites (Windows x64)
-1. Install **[Rust](https://rustup.rs)** (`x86_64-pc-windows-gnu` toolchain recommended for Windows MinGW runtime parity).
-2. Install **[MSYS2](https://www.msys2.org/)** (UCRT64) and ensure `gcc` is available in `C:\msys64\ucrt64\bin`.
+Requires **[Rust](https://rustup.rs)** (`x86_64-pc-windows-gnu`) and **[MSYS2](https://www.msys2.org/)** (UCRT64 at `C:\msys64\ucrt64\bin`).
 
-### Run Tests & Build
 ```powershell
 $env:PATH = "C:\msys64\ucrt64\bin;$env:PATH"
 
-# Run the unit test suite (including audio DSP, mix math, Spotify & i18n checks)
 cargo test --locked
-
-# Build optimized release binary
 cargo build --release
-```
-
-### Package Portable ZIP & Windows Installer
-```powershell
-# Outputs clean artifacts into ./dist/ without touching user runtime data
 .\scripts\package-win.ps1
 ```
 
-Optional build-time Last.fm support requires `YTM_LASTFM_API_KEY` and `YTM_LASTFM_API_SECRET` set in your local environment before building (never commit API keys to Git).
+Optional Last.fm build support reads `YTM_LASTFM_API_KEY` and `YTM_LASTFM_API_SECRET` from your environment at compile time.
 
 ---
 

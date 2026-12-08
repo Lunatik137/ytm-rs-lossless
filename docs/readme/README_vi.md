@@ -102,8 +102,6 @@ Tùy biến hàng chờ chỉ bằng một cú bấm cho cả **Spotify** và **
 
 ## Hình ảnh Demo
 
-> Bạn chỉ cần thay thế các file ảnh mẫu cùng tên trong thư mục [`docs/screenshots/`](../screenshots/) — toàn bộ ảnh demo trong cả bản tiếng Anh lẫn tiếng Việt sẽ tự động cập nhật.
-
 <table>
   <tr>
     <td align="center" width="50%">
@@ -146,17 +144,13 @@ Các bản cài đặt dựng sẵn được phát hành tại trang **[GitHub R
 
 ## Tự biên dịch từ mã nguồn
 
+Yêu cầu **[Rust](https://rustup.rs)** (`x86_64-pc-windows-gnu`) và **[MSYS2](https://www.msys2.org/)** (UCRT64 tại `C:\msys64\ucrt64\bin`).
+
 ```powershell
-# Cần Rust + MSYS2 UCRT64 (C:\msys64\ucrt64\bin)
 $env:PATH = "C:\msys64\ucrt64\bin;$env:PATH"
 
-# Chạy toàn bộ unit test
 cargo test --locked
-
-# Build bản release tối ưu
 cargo build --release
-
-# Đóng gói sẵn Portable ZIP + Setup EXE vào ./dist/
 .\scripts\package-win.ps1
 ```
 
