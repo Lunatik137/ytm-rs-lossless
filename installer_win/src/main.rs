@@ -280,8 +280,12 @@ fn install_all(
                     if let Some(p) = dest.parent() {
                         let _ = std::fs::create_dir_all(p);
                     }
-                    // Preserve user files/scripts if they already customized an extension locally.
-                    if !dest.exists() {
+                    // Update starter extension scripts/manifests while preserving user storage & custom files.
+                    let is_code_file = matches!(
+                        dest.file_name().and_then(|n| n.to_str()),
+                        Some("main.js" | "manifest.json")
+                    );
+                    if !dest.exists() || is_code_file {
                         let mut out = std::fs::File::create(&dest)?;
                         std::io::copy(&mut entry, &mut out)?;
                     }
@@ -955,8 +959,17 @@ fn run_gui(s: Strings) -> Result<()> {
     Ok(())
 }
 
+fn is_uninstall_binary_path(exe: &Path) -> bool {
+    exe.file_stem().is_some_and(|s| s.eq_ignore_ascii_case("uninstall"))
+}
+
 fn main() {
-    let args = parse_args(std::env::args().skip(1));
+    let mut args = parse_args(std::env::args().skip(1));
+    if !args.uninstall
+        && std::env::current_exe().ok().as_deref().is_some_and(is_uninstall_binary_path)
+    {
+        args.uninstall = true;
+    }
     let strings = Strings::detect();
 
     if args.uninstall {
@@ -1016,5 +1029,12 @@ mod tests {
         assert!(safe_rel_path("../evil.dll").is_none());
         assert!(safe_rel_path("C:\\Windows\\system32.dll").is_none());
         assert_eq!(safe_rel_path("starter_extensions/a/index.js"), Some(PathBuf::from("starter_extensions/a/index.js")));
+    }
+
+    #[test]
+    fn detects_uninstall_exe_name() {
+        assert!(is_uninstall_binary_path(Path::new(r"C:\Apps\ytm-rs-exp\uninstall.exe")));
+        assert!(is_uninstall_binary_path(Path::new("Uninstall.EXE")));
+        assert!(!is_uninstall_binary_path(Path::new("ytm-rs-exp-setup-0.4.1-win64.exe")));
     }
 }

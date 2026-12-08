@@ -168,6 +168,7 @@ pub struct SpotifyArtistPage {
 
 struct CachedSession {
     cookie: Option<String>,
+    proxy_key: Option<String>,
     client: Arc<base::Client>,
     created: Instant,
     extra_hashes: BTreeMap<String, String>,
@@ -286,10 +287,12 @@ impl SpotifyService {
         Option<String>,
     )> {
         let cookie = self.cookie();
+        let proxy_key = crate::proxy::resolved_proxy_key();
         let mut slot = self.session.lock().await;
         if !force_refresh
             && let Some(cur) = slot.as_ref()
             && cur.cookie == cookie
+            && cur.proxy_key == proxy_key
             && cur.created.elapsed() < TOKEN_TTL
         {
             return Ok((
@@ -335,6 +338,7 @@ impl SpotifyService {
 
         *slot = Some(CachedSession {
             cookie,
+            proxy_key,
             client: client.clone(),
             created: Instant::now(),
             extra_hashes: extra_hashes.clone(),

@@ -1413,6 +1413,23 @@ impl Backend {
         crate::proxy::http()
     }
 
+    pub fn clear_api_backoff(&self) {
+        crate::proxy::reset_http();
+        self.api.clear_backoff();
+    }
+
+    fn handle_spotify_res<T>(&self, op: &str, res: anyhow::Result<T>) -> Result<T, String> {
+        res.map_err(|e| {
+            let msg = format!("{e:#}");
+            if unreachable(&e) || msg.to_ascii_lowercase().contains("timed out") {
+                crate::proxy::reset_http();
+                self.spotify.invalidate_session();
+            }
+            log::warn!("spotify {op} failed: {msg}");
+            msg
+        })
+    }
+
     pub fn spawn<F: Future<Output = ()> + Send + 'static>(&self, f: F) {
         self.rt.spawn(f);
     }
@@ -2139,18 +2156,24 @@ impl Backend {
                     self.forget_session().await;
                     Resp::LoggedIn(false)
                 }
-                Req::Reachable => Resp::Reachable(ytmapi::reachable(&self.http()).await),
+                Req::Reachable => {
+                    let ok = ytmapi::reachable(&self.http()).await;
+                    if ok {
+                        self.api.clear_backoff();
+                    }
+                    Resp::Reachable(ok)
+                }
                 Req::TestExt(track) => Resp::ExtTest(self.ext.test_track(ext_input_from_track(&track, false)).await),
                 Req::WarmTrack(track) => {
                     self.warm_track(track).await;
                     return Ok(None);
                 }
-                Req::SpotifyHome => Resp::SpotifyHome(Box::new(self.spotify.home().await.map_err(|e| format!("{e:#}")))),
-                Req::SpotifyLibrary => Resp::SpotifyLibrary(self.spotify.library().await.map_err(|e| format!("{e:#}"))),
-                Req::SpotifySearch(q) => Resp::SpotifySearch(self.spotify.search(&q).await.map_err(|e| format!("{e:#}"))),
-                Req::SpotifyPlaylist(id) => Resp::SpotifyCollection(self.spotify.playlist(&id).await.map_err(|e| format!("{e:#}"))),
-                Req::SpotifyAlbum(id) => Resp::SpotifyCollection(self.spotify.album(&id).await.map_err(|e| format!("{e:#}"))),
-                Req::SpotifyArtist(id) => Resp::SpotifyArtist(self.spotify.artist(&id).await.map_err(|e| format!("{e:#}"))),
+                Req::SpotifyHome => Resp::SpotifyHome(Box::new(self.handle_spotify_res("home", self.spotify.home().await))),
+                Req::SpotifyLibrary => Resp::SpotifyLibrary(self.handle_spotify_res("library", self.spotify.library().await)),
+                Req::SpotifySearch(q) => Resp::SpotifySearch(self.handle_spotify_res("search", self.spotify.search(&q).await)),
+                Req::SpotifyPlaylist(id) => Resp::SpotifyCollection(self.handle_spotify_res("playlist", self.spotify.playlist(&id).await)),
+                Req::SpotifyAlbum(id) => Resp::SpotifyCollection(self.handle_spotify_res("album", self.spotify.album(&id).await)),
+                Req::SpotifyArtist(id) => Resp::SpotifyArtist(self.handle_spotify_res("artist", self.spotify.artist(&id).await)),
                 Req::SpotifySetLiked { track_id, like } => {
                     let res = self.spotify.set_liked(&track_id, like).await.map_err(|e| format!("{e:#}"));
                     Resp::SpotifyLiked { track_id, like, ok: res }
@@ -2192,7 +2215,10 @@ impl Backend {
         res.unwrap_or_else(|e| {
             log::warn!("{what} failed: {e:#}");
             match unreachable(&e) {
-                true => (!quiet).then_some(Resp::Offline),
+                true => {
+                    crate::proxy::reset_http();
+                    (!quiet).then_some(Resp::Offline)
+                }
                 false => (!quiet).then(|| Resp::Error(crate::tr!("backend-error", operation = what, error = e.to_string()))),
             }
         })

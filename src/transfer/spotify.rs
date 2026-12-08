@@ -140,15 +140,28 @@ struct Hashes {
 }
 
 impl Client {
+    fn build_http() -> Result<reqwest::Client> {
+        Ok(crate::proxy::apply(reqwest::Client::builder())
+            .user_agent(UA)
+            .connect_timeout(std::time::Duration::from_secs(12))
+            .timeout(std::time::Duration::from_secs(25))
+            .tcp_nodelay(true)
+            .build()?)
+    }
+
     /// `sp_dc` signs in as the user it belongs to; `None` is anonymous.
     pub async fn connect(sp_dc: Option<&str>, data_dir: &Path) -> Result<Self> {
-        let http = crate::proxy::apply(reqwest::Client::builder())
-            .user_agent(UA)
-            .connect_timeout(std::time::Duration::from_secs(5))
-            .timeout(std::time::Duration::from_secs(20))
-            .build()?;
-
-        let resp = http.get("https://open.spotify.com").send().await?.error_for_status()?;
+        let mut http = Self::build_http()?;
+        let resp = match http.get("https://open.spotify.com").send().await {
+            Ok(r) => r.error_for_status()?,
+            Err(e) if e.is_connect() || e.is_timeout() => {
+                crate::proxy::reset_http();
+                tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+                http = Self::build_http()?;
+                http.get("https://open.spotify.com").send().await?.error_for_status()?
+            }
+            Err(e) => return Err(e.into()),
+        };
         let device_id = resp
             .headers()
             .get_all("set-cookie")

@@ -119,6 +119,10 @@ impl Api {
         self.epoch.load(Relaxed)
     }
 
+    pub fn clear_backoff(&self) {
+        self.failed_at.store(0, Relaxed);
+    }
+
     /// Sign in: save the session and use it. Under the session's lock, like every
     /// save, so an older copy can't be saved over it. False when it couldn't be saved.
     pub fn sign_in(&self, s: Session) -> bool {
@@ -246,7 +250,7 @@ impl Api {
         let refresh = if crate::proxy::can_switch_exit() { 9 * 60 } else { REFRESH.as_secs() };
         let unchecked = crate::proxy::active().resolve().is_some() && !self.checked.load(Relaxed);
         let stale = unchecked || slot.as_ref().is_none_or(|w| fresh || now.saturating_sub(w.at) > refresh || w.visitor_data.is_empty());
-        let backing_off = now.saturating_sub(self.failed_at.load(Relaxed)) < 30;
+        let backing_off = now.saturating_sub(self.failed_at.load(Relaxed)) < 5;
         if stale && !(backing_off && !unchecked) {
             let mut switched = false;
             loop {
@@ -255,6 +259,7 @@ impl Api {
                         let _ = std::fs::write(&self.file, serde_json::to_vec(&w).unwrap_or_default());
                         *slot = Some(w);
                         self.unavailable.store(false, Relaxed);
+                        self.clear_backoff();
                     }
                     Err(e) if e.is::<Unavailable>() => {
                         // Once per check: a working exit that fails again right away won't be fixed by more.
@@ -277,14 +282,23 @@ impl Api {
     }
 
     async fn read_web(&self) -> anyhow::Result<Web> {
-        let resp = crate::proxy::http()
-            .get(ORIGIN)
-            .header("User-Agent", webmusic::UA)
-            .header("Cookie", CONSENT)
-            .timeout(Duration::from_secs(20))
-            .send()
-            .await?
-            .error_for_status()?;
+        let send = || {
+            crate::proxy::http()
+                .get(ORIGIN)
+                .header("User-Agent", webmusic::UA)
+                .header("Cookie", CONSENT)
+                .timeout(Duration::from_secs(20))
+                .send()
+        };
+        let resp = match send().await {
+            Ok(r) => r.error_for_status()?,
+            Err(e) if e.is_connect() || e.is_timeout() => {
+                crate::proxy::reset_http();
+                tokio::time::sleep(Duration::from_millis(350)).await;
+                send().await?.error_for_status()?
+            }
+            Err(e) => return Err(e.into()),
+        };
         // The visitor ID also arrives as a cookie; the page's ytcfg has it too.
         let cookie = resp.headers().get_all("set-cookie").iter().find_map(|c| {
             let v = c.to_str().ok()?.strip_prefix("__Secure-YEC=")?.split(';').next()?;
@@ -611,7 +625,11 @@ fn is_retryable(e: &anyhow::Error) -> bool {
 /// Whether music.youtube.com answers at all through `http`, whatever it says: what
 /// `Req::Reachable` asks. Quick, so a check while offline doesn't hang about.
 pub async fn reachable(http: &reqwest::Client) -> bool {
-    http.head(ORIGIN).timeout(Duration::from_secs(5)).send().await.is_ok()
+    if http.head(ORIGIN).timeout(Duration::from_secs(8)).send().await.is_ok() {
+        return true;
+    }
+    crate::proxy::reset_http();
+    crate::proxy::http().head(ORIGIN).timeout(Duration::from_secs(6)).send().await.is_ok()
 }
 
 /// Whether music.youtube.com is offered through `http`: its "not available in your

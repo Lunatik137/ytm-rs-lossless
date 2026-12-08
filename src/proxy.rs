@@ -167,15 +167,39 @@ pub fn apply(b: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
 /// Tor gives each SOCKS username a circuit of its own, so a new name is a new exit.
 /// 0 = no name (the proxy's own choice).
 static CIRCUIT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-static HTTP: std::sync::RwLock<Option<reqwest::Client>> = std::sync::RwLock::new(None);
+static HTTP: std::sync::RwLock<Option<(Option<String>, reqwest::Client)>> = std::sync::RwLock::new(None);
 
-/// The client for YouTube Music and its streams. It's rebuilt when `new_circuit`
-/// picks another exit: pooled connections would otherwise stay on the old one.
+/// Currently active proxy string key (`None` when direct), refreshed dynamically for `Setting::System`.
+pub fn resolved_proxy_key() -> Option<String> {
+    active().resolve().map(|u| u.to_string())
+}
+
+/// Drops cached connections so VPN or proxy changes reconnect cleanly on the next request.
+pub fn reset_http() {
+    *HTTP.write().unwrap() = None;
+}
+
+/// The client for YouTube Music and its streams. Rebuilt when `new_circuit` picks another
+/// exit or when the Windows System proxy changes while running.
 pub fn http() -> reqwest::Client {
-    if let Some(c) = HTTP.read().unwrap().as_ref() {
+    let key = resolved_proxy_key();
+    if let Some((cached_key, c)) = HTTP.read().unwrap().as_ref()
+        && *cached_key == key
+    {
         return c.clone();
     }
-    HTTP.write().unwrap().get_or_insert_with(|| build_for(CIRCUIT.load(std::sync::atomic::Ordering::Relaxed))).clone()
+    let mut guard = HTTP.write().unwrap();
+    if let Some((cached_key, c)) = guard.as_ref()
+        && *cached_key == key
+    {
+        return c.clone();
+    }
+    if guard.as_ref().is_some_and(|(k, _)| *k != key) {
+        log::info!("proxy: network proxy changed, rebuilding shared HTTP client");
+    }
+    let c = build_for(CIRCUIT.load(std::sync::atomic::Ordering::Relaxed));
+    *guard = Some((key, c.clone()));
+    c
 }
 
 fn build_for(n: u32) -> reqwest::Client {
@@ -187,7 +211,8 @@ fn build_for(n: u32) -> reqwest::Client {
         }
         _ => apply(reqwest::Client::builder()),
     };
-    b.connect_timeout(Duration::from_secs(if active().resolve().is_some() { 15 } else { 5 }))
+    b.connect_timeout(Duration::from_secs(if active().resolve().is_some() { 15 } else { 10 }))
+        .tcp_nodelay(true)
         .pool_idle_timeout(Duration::from_secs(30))
         // A server that stops sending mid-response; streams have their own, tighter check.
         .read_timeout(Duration::from_secs(30))
@@ -225,7 +250,7 @@ pub async fn new_circuit(available: impl AsyncFn(&reqwest::Client) -> bool) -> b
         if let Ok(((n, c), _)) = futures_util::future::select_ok(tries.map(Box::pin)).await {
             log::info!("proxy: switched to another exit (circuit {n})");
             CIRCUIT.store(n, Relaxed);
-            *HTTP.write().unwrap() = Some(c);
+            *HTTP.write().unwrap() = Some((resolved_proxy_key(), c));
             return true;
         }
     }

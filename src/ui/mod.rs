@@ -1613,10 +1613,26 @@ impl App {
         }
     }
 
+    /// Polls `Req::Reachable` on exponential backoff while offline so pages recover automatically.
+    pub(super) fn poll_reachable(&mut self, ctx: &egui::Context, now: f64) {
+        if !self.offline {
+            return;
+        }
+        let mut next = *self.online_check.get_or_insert(now + self.online_wait);
+        if now >= next {
+            self.online_wait = (self.online_wait * 2.0).min(ONLINE_WAIT_MOST);
+            next = now + self.online_wait;
+            self.online_check = Some(next);
+            self.backend.request(Req::Reachable);
+        }
+        ctx.request_repaint_after(Duration::from_secs_f64((next - now).max(0.1)));
+    }
+
     /// Reload the current page's data in place: no page transition, the page stays as
     /// it is until the new data arrives. Unlike a visit, it also reloads a list kept from
     /// the last few minutes and the search already shown.
     fn refresh(&mut self) {
+        self.backend.clear_api_backoff();
         let liked_out = matches!(self.page, Page::Library(LibTab::Songs | LibTab::Saved)) && !self.logged_in;
         if let Some(id) = self.page_list().filter(|_| !liked_out).map(str::to_owned)
             && let Some(s) = self.lists.load(&id, matches!(self.page, Page::Album(_)), false)

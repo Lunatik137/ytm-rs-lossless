@@ -56,7 +56,9 @@ foreach ($dll in @("libgcc_s_seh-1.dll", "libstdc++-6.dll", "libwinpthread-1.dll
 "portable" | Set-Content -Path (Join-Path $StagePort "portable.txt") -Encoding UTF8
 
 if ($ExtensionsDir -and (Test-Path $ExtensionsDir)) {
-    Get-ChildItem $ExtensionsDir -Directory | ForEach-Object {
+    Get-ChildItem $ExtensionsDir -Directory | Where-Object {
+        (Test-Path (Join-Path $_.FullName "manifest.json")) -or (Test-Path (Join-Path $_.FullName "main.js"))
+    } | ForEach-Object {
         $id = $_.Name
         $dstPort = Join-Path $StagePort "data\extensions\$id"
         $dstPay  = Join-Path $StagePay "starter_extensions\$id"

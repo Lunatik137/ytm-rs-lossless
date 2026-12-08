@@ -172,7 +172,9 @@ pub fn render_home(app: &mut App, ui: &mut Ui) {
     if let Some(err) = app.spotify_ui.home_error.clone()
         && app.spotify_ui.home.is_none()
     {
+        app.poll_reachable(ui.ctx(), ui.input(|i| i.time));
         error_retry(ui, &err, || {
+            app.backend.clear_api_backoff();
             app.spotify_ui.home_loading = true;
             app.spotify_ui.home_error = None;
             app.backend.request(Req::SpotifyHome);
@@ -262,7 +264,9 @@ pub fn render_library(app: &mut App, ui: &mut Ui) {
     if let Some(err) = app.spotify_ui.library_error.clone()
         && app.spotify_ui.library.is_none()
     {
+        app.poll_reachable(ui.ctx(), ui.input(|i| i.time));
         error_retry(ui, &err, || {
+            app.backend.clear_api_backoff();
             app.spotify_ui.library_loading = true;
             app.spotify_ui.library_error = None;
             app.backend.request(Req::SpotifyLibrary);
@@ -345,7 +349,9 @@ pub fn render_search(app: &mut App, ui: &mut Ui, q: &str) {
         return;
     }
     if let Some(err) = app.spotify_ui.search_error.clone() {
+        app.poll_reachable(ui.ctx(), ui.input(|i| i.time));
         error_retry(ui, &err, || {
+            app.backend.clear_api_backoff();
             app.spotify_ui.search_loading = true;
             app.spotify_ui.search_error = None;
             app.backend.request(Req::SpotifySearch(q.to_owned()));

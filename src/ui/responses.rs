@@ -16,6 +16,11 @@ use crate::remote::{Cmd, RepeatMode};
 use super::dialogs::DownloadConfirmation;
 use super::{Action, App, Dialog, HomeState, LibTab, Page, PlayingAs, Repeat, Sleep, SongCredits, dev_var};
 
+fn is_network_err(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("timed out") || lower.contains("error sending request") || lower.contains("connect") || lower.contains("dns")
+}
+
 impl App {
     pub(super) fn pump(&mut self, ctx: &egui::Context, now: f64) {
         let cover = self.media_cover.lock().unwrap().take();
@@ -822,8 +827,21 @@ impl App {
                         }
                         self.spotify_ui.home_error = None;
                         self.spotify_ui.home = Some(h);
+                        if matches!(self.page, super::Page::SpotifyHome) {
+                            self.load_failed = false;
+                            self.offline = false;
+                        }
                     }
-                    Err(e) => self.spotify_ui.home_error = Some(e),
+                    Err(e) => {
+                        if matches!(self.page, super::Page::SpotifyHome) && self.spotify_ui.home.is_none() {
+                            self.load_failed = true;
+                            if is_network_err(&e) {
+                                self.offline = true;
+                                self.online_check = None;
+                            }
+                        }
+                        self.spotify_ui.home_error = Some(e);
+                    }
                 }
             }
             Resp::SpotifyLibrary(res) => {
@@ -839,8 +857,21 @@ impl App {
                         }
                         self.spotify_ui.library_error = None;
                         self.spotify_ui.library = Some(lib);
+                        if matches!(self.page, super::Page::SpotifyLibrary) {
+                            self.load_failed = false;
+                            self.offline = false;
+                        }
                     }
-                    Err(e) => self.spotify_ui.library_error = Some(e),
+                    Err(e) => {
+                        if matches!(self.page, super::Page::SpotifyLibrary) && self.spotify_ui.library.is_none() {
+                            self.load_failed = true;
+                            if is_network_err(&e) {
+                                self.offline = true;
+                                self.online_check = None;
+                            }
+                        }
+                        self.spotify_ui.library_error = Some(e);
+                    }
                 }
             }
             Resp::SpotifySearch(res) => {
@@ -857,8 +888,21 @@ impl App {
                         }
                         self.spotify_ui.search_error = None;
                         self.spotify_ui.search = Some(sr);
+                        if matches!(self.page, super::Page::SpotifySearch(_)) {
+                            self.load_failed = false;
+                            self.offline = false;
+                        }
                     }
-                    Err(e) => self.spotify_ui.search_error = Some(e),
+                    Err(e) => {
+                        if matches!(self.page, super::Page::SpotifySearch(_)) {
+                            self.load_failed = true;
+                            if is_network_err(&e) {
+                                self.offline = true;
+                                self.online_check = None;
+                            }
+                        }
+                        self.spotify_ui.search_error = Some(e);
+                    }
                 }
             }
             Resp::SpotifyCollection(res) => {
