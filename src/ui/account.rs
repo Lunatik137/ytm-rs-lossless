@@ -59,7 +59,7 @@ impl App {
             match outcome {
                 crate::login::Outcome::Cookie(c) => {
                     xfer.set_cookie(Some(c), &backend);
-                    backend.spotify().invalidate_session();
+                    backend.spotify().clear_account_caches();
                     backend.request(Req::SpotifyHome);
                     backend.request(Req::SpotifyLibrary);
                 }

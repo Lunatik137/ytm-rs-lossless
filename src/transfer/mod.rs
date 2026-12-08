@@ -298,6 +298,7 @@ impl Transfer {
                 self.account_gen.fetch_add(1, Ordering::Relaxed);
                 crate::vault::delete(VAULT, &self.data_dir);
                 crate::login::forget(&self.spotify_profile());
+                rt.spotify().clear_account_caches();
                 *self.account.lock().unwrap() = Account::SignedOut;
             }
         }

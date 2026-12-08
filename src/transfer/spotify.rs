@@ -151,17 +151,24 @@ impl Client {
 
     /// `sp_dc` signs in as the user it belongs to; `None` is anonymous.
     pub async fn connect(sp_dc: Option<&str>, data_dir: &Path) -> Result<Self> {
-        let mut http = Self::build_http()?;
-        let resp = match http.get("https://open.spotify.com").send().await {
-            Ok(r) => r.error_for_status()?,
-            Err(e) if e.is_connect() || e.is_timeout() => {
-                crate::proxy::reset_http();
-                tokio::time::sleep(std::time::Duration::from_millis(350)).await;
-                http = Self::build_http()?;
-                http.get("https://open.spotify.com").send().await?.error_for_status()?
+        let initial_http = Self::build_http()?;
+        let totp_http = initial_http.clone();
+        let fetch_open = async move {
+            match initial_http.get("https://open.spotify.com").send().await {
+                Ok(r) => Ok::<_, anyhow::Error>((r.error_for_status()?, initial_http)),
+                Err(e) if e.is_connect() || e.is_timeout() => {
+                    crate::proxy::reset_http();
+                    tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+                    let retry_http = Self::build_http()?;
+                    let resp = retry_http.get("https://open.spotify.com").send().await?.error_for_status()?;
+                    Ok((resp, retry_http))
+                }
+                Err(e) => Err(e.into()),
             }
-            Err(e) => return Err(e.into()),
         };
+        // Overlap TOTP secret lookup (cached on disk for 12h) with the initial open.spotify.com fetch.
+        let (resp_res, totp_pair) = tokio::join!(fetch_open, totp_secret(&totp_http, data_dir));
+        let (resp, http) = resp_res?;
         let device_id = resp
             .headers()
             .get_all("set-cookie")
@@ -181,7 +188,10 @@ impl Client {
             .to_owned();
 
         // The access token, client token and query hashes don't depend on each other.
-        let (token, hashes) = tokio::try_join!(access_token(&http, sp_dc, &device_id), query_hashes(&http, &bundle, data_dir))?;
+        let (token, hashes) = tokio::try_join!(
+            access_token(&http, sp_dc, &device_id, &totp_pair),
+            query_hashes(&http, &bundle, data_dir)
+        )?;
         let (access_token, client_id) = token;
         let client_token = client_token(&http, &client_version, &client_id, &device_id).await?;
         Ok(Self { http, access_token, client_token, client_version, device_id, hashes })
@@ -501,9 +511,14 @@ fn split_artists(s: &str) -> Vec<String> {
     s.split([',', ';']).map(str::trim).filter(|a| !a.is_empty()).map(str::to_owned).collect()
 }
 
-async fn access_token(http: &reqwest::Client, sp_dc: Option<&str>, device_id: &str) -> Result<(String, String)> {
-    let (version, secret) = totp_secret(http).await;
-    let totp = totp(&secret, SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs());
+async fn access_token(
+    http: &reqwest::Client,
+    sp_dc: Option<&str>,
+    device_id: &str,
+    totp_pair: &(u32, Vec<u8>),
+) -> Result<(String, String)> {
+    let (version, secret) = (&totp_pair.0, totp_pair.1.as_slice());
+    let totp = totp(secret, SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs());
     let version = version.to_string();
     let mut cookie = format!("sp_t={device_id}");
     if let Some(sp_dc) = sp_dc {
@@ -539,20 +554,71 @@ impl std::fmt::Display for SignedOut {
 
 impl std::error::Error for SignedOut {}
 
-/// The newest web-player TOTP secret, falling back to a known one.
-async fn totp_secret(http: &reqwest::Client) -> (u32, Vec<u8>) {
+/// The newest web-player TOTP secret, cached on disk for 12 hours and falling back safely.
+async fn totp_secret(http: &reqwest::Client, data_dir: &Path) -> (u32, Vec<u8>) {
+    #[derive(serde::Serialize, serde::Deserialize)]
+    struct CachedTotpSecret {
+        version: u32,
+        secret: Vec<u8>,
+        fetched_at: u64,
+    }
+    const TOTP_CACHE: &str = "spotify_totp_secret.json";
+    const TOTP_TTL_SECS: u64 = 12 * 3600;
+
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let cache_path = data_dir.join(TOTP_CACHE);
+    let cached = std::fs::read(&cache_path)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<CachedTotpSecret>(&b).ok())
+        .filter(|c| !c.secret.is_empty());
+
+    if let Some(ref c) = cached
+        && now.saturating_sub(c.fetched_at) < TOTP_TTL_SECS
+    {
+        return (c.version, c.secret.clone());
+    }
+
     let fetched = async {
-        let secrets: serde_json::Map<String, Value> =
-            http.get(SECRETS_URL).timeout(std::time::Duration::from_secs(5)).send().await?.error_for_status()?.json().await?;
+        let secrets: serde_json::Map<String, Value> = http
+            .get(SECRETS_URL)
+            .timeout(std::time::Duration::from_millis(1800))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
         let (version, list) = secrets
             .iter()
             .filter_map(|(k, v)| Some((k.parse::<u32>().ok()?, v.as_array()?)))
             .max_by_key(|(k, _)| *k)
             .ok_or_else(|| anyhow!("empty secrets list"))?;
-        let bytes = list.iter().map(|n| n.as_u64().map(|n| n as u8)).collect::<Option<Vec<u8>>>().context("bad secret")?;
+        let bytes = list
+            .iter()
+            .map(|n| n.as_u64().map(|n| n as u8))
+            .collect::<Option<Vec<u8>>>()
+            .context("bad secret")?;
         Ok::<_, anyhow::Error>((version, bytes))
     };
-    fetched.await.unwrap_or_else(|_: anyhow::Error| (FALLBACK_SECRET.0, FALLBACK_SECRET.1.to_vec()))
+    match fetched.await {
+        Ok((version, bytes)) => {
+            if let Ok(json) = serde_json::to_vec(&CachedTotpSecret {
+                version,
+                secret: bytes.clone(),
+                fetched_at: now,
+            }) {
+                let tmp = cache_path.with_extension("json.tmp");
+                let _ = std::fs::write(&tmp, &json).and_then(|_| std::fs::rename(&tmp, &cache_path));
+            }
+            (version, bytes)
+        }
+        Err(_) => match cached {
+            Some(c) => (c.version, c.secret),
+            None => (FALLBACK_SECRET.0, FALLBACK_SECRET.1.to_vec()),
+        },
+    }
 }
 
 /// RFC 6238 TOTP (SHA-1, 30 s, 6 digits) over Spotify's obfuscated secret.

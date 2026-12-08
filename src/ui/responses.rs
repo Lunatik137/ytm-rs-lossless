@@ -826,6 +826,7 @@ impl App {
                             self.set_liked(std::slice::from_ref(&ytm_t), liked);
                         }
                         self.spotify_ui.home_error = None;
+                        self.spotify_ui.home_fetched_at = Some(std::time::Instant::now());
                         self.spotify_ui.home = Some(h);
                         if matches!(self.page, super::Page::SpotifyHome) {
                             self.load_failed = false;
@@ -856,6 +857,7 @@ impl App {
                             self.set_liked(std::slice::from_ref(&ytm_t), true);
                         }
                         self.spotify_ui.library_error = None;
+                        self.spotify_ui.library_fetched_at = Some(std::time::Instant::now());
                         self.spotify_ui.library = Some(lib);
                         if matches!(self.page, super::Page::SpotifyLibrary) {
                             self.load_failed = false;

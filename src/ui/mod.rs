@@ -1088,6 +1088,15 @@ impl App {
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default();
         backend.request(Req::Home(None));
+        let sp_signed_in = backend.spotify().has_cookie();
+        let sp_cached_home = backend.spotify().load_cached_home();
+        let sp_cached_library = sp_signed_in.then(|| backend.spotify().load_cached_library()).flatten();
+        // Pre-warm Spotify session + Home/Library in the background on startup so
+        // switching to Spotify renders immediately without waiting for cold connect/tokens.
+        backend.request(Req::SpotifyHome);
+        if sp_signed_in {
+            backend.request(Req::SpotifyLibrary);
+        }
         let start_choice = start_choice(&get("start_page").unwrap_or_default());
         let start = start_page(&start_choice, logged_in, show_podcasts);
         // Opening on the Library asks for it below, as visiting the page does.
@@ -1141,6 +1150,10 @@ impl App {
             bg,
             platform: Platform::YouTube,
             spotify_ui: spotify::SpotifyUiState {
+                home: sp_cached_home,
+                home_loading: true,
+                library: sp_cached_library,
+                library_loading: sp_signed_in,
                 recent_searches: sp_recent,
                 ..Default::default()
             },
@@ -1525,6 +1538,19 @@ impl App {
             app.account_avatar = c.avatar;
             app.sidebar_cache = Some(c.playlists).filter(|p| !p.is_empty());
         }
+        let mut sp_seed_likes: Vec<(Track, bool)> = Vec::new();
+        if let Some(lib) = &app.spotify_ui.library {
+            sp_seed_likes.extend(lib.liked_tracks.iter().map(|t| (t.to_track(), true)));
+        }
+        if let Some(h) = &app.spotify_ui.home {
+            for t in h.recommended_tracks.iter().chain(h.recently_played.iter()) {
+                let liked = app.backend.spotify().is_liked(&t.id);
+                sp_seed_likes.push((t.to_track(), liked));
+            }
+        }
+        for (tr, liked) in sp_seed_likes {
+            app.set_liked(std::slice::from_ref(&tr), liked);
+        }
         // Last launch's Home, so it shows at once; the request above replaces it.
         if let Some(c) = std::fs::read(app.backend.data_dir().join(HOME_CACHE))
             .ok()
@@ -1652,6 +1678,10 @@ impl App {
             self.spotify_ui.search_loading = true;
             self.spotify_ui.search_error = None;
             self.backend.request(Req::SpotifySearch(q.clone()));
+        } else if matches!(self.page, Page::SpotifyHome) {
+            self.spotify_ui.home_fetched_at = None;
+        } else if matches!(self.page, Page::SpotifyLibrary) {
+            self.spotify_ui.library_fetched_at = None;
         }
         let changed = self.page_changed;
         self.page_loaded();
@@ -1789,21 +1819,36 @@ impl App {
             }
             Page::Library(_) if self.logged_in => Some(Req::Library),
             Page::SpotifyHome => {
-                self.spotify_ui.home_loading = true;
-                self.spotify_ui.home_error = None;
-                if self.backend.spotify().has_cookie()
-                    && self.spotify_ui.library.is_none()
-                    && !self.spotify_ui.library_loading
-                {
-                    self.spotify_ui.library_loading = true;
-                    self.backend.request(Req::SpotifyLibrary);
+                const SP_FRESH: Duration = Duration::from_secs(90);
+                let stale = self.spotify_ui.home.is_none()
+                    || self.spotify_ui.home_fetched_at.is_none_or(|t| t.elapsed() > SP_FRESH);
+                if stale && !self.spotify_ui.home_loading {
+                    self.spotify_ui.home_loading = true;
+                    self.spotify_ui.home_error = None;
+                    if self.backend.spotify().has_cookie()
+                        && (self.spotify_ui.library.is_none()
+                            || self.spotify_ui.library_fetched_at.is_none_or(|t| t.elapsed() > SP_FRESH))
+                        && !self.spotify_ui.library_loading
+                    {
+                        self.spotify_ui.library_loading = true;
+                        self.backend.request(Req::SpotifyLibrary);
+                    }
+                    Some(Req::SpotifyHome)
+                } else {
+                    None
                 }
-                Some(Req::SpotifyHome)
             }
             Page::SpotifyLibrary => {
-                self.spotify_ui.library_loading = true;
-                self.spotify_ui.library_error = None;
-                Some(Req::SpotifyLibrary)
+                const SP_FRESH: Duration = Duration::from_secs(90);
+                let stale = self.spotify_ui.library.is_none()
+                    || self.spotify_ui.library_fetched_at.is_none_or(|t| t.elapsed() > SP_FRESH);
+                if stale && !self.spotify_ui.library_loading {
+                    self.spotify_ui.library_loading = true;
+                    self.spotify_ui.library_error = None;
+                    Some(Req::SpotifyLibrary)
+                } else {
+                    None
+                }
             }
             Page::SpotifySearch(q) if self.spotify_ui.search.as_ref().is_none_or(|s| &s.query != q) => {
                 self.spotify_ui.search_loading = true;

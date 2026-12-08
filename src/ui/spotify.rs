@@ -21,9 +21,11 @@ pub struct SpotifyUiState {
     pub home: Option<SpotifyHome>,
     pub home_loading: bool,
     pub home_error: Option<String>,
+    pub home_fetched_at: Option<std::time::Instant>,
     pub library: Option<SpotifyLibrary>,
     pub library_loading: bool,
     pub library_error: Option<String>,
+    pub library_fetched_at: Option<std::time::Instant>,
     pub search: Option<SpotifySearchResults>,
     pub search_loading: bool,
     pub search_error: Option<String>,
@@ -431,8 +433,9 @@ pub fn render_collection(app: &mut App, ui: &mut Ui, id: &str, is_playlist: bool
             if !col.subtitle.is_empty() {
                 ui.label(RichText::new(&col.subtitle).font(theme::regular(14.0)).color(theme::text_dim()));
             }
-            if !col.description.is_empty() {
-                ui.label(RichText::new(&col.description).font(theme::regular(12.5)).color(theme::text_faint()));
+            let desc = crate::spotify::clean_spotify_html(&col.description);
+            if !desc.is_empty() {
+                ui.label(RichText::new(desc).font(theme::regular(12.5)).color(theme::text_faint()));
             }
             ui.add_space(10.0);
             ui.horizontal(|ui| {
