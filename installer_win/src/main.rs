@@ -41,7 +41,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{GUID, HSTRING, Interface, PCWSTR, w};
 
+#[cfg(has_payload_zip)]
 static PAYLOAD_ZIP: &[u8] = include_bytes!("../payload.zip");
+#[cfg(not(has_payload_zip))]
+static PAYLOAD_ZIP: &[u8] = &[];
 
 const APP_DISPLAY_NAME: &str = "ytm-rs (Lossless + Spotify)";
 const APP_VERSION: &str = "0.4.1";
@@ -253,6 +256,9 @@ fn install_all(
             .output();
     }
 
+    if PAYLOAD_ZIP.is_empty() {
+        anyhow::bail!("installer payload.zip is missing; build using scripts/package-win.ps1");
+    }
     let cursor = Cursor::new(PAYLOAD_ZIP);
     let mut archive = zip::ZipArchive::new(cursor).context("open embedded payload")?;
     let total = archive.len().max(1);

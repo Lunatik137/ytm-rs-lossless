@@ -1,6 +1,10 @@
 fn main() {
+    println!("cargo::rustc-check-cfg=cfg(has_payload_zip)");
     println!("cargo:rerun-if-changed=../assets/icon/icon.ico");
     println!("cargo:rerun-if-changed=payload.zip");
+    if std::path::Path::new("payload.zip").exists() {
+        println!("cargo::rustc-cfg=has_payload_zip");
+    }
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         winresource::WindowsResource::new()
             .set_icon("../assets/icon/icon.ico")
