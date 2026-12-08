@@ -1301,14 +1301,19 @@ impl Backend {
         {
             return;
         }
+        let epoch = self.ext.source_epoch();
         if let Ok(shared) = self.open_stream(&id, true).await {
+            if self.ext.source_epoch() != epoch {
+                shared.cancel();
+                return;
+            }
             if !shared.ext_lossless && !matches!(self.ext.source_mode(), crate::ext::SourceMode::NativeOnly) {
                 // Avoid poisoning warm cache with a background YT fallback when extensions might hit on play.
                 shared.cancel();
                 return;
             }
             let mut guard = self.hot_streams.lock().unwrap();
-            if guard.iter().any(|(k, _)| k == &id) {
+            if self.ext.source_epoch() != epoch || guard.iter().any(|(k, _)| k == &id) {
                 shared.cancel();
                 return;
             }
@@ -2706,9 +2711,11 @@ impl Backend {
     /// Open the next song's decoder ahead of the current track's end and queue it for
     /// gapless handoff. Errors fail quietly so normal end-of-track advance still runs.
     async fn stage_next(&self, listed: &str, after: u64, generation: u64, song_of: Option<&Track>, fallback_duration_ms: u64) -> anyhow::Result<()> {
+        let epoch = self.ext.source_epoch();
         let still_staged = || {
             self.audio.status.wanted_gen.load(Ordering::Relaxed) == after
                 && self.audio.status.staged_gen.load(Ordering::Acquire) == generation
+                && self.ext.source_epoch() == epoch
         };
         if !still_staged() {
             return Ok(());
@@ -2755,6 +2762,7 @@ impl Backend {
             let valid = || {
                 this.audio.status.wanted_gen.load(Ordering::Relaxed) == after
                     && this.audio.status.staged_gen.load(Ordering::Acquire) == generation
+                    && this.ext.source_epoch() == epoch
             };
             let drop_if_stale = || {
                 let mut slot = this.staged.lock().unwrap();
@@ -3010,13 +3018,15 @@ impl Backend {
             return Ok(Found::Saved(shared));
         }
         let mut ext_trace = Vec::new();
-        if !matches!(self.ext.source_mode(), crate::ext::SourceMode::NativeOnly) {
-            if !ahead {
-                // Race YouTube Music stream resolution in parallel so fallback has zero added delay
-                // when extensions find no FLAC, without delaying FLAC playback if extensions hit first.
+        let mode = self.ext.source_mode();
+        if !matches!(mode, crate::ext::SourceMode::NativeOnly) {
+            // In Pinned mode, resolve ONLY the selected extension first and fall back to YouTube
+            // only if that pinned extension has no playable stream. In Auto mode, race YouTube
+            // in parallel so misses have zero added delay.
+            if !ahead && matches!(mode, crate::ext::SourceMode::Auto) {
                 let this = self.clone();
                 let vid = video_id.to_owned();
-                    let is_sp = vid.starts_with("sp:");
+                let is_sp = vid.starts_with("sp:");
                 let yt_task = tokio::spawn(async move {
                     if is_sp {
                         this.resolve_spotify_yt_fallback(&vid, Want::Play).await
@@ -3039,7 +3049,7 @@ impl Backend {
                 return Ok(found);
             }
         }
-            let (source, s) = if video_id.starts_with("sp:") {
+        let (source, s) = if video_id.starts_with("sp:") {
             self.resolve_spotify_yt_fallback(video_id, Want::Play).await?
         } else {
             self.resolve(video_id, Want::Play).await?
@@ -3071,14 +3081,18 @@ impl Backend {
     }
 
     async fn resolve_ext_stream(&self, video_id: &str, ahead: bool) -> (Option<Found>, Vec<crate::ext::ResolveTraceStep>) {
-        if matches!(self.ext.source_mode(), crate::ext::SourceMode::NativeOnly) {
+        let mode = self.ext.source_mode();
+        if matches!(mode, crate::ext::SourceMode::NativeOnly) {
             return (None, Vec::new());
         }
         let Some(track) = self.track_meta(video_id) else {
             return (None, Vec::new());
         };
+        let is_pinned = matches!(mode, crate::ext::SourceMode::Pinned { .. });
         let timeout = if ahead {
             crate::ext::PREFETCH_EXT_WAIT
+        } else if is_pinned {
+            crate::ext::PINNED_EXT_WAIT
         } else {
             crate::ext::PLAY_EXT_WAIT
         };
@@ -3091,6 +3105,7 @@ impl Backend {
         let mode_label = self.ext.source_mode_label().to_owned();
         let mut excluded: Vec<String> = Vec::new();
         let mut all_trace: Vec<crate::ext::ResolveTraceStep> = Vec::new();
+        let mut pinned_retried = false;
 
         for _attempt in 0..4 {
             let t0 = std::time::Instant::now();
@@ -3128,6 +3143,7 @@ impl Backend {
                 trace: all_trace.clone(),
             };
 
+            let mut direct_url = resolved.url;
             if let Some(mpd) = resolved.parsed_mpd {
                 let mut starts = Vec::with_capacity(mpd.segments.len() + 1);
                 let mut urls = Vec::with_capacity(mpd.segments.len() + 1);
@@ -3140,37 +3156,40 @@ impl Backend {
                     urls.push(u);
                 }
                 if starts.len() < 2 && urls.len() == 1 {
-                    if let Some(u) = urls.pop() {
-                        match self.probe_direct_ext(video_id, &u, &resolved.headers, duration_ms, ahead, info).await {
-                            Ok(found) => return (Some(found), all_trace),
-                            Err(e) => {
-                                log::warn!("ext FLAC CDN probe failed for {ext_name} on {video_id} ({e:#}); retrying next source");
-                                all_trace.push(crate::ext::ResolveTraceStep {
-                                    ext_id: ext_id.clone(),
-                                    ext_name,
-                                    elapsed_ms: t0.elapsed().as_millis() as u64,
-                                    outcome: format!("cdn-probe-failed: {e:#}"),
-                                    matched: false,
-                                });
-                                excluded.push(ext_id);
-                                continue;
-                            }
-                        }
-                    }
+                    direct_url = urls.pop();
+                } else {
+                    info.stream_host = urls.first().and_then(|u| host_of_url(u));
+                    info.trace = all_trace.clone();
+                    let shared = Shared::segmented_dash_flac(starts, duration_ms, ahead);
+                    shared.set_info(info);
+                    log::info!(
+                        "stream {video_id}: DASH FLAC ({} segments) from {} ({})",
+                        urls.len(),
+                        resolved.provider,
+                        resolved.ext_name
+                    );
+                    return (
+                        Some(Found::Ext(shared, Some((stream::Media::Segments(urls), resolved.headers)))),
+                        all_trace,
+                    );
                 }
-                info.stream_host = urls.first().and_then(|u| host_of_url(u));
-                info.trace = all_trace.clone();
-                let shared = Shared::segmented_dash_flac(starts, duration_ms, ahead);
-                shared.set_info(info);
-                log::info!("stream {video_id}: DASH FLAC ({} segments) from {} ({})", urls.len(), resolved.provider, resolved.ext_name);
-                return (Some(Found::Ext(shared, Some((stream::Media::Segments(urls), resolved.headers)))), all_trace);
             }
 
-            if let Some(url) = resolved.url {
-                match self.probe_direct_ext(video_id, &url, &resolved.headers, duration_ms, ahead, info).await {
+            if let Some(url) = direct_url {
+                match self
+                    .probe_direct_ext(video_id, &url, &resolved.headers, duration_ms, ahead, info)
+                    .await
+                {
                     Ok(found) => return (Some(found), all_trace),
                     Err(e) => {
-                        log::warn!("ext FLAC CDN probe failed for {ext_name} on {video_id} ({e:#}); retrying next source");
+                        log::warn!(
+                            "ext FLAC CDN probe failed for {ext_name} on {video_id} ({e:#}); {}",
+                            if is_pinned && !pinned_retried {
+                                "retrying pinned source with alternate provider"
+                            } else {
+                                "retrying next source"
+                            }
+                        );
                         all_trace.push(crate::ext::ResolveTraceStep {
                             ext_id: ext_id.clone(),
                             ext_name,
@@ -3178,10 +3197,18 @@ impl Backend {
                             outcome: format!("cdn-probe-failed: {e:#}"),
                             matched: false,
                         });
+                        if is_pinned && !pinned_retried {
+                            pinned_retried = true;
+                            input.again = true;
+                            continue;
+                        }
                         excluded.push(ext_id);
                         continue;
                     }
                 }
+            }
+            if is_pinned {
+                break;
             }
             excluded.push(ext_id);
         }
@@ -4144,6 +4171,8 @@ fn ext_input_from_track(track: &Track, ahead: bool) -> crate::ext::ExtTrackInput
         isrc: None,
         explicit: Some(track.explicit),
         ahead,
+        again: false,
+        test: false,
         quality: Some("hi-res".into()),
     }
 }

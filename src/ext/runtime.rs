@@ -7,13 +7,13 @@ use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
-use crossbeam_channel::{Receiver, Sender, unbounded};
+use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, unbounded};
 use hmac::{Hmac, Mac};
 use md5::{Digest as _, Md5};
 use rquickjs::{Context, Function, Runtime};
 use sha1::Sha1;
 use sha2::Sha256;
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 
 const PRELUDE: &str = include_str!("prelude.js");
 const MAX_LOGS_PER_EXT: usize = 80;
@@ -118,13 +118,89 @@ impl ExtShared {
     }
 }
 
-pub enum VmJob {
+#[derive(Clone)]
+struct JobControl {
+    id: u64,
+    hook: String,
+    ahead: bool,
+    deadline: Instant,
+    abort: Arc<AtomicBool>,
+    cancel_tx: watch::Sender<bool>,
+    parent: Option<Arc<JobControl>>,
+}
+
+impl JobControl {
+    fn new(
+        id: u64,
+        hook: String,
+        ahead: bool,
+        deadline: Instant,
+        parent: Option<Arc<JobControl>>,
+    ) -> Arc<Self> {
+        let (cancel_tx, _) = watch::channel(false);
+        Arc::new(Self {
+            id,
+            hook,
+            ahead,
+            deadline,
+            abort: Arc::new(AtomicBool::new(false)),
+            cancel_tx,
+            parent,
+        })
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.abort.load(Ordering::Acquire)
+            || Instant::now() >= self.deadline
+            || self.parent.as_ref().is_some_and(|p| p.is_cancelled())
+    }
+
+    fn cancel(&self) {
+        if !self.abort.swap(true, Ordering::AcqRel) {
+            let _ = self.cancel_tx.send(true);
+        }
+    }
+
+    async fn cancelled(&self) {
+        if self.is_cancelled() {
+            return;
+        }
+        let mut rx = self.cancel_tx.subscribe();
+        let left = self.deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return;
+        }
+        if let Some(parent) = &self.parent {
+            tokio::select! {
+                _ = rx.wait_for(|&v| v) => {}
+                _ = Box::pin(parent.cancelled()) => {}
+                _ = tokio::time::sleep(left) => {}
+            }
+        } else {
+            tokio::select! {
+                _ = rx.wait_for(|&v| v) => {}
+                _ = tokio::time::sleep(left) => {}
+            }
+        }
+    }
+}
+
+struct InflightGuard {
+    id: u64,
+    list: Arc<Mutex<Vec<Arc<JobControl>>>>,
+}
+
+impl Drop for InflightGuard {
+    fn drop(&mut self) {
+        self.list.lock().unwrap().retain(|c| c.id != self.id);
+    }
+}
+
+enum VmJob {
     Boot,
     Dispatch {
-        hook: String,
+        control: Arc<JobControl>,
         arg_json: String,
-        deadline: Instant,
-        abort: Arc<AtomicBool>,
         reply: oneshot::Sender<anyhow::Result<Option<String>>>,
     },
     Emit {
@@ -137,6 +213,9 @@ pub enum VmJob {
 pub struct ExtWorker {
     pub shared: Arc<ExtShared>,
     tx: Arc<Mutex<Option<Sender<VmJob>>>>,
+    inflight: Arc<Mutex<Vec<Arc<JobControl>>>>,
+    current_control: Arc<Mutex<Option<Arc<JobControl>>>>,
+    next_job_id: AtomicU64,
 }
 
 impl ExtWorker {
@@ -144,6 +223,9 @@ impl ExtWorker {
         Arc::new(Self {
             shared,
             tx: Arc::new(Mutex::new(None)),
+            inflight: Arc::new(Mutex::new(Vec::new())),
+            current_control: Arc::new(Mutex::new(None)),
+            next_job_id: AtomicU64::new(0),
         })
     }
 
@@ -152,30 +234,63 @@ impl ExtWorker {
     }
 
     pub fn stop(&self) {
+        let pending = self.inflight.lock().unwrap().clone();
+        for ctrl in pending {
+            ctrl.cancel();
+        }
         *self.tx.lock().unwrap() = None;
     }
 
-    pub async fn dispatch(
+    /// Cancel queued or active speculative `ahead` jobs on this worker so a
+    /// foreground playback/test request does not stall behind queue preloading.
+    pub fn abort_ahead_jobs(&self) {
+        let pending = self.inflight.lock().unwrap().clone();
+        for ctrl in pending {
+            if ctrl.ahead {
+                ctrl.cancel();
+            }
+        }
+    }
+
+    /// Cancel stale `ahead` or in-flight `audio-source` jobs (e.g. after switching source modes).
+    pub fn abort_audio_jobs(&self) {
+        let pending = self.inflight.lock().unwrap().clone();
+        for ctrl in pending {
+            if ctrl.ahead || ctrl.hook == "audio-source" {
+                ctrl.cancel();
+            }
+        }
+    }
+
+    pub async fn dispatch_with_options(
         &self,
         hook: &str,
         arg_json: String,
         timeout: Duration,
+        ahead: bool,
     ) -> anyhow::Result<Option<String>> {
+        if !ahead {
+            self.abort_ahead_jobs();
+        }
         let (tx, rx) = oneshot::channel();
-        let abort = Arc::new(AtomicBool::new(false));
         let deadline = Instant::now() + timeout;
+        let id = self.next_job_id.fetch_add(1, Ordering::Relaxed) + 1;
+        let control = JobControl::new(id, hook.to_owned(), ahead, deadline, None);
+        self.inflight.lock().unwrap().push(control.clone());
+        let _guard = InflightGuard {
+            id,
+            list: self.inflight.clone(),
+        };
         self.send_job(VmJob::Dispatch {
-            hook: hook.to_owned(),
+            control: control.clone(),
             arg_json,
-            deadline,
-            abort: abort.clone(),
             reply: tx,
         })?;
         match tokio::time::timeout(timeout + Duration::from_millis(250), rx).await {
             Ok(Ok(res)) => res,
             Ok(Err(_)) => anyhow::bail!("extension worker stopped unexpectedly"),
             Err(_) => {
-                abort.store(true, Ordering::Release);
+                control.cancel();
                 anyhow::bail!("extension {hook} timed out after {:?}", timeout);
             }
         }
@@ -200,9 +315,10 @@ impl ExtWorker {
         let (tx, rx) = unbounded();
         let shared = self.shared.clone();
         let tx_weak = Arc::downgrade(&self.tx);
+        let current_control = self.current_control.clone();
         std::thread::Builder::new()
             .name(format!("ext-{}", shared.id))
-            .spawn(move || run_vm_loop(shared, tx_weak, rx))?;
+            .spawn(move || run_vm_loop(shared, tx_weak, current_control, rx))?;
         tx.send(job)
             .map_err(|_| anyhow::anyhow!("failed to queue job on extension thread"))?;
         *guard = Some(tx);
@@ -213,9 +329,10 @@ impl ExtWorker {
 fn run_vm_loop(
     shared: Arc<ExtShared>,
     tx_weak: Weak<Mutex<Option<Sender<VmJob>>>>,
+    current_control: Arc<Mutex<Option<Arc<JobControl>>>>,
     rx: Receiver<VmJob>,
 ) {
-    let mut vm = match boot_context(&shared, &tx_weak, true, true) {
+    let mut vm = match boot_context(&shared, &tx_weak, &current_control, true, true) {
         Ok(pair) => Some(pair),
         Err(e) => {
             shared.push_log(&format!("Failed to load extension script: {e:#}"));
@@ -225,7 +342,7 @@ fn run_vm_loop(
 
     while let Ok(job) = rx.recv() {
         if vm.is_none() {
-            match boot_context(&shared, &tx_weak, true, true) {
+            match boot_context(&shared, &tx_weak, &current_control, true, true) {
                 Ok(pair) => vm = Some(pair),
                 Err(e) => {
                     shared.push_log(&format!("Reload failed: {e:#}"));
@@ -240,13 +357,24 @@ fn run_vm_loop(
         match job {
             VmJob::Boot => {}
             VmJob::Dispatch {
-                hook,
+                control,
                 arg_json,
-                deadline,
-                abort,
                 reply,
             } => {
-                let res = call_hook(rt, ctx, &hook, &arg_json, deadline, abort);
+                if control.is_cancelled() {
+                    let _ = reply.send(Err(anyhow::anyhow!("extension {} cancelled", control.hook)));
+                    continue;
+                }
+                struct ActiveReset(Arc<Mutex<Option<Arc<JobControl>>>>);
+                impl Drop for ActiveReset {
+                    fn drop(&mut self) {
+                        *self.0.lock().unwrap() = None;
+                    }
+                }
+                *current_control.lock().unwrap() = Some(control.clone());
+                let _reset = ActiveReset(current_control.clone());
+                let res = call_hook(rt, ctx, &control.hook, &arg_json, &control);
+                drop(_reset);
                 let _ = reply.send(res);
             }
             VmJob::Emit {
@@ -254,8 +382,8 @@ fn run_vm_loop(
                 arg_json,
                 timeout,
             } => {
-                let abort = Arc::new(AtomicBool::new(false));
-                if let Err(e) = call_emit(rt, ctx, &event, &arg_json, Instant::now() + timeout, abort) {
+                let ctrl = JobControl::new(0, event.clone(), false, Instant::now() + timeout, None);
+                if let Err(e) = call_emit(rt, ctx, &event, &arg_json, &ctrl) {
                     shared.push_log(&format!("Event {event} error: {e:#}"));
                 }
             }
@@ -266,17 +394,18 @@ fn run_vm_loop(
 fn boot_context(
     shared: &Arc<ExtShared>,
     tx_weak: &Weak<Mutex<Option<Sender<VmJob>>>>,
+    current_control: &Arc<Mutex<Option<Arc<JobControl>>>>,
     has_race: bool,
     can_auth: bool,
 ) -> anyhow::Result<(Runtime, Context)> {
     let rt = Runtime::new()?;
     rt.set_max_stack_size(32 << 20);
     let ctx = Context::full(&rt)?;
-    let abort = Arc::new(AtomicBool::new(false));
-    set_watchdog(&rt, Instant::now() + BOOT_TIMEOUT, abort);
+    let boot_ctrl = JobControl::new(0, "boot".into(), false, Instant::now() + BOOT_TIMEOUT, None);
+    set_watchdog(&rt, &boot_ctrl);
 
     let init_res = ctx.with(|ctx| -> anyhow::Result<()> {
-        install_host_bindings(&ctx, shared, tx_weak, has_race, can_auth)
+        install_host_bindings(&ctx, shared, tx_weak, current_control, has_race, can_auth)
             .map_err(|e| js_err(&ctx, e))?;
         ctx.eval::<(), _>(PRELUDE).map_err(|e| js_err(&ctx, e))?;
         ctx.eval::<(), _>(shared.script.as_str()).map_err(|e| js_err(&ctx, e))?;
@@ -293,10 +422,9 @@ fn call_hook(
     ctx: &Context,
     hook: &str,
     arg_json: &str,
-    deadline: Instant,
-    abort: Arc<AtomicBool>,
+    control: &Arc<JobControl>,
 ) -> anyhow::Result<Option<String>> {
-    set_watchdog(rt, deadline, abort);
+    set_watchdog(rt, control);
     let res = ctx.with(|ctx| -> anyhow::Result<Option<String>> {
         let code = format!(
             "__myspotiDispatch({}, {})",
@@ -315,10 +443,9 @@ fn call_emit(
     ctx: &Context,
     event: &str,
     arg_json: &str,
-    deadline: Instant,
-    abort: Arc<AtomicBool>,
+    control: &Arc<JobControl>,
 ) -> anyhow::Result<()> {
-    set_watchdog(rt, deadline, abort);
+    set_watchdog(rt, control);
     let res = ctx.with(|ctx| -> anyhow::Result<()> {
         let code = format!(
             "__myspotiEmit({}, {})",
@@ -332,10 +459,9 @@ fn call_emit(
     res
 }
 
-fn set_watchdog(rt: &Runtime, deadline: Instant, abort: Arc<AtomicBool>) {
-    rt.set_interrupt_handler(Some(Box::new(move || {
-        abort.load(Ordering::Relaxed) || Instant::now() >= deadline
-    })));
+fn set_watchdog(rt: &Runtime, control: &Arc<JobControl>) {
+    let c = control.clone();
+    rt.set_interrupt_handler(Some(Box::new(move || c.is_cancelled())));
 }
 
 fn clear_watchdog(rt: &Runtime) {
@@ -359,6 +485,7 @@ fn install_host_bindings(
     ctx: &rquickjs::Ctx<'_>,
     shared: &Arc<ExtShared>,
     tx_weak: &Weak<Mutex<Option<Sender<VmJob>>>>,
+    current_control: &Arc<Mutex<Option<Arc<JobControl>>>>,
     has_race: bool,
     can_auth: bool,
 ) -> rquickjs::Result<()> {
@@ -486,6 +613,7 @@ fn install_host_bindings(
     )?;
 
     let s_http = shared.clone();
+    let c_http = current_control.clone();
     g.set(
         "__hostHttpRequest",
         Function::new(ctx.clone(), move |req_json: String| -> String {
@@ -493,12 +621,16 @@ fn install_host_bindings(
                 Ok(r) => r,
                 Err(e) => return serde_json::json!({ "error": e.to_string() }).to_string(),
             };
-            let reply = s_http.rt_handle.block_on(execute_http(&s_http.http, req));
+            let ctrl = c_http.lock().unwrap().clone();
+            let reply = s_http
+                .rt_handle
+                .block_on(execute_http_cancelable(&s_http.http, req, ctrl.as_deref()));
             serde_json::to_string(&reply).unwrap_or_else(|e| serde_json::json!({ "error": e.to_string() }).to_string())
         })?,
     )?;
 
     let s_http_all = shared.clone();
+    let c_http_all = current_control.clone();
     g.set(
         "__hostHttpAll",
         Function::new(ctx.clone(), move |reqs_json: String| -> String {
@@ -506,12 +638,16 @@ fn install_host_bindings(
                 Ok(r) => r,
                 Err(_) => return "[]".into(),
             };
-            let replies = s_http_all.rt_handle.block_on(execute_http_all(&s_http_all.http, reqs));
+            let ctrl = c_http_all.lock().unwrap().clone();
+            let replies = s_http_all
+                .rt_handle
+                .block_on(execute_http_all_cancelable(&s_http_all.http, reqs, ctrl.as_deref()));
             serde_json::to_string(&replies).unwrap_or_else(|_| "[]".into())
         })?,
     )?;
 
     let s_cat = shared.clone();
+    let c_cat = current_control.clone();
     g.set(
         "__hostCatalogLookup",
         Function::new(ctx.clone(), move |query_json: String| -> String {
@@ -519,7 +655,19 @@ fn install_host_bindings(
                 Ok(q) => q,
                 Err(_) => return String::new(),
             };
-            match s_cat.rt_handle.block_on(s_cat.catalog.lookup(&q)) {
+            let ctrl = c_cat.lock().unwrap().clone();
+            let out = s_cat.rt_handle.block_on(async {
+                if let Some(ctrl) = ctrl {
+                    tokio::select! {
+                        biased;
+                        _ = ctrl.cancelled() => Err(anyhow::anyhow!("aborted")),
+                        res = s_cat.catalog.lookup(&q) => res,
+                    }
+                } else {
+                    s_cat.catalog.lookup(&q).await
+                }
+            });
+            match out {
                 Ok(Some(meta)) => serde_json::to_string(&meta).unwrap_or_default(),
                 _ => String::new(),
             }
@@ -560,6 +708,7 @@ fn install_host_bindings(
     )?;
 
     let s_race = shared.clone();
+    let c_race = current_control.clone();
     g.set(
         "__hostRace",
         Function::new(ctx.clone(), move |hook: String, query_json: String, lanes_json: String| -> String {
@@ -567,7 +716,8 @@ fn install_host_bindings(
                 return String::new();
             }
             let lanes: Vec<String> = serde_json::from_str(&lanes_json).unwrap_or_default();
-            run_source_lanes(&s_race, &hook, &query_json, &lanes).unwrap_or_default()
+            let parent_ctrl = c_race.lock().unwrap().clone();
+            run_source_lanes(&s_race, &hook, &query_json, &lanes, parent_ctrl).unwrap_or_default()
         })?,
     )?;
 
@@ -649,12 +799,24 @@ fn install_host_bindings(
         })?,
     )?;
 
+    let s_sleep = shared.clone();
+    let c_sleep = current_control.clone();
     g.set(
         "__hostSleep",
-        Function::new(ctx.clone(), |ms: f64| {
+        Function::new(ctx.clone(), move |ms: f64| {
             let clamped = ms.clamp(0.0, 10_000.0) as u64;
             if clamped > 0 {
-                std::thread::sleep(Duration::from_millis(clamped));
+                if let Some(ctrl) = c_sleep.lock().unwrap().clone() {
+                    s_sleep.rt_handle.block_on(async {
+                        tokio::select! {
+                            biased;
+                            _ = ctrl.cancelled() => {}
+                            _ = tokio::time::sleep(Duration::from_millis(clamped)) => {}
+                        }
+                    });
+                } else {
+                    std::thread::sleep(Duration::from_millis(clamped));
+                }
             }
         })?,
     )?;
@@ -751,6 +913,7 @@ fn run_source_lanes(
     hook: &str,
     query_json: &str,
     lanes: &[String],
+    parent_ctrl: Option<Arc<JobControl>>,
 ) -> Option<String> {
     if lanes.is_empty() {
         return None;
@@ -766,6 +929,8 @@ fn run_source_lanes(
     let (tx, rx) = unbounded::<Option<String>>();
     let deadline = Instant::now() + budget_ms;
     let total = lanes.len();
+    let ahead = parent_ctrl.as_ref().is_some_and(|p| p.ahead);
+    let race_group = JobControl::new(0, hook.to_owned(), ahead, deadline, parent_ctrl);
 
     for lane in lanes {
         let mut lane_query = query_val.clone();
@@ -776,24 +941,40 @@ fn run_source_lanes(
         let s = shared.clone();
         let h = hook.to_owned();
         let tx = tx.clone();
+        let group_ctrl = race_group.clone();
         let _ = std::thread::Builder::new()
             .name(format!("race-{lane}"))
             .spawn(move || {
                 let dummy_weak = Weak::new();
-                let res = boot_context(&s, &dummy_weak, false, false).and_then(|(rt, ctx)| {
-                    let abort = Arc::new(AtomicBool::new(false));
-                    call_hook(&rt, &ctx, &h, &payload, deadline, abort)
-                });
+                let lane_slot = Arc::new(Mutex::new(Some(group_ctrl.clone())));
+                let res = boot_context(&s, &dummy_weak, &lane_slot, false, false)
+                    .and_then(|(rt, ctx)| call_hook(&rt, &ctx, &h, &payload, &group_ctrl));
                 let _ = tx.send(res.ok().flatten());
             });
     }
     drop(tx);
 
+    let recv_next = |rx: &Receiver<Option<String>>| -> Option<Option<String>> {
+        loop {
+            if race_group.is_cancelled() {
+                return None;
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return None;
+            }
+            match rx.recv_timeout(left.min(Duration::from_millis(50))) {
+                Ok(v) => return Some(v),
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => return None,
+            }
+        }
+    };
+
     if hook == "download-source" {
         let mut merged = Vec::new();
         for _ in 0..total {
-            let left = deadline.saturating_duration_since(Instant::now());
-            let Ok(item) = rx.recv_timeout(left) else { break };
+            let Some(item) = recv_next(&rx) else { break };
             if let Some(json_str) = item
                 && let Ok(v) = serde_json::from_str::<serde_json::Value>(&json_str)
             {
@@ -804,20 +985,22 @@ fn run_source_lanes(
                 }
             }
         }
+        race_group.cancel();
         serde_json::to_string(&merged).ok()
     } else {
         for _ in 0..total {
-            let left = deadline.saturating_duration_since(Instant::now());
-            let Ok(item) = rx.recv_timeout(left) else { break };
+            let Some(item) = recv_next(&rx) else { break };
             if let Some(json_str) = item {
                 let is_hit = serde_json::from_str::<serde_json::Value>(&json_str)
                     .ok()
                     .is_some_and(|v| v.is_object() && (v.get("url").is_some() || v.get("manifest").is_some()));
                 if is_hit {
+                    race_group.cancel();
                     return Some(json_str);
                 }
             }
         }
+        race_group.cancel();
         None
     }
 }
@@ -837,7 +1020,7 @@ struct HttpReqInput {
     timeout_ms: Option<u64>,
 }
 
-#[derive(serde::Serialize)]
+#[derive(Clone, serde::Serialize)]
 struct HttpReplyOut {
     status: u16,
     ok: bool,
@@ -845,6 +1028,57 @@ struct HttpReplyOut {
     body: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
+}
+
+impl HttpReplyOut {
+    fn cancelled() -> Self {
+        Self {
+            status: 0,
+            ok: false,
+            headers: HashMap::new(),
+            body: String::new(),
+            error: Some("aborted".into()),
+        }
+    }
+}
+
+async fn execute_http_cancelable(
+    http: &reqwest::Client,
+    input: HttpReqInput,
+    ctrl: Option<&JobControl>,
+) -> HttpReplyOut {
+    if let Some(ctrl) = ctrl {
+        if ctrl.is_cancelled() {
+            return HttpReplyOut::cancelled();
+        }
+        tokio::select! {
+            biased;
+            _ = ctrl.cancelled() => HttpReplyOut::cancelled(),
+            reply = execute_http(http, input) => reply,
+        }
+    } else {
+        execute_http(http, input).await
+    }
+}
+
+async fn execute_http_all_cancelable(
+    http: &reqwest::Client,
+    reqs: Vec<HttpReqInput>,
+    ctrl: Option<&JobControl>,
+) -> Vec<HttpReplyOut> {
+    let count = reqs.len();
+    if let Some(ctrl) = ctrl {
+        if ctrl.is_cancelled() {
+            return vec![HttpReplyOut::cancelled(); count];
+        }
+        tokio::select! {
+            biased;
+            _ = ctrl.cancelled() => vec![HttpReplyOut::cancelled(); count],
+            replies = execute_http_all(http, reqs) => replies,
+        }
+    } else {
+        execute_http_all(http, reqs).await
+    }
 }
 
 async fn execute_http_all(http: &reqwest::Client, reqs: Vec<HttpReqInput>) -> Vec<HttpReplyOut> {
@@ -984,4 +1218,99 @@ fn now_hms() -> String {
     let m = (secs % 3600) / 60;
     let s = secs % 60;
     format!("{h:02}:{m:02}:{s:02}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn foreground_dispatch_aborts_pending_ahead_job_immediately() {
+        let dir = std::env::temp_dir().join(format!(
+            "ytm-rt-cancel-{}-{}",
+            std::process::id(),
+            crate::unix_secs()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let catalog = Arc::new(crate::catalog::Client::new(reqwest::Client::new(), &dir));
+        let shared = Arc::new(ExtShared {
+            id: "test.cancel".into(),
+            name: "Cancel Test".into(),
+            version: "1.0.0".into(),
+            script: Arc::new(
+                r#"
+                myspoti.provide("audio.source", function (track) {
+                    if (track && track.ahead) {
+                        __hostSleep(8000);
+                        return null;
+                    }
+                    return {
+                        provider: "CancelMirror",
+                        codec: "flac",
+                        lossless: true,
+                        url: "https://example.com/" + track.id + ".flac"
+                    };
+                });
+                "#
+                .into(),
+            ),
+            storage_path: dir.join("storage.json"),
+            webview_profile: dir.join("webview"),
+            storage: Arc::new(Mutex::new(serde_json::Map::new())),
+            settings: Arc::new(RwLock::new(HashMap::new())),
+            status_text: Arc::new(RwLock::new(String::new())),
+            auth_state: Arc::new(Mutex::new(AuthUiState::default())),
+            auth_seq: AtomicU64::new(0),
+            logs: Mutex::new(VecDeque::new()),
+            global_logs: Arc::new(Mutex::new(VecDeque::new())),
+            rt_handle: rt.handle().clone(),
+            http: reqwest::Client::new(),
+            catalog,
+            wake: Arc::new(|| {}),
+            notify_cb: Arc::new(|_, _| {}),
+            save_settings_cb: Arc::new(|| {}),
+            on_auth_verified: Arc::new(|_| {}),
+        });
+        let worker = ExtWorker::new(shared);
+        worker.start();
+
+        rt.block_on(async {
+            let bg_worker = worker.clone();
+            let bg = tokio::spawn(async move {
+                bg_worker
+                    .dispatch_with_options(
+                        "audio-source",
+                        r#"{"id":"bg","ahead":true}"#.into(),
+                        Duration::from_secs(10),
+                        true,
+                    )
+                    .await
+            });
+            tokio::time::sleep(Duration::from_millis(80)).await;
+
+            let started = Instant::now();
+            let fg = worker
+                .dispatch_with_options(
+                    "audio-source",
+                    r#"{"id":"fg","ahead":false}"#.into(),
+                    Duration::from_secs(4),
+                    false,
+                )
+                .await
+                .unwrap();
+            let elapsed = started.elapsed();
+            assert!(
+                elapsed < Duration::from_secs(2),
+                "foreground dispatch waited too long ({elapsed:?}) for cancelled ahead job"
+            );
+            let fg_json: serde_json::Value = serde_json::from_str(fg.as_deref().unwrap()).unwrap();
+            assert_eq!(fg_json["url"], "https://example.com/fg.flac");
+
+            let _ = bg.await;
+        });
+
+        worker.stop();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -96,13 +96,13 @@ pub fn settings(app: &mut App, ui: &mut Ui) {
             SourceMode::NativeOnly => tr!("ext-mode-native").to_owned(),
         };
 
-        let mut new_mode: Option<SourceMode> = None;
+        let mut new_mode: Option<(SourceMode, Option<String>)> = None;
         setting_row_wide(ui, tr!("ext-playback-source"), Some(&mode_desc), 240.0, |ui| {
             let btn = dropdown_button(ui, &current_mode_label, 236.0, tr!("ext-playback-source"));
             widgets::menu_popup(&btn).show(|ui| {
                 widgets::menu_body(ui, 260.0);
                 if option_row(ui, &tr!("ext-mode-auto", n = snaps.len().max(1)), mode == SourceMode::Auto).clicked() {
-                    new_mode = Some(SourceMode::Auto);
+                    new_mode = Some((SourceMode::Auto, None));
                     ui.close();
                 }
                 if !snaps.is_empty() {
@@ -119,21 +119,24 @@ pub fn settings(app: &mut App, ui: &mut Ui) {
                         let is_pinned = matches!(&mode, SourceMode::Pinned { id } if *id == s.id);
                         let lbl = format!("#{} {}", s.rank, s.name);
                         if option_row(ui, &lbl, is_pinned).clicked() {
-                            new_mode = Some(SourceMode::Pinned { id: s.id.clone() });
+                            let enable_id = (!s.enabled).then(|| s.id.clone());
+                            new_mode = Some((SourceMode::Pinned { id: s.id.clone() }, enable_id));
                             ui.close();
                         }
                     }
                     widgets::menu_divider(ui);
                 }
                 if option_row(ui, tr!("ext-mode-native"), mode == SourceMode::NativeOnly).clicked() {
-                    new_mode = Some(SourceMode::NativeOnly);
+                    new_mode = Some((SourceMode::NativeOnly, None));
                     ui.close();
                 }
             });
         });
-        if let Some(m) = new_mode {
-            ext_mgr.set_source_mode(m);
-            app.backend.clear_ext_prefetch();
+        if let Some((m, enable_id)) = new_mode {
+            if let Some(id) = enable_id {
+                ext_mgr.set_enabled(&id, true);
+            }
+            app.hot_switch_stream_mode(m);
         }
 
         // Implicit Adaptive Priority, Hedged Lookup & Streaming Buffer Preset
@@ -375,6 +378,7 @@ fn render_ext_card(
     let active_in_flow = snap.enabled && !bypassed_by_pin;
     let expanded = app.ext_ui.expanded.contains(&snap.id);
 
+    let mut pin_switch: Option<(SourceMode, bool)> = None;
     settings_card(ui, |ui| {
         ui.add_space(6.0);
         // Header Row: Rank + Title + Status + Controls
@@ -450,8 +454,7 @@ fn render_ext_card(
                     } else {
                         SourceMode::Pinned { id: snap.id.clone() }
                     };
-                    ext_mgr.set_source_mode(next_mode);
-                    app.backend.clear_ext_prefetch();
+                    pin_switch = Some((next_mode, !is_pinned && !snap.enabled));
                 }
                 // Auth / Connect quick trigger (opens WebView2 popup)
                 if let Some(btn_key) = &snap.auth_button_key {
@@ -532,6 +535,12 @@ fn render_ext_card(
         }
         ui.add_space(4.0);
     });
+    if let Some((next_mode, need_enable)) = pin_switch {
+        if need_enable {
+            ext_mgr.set_enabled(&snap.id, true);
+        }
+        app.hot_switch_stream_mode(next_mode);
+    }
 }
 
 fn render_ext_settings_list(
@@ -895,7 +904,10 @@ fn source_chip_badge(app: &App) -> Option<(Vec<crate::ext::ExtSnapshot>, Option<
             Some(b) => format!("FLAC {b}b"),
             None => "FLAC".into(),
         },
-        Some(_) => "YT".into(),
+        Some(_) => match &mode {
+            SourceMode::Pinned { .. } => "PIN·YT".into(),
+            _ => "YT".into(),
+        },
         None => match &mode {
             SourceMode::Auto => "AUTO".into(),
             SourceMode::Pinned { .. } => "PIN".into(),
@@ -941,12 +953,19 @@ pub fn source_chip(app: &mut App, ui: &mut Ui, center_y: f32, right_x: f32) -> O
     ui.painter().text(rect.center(), Align2::CENTER_CENTER, &chip_text, font, fg);
 
     let tip = match &info {
-        Some(i) => format!(
-            "{}{} • {}",
-            i.codec,
-            i.sample_rate.map_or(String::new(), |r| format!(" {:.1} kHz", r as f64 / 1000.0)),
-            i.provider.as_deref().unwrap_or(&i.source_label)
-        ),
+        Some(i) => {
+            let base = format!(
+                "{}{} • {}",
+                i.codec,
+                i.sample_rate.map_or(String::new(), |r| format!(" {:.1} kHz", r as f64 / 1000.0)),
+                i.provider.as_deref().unwrap_or(&i.source_label)
+            );
+            if !i.lossless && matches!(mode, SourceMode::Pinned { .. }) {
+                format!("{base} (Pinned fallback)")
+            } else {
+                base
+            }
+        }
         None => tr!("settings-extensions").to_owned(),
     };
     let resp = resp.on_hover_text(tip);

@@ -8,6 +8,7 @@ pub mod store;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -16,6 +17,7 @@ use serde::{Deserialize, Serialize};
 use runtime::{AuthUiState, ExtLogEntry, ExtShared, ExtWorker};
 
 pub const PLAY_EXT_WAIT: Duration = Duration::from_secs(14);
+pub const PINNED_EXT_WAIT: Duration = Duration::from_secs(20);
 pub const PREFETCH_EXT_WAIT: Duration = Duration::from_secs(18);
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -176,6 +178,8 @@ pub struct ExtTrackInput {
     pub isrc: Option<String>,
     pub explicit: Option<bool>,
     pub ahead: bool,
+    pub again: bool,
+    pub test: bool,
     pub quality: Option<String>,
 }
 
@@ -234,6 +238,7 @@ pub struct ExtManager {
     wake: Arc<dyn Fn() + Send + Sync>,
     notify_cb: Arc<dyn Fn(String, String) + Send + Sync>,
     source_prefs: RwLock<SourcePrefs>,
+    source_epoch: AtomicU64,
     health: Arc<health::SourceHealthTracker>,
     extensions: Arc<RwLock<Vec<LoadedExt>>>,
     store_repos: RwLock<Vec<store::SavedStoreRepo>>,
@@ -272,6 +277,7 @@ impl ExtManager {
             wake,
             notify_cb,
             source_prefs: RwLock::new(source_prefs),
+            source_epoch: AtomicU64::new(0),
             health,
             extensions: Arc::new(RwLock::new(Vec::new())),
             store_repos: RwLock::new(repos),
@@ -281,6 +287,36 @@ impl ExtManager {
         });
         mgr.reload_from_disk();
         mgr
+    }
+
+    pub fn source_epoch(&self) -> u64 {
+        self.source_epoch.load(Ordering::Acquire)
+    }
+
+    pub fn abort_ahead_jobs(&self) {
+        let workers: Vec<Arc<ExtWorker>> = self
+            .extensions
+            .read()
+            .unwrap()
+            .iter()
+            .map(|e| e.worker.clone())
+            .collect();
+        for w in workers {
+            w.abort_ahead_jobs();
+        }
+    }
+
+    pub fn abort_audio_jobs(&self) {
+        let workers: Vec<Arc<ExtWorker>> = self
+            .extensions
+            .read()
+            .unwrap()
+            .iter()
+            .map(|e| e.worker.clone())
+            .collect();
+        for w in workers {
+            w.abort_audio_jobs();
+        }
     }
 
     pub fn source_mode_label(&self) -> &'static str {
@@ -422,6 +458,7 @@ impl ExtManager {
         }
 
         *self.extensions.write().unwrap() = loaded;
+        self.source_epoch.fetch_add(1, Ordering::AcqRel);
         self.save_extensions_index();
         (self.wake)();
     }
@@ -528,6 +565,8 @@ impl ExtManager {
 
     pub fn set_source_mode(&self, mode: SourceMode) {
         *self.source_prefs.write().unwrap() = SourcePrefs { mode: mode.clone() };
+        self.source_epoch.fetch_add(1, Ordering::AcqRel);
+        self.abort_audio_jobs();
         if let Ok(json) = serde_json::to_string_pretty(&SourcePrefs { mode }) {
             let tmp = self.source_file.with_extension("json.tmp");
             if std::fs::write(&tmp, &json).is_ok() {
@@ -600,6 +639,8 @@ impl ExtManager {
                 }
             }
         }
+        self.source_epoch.fetch_add(1, Ordering::AcqRel);
+        self.abort_audio_jobs();
         self.save_extensions_index();
         (self.wake)();
     }
@@ -614,6 +655,8 @@ impl ExtManager {
                 }
             }
         }
+        self.source_epoch.fetch_add(1, Ordering::AcqRel);
+        self.abort_ahead_jobs();
         self.save_extensions_index();
         (self.wake)();
     }
@@ -698,8 +741,15 @@ impl ExtManager {
             format!("{} - {}", track.artist, track.title)
         };
         let mut enriched = track;
+        enriched.test = true;
+        enriched.again = false;
         let enriched_isrc = self.enrich_isrc(&mut enriched).await;
-        let (resolved, trace) = self.resolve_audio_with_trace(&enriched, PLAY_EXT_WAIT).await;
+        let wait = if matches!(self.source_mode(), SourceMode::Pinned { .. }) {
+            PINNED_EXT_WAIT
+        } else {
+            PLAY_EXT_WAIT
+        };
+        let (resolved, trace) = self.resolve_audio_with_trace(&enriched, wait).await;
         TestTrackReport {
             track_label: label,
             isrc: enriched_isrc.or(enriched.isrc),
@@ -841,6 +891,8 @@ impl ExtManager {
             "isrc": track.isrc,
             "explicit": track.explicit,
             "ahead": track.ahead,
+            "again": track.again,
+            "test": track.test,
             "quality": track.quality.as_deref().unwrap_or("hi-res"),
         })
         .to_string();
@@ -850,7 +902,7 @@ impl ExtManager {
             let mut trace = Vec::new();
             for (ext_id, ext_name, worker) in candidates {
                 let (stream_opt, step) = self
-                    .evaluate_candidate(ext_id, ext_name, worker, payload.clone(), &track.title, timeout)
+                    .evaluate_candidate(ext_id, ext_name, worker, payload.clone(), &track.title, timeout, track.ahead)
                     .await;
                 trace.push(step);
                 if let Some(stream) = stream_opt {
@@ -870,7 +922,7 @@ impl ExtManager {
         let mut trace = Vec::new();
 
         if let Some((ext_id, ext_name, worker)) = iter.next() {
-            inflight.push(self.evaluate_candidate(ext_id, ext_name, worker, payload.clone(), &track.title, timeout));
+            inflight.push(self.evaluate_candidate(ext_id, ext_name, worker, payload.clone(), &track.title, timeout, track.ahead));
         }
 
         let mut exhaust = false;
@@ -885,7 +937,7 @@ impl ExtManager {
                     }
                     if !exhaust && inflight.len() < MAX_IN_FLIGHT {
                         if let Some((ext_id, ext_name, worker)) = iter.next() {
-                            inflight.push(self.evaluate_candidate(ext_id, ext_name, worker, payload.clone(), &track.title, timeout));
+                            inflight.push(self.evaluate_candidate(ext_id, ext_name, worker, payload.clone(), &track.title, timeout, track.ahead));
                         } else {
                             exhaust = true;
                         }
@@ -893,7 +945,7 @@ impl ExtManager {
                 }
                 _ = &mut hedge_timer, if !exhaust && inflight.len() < MAX_IN_FLIGHT => {
                     if let Some((ext_id, ext_name, worker)) = iter.next() {
-                        inflight.push(self.evaluate_candidate(ext_id, ext_name, worker, payload.clone(), &track.title, timeout));
+                        inflight.push(self.evaluate_candidate(ext_id, ext_name, worker, payload.clone(), &track.title, timeout, track.ahead));
                     } else {
                         exhaust = true;
                     }
@@ -912,9 +964,10 @@ impl ExtManager {
         payload: String,
         track_title: &str,
         timeout: Duration,
+        ahead: bool,
     ) -> (Option<ResolvedExtStream>, ResolveTraceStep) {
         let t0 = Instant::now();
-        let raw = match worker.dispatch("audio-source", payload, timeout).await {
+        let raw = match worker.dispatch_with_options("audio-source", payload, timeout, ahead).await {
             Ok(Some(json_str)) => json_str,
             Ok(None) => {
                 let ms = t0.elapsed().as_millis() as u64;
@@ -933,8 +986,10 @@ impl ExtManager {
             Err(e) => {
                 let ms = t0.elapsed().as_millis() as u64;
                 let msg = format!("{e:#}");
-                worker.shared.push_log(&format!("Resolve failed: {msg}"));
-                self.health.record_failure(&ext_id, ms, &msg, crate::unix_secs());
+                if !msg.contains("cancelled") {
+                    worker.shared.push_log(&format!("Resolve failed: {msg}"));
+                    self.health.record_failure(&ext_id, ms, &msg, crate::unix_secs());
+                }
                 return (
                     None,
                     ResolveTraceStep {
@@ -1506,6 +1561,8 @@ myspoti.provide('audio.source', function(track) {
             isrc: Some("USRC17607839".into()),
             explicit: Some(false),
             ahead: false,
+            again: false,
+            test: false,
             quality: Some("hi-res".into()),
         };
 
@@ -1530,5 +1587,212 @@ myspoti.provide('audio.source', function(track) {
         assert!(rt.block_on(mgr.resolve_audio(track, Duration::from_secs(5))).is_none());
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_track_and_pin_preserve_recent_pick_and_strict_pin() {
+        let tmp = std::env::temp_dir().join(format!("ytm-ext-pin-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let exts_dir = tmp.join("extensions");
+        let ext_a = exts_dir.join("test.stateful");
+        let ext_b = exts_dir.join("test.backup");
+        std::fs::create_dir_all(&ext_a).unwrap();
+        std::fs::create_dir_all(&ext_b).unwrap();
+
+        std::fs::write(
+            ext_a.join("manifest.json"),
+            r#"{"id":"test.stateful","name":"Stateful FLAC","version":"1.0","main":"main.js","provides":["audio.source"]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            ext_a.join("main.js"),
+            r#"
+var recentPick = {};
+myspoti.provide("audio.source", function(track) {
+    var key = track.id;
+    var isTest = !!(track && track.test);
+    var isRetry = !!(track && track.again === true);
+    if (!track.ahead && !isTest && isRetry && recentPick[key] === "primary") {
+        return {
+            provider: "RetryMirror",
+            codec: "flac",
+            bitDepth: 16,
+            sampleRate: 44100,
+            lossless: true,
+            url: "https://retry.example.invalid/song.flac"
+        };
+    }
+    if (!track.ahead && !isTest && !isRetry && recentPick[key] === "primary") {
+        // Simulates normal source-switch or re-pin: primary MUST still be returned!
+    } else if (!isTest) {
+        recentPick[key] = "primary";
+    }
+    return {
+        provider: "PrimaryFLAC",
+        codec: "flac",
+        bitDepth: 16,
+        sampleRate: 44100,
+        lossless: true,
+        url: "https://primary.example.invalid/" + (isTest ? "test" : "play") + ".flac"
+    };
+});
+"#,
+        )
+        .unwrap();
+
+        std::fs::write(
+            ext_b.join("manifest.json"),
+            r#"{"id":"test.backup","name":"Empty Mirror","version":"1.0","main":"main.js","provides":["audio.source"]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            ext_b.join("main.js"),
+            r#"myspoti.provide("audio.source", function() { return null; });"#,
+        )
+        .unwrap();
+
+        std::fs::write(
+            tmp.join("extensions.json"),
+            r#"{"enabled":{"test.stateful":true,"test.backup":true},"values":{"test.stateful":{},"test.backup":{}},"priority":{"test.stateful":1,"test.backup":2}}"#,
+        )
+        .unwrap();
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let http = reqwest::Client::new();
+        let catalog = Arc::new(crate::catalog::Client::new(http.clone(), &tmp));
+        let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+        let notify: Arc<dyn Fn(String, String) + Send + Sync> = Arc::new(|_, _| {});
+        let mgr = ExtManager::new(tmp.clone(), rt.handle().clone(), http, catalog, wake, notify);
+
+        let track = ExtTrackInput {
+            id: "conmuacuoi".into(),
+            title: "Con Mua Cuoi".into(),
+            artist: "JustaTee".into(),
+            artists: vec!["JustaTee".into()],
+            album: None,
+            duration_ms: Some(250_000),
+            isrc: Some("VNA0M1900027".into()),
+            explicit: Some(false),
+            ahead: false,
+            again: false,
+            test: false,
+            quality: Some("hi-res".into()),
+        };
+
+        // 1. Run test on song (must isolate test flag)
+        let rep = rt.block_on(mgr.test_track(track.clone()));
+        assert_eq!(rep.resolved.as_ref().unwrap().url.as_deref(), Some("https://primary.example.invalid/test.flac"));
+
+        // 2. Play in Auto (records recentPick)
+        let auto_res = rt.block_on(mgr.resolve_audio(track.clone(), Duration::from_secs(5))).unwrap();
+        assert_eq!(auto_res.provider, "PrimaryFLAC");
+
+        // 3. Immediately switch to Pinned(#1 test.stateful) -> source_epoch bumps, MUST still hit PrimaryFLAC (no skip-retry!)
+        let e0 = mgr.source_epoch();
+        mgr.set_source_mode(SourceMode::Pinned { id: "test.stateful".into() });
+        assert!(mgr.source_epoch() > e0);
+        let pin_res = rt.block_on(mgr.resolve_audio(track.clone(), Duration::from_secs(5))).unwrap();
+        assert_eq!(pin_res.provider, "PrimaryFLAC");
+
+        // 4. Explicit CDN retry (again=true) triggers retry path
+        let mut retry_track = track.clone();
+        retry_track.again = true;
+        let retry_res = rt.block_on(mgr.resolve_audio(retry_track, Duration::from_secs(5))).unwrap();
+        assert_eq!(retry_res.provider, "RetryMirror");
+
+        // 5. Pinning an extension that misses returns None instead of cascading to #1 test.stateful
+        mgr.set_source_mode(SourceMode::Pinned { id: "test.backup".into() });
+        assert!(rt.block_on(mgr.resolve_audio(track, Duration::from_secs(5))).is_none());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    #[ignore = "live network test against YTM_LIVE_DATA_DIR extension snapshot"]
+    fn live_snapshot_pin_consistency() {
+        let Ok(dir) = std::env::var("YTM_LIVE_DATA_DIR") else {
+            return;
+        };
+        let root = PathBuf::from(dir);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let http = reqwest::Client::new();
+        let catalog = Arc::new(crate::catalog::Client::new(http.clone(), &root));
+        let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+        let notify: Arc<dyn Fn(String, String) + Send + Sync> = Arc::new(|_, _| {});
+        let mgr = ExtManager::new(root, rt.handle().clone(), http, catalog, wake, notify);
+
+        let track = ExtTrackInput {
+            id: "sp:6E3P4uOfKHYXJLK6Q3s0Tj".into(),
+            title: "Cơn Mưa Cuối".into(),
+            artist: "JustaTee, Binz".into(),
+            artists: vec!["JustaTee".into(), "Binz".into()],
+            album: Some("Cơn Mưa Cuối".into()),
+            duration_ms: Some(324_000),
+            isrc: Some("VNA0M1900027".into()),
+            explicit: Some(false),
+            ahead: false,
+            again: false,
+            test: false,
+            quality: Some("hi-res".into()),
+        };
+
+        eprintln!(
+            "SNAPSHOTS: {:?}",
+            mgr.snapshots()
+                .iter()
+                .map(|s| (&s.id, s.enabled, s.rank, &s.status_text))
+                .collect::<Vec<_>>()
+        );
+
+        mgr.set_source_mode(SourceMode::Auto);
+        let auto_hit = rt
+            .block_on(mgr.resolve_audio(track.clone(), PLAY_EXT_WAIT))
+            .expect("Auto should resolve Lossless FLAC");
+        eprintln!("AUTO: {} -> {} ({})", auto_hit.ext_id, auto_hit.provider, auto_hit.codec);
+        assert!(auto_hit.lossless);
+
+        let report = rt.block_on(mgr.test_track(track.clone()));
+        eprintln!("TEST: resolved={:?} trace={:?}", report.resolved.as_ref().map(|r| (&r.ext_id, &r.provider)), report.trace);
+        assert!(report.resolved.is_some(), "Run test on song should resolve");
+
+        mgr.set_source_mode(SourceMode::Pinned {
+            id: "audio.lossless.flac".into(),
+        });
+        let (pin1_opt, pin1_trace) = rt.block_on(mgr.resolve_audio_excluding(track.clone(), PINNED_EXT_WAIT, &[]));
+        eprintln!("PIN #1 TRACE: {pin1_trace:?}");
+        eprintln!("LOGS SO FAR: {:#?}", mgr.global_logs().into_iter().map(|l| l.message).collect::<Vec<_>>());
+        let pin1 = pin1_opt.expect("Pinned #1 Lossless FLAC after Auto+test MUST still resolve FLAC");
+        eprintln!("PIN #1: {} -> {} ({:?}b/{:?}Hz)", pin1.ext_id, pin1.provider, pin1.bit_depth, pin1.sample_rate);
+        assert_eq!(pin1.ext_id, "audio.lossless.flac");
+        assert!(pin1.lossless);
+
+        let pin1_again = rt
+            .block_on(mgr.resolve_audio(track.clone(), PINNED_EXT_WAIT))
+            .expect("Immediate re-pin #1 Lossless FLAC MUST still resolve FLAC");
+        eprintln!("PIN #1 AGAIN: {} -> {}", pin1_again.ext_id, pin1_again.provider);
+        assert_eq!(pin1_again.ext_id, "audio.lossless.flac");
+
+        let logs: Vec<String> = mgr.global_logs().into_iter().map(|l| l.message).collect();
+        eprintln!("LOGS: {logs:#?}");
+        assert!(
+            logs.iter().all(|m| !m.contains("skip-retry")),
+            "unexpected skip-retry regression in logs: {logs:?}"
+        );
+
+        mgr.set_source_mode(SourceMode::Pinned {
+            id: "community.spotiflacbridge".into(),
+        });
+        let (_, bridge_trace) = rt.block_on(mgr.resolve_audio_excluding(track, PINNED_EXT_WAIT, &[]));
+        eprintln!("PIN BRIDGE TRACE: {bridge_trace:?}");
+        assert!(
+            bridge_trace.iter().all(|s| s.ext_id == "community.spotiflacbridge"),
+            "Pinned mode must never cascade to another extension: {bridge_trace:?}"
+        );
     }
 }
