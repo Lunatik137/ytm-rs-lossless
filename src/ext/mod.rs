@@ -347,19 +347,25 @@ impl ExtManager {
         let canonical = source.canonical_url();
         let count = entries.len();
         let kind = source.kind();
-        let label = canonical
-            .trim_start_matches("https://")
-            .trim_start_matches("http://")
-            .to_owned();
+        let is_builtin = store::is_builtin_repo(&canonical);
+        let label = if is_builtin {
+            "Built-in Lossless Store".to_owned()
+        } else {
+            canonical
+                .trim_start_matches("https://")
+                .trim_start_matches("http://")
+                .to_owned()
+        };
 
         {
             let mut repos = self.store_repos.write().unwrap();
-            repos.retain(|r| r.url != canonical);
+            repos.retain(|r| r.url != canonical && !(is_builtin && store::is_builtin_repo(&r.url)));
             repos.push(store::SavedStoreRepo {
                 url: canonical.clone(),
                 label,
                 host_kind: kind,
                 entry_count: count,
+                hidden: is_builtin,
             });
         }
         {
@@ -387,8 +393,17 @@ impl ExtManager {
     }
 
     pub fn remove_store_repo(&self, repo_url: &str) {
-        self.store_repos.write().unwrap().retain(|r| r.url != repo_url);
-        self.store_entries.write().unwrap().retain(|e| e.repo_url != repo_url);
+        if store::is_builtin_repo(repo_url) {
+            return;
+        }
+        self.store_repos
+            .write()
+            .unwrap()
+            .retain(|r| r.url != repo_url || r.hidden || store::is_builtin_repo(&r.url));
+        self.store_entries
+            .write()
+            .unwrap()
+            .retain(|e| e.repo_url != repo_url || store::is_builtin_repo(&e.repo_url));
         self.persist_store();
         (self.wake)();
     }

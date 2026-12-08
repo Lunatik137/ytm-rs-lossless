@@ -103,12 +103,28 @@ pub struct StoreEntry {
     pub download: StoreDownload,
 }
 
+pub const BUILTIN_STORE_REPO: &str = "https://github.com/vtungo7/ytm-rs-extensions";
+const BUILTIN_STORE_JSON: &str = include_str!("builtin_store.json");
+
+pub fn is_builtin_repo(url: &str) -> bool {
+    let norm = |s: &str| {
+        s.trim()
+            .trim_end_matches('/')
+            .trim_end_matches(".git")
+            .to_ascii_lowercase()
+    };
+    let n = norm(url);
+    n == norm(BUILTIN_STORE_REPO) || n == "vtungo7/ytm-rs-extensions"
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SavedStoreRepo {
     pub url: String,
     pub label: String,
     pub host_kind: RepoKind,
     pub entry_count: usize,
+    #[serde(default)]
+    pub hidden: bool,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -118,13 +134,61 @@ struct StoreDiskState {
     cached_entries: Vec<StoreEntry>,
 }
 
-pub fn load_store_state(path: &Path) -> (Vec<SavedStoreRepo>, Vec<StoreEntry>) {
-    let Ok(raw) = std::fs::read_to_string(path) else {
-        return (Vec::new(), Vec::new());
-    };
-    serde_json::from_str::<StoreDiskState>(&raw)
-        .map(|s| (s.repos, s.cached_entries))
+pub fn builtin_catalog() -> Vec<StoreEntry> {
+    serde_json::from_str::<Value>(BUILTIN_STORE_JSON)
+        .ok()
+        .and_then(|v| parse_store_index_value(&v, RepoKind::GitHub, BUILTIN_STORE_REPO).ok())
         .unwrap_or_default()
+}
+
+/// Ensures the built-in hidden Store repository and its offline fallback catalog are present.
+pub fn ensure_builtin_catalog(repos: &mut Vec<SavedStoreRepo>, entries: &mut Vec<StoreEntry>) -> bool {
+    let mut changed = false;
+    let builtin = builtin_catalog();
+    let count = builtin.len();
+
+    if let Some(existing) = repos.iter_mut().find(|r| is_builtin_repo(&r.url)) {
+        if !existing.hidden {
+            existing.hidden = true;
+            changed = true;
+        }
+        if existing.entry_count == 0 && count > 0 {
+            existing.entry_count = count;
+            changed = true;
+        }
+    } else if count > 0 {
+        repos.insert(
+            0,
+            SavedStoreRepo {
+                url: BUILTIN_STORE_REPO.to_owned(),
+                label: "Built-in Lossless Store".to_owned(),
+                host_kind: RepoKind::GitHub,
+                entry_count: count,
+                hidden: true,
+            },
+        );
+        changed = true;
+    }
+
+    for item in builtin {
+        if !entries.iter().any(|e| e.id == item.id) {
+            entries.push(item);
+            changed = true;
+        }
+    }
+    changed
+}
+
+pub fn load_store_state(path: &Path) -> (Vec<SavedStoreRepo>, Vec<StoreEntry>) {
+    let (mut repos, mut entries) = std::fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<StoreDiskState>(&raw).ok())
+        .map(|s| (s.repos, s.cached_entries))
+        .unwrap_or_default();
+    if ensure_builtin_catalog(&mut repos, &mut entries) && path.parent().is_some_and(Path::exists) {
+        save_store_state(path, &repos, &entries);
+    }
+    (repos, entries)
 }
 
 pub fn save_store_state(path: &Path, repos: &[SavedStoreRepo], entries: &[StoreEntry]) {
@@ -714,6 +778,11 @@ fn entry_from_manifest(
     repo_url: &str,
     download: StoreDownload,
 ) -> StoreEntry {
+    let provides = if m.provides.is_empty() {
+        m.actions.iter().map(|a| a.name.clone()).collect()
+    } else {
+        m.provides.clone()
+    };
     StoreEntry {
         id: m.id.clone(),
         name: m.name.clone(),
@@ -722,7 +791,7 @@ fn entry_from_manifest(
         description: m.description.clone(),
         repo_kind: kind,
         repo_url: repo_url.to_owned(),
-        provides: m.provides.clone(),
+        provides,
         download,
     }
 }
@@ -883,5 +952,47 @@ mod tests {
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].id, "demo.flac");
         assert_eq!(entries[0].repo_kind, RepoKind::GitHub);
+    }
+
+    #[test]
+    fn builtin_hidden_store_catalog_seeds_all_four_extensions_cleanly() {
+        assert!(is_builtin_repo(BUILTIN_STORE_REPO));
+        assert!(is_builtin_repo("https://github.com/vtungo7/ytm-rs-extensions.git"));
+        assert!(is_builtin_repo("vtungo7/ytm-rs-extensions"));
+        assert!(!is_builtin_repo("https://github.com/someone/else"));
+
+        let mut repos = Vec::new();
+        let mut entries = Vec::new();
+        assert!(ensure_builtin_catalog(&mut repos, &mut entries));
+        assert_eq!(repos.len(), 1);
+        assert!(repos[0].hidden);
+        assert_eq!(entries.len(), 4);
+        let ids: Vec<&str> = entries.iter().map(|e| e.id.as_str()).collect();
+        assert!(ids.contains(&"audio.lossless.flac"));
+        assert!(ids.contains(&"community.spotiflacbridge"));
+        assert!(ids.contains(&"aura.eclipse.tigro"));
+        assert!(ids.contains(&"codeberg.kotazi_dev.lossless"));
+        assert!(!ensure_builtin_catalog(&mut repos, &mut entries));
+    }
+
+    #[tokio::test]
+    #[ignore = "live network check against BUILTIN_STORE_REPO on GitHub"]
+    async fn builtin_store_live_fetch_and_install() {
+        let http = reqwest::Client::new();
+        let src = parse_repo_input(BUILTIN_STORE_REPO).unwrap();
+        let entries = fetch_repo_catalog(&http, &src).await.expect("live fetch store catalog failed");
+        assert_eq!(entries.len(), 4);
+
+        let tmp = std::env::temp_dir().join(format!("ytm-store-live-{}", crate::unix_secs()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let flac = entries.iter().find(|e| e.id == "audio.lossless.flac").unwrap();
+        let installed_id = download_and_install(&http, flac, &tmp).await.expect("live install failed");
+        assert_eq!(installed_id, "audio.lossless.flac");
+        assert!(tmp.join("audio.lossless.flac").join("manifest.json").exists());
+        assert!(tmp.join("audio.lossless.flac").join("main.js").exists());
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

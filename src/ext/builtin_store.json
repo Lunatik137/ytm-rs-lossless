@@ -1,0 +1,73 @@
+{
+    "name":  "ytm-rs Lossless Built-in Extension Store",
+    "extensions":  [
+                       {
+                           "id":  "audio.lossless.flac",
+                           "name":  "Lossless FLAC",
+                           "version":  "1.1.0",
+                           "author":  "Lossless Audio",
+                           "description":  "Streaming e download audio lossless per Myspoti: riproduzione immediata FLAC Hi-Res 24-bit e CD 16-bit senza chiavi (NetEase Lossless + Monochrome v2.10), JioSaavn 320 kbps AAC, QQ Music, YouTube Music InnerTube, login personale Tidal OAuth2 PKCE, Qobuz Direct, Deezer, Amazon Music e Cloud Pool opzionale.",
+                           "provides":  [
+                                            "audio.source",
+                                            "download.source",
+                                            "trackinfo.provide",
+                                            "webview.page",
+                                            "webview.auth"
+                                        ],
+                           "files":  {
+                                         "manifest.json":  "https://raw.githubusercontent.com/vtungo7/ytm-rs-extensions/main/extensions/audio.lossless.flac/manifest.json",
+                                         "main.js":  "https://raw.githubusercontent.com/vtungo7/ytm-rs-extensions/main/extensions/audio.lossless.flac/main.js"
+                                     }
+                       },
+                       {
+                           "id":  "community.spotiflacbridge",
+                           "name":  "FLAC Bridge Multi",
+                           "version":  "2.4.0",
+                           "author":  "Community adapter",
+                           "description":  "Adattamento delle novità Mornye con ricerca lossless, verifica automatica e rinnovo circa ogni 6 ore.",
+                           "provides":  [
+                                            "audio.source",
+                                            "download.source",
+                                            "webview.auth"
+                                        ],
+                           "files":  {
+                                         "manifest.json":  "https://raw.githubusercontent.com/vtungo7/ytm-rs-extensions/main/extensions/community.spotiflacbridge/manifest.json",
+                                         "main.js":  "https://raw.githubusercontent.com/vtungo7/ytm-rs-extensions/main/extensions/community.spotiflacbridge/main.js"
+                                     }
+                       },
+                       {
+                           "id":  "aura.eclipse.tigro",
+                           "name":  "Aura Eclipse · Nuvola",
+                           "version":  "6.0.7",
+                           "author":  "kekkox88",
+                           "description":  "Aura Eclipse · Nuvola ☁️ — 3-in-1 MySpoti audio extension!\n🐯 TIGRO: fast FLAC \u0026 Hi-Res (default).\n🐳 WHALE: rare tracks; MP3/AAC rescue after HQ search.\n🐦 COLIBRÌ: data-saving MP3 streaming.\n☁️ NUVOLA: automatic smart coordinator.\n🌞 SOLE: legacy mode in Maintenance.\n🔐 VAULT: manage Qobuz, Tidal and Deezer accounts.",
+                           "provides":  [
+                                            "audio.source",
+                                            "download.source",
+                                            "webview.auth",
+                                            "webview.page"
+                                        ],
+                           "files":  {
+                                         "manifest.json":  "https://raw.githubusercontent.com/vtungo7/ytm-rs-extensions/main/extensions/aura.eclipse.tigro/manifest.json",
+                                         "main.js":  "https://raw.githubusercontent.com/vtungo7/ytm-rs-extensions/main/extensions/aura.eclipse.tigro/main.js"
+                                     }
+                       },
+                       {
+                           "id":  "codeberg.kotazi_dev.lossless",
+                           "name":  "Stream \u0026 Download Mornye Integration",
+                           "version":  "2.0.6",
+                           "author":  "Extension maintainers",
+                           "description":  "Unofficial, not affiliated with Mornye. FLAC downloads and live playback from Tidal, Qobuz and Deezer through Mornye. Updated Myspoti hosts reuse a working source, fall back when needed and support encrypted Deezer files. Settings: Mornye pairing and quality.",
+                           "provides":  [
+                                            "audio.source",
+                                            "download.source",
+                                            "webview.page",
+                                            "webview.auth"
+                                        ],
+                           "files":  {
+                                         "manifest.json":  "https://raw.githubusercontent.com/vtungo7/ytm-rs-extensions/main/extensions/codeberg.kotazi_dev.lossless/manifest.json",
+                                         "main.js":  "https://raw.githubusercontent.com/vtungo7/ytm-rs-extensions/main/extensions/codeberg.kotazi_dev.lossless/main.js"
+                                     }
+                       }
+                   ]
+}

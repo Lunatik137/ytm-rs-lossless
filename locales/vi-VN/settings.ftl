@@ -566,6 +566,7 @@ ext-store-reinstall = Cài lại
 ext-store-download = Tải & Cài đặt
 ext-store-loaded = Đã tải { $count } tiện ích từ kho
 ext-store-installed = Đã cài tiện ích { $id } từ kho
+ext-store-builtin = Tích hợp
 spotify-home-title = Trang chủ Spotify
 spotify-library-title = Thư viện Spotify
 spotify-sign-in-banner-title = Kết nối tài khoản Spotify

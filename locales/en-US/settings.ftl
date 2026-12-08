@@ -677,6 +677,7 @@ ext-store-reinstall = Reinstall
 ext-store-download = Download & Install
 ext-store-loaded = Loaded { $count } extension(s) from repository
 ext-store-installed = Installed { $id } from store
+ext-store-builtin = Built-in
 spotify-home-title = Spotify Home
 spotify-library-title = Spotify Library
 spotify-sign-in-banner-title = Connect your Spotify account

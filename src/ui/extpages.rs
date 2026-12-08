@@ -773,11 +773,15 @@ fn render_store(
             ui.label(RichText::new(err).font(theme::regular(12.5)).color(theme::RED));
         }
 
-        if !repos.is_empty() {
+        let visible_repos: Vec<_> = repos
+            .iter()
+            .filter(|r| !r.hidden && !crate::ext::store::is_builtin_repo(&r.url))
+            .collect();
+        if !visible_repos.is_empty() {
             divider(ui);
             ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
-                for r in &repos {
+                for r in visible_repos {
                     ui.horizontal(|ui| {
                         draw_badge_pill(ui, &format!("{}: {} ({})", r.host_kind.label(), r.label, r.entry_count), theme::text_dim(), false);
                         if widgets::icon_button(ui, icon::X, 13.0, tr!("ext-remove"), false).clicked() {
@@ -826,7 +830,12 @@ fn render_store_entry_card(
     settings_card(ui, |ui| {
         ui.add_space(6.0);
         ui.horizontal(|ui| {
-            draw_badge_pill(ui, entry.repo_kind.label(), accent, true);
+            let source_badge = if crate::ext::store::is_builtin_repo(&entry.repo_url) {
+                tr!("ext-store-builtin")
+            } else {
+                entry.repo_kind.label()
+            };
+            draw_badge_pill(ui, source_badge, accent, true);
             ui.add_space(6.0);
             ui.vertical(|ui| {
                 ui.horizontal(|ui| {
