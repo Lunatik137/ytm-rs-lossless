@@ -21,7 +21,7 @@ if (Test-Path $MsysBin) {
 Write-Host "==> Building release binary (v$Version)..." -ForegroundColor Cyan
 Push-Location $RepoRoot
 $ErrorActionPreference = "Continue"
-cargo build --release
+cargo build --release --locked
 $buildEc = $LASTEXITCODE
 $ErrorActionPreference = "Stop"
 Pop-Location
@@ -53,7 +53,8 @@ foreach ($dll in @("libgcc_s_seh-1.dll", "libstdc++-6.dll", "libwinpthread-1.dll
     }
 }
 
-"portable" | Set-Content -Path (Join-Path $StagePort "portable.txt") -Encoding UTF8
+$portableNote = "ytm-rs portable: its data (settings, extensions, cache) lives in the data folder beside this file."
+[IO.File]::WriteAllText((Join-Path $StagePort "portable.txt"), $portableNote, (New-Object Text.UTF8Encoding($false)))
 
 if ($ExtensionsDir -and (Test-Path $ExtensionsDir)) {
     Get-ChildItem $ExtensionsDir -Directory | Where-Object {
@@ -99,5 +100,22 @@ $SetupDest = Join-Path $DistDir "ytm-rs-exp-setup-$Version-win64.exe"
 Copy-Item (Join-Path $RepoRoot "installer_win\target\release\ytm-rs-installer.exe") $SetupDest -Force
 Remove-Item $StagePort, $StagePay -Recurse -Force
 
+$SrcZip = Join-Path $DistDir "ytm-rs-lossless-$Version-source.zip"
+Remove-Item $SrcZip -Force -ErrorAction SilentlyContinue
+if (Get-Command git -ErrorAction SilentlyContinue) {
+    $ErrorActionPreference = "Continue"
+    git -C $RepoRoot archive --format=zip --prefix="ytm-rs-lossless-$Version/" -o $SrcZip HEAD
+    $arcEc = $LASTEXITCODE
+    $ErrorActionPreference = "Stop"
+    if ($arcEc -ne 0) { throw "git archive source zip failed ($arcEc)" }
+}
+
+$Outputs = @($SetupDest, $PortZip) + $(if (Test-Path $SrcZip) { @($SrcZip) } else { @() })
+$SumLines = foreach ($f in $Outputs) {
+    $h = (Get-FileHash $f -Algorithm SHA256).Hash.ToLowerInvariant()
+    "$h  $(Split-Path $f -Leaf)"
+}
+[IO.File]::WriteAllText((Join-Path $DistDir "SHA256SUMS.txt"), (($SumLines -join "`n") + "`n"), (New-Object Text.UTF8Encoding($false)))
+
 Write-Host "==> Built packages cleanly:" -ForegroundColor Green
-Get-Item $PortZip, $SetupDest | Select-Object Name, Length | Format-Table -AutoSize
+Get-Item $Outputs | Select-Object Name, Length | Format-Table -AutoSize
