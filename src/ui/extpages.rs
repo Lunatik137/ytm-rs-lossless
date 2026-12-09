@@ -43,6 +43,8 @@ pub struct ExtUiState {
     pub confirm_remove: Option<String>,
     pub show_logs: bool,
     pub store_repo_input: String,
+    /// Last toast shown from an extension notice `(ext, msg, at)` for deduplication/cooldown.
+    pub last_notice: Option<(String, String, f64)>,
     pub store_loading: bool,
     pub store_installing_id: Option<String>,
     pub store_error: Option<String>,

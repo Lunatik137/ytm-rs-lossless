@@ -52,6 +52,9 @@ pub struct ExtShared {
     pub status_text: Arc<RwLock<String>>,
     pub auth_state: Arc<Mutex<AuthUiState>>,
     pub auth_seq: AtomicU64,
+    /// True only while executing an explicit user-triggered settings action (button/page command),
+    /// so background playback/online hooks never pop up unsolicited verification windows.
+    pub user_interactive: AtomicBool,
     pub logs: Mutex<VecDeque<ExtLogEntry>>,
     pub global_logs: Arc<Mutex<VecDeque<ExtLogEntry>>>,
     pub rt_handle: tokio::runtime::Handle,
@@ -382,6 +385,15 @@ fn run_vm_loop(
                 arg_json,
                 timeout,
             } => {
+                struct InteractiveGuard(Arc<ExtShared>);
+                impl Drop for InteractiveGuard {
+                    fn drop(&mut self) {
+                        self.0.user_interactive.store(false, Ordering::Relaxed);
+                    }
+                }
+                let interactive = matches!(event.as_str(), "button" | "page:command" | "auth:manual");
+                shared.user_interactive.store(interactive, Ordering::Relaxed);
+                let _ig = InteractiveGuard(shared.clone());
                 let ctrl = JobControl::new(0, event.clone(), false, Instant::now() + timeout, None);
                 if let Err(e) = call_emit(rt, ctx, &event, &arg_json, &ctrl) {
                     shared.push_log(&format!("Event {event} error: {e:#}"));
@@ -515,6 +527,14 @@ fn install_host_bindings(
             let trimmed = msg.trim().to_owned();
             if !trimmed.is_empty() {
                 s_notify.push_log(&format!("Notice: {trimmed}"));
+                if !s_notify.user_interactive.load(Ordering::Relaxed)
+                    && is_auth_required_notice(&trimmed)
+                {
+                    let mut st = s_notify.auth_state.lock().unwrap();
+                    if st.needs_auth.is_none() {
+                        st.needs_auth = Some(trimmed.clone());
+                    }
+                }
                 (s_notify.notify_cb)(s_notify.name.clone(), trimmed);
             }
         })?,
@@ -824,6 +844,53 @@ fn install_host_bindings(
     Ok(())
 }
 
+/// Global lock ensuring only one extension opens a WebView2 verification popup at a time.
+static GLOBAL_AUTH_OPEN: AtomicBool = AtomicBool::new(false);
+
+/// Detects notices indicating an extension source needs verification / sign-in.
+pub fn is_auth_required_notice(msg: &str) -> bool {
+    let low = msg.to_ascii_lowercase();
+    low.contains("nuova verifica")
+        || low.contains("verifica")
+        || low.contains("impossibile aprire la verifica")
+        || low.contains("verify")
+        || low.contains("verification")
+        || low.contains("sign in")
+        || low.contains("sign-in")
+        || low.contains("connect mornye")
+        || low.contains("re-authenticate")
+}
+
+/// Detects repetitive background extension notices (verification, WebView, rate-limit, network)
+/// that should never interrupt music listening with toast popups outside Extensions settings.
+pub fn is_noisy_auth_or_net_notice(msg: &str) -> bool {
+    if is_auth_required_notice(msg) {
+        return true;
+    }
+    let low = msg.to_ascii_lowercase();
+    low.contains("webview")
+        || low.contains("controlla rete")
+        || low.contains("rate limit")
+        || low.contains("rate-limit")
+        || low.contains("http 429")
+        || low.contains("http 403")
+        || low.contains("http 401")
+        || low.contains("session")
+        || low.contains("sorgente")
+}
+
+fn emit_auth_error(tx_weak: &Weak<Mutex<Option<Sender<VmJob>>>>, auth_id: &str, err: &str) {
+    if let Some(arc) = tx_weak.upgrade()
+        && let Some(sender) = arc.lock().unwrap().clone()
+    {
+        let _ = sender.send(VmJob::Emit {
+            event: "auth".into(),
+            arg_json: serde_json::json!({ "id": auth_id, "error": err }).to_string(),
+            timeout: Duration::from_secs(10),
+        });
+    }
+}
+
 fn spawn_auth_window(
     shared: &Arc<ExtShared>,
     tx_weak: &Weak<Mutex<Option<Sender<VmJob>>>>,
@@ -834,9 +901,33 @@ fn spawn_auth_window(
     let seq = shared.auth_seq.fetch_add(1, Ordering::Relaxed) + 1;
     let auth_id = format!("auth-{seq}");
 
+    // Never interrupt playback or startup with unsolicited interactive verification windows.
+    if !hidden && !shared.user_interactive.load(Ordering::Relaxed) {
+        {
+            let mut st = shared.auth_state.lock().unwrap();
+            if st.needs_auth.is_none() {
+                st.needs_auth = Some("Verification required in Extensions settings".into());
+            }
+        }
+        shared.push_log("Deferred background verification popup so playback is not interrupted");
+        emit_auth_error(tx_weak, &auth_id, "deferred");
+        (shared.wake)();
+        return auth_id;
+    }
+
+    if GLOBAL_AUTH_OPEN
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        shared.push_log("Another verification window is already open; skipping concurrent popup");
+        emit_auth_error(tx_weak, &auth_id, "busy");
+        return auth_id;
+    }
+
     {
         let mut st = shared.auth_state.lock().unwrap();
         if st.in_flight {
+            GLOBAL_AUTH_OPEN.store(false, Ordering::Release);
             shared.push_log("Authentication window is already open");
             return auth_id;
         }
@@ -850,9 +941,16 @@ fn spawn_auth_window(
     let shared_bg = shared.clone();
     let tx_bg = tx_weak.clone();
     let id_bg = auth_id.clone();
-    std::thread::Builder::new()
+    if std::thread::Builder::new()
         .name(format!("ext-auth-{}", shared.id))
         .spawn(move || {
+            struct GlobalAuthRelease;
+            impl Drop for GlobalAuthRelease {
+                fn drop(&mut self) {
+                    GLOBAL_AUTH_OPEN.store(false, Ordering::Release);
+                }
+            }
+            let _release = GlobalAuthRelease;
             let outcome = crate::ext_auth::obtain(
                 shared_bg.webview_profile.clone(),
                 &url,
@@ -903,7 +1001,13 @@ fn spawn_auth_window(
             }
             (shared_bg.wake)();
         })
-        .ok();
+        .is_err()
+    {
+        GLOBAL_AUTH_OPEN.store(false, Ordering::Release);
+        let mut st = shared.auth_state.lock().unwrap();
+        st.in_flight = false;
+        st.active_url = None;
+    }
 
     auth_id
 }
@@ -1262,6 +1366,7 @@ mod tests {
             status_text: Arc::new(RwLock::new(String::new())),
             auth_state: Arc::new(Mutex::new(AuthUiState::default())),
             auth_seq: AtomicU64::new(0),
+            user_interactive: AtomicBool::new(false),
             logs: Mutex::new(VecDeque::new()),
             global_logs: Arc::new(Mutex::new(VecDeque::new())),
             rt_handle: rt.handle().clone(),

@@ -822,7 +822,19 @@ impl App {
                 self.ext_ui.test_report = Some(report);
             }
             Resp::ExtNotice { ext, msg } => {
-                self.toast(format!("{ext}: {msg}"));
+                let on_ext_settings = self.page == Page::Settings
+                    && self.settings_tab == super::pages::SettingsTab::Extensions;
+                if !on_ext_settings && crate::ext::runtime::is_noisy_auth_or_net_notice(&msg) {
+                    log::debug!("suppressed background ext notice from {ext}: {msg}");
+                } else {
+                    let duplicate = self.ext_ui.last_notice.as_ref().is_some_and(|(pe, pm, at)| {
+                        *pe == ext && *pm == msg && (now - *at) < 30.0
+                    });
+                    if !duplicate {
+                        self.ext_ui.last_notice = Some((ext.clone(), msg.clone(), now));
+                        self.toast(format!("{ext}: {msg}"));
+                    }
+                }
             }
             Resp::SpotifyHome(res) => {
                 self.spotify_ui.home_loading = false;

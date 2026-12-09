@@ -530,6 +530,7 @@ impl ExtManager {
             status_text: Arc::new(RwLock::new(String::new())),
             auth_state: Arc::new(Mutex::new(AuthUiState::default())),
             auth_seq: Default::default(),
+            user_interactive: Default::default(),
             logs: Mutex::new(VecDeque::new()),
             global_logs: self.global_logs.clone(),
             rt_handle: self.rt_handle.clone(),
@@ -885,7 +886,16 @@ impl ExtManager {
                     .iter()
                     .enumerate()
                     .filter(|(_, e)| {
-                        e.enabled && e.manifest.supports_hook("audio.source") && !is_excluded(&e.manifest.id)
+                        if !e.enabled || !e.manifest.supports_hook("audio.source") || is_excluded(&e.manifest.id) {
+                            return false;
+                        }
+                        // During normal Auto playback, skip extensions waiting on re-verification
+                        // so they never stall playback or spam auth errors; they rejoin automatically
+                        // once verified in Settings -> Extensions (still evaluated in TestExt / Pinned).
+                        if !track.test && e.worker.shared.auth_state.lock().unwrap().needs_auth.is_some() {
+                            return false;
+                        }
+                        true
                     })
                     .map(|(idx, e)| (e.manifest.id.clone(), idx, (e.manifest.name.clone(), e.worker.clone())))
                     .collect(),
