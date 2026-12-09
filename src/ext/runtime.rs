@@ -1234,38 +1234,64 @@ async fn execute_http(http: &reqwest::Client, input: HttpReqInput) -> HttpReplyO
         .unwrap_or(DEFAULT_HTTP_TIMEOUT_MS)
         .clamp(400, MAX_HTTP_TIMEOUT_MS);
 
-    let mut req = http.request(req_method, parsed).timeout(Duration::from_millis(timeout_ms));
-    let mut has_ua = false;
-    if let Some(headers) = input.headers {
-        for (k, v) in headers {
-            let val = match v {
-                serde_json::Value::String(s) => s,
-                serde_json::Value::Number(n) => n.to_string(),
-                serde_json::Value::Bool(b) => b.to_string(),
-                _ => continue,
-            };
-            if k.eq_ignore_ascii_case("user-agent") {
-                has_ua = true;
-            }
-            if let (Ok(hn), Ok(hv)) = (
-                reqwest::header::HeaderName::from_bytes(k.as_bytes()),
-                reqwest::header::HeaderValue::from_str(&val),
-            ) {
-                req = req.header(hn, hv);
+    // Always pull the live proxy-aware client (respects VPN/proxy resets made after startup).
+    let active_http = crate::proxy::http();
+    let can_retry = matches!(req_method, reqwest::Method::GET | reqwest::Method::HEAD);
+    let headers_map = input.headers;
+    let body_opt = input.body;
+
+    let build_req = |client: &reqwest::Client, force_close: bool| {
+        let mut req = client
+            .request(req_method.clone(), parsed.clone())
+            .timeout(Duration::from_millis(timeout_ms));
+        let mut has_ua = false;
+        if let Some(headers) = &headers_map {
+            for (k, v) in headers {
+                let val = match v {
+                    serde_json::Value::String(s) => s.clone(),
+                    serde_json::Value::Number(n) => n.to_string(),
+                    serde_json::Value::Bool(b) => b.to_string(),
+                    _ => continue,
+                };
+                if k.eq_ignore_ascii_case("user-agent") {
+                    has_ua = true;
+                }
+                if force_close && k.eq_ignore_ascii_case("connection") {
+                    continue;
+                }
+                if let (Ok(hn), Ok(hv)) = (
+                    reqwest::header::HeaderName::from_bytes(k.as_bytes()),
+                    reqwest::header::HeaderValue::from_str(&val),
+                ) {
+                    req = req.header(hn, hv);
+                }
             }
         }
-    }
-    if !has_ua {
-        req = req.header(
-            reqwest::header::USER_AGENT,
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36",
-        );
-    }
-    if let Some(body) = input.body {
-        req = req.body(body);
+        if !has_ua {
+            req = req.header(
+                reqwest::header::USER_AGENT,
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36",
+            );
+        }
+        if force_close {
+            req = req.header(reqwest::header::CONNECTION, "close");
+        }
+        if let Some(body) = &body_opt {
+            req = req.body(body.clone());
+        }
+        req
+    };
+
+    let _ = http;
+    let mut result = build_req(&active_http, false).send().await;
+    if result.is_err() && can_retry {
+        // Retry once with a fresh connection to recover from stale pooled sockets or VPN/network switches.
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let fresh_http = crate::proxy::http();
+        result = build_req(&fresh_http, true).send().await;
     }
 
-    match req.send().await {
+    match result {
         Ok(resp) => {
             let status = resp.status().as_u16();
             let ok = resp.status().is_success();
@@ -1283,7 +1309,7 @@ async fn execute_http(http: &reqwest::Client, input: HttpReqInput) -> HttpReplyO
                         ok: false,
                         headers,
                         body: String::new(),
-                        error: Some(e.to_string()),
+                        error: Some(format!("{:#}", anyhow::Error::new(e))),
                     };
                 }
             };
@@ -1300,7 +1326,7 @@ async fn execute_http(http: &reqwest::Client, input: HttpReqInput) -> HttpReplyO
             ok: false,
             headers: HashMap::new(),
             body: String::new(),
-            error: Some(e.to_string()),
+            error: Some(format!("{:#}", anyhow::Error::new(e))),
         },
     }
 }
