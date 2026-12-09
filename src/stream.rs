@@ -225,8 +225,14 @@ impl Shared {
     }
 
     /// A buffer for an extension lossless FLAC file of `total` bytes (HTTP Range).
+    #[cfg(test)]
     pub fn ext_flac_feed(total: u64, duration_ms: u64, head_only: bool) -> Arc<Self> {
-        Self::build(block_count(total), total, total > WINDOWED_FROM, duration_ms, None, false, true, true, false, None, head_only)
+        Self::ext_feed(total, duration_ms, head_only, true)
+    }
+
+    /// A buffer for an extension HTTP-Range stream (`lossless = true` for FLAC, `false` for HQ AAC/MP3).
+    pub fn ext_feed(total: u64, duration_ms: u64, head_only: bool, lossless: bool) -> Arc<Self> {
+        Self::build(block_count(total), total, total > WINDOWED_FROM, duration_ms, None, false, true, lossless, false, None, head_only)
     }
 
     /// A buffer for an HLS stream's segments, starting at `starts` (s).
@@ -320,9 +326,14 @@ impl Shared {
 
     /// A buffer holding a full downloaded extension FLAC file in memory (non-range fallback).
     pub fn ext_from_bytes(data: Vec<u8>, duration_ms: u64) -> Arc<Self> {
+        Self::ext_bytes(data, duration_ms, true)
+    }
+
+    /// A buffer holding a full extension audio file in memory (non-range fallback).
+    pub fn ext_bytes(data: Vec<u8>, duration_ms: u64, lossless: bool) -> Arc<Self> {
         let total = data.len() as u64;
         let data = Bytes::from(data);
-        let shared = Self::ext_flac_feed(total, duration_ms, false);
+        let shared = Self::ext_feed(total, duration_ms, false, lossless);
         let n = shared.inner.lock().unwrap().blocks.len();
         let blocks: Vec<Option<Bytes>> = (0..n)
             .map(|i| Some(data.slice(block_start(i) as usize..block_start(i + 1).min(total) as usize)))
@@ -926,6 +937,7 @@ pub async fn probe_ext_stream(
     http: &reqwest::Client,
     url: &str,
     headers: &[(String, String)],
+    allow_lossy: bool,
 ) -> anyhow::Result<ExtProbeResult> {
     let mut req = http.get(url).header("Range", format!("bytes=0-{}", FIRST - 1));
     let mut has_ua = false;
@@ -980,14 +992,14 @@ pub async fn probe_ext_stream(
         {
             first.extend_from_slice(&chunk);
             if !magic_checked && first.len() >= 12 {
-                anyhow::ensure!(looks_like_flac_or_mp4(&first), "extension URL is not FLAC/MP4 audio");
+                anyhow::ensure!(looks_like_ext_audio(&first, allow_lossy), "extension URL is not valid audio");
                 magic_checked = true;
             }
             if first.len() >= expect {
                 break;
             }
         }
-        anyhow::ensure!(looks_like_flac_or_mp4(&first), "extension URL is not FLAC/MP4 audio");
+        anyhow::ensure!(looks_like_ext_audio(&first, allow_lossy), "extension URL is not valid audio");
         let first_block = (first.len() == expect).then(|| first.freeze());
         return Ok(ExtProbeResult::Range {
             url: final_url,
@@ -1002,14 +1014,14 @@ pub async fn probe_ext_stream(
         while initial.len() < 12 {
             let Some(chunk) = tokio::time::timeout(STALL, resp.chunk())
                 .await
-                .map_err(|_| anyhow::anyhow!("stalled while probing FLAC stream"))?
+                .map_err(|_| anyhow::anyhow!("stalled while probing audio stream"))?
                 .map_err(reqwest::Error::without_url)?
             else {
                 break;
             };
             initial.extend_from_slice(&chunk);
         }
-        anyhow::ensure!(looks_like_flac_or_mp4(&initial), "extension stream is not FLAC/MP4 audio");
+        anyhow::ensure!(looks_like_ext_audio(&initial, allow_lossy), "extension stream is not valid audio");
         return Ok(ExtProbeResult::Streaming200 {
             total,
             initial: initial.freeze(),
@@ -1028,11 +1040,11 @@ pub async fn probe_ext_stream(
         anyhow::ensure!(body.len() + chunk.len() <= 120 * 1024 * 1024, "extension stream exceeded 120 MiB limit");
         body.extend_from_slice(&chunk);
         if !checked && body.len() >= 12 {
-            anyhow::ensure!(looks_like_flac_or_mp4(&body), "extension stream is not FLAC/MP4 audio");
+            anyhow::ensure!(looks_like_ext_audio(&body, allow_lossy), "extension stream is not valid audio");
             checked = true;
         }
     }
-    anyhow::ensure!(looks_like_flac_or_mp4(&body), "extension stream is not FLAC/MP4 audio");
+    anyhow::ensure!(looks_like_ext_audio(&body, allow_lossy), "extension stream is not valid audio");
     Ok(ExtProbeResult::FullBody(body))
 }
 
@@ -1111,8 +1123,13 @@ pub async fn stream_200_into_shared(
     shared.mark_finished();
 }
 
-fn looks_like_flac_or_mp4(bytes: &[u8]) -> bool {
-    bytes.starts_with(b"fLaC") || bytes.get(4..8) == Some(b"ftyp")
+fn looks_like_ext_audio(bytes: &[u8], allow_lossy: bool) -> bool {
+    if bytes.starts_with(b"fLaC") || bytes.get(4..8) == Some(b"ftyp") {
+        return true;
+    }
+    allow_lossy
+        && (bytes.starts_with(b"ID3")
+            || (bytes.len() >= 2 && bytes[0] == 0xFF && (bytes[1] & 0xE0) == 0xE0))
 }
 
 /// Where a podcast feed's file ends up after its redirects (trackers, mostly), and its

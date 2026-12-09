@@ -151,8 +151,8 @@ Switch how **Up Next** mixes tracks on the fly for both **YouTube Music** and **
 
 Precompiled Windows packages are available on **[Releases](https://github.com/vtungo7/ytm-rs-lossless/releases)**:
 
-- **Windows Installer (`ytm-rs-exp-setup-0.4.1-win64.exe`):** Per-user install without admin rights, adds Start Menu & optional Desktop shortcuts, registers cleanly in Windows Apps & Features (`--silent`, `--uninstall` supported), and stores runtime data under `%APPDATA%\ytm-rs\data`.
-- **Portable Bundle (`ytm-rs-exp-portable-0.4.1-win64.zip`):** Extract anywhere and run `ytm-rs.exe`; uses `portable.txt` to store settings and caches inside its own local `data/` folder.
+- **Windows Installer (`ytm-rs-exp-setup-0.4.2-win64.exe`):** Per-user install without admin rights, adds Start Menu & optional Desktop shortcuts, registers cleanly in Windows Apps & Features (`--silent`, `--uninstall` supported), and stores runtime data under `%APPDATA%\ytm-rs\data`.
+- **Portable Bundle (`ytm-rs-exp-portable-0.4.2-win64.zip`):** Extract anywhere and run `ytm-rs.exe`; uses `portable.txt` to store settings and caches inside its own local `data/` folder.
 
 > [!NOTE]
 > Always check the `SHA-256` checksum on Releases if verifying downloaded binaries, and see [`SECURITY.md`](SECURITY.md) & [`PRIVACY.md`](PRIVACY.md) for credential handling details.

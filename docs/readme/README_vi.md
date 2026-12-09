@@ -137,8 +137,8 @@ Tùy biến hàng chờ chỉ bằng một cú bấm cho cả **Spotify** và **
 
 Các bản cài đặt dựng sẵn được phát hành tại trang **[GitHub Releases](https://github.com/vtungo7/ytm-rs-lossless/releases)**:
 
-- **Bộ cài Windows (`ytm-rs-exp-setup-0.4.1-win64.exe`):** Cài cho user hiện tại không cần quyền Admin, hỗ trợ Start Menu / Desktop shortcut, gỡ cài đặt sạch qua Windows Settings (`--silent`, `--uninstall`), dữ liệu lưu tại `%APPDATA%\ytm-rs\data`.
-- **Bản Portable (`ytm-rs-exp-portable-0.4.1-win64.zip`):** Giải nén ra bất kỳ đâu và chạy `ytm-rs.exe`; lưu toàn bộ cấu hình và cache ngay trong thư mục `data/` đi kèm (`portable.txt`).
+- **Bộ cài Windows (`ytm-rs-exp-setup-0.4.2-win64.exe`):** Cài cho user hiện tại không cần quyền Admin, hỗ trợ Start Menu / Desktop shortcut, gỡ cài đặt sạch qua Windows Settings (`--silent`, `--uninstall`), dữ liệu lưu tại `%APPDATA%\ytm-rs\data`.
+- **Bản Portable (`ytm-rs-exp-portable-0.4.2-win64.zip`):** Giải nén ra bất kỳ đâu và chạy `ytm-rs.exe`; lưu toàn bộ cấu hình và cache ngay trong thư mục `data/` đi kèm (`portable.txt`).
 
 ---
 

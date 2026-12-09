@@ -673,8 +673,11 @@ impl App {
                             ui.label(egui::RichText::new(crate::tr!("song-info-stream-section")).font(theme::semibold(13.5)).color(theme::text()));
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 if let Some(info) = &stream_info {
+                                    let gold = egui::Color32::from_rgb(240, 185, 85);
                                     let (badge, fg, bg) = if info.lossless {
                                         (crate::tr!("song-info-lossless-badge"), accent, theme::with_alpha(accent, 0.16))
+                                    } else if info.ext_id.is_some() {
+                                        (crate::tr!("song-info-hq-badge"), gold, theme::with_alpha(gold, 0.14))
                                     } else {
                                         (crate::tr!("song-info-standard-badge"), theme::text_dim(), theme::glass(0.08))
                                     };

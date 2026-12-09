@@ -331,8 +331,96 @@ pub fn is_youtube_host(url: &str) -> bool {
         || h.ends_with(".googlevideo.com")
 }
 
-/// Returns `Some(true)` if descriptor is definitely FLAC lossless, `Some(false)` if definitely
-/// lossy/YouTube, and `None` if ambiguous (caller should probe `fLaC` / `ftyp` magic bytes).
+/// Classification of an extension's audio response descriptor before probing bytes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AudioDescriptorClass {
+    /// Lossless FLAC/ALAC or DASH FLAC manifest.
+    Lossless,
+    /// Non-YouTube high-quality lossy fallback (`AAC` or `MP3`).
+    Lossy { codec: String },
+    /// No explicit codec/mime/url-suffix signal; caller should probe header bytes.
+    Ambiguous,
+    /// Rejected (YouTube host, unsupported Opus/WebM/Ogg, or unknown lossy codec).
+    Rejected,
+}
+
+/// Classifies an extension audio response into lossless, high-quality lossy fallback,
+/// ambiguous (probe magic bytes), or rejected.
+pub fn classify_audio_descriptor(
+    url: Option<&str>,
+    has_manifest: bool,
+    mime_type: Option<&str>,
+    codec: Option<&str>,
+    format: Option<&str>,
+    lossless_flag: Option<bool>,
+) -> AudioDescriptorClass {
+    if let Some(u) = url
+        && is_youtube_host(u)
+    {
+        return AudioDescriptorClass::Rejected;
+    }
+
+    let mime = mime_type.unwrap_or_default().trim().to_ascii_lowercase();
+    let codec_s = codec.unwrap_or_default().trim().to_ascii_lowercase();
+    let fmt = format.unwrap_or_default().trim().to_ascii_lowercase();
+    let url_path = url
+        .map(|u| u.split(['?', '#']).next().unwrap_or(u).to_ascii_lowercase())
+        .unwrap_or_default();
+
+    // Never accept YouTube-equivalent Opus / WebM / Ogg streams via extensions.
+    for blocked in ["opus", "vorbis", "ogg", "webm"] {
+        if fmt == blocked
+            || codec_s.contains(blocked)
+            || mime.contains(blocked)
+            || url_path.ends_with(&format!(".{blocked}"))
+        {
+            return AudioDescriptorClass::Rejected;
+        }
+    }
+
+    if fmt == "mp3"
+        || codec_s.contains("mp3")
+        || mime.contains("audio/mpeg")
+        || url_path.ends_with(".mp3")
+    {
+        return AudioDescriptorClass::Lossy { codec: "MP3".into() };
+    }
+
+    if fmt == "aac"
+        || fmt == "m4a"
+        || codec_s.contains("aac")
+        || codec_s.contains("mp4a")
+        || mime.contains("audio/aac")
+        || url_path.ends_with(".aac")
+        || url_path.ends_with(".m4a")
+    {
+        return AudioDescriptorClass::Lossy { codec: "AAC".into() };
+    }
+
+    if !codec_s.is_empty() && !codec_s.contains("flac") && !codec_s.contains("alac") {
+        return AudioDescriptorClass::Rejected;
+    }
+
+    if lossless_flag == Some(false) {
+        if mime.contains("mp4") {
+            return AudioDescriptorClass::Lossy { codec: "AAC".into() };
+        }
+        return AudioDescriptorClass::Rejected;
+    }
+
+    if codec_s.contains("flac")
+        || fmt.contains("flac")
+        || mime.contains("flac")
+        || has_manifest
+        || url_path.ends_with(".flac")
+    {
+        return AudioDescriptorClass::Lossless;
+    }
+
+    AudioDescriptorClass::Ambiguous
+}
+
+#[cfg(test)]
 pub fn classify_lossless_descriptor(
     url: Option<&str>,
     has_manifest: bool,
@@ -340,40 +428,11 @@ pub fn classify_lossless_descriptor(
     codec: Option<&str>,
     format: Option<&str>,
 ) -> Option<bool> {
-    if let Some(u) = url
-        && is_youtube_host(u)
-    {
-        return Some(false);
+    match classify_audio_descriptor(url, has_manifest, mime_type, codec, format, None) {
+        AudioDescriptorClass::Lossless => Some(true),
+        AudioDescriptorClass::Ambiguous => None,
+        AudioDescriptorClass::Lossy { .. } | AudioDescriptorClass::Rejected => Some(false),
     }
-
-    let mime = mime_type.unwrap_or_default().trim().to_ascii_lowercase();
-    let codec_s = codec.unwrap_or_default().trim().to_ascii_lowercase();
-    let fmt = format.unwrap_or_default().trim().to_ascii_lowercase();
-
-    for lossy in ["mp3", "aac", "mp4a", "opus", "vorbis", "ogg", "audio/mpeg", "audio/aac"] {
-        if fmt == lossy || codec_s.contains(lossy) || mime.contains(lossy) {
-            return Some(false);
-        }
-    }
-    if !codec_s.is_empty() && !codec_s.contains("flac") && !codec_s.contains("alac") {
-        return Some(false);
-    }
-    if codec_s.contains("flac") || fmt.contains("flac") || mime.contains("flac") {
-        return Some(true);
-    }
-    if has_manifest {
-        return Some(true);
-    }
-    if let Some(u) = url {
-        let lower = u.split('?').next().unwrap_or(u).to_ascii_lowercase();
-        if lower.ends_with(".mp3") || lower.ends_with(".aac") || lower.ends_with(".opus") {
-            return Some(false);
-        }
-        if lower.ends_with(".flac") {
-            return Some(true);
-        }
-    }
-    None
 }
 
 #[cfg(test)]
@@ -425,6 +484,54 @@ mod tests {
         assert_eq!(
             classify_lossless_descriptor(Some("https://cdn.example/stream?token=1"), false, None, None, None),
             None
+        );
+    }
+
+    #[test]
+    fn classifies_hq_lossy_and_still_rejects_youtube_and_opus() {
+        assert_eq!(
+            classify_audio_descriptor(
+                Some("https://aac.saavncdn.com/123/abcd_320.mp4"),
+                false,
+                Some("audio/mp4"),
+                Some("aac"),
+                Some("m4a"),
+                None
+            ),
+            AudioDescriptorClass::Lossy { codec: "AAC".into() }
+        );
+        assert_eq!(
+            classify_audio_descriptor(
+                Some("https://cdn.example/track.mp3"),
+                false,
+                Some("audio/mpeg"),
+                Some("mp3"),
+                None,
+                Some(false)
+            ),
+            AudioDescriptorClass::Lossy { codec: "MP3".into() }
+        );
+        assert_eq!(
+            classify_audio_descriptor(
+                Some("https://rr1---sn.googlevideo.com/videoplayback"),
+                false,
+                Some("audio/mp4"),
+                Some("aac"),
+                None,
+                None
+            ),
+            AudioDescriptorClass::Rejected
+        );
+        assert_eq!(
+            classify_audio_descriptor(
+                Some("https://cdn.example/audio.webm"),
+                false,
+                Some("audio/webm"),
+                Some("opus"),
+                Some("webm"),
+                None
+            ),
+            AudioDescriptorClass::Rejected
         );
     }
 }

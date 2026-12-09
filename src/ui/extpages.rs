@@ -180,6 +180,13 @@ pub fn settings(app: &mut App, ui: &mut Ui) {
             }
         });
 
+        divider(ui);
+        setting_row(ui, tr!("ext-allow-lossy-fallback"), Some(tr!("ext-allow-lossy-fallback-desc")), |ui| {
+            if toggle(ui, &mut prefs.allow_lossy_fallback, tr!("ext-allow-lossy-fallback")).changed() {
+                prefs_changed = true;
+            }
+        });
+
         if prefs_changed {
             ext_mgr.health().set_prefs(prefs);
             app.backend.clear_ext_prefetch();
@@ -252,12 +259,20 @@ fn render_active_stream_row(app: &App, ui: &mut Ui, accent: Color32) {
         (Some(_), None) | (None, None) => tr!("ext-idle-stream").to_owned(),
     };
     setting_row_wide(ui, tr!("ext-now-playing-badge"), Some(&summary), 160.0, |ui| {
-        let (label, color) = match &info {
-            Some(i) if i.lossless => ("LOSSLESS FLAC", accent),
-            Some(_) => ("YOUTUBE MUSIC", theme::text_dim()),
-            None => (tr!("ext-idle-short"), theme::text_dim()),
+        let hq_label;
+        let (label, color, filled) = match &info {
+            Some(i) if i.lossless => ("LOSSLESS FLAC", accent, true),
+            Some(i) if i.ext_id.is_some() => {
+                hq_label = match i.bitrate_kbps {
+                    Some(kbps) => format!("HQ · {} {kbps}k", i.codec),
+                    None => format!("HQ · {}", i.codec),
+                };
+                (hq_label.as_str(), Color32::from_rgb(240, 185, 85), false)
+            }
+            Some(_) => ("YOUTUBE MUSIC", theme::text_dim(), false),
+            None => (tr!("ext-idle-short"), theme::text_dim(), false),
         };
-        draw_badge_pill(ui, label, color, info.as_ref().is_some_and(|i| i.lossless));
+        draw_badge_pill(ui, label, color, filled);
     });
 }
 
@@ -906,12 +921,17 @@ fn source_chip_badge(app: &App) -> Option<(Vec<crate::ext::ExtSnapshot>, Option<
     let info = app.audio.status.stream_info(app.generation);
     let mode = app.backend.ext().source_mode();
     let is_lossless = info.as_ref().is_some_and(|i| i.lossless);
+    let is_hq_ext = info.as_ref().is_some_and(|i| !i.lossless && i.ext_id.is_some());
     let any_needs_auth = snaps.iter().any(|s| s.enabled && s.auth_state.needs_auth.is_some());
 
     let chip_text = match &info {
         Some(i) if i.lossless => match i.bit_depth {
             Some(b) => format!("FLAC {b}b"),
             None => "FLAC".into(),
+        },
+        Some(i) if i.ext_id.is_some() => match i.bitrate_kbps {
+            Some(kbps) => format!("{} {kbps}k", i.codec),
+            None => format!("EXT·{}", i.codec),
         },
         Some(_) => match &mode {
             SourceMode::Pinned { .. } => "PIN·YT".into(),
@@ -923,6 +943,7 @@ fn source_chip_badge(app: &App) -> Option<(Vec<crate::ext::ExtSnapshot>, Option<
             SourceMode::NativeOnly => "YT".into(),
         },
     };
+    let _ = is_hq_ext;
     Some((snaps, info, mode, chip_text, is_lossless, any_needs_auth))
 }
 
@@ -939,6 +960,7 @@ pub fn source_chip_reserve(app: &App, ui: &Ui) -> f32 {
 pub fn source_chip(app: &mut App, ui: &mut Ui, center_y: f32, right_x: f32) -> Option<f32> {
     let (snaps, info, mode, chip_text, is_lossless, any_needs_auth) = source_chip_badge(app)?;
     let accent = app.accent_color();
+    let is_hq_ext = info.as_ref().is_some_and(|i| !i.lossless && i.ext_id.is_some());
 
     let font = theme::semibold(11.0);
     let text_w = ui.painter().layout_no_wrap(chip_text.clone(), font.clone(), Color32::WHITE).size().x;
@@ -949,14 +971,25 @@ pub fn source_chip(app: &mut App, ui: &mut Ui, center_y: f32, right_x: f32) -> O
     let open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&resp));
     let h = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered() || open, 0.12);
 
+    let gold = Color32::from_rgb(240, 185, 85);
     let bg = if is_lossless {
         theme::with_alpha(accent, 0.18 + 0.10 * h)
+    } else if is_hq_ext {
+        theme::with_alpha(gold, 0.14 + 0.10 * h)
     } else {
         theme::glass(0.08 + 0.08 * h)
     };
-    let fg = if is_lossless { accent } else if any_needs_auth { Color32::from_rgb(240, 120, 90) } else { theme::text_dim() };
+    let fg = if is_lossless {
+        accent
+    } else if is_hq_ext {
+        gold
+    } else if any_needs_auth {
+        Color32::from_rgb(240, 120, 90)
+    } else {
+        theme::text_dim()
+    };
     ui.painter().rect_filled(rect, 12.0, bg);
-    if is_lossless || any_needs_auth {
+    if is_lossless || is_hq_ext || any_needs_auth {
         ui.painter().rect_stroke(rect, 12.0, egui::Stroke::new(1.0, theme::with_alpha(fg, 0.45)), egui::StrokeKind::Inside);
     }
     ui.painter().text(rect.center(), Align2::CENTER_CENTER, &chip_text, font, fg);
@@ -964,12 +997,13 @@ pub fn source_chip(app: &mut App, ui: &mut Ui, center_y: f32, right_x: f32) -> O
     let tip = match &info {
         Some(i) => {
             let base = format!(
-                "{}{} • {}",
+                "{}{}{} • {}",
                 i.codec,
+                i.bitrate_kbps.map_or(String::new(), |k| format!(" {k} kbps")),
                 i.sample_rate.map_or(String::new(), |r| format!(" {:.1} kHz", r as f64 / 1000.0)),
                 i.provider.as_deref().unwrap_or(&i.source_label)
             );
-            if !i.lossless && matches!(mode, SourceMode::Pinned { .. }) {
+            if !i.lossless && i.ext_id.is_none() && matches!(mode, SourceMode::Pinned { .. }) {
                 format!("{base} (Pinned fallback)")
             } else {
                 base

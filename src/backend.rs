@@ -1307,7 +1307,8 @@ impl Backend {
                 shared.cancel();
                 return;
             }
-            if !shared.ext_lossless && !matches!(self.ext.source_mode(), crate::ext::SourceMode::NativeOnly) {
+            let from_ext = shared.get_info().is_some_and(|i| i.ext_id.is_some());
+            if !from_ext && !matches!(self.ext.source_mode(), crate::ext::SourceMode::NativeOnly) {
                 // Avoid poisoning warm cache with a background YT fallback when extensions might hit on play.
                 shared.cancel();
                 return;
@@ -3126,12 +3127,14 @@ impl Backend {
                 .unwrap_or(0);
             let ext_id = resolved.ext_id.clone();
             let ext_name = resolved.ext_name.clone();
+            let is_lossless = resolved.lossless;
+            let codec_label = resolved.codec.clone();
             let mut info = stream::StreamSourceInfo {
                 source_label: resolved.ext_name.clone(),
                 provider: Some(resolved.provider.clone()),
                 ext_id: Some(ext_id.clone()),
                 mode_label: mode_label.clone(),
-                codec: "FLAC".into(),
+                codec: codec_label.clone(),
                 bit_depth: resolved.bit_depth,
                 sample_rate: resolved.sample_rate,
                 bitrate_kbps: resolved.bitrate_kbps,
@@ -3139,7 +3142,7 @@ impl Backend {
                 size_bytes: None,
                 resolve_ms: Some(resolve_ms),
                 stream_host: None,
-                lossless: true,
+                lossless: is_lossless,
                 trace: all_trace.clone(),
             };
 
@@ -3224,8 +3227,10 @@ impl Backend {
         ahead: bool,
         mut info: stream::StreamSourceInfo,
     ) -> anyhow::Result<Found> {
+        let lossless = info.lossless;
         let enrich = |info: &mut stream::StreamSourceInfo, head: Option<&[u8]>, total: Option<u64>, final_url: &str| {
-            if let Some(bytes) = head
+            if info.lossless
+                && let Some(bytes) = head
                 && let Some((sr, ch, bps)) = stream::parse_flac_streaminfo(bytes)
             {
                 if info.sample_rate.is_none() {
@@ -3246,18 +3251,24 @@ impl Backend {
             }
             info.stream_host = host_of_url(final_url);
         };
+        let kind_label = if lossless {
+            "lossless FLAC".to_owned()
+        } else {
+            format!("HQ {}", info.codec)
+        };
 
-        match stream::probe_ext_stream(&self.http(), url, headers).await? {
+        match stream::probe_ext_stream(&self.http(), url, headers, !lossless).await? {
             stream::ExtProbeResult::Range { url: final_url, total, first_block } => {
                 enrich(&mut info, first_block.as_deref(), Some(total), &final_url);
-                let shared = Shared::ext_flac_feed(total, duration_ms, ahead);
+                let shared = Shared::ext_feed(total, duration_ms, ahead, lossless);
                 if let Some(b0) = first_block {
                     shared.put_block(0, b0);
                 }
                 shared.set_info(info.clone());
                 log::info!(
-                    "stream {video_id}: {} bytes lossless FLAC from {} ({})",
+                    "stream {video_id}: {} bytes {} from {} ({})",
                     total,
+                    kind_label,
                     info.provider.as_deref().unwrap_or(&info.source_label),
                     info.source_label
                 );
@@ -3265,7 +3276,7 @@ impl Backend {
             }
             stream::ExtProbeResult::Streaming200 { total, initial, resp } => {
                 enrich(&mut info, Some(&initial), Some(total), url);
-                let shared = Shared::ext_flac_feed(total, duration_ms, ahead);
+                let shared = Shared::ext_feed(total, duration_ms, ahead, lossless);
                 shared.set_info(info.clone());
                 let feeder = shared.clone();
                 self.rt.spawn(async move {
@@ -3277,8 +3288,9 @@ impl Backend {
                 })
                 .await;
                 log::info!(
-                    "stream {video_id}: {} bytes streaming lossless FLAC from {} ({})",
+                    "stream {video_id}: {} bytes streaming {} from {} ({})",
                     total,
+                    kind_label,
                     info.provider.as_deref().unwrap_or(&info.source_label),
                     info.source_label
                 );
@@ -3287,12 +3299,13 @@ impl Backend {
             stream::ExtProbeResult::FullBody(bytes) => {
                 enrich(&mut info, Some(&bytes), Some(bytes.len() as u64), url);
                 log::info!(
-                    "stream {video_id}: {} bytes buffered FLAC from {} ({})",
+                    "stream {video_id}: {} bytes buffered {} from {} ({})",
                     bytes.len(),
+                    kind_label,
                     info.provider.as_deref().unwrap_or(&info.source_label),
                     info.source_label
                 );
-                let shared = Shared::ext_from_bytes(bytes, duration_ms);
+                let shared = Shared::ext_bytes(bytes, duration_ms, lossless);
                 shared.set_info(info);
                 Ok(Found::Saved(shared))
             }
@@ -3444,7 +3457,7 @@ impl Backend {
             for _attempt in 0..4 {
                 let (resolved_opt, _) = self
                     .ext
-                    .resolve_audio_excluding(input.clone(), crate::ext::PLAY_EXT_WAIT, &excluded)
+                    .resolve_lossless_excluding(input.clone(), crate::ext::PLAY_EXT_WAIT, &excluded)
                     .await;
                 let Some(resolved) = resolved_opt else {
                     break;

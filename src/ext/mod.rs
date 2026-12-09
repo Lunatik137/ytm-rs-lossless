@@ -764,7 +764,8 @@ impl ExtManager {
         } else {
             PLAY_EXT_WAIT
         };
-        let (resolved, trace) = self.resolve_audio_with_trace(&enriched, wait).await;
+        let allow_lossy = self.health.prefs().allow_lossy_fallback;
+        let (resolved, trace) = self.resolve_audio_with_trace_excluding(&enriched, wait, &[], allow_lossy).await;
         TestTrackReport {
             track_label: label,
             isrc: enriched_isrc.or(enriched.isrc),
@@ -781,7 +782,8 @@ impl ExtManager {
             return None;
         }
         let _ = self.enrich_isrc(&mut track).await;
-        let (resolved, _) = self.resolve_audio_with_trace_excluding(&track, timeout, &[]).await;
+        let allow_lossy = self.health.prefs().allow_lossy_fallback;
+        let (resolved, _) = self.resolve_audio_with_trace_excluding(&track, timeout, &[], allow_lossy).await;
         resolved
     }
 
@@ -798,15 +800,23 @@ impl ExtManager {
             return (None, Vec::new());
         }
         let _ = self.enrich_isrc(&mut track).await;
-        self.resolve_audio_with_trace_excluding(&track, timeout, exclude_ids).await
+        let allow_lossy = self.health.prefs().allow_lossy_fallback;
+        self.resolve_audio_with_trace_excluding(&track, timeout, exclude_ids, allow_lossy).await
     }
 
-    async fn resolve_audio_with_trace(
+    /// Resolves strictly lossless FLAC streams via active extensions (used by `.flac` downloads).
+    pub async fn resolve_lossless_excluding(
         &self,
-        track: &ExtTrackInput,
+        mut track: ExtTrackInput,
         timeout: Duration,
+        exclude_ids: &[String],
     ) -> (Option<ResolvedExtStream>, Vec<ResolveTraceStep>) {
-        self.resolve_audio_with_trace_excluding(track, timeout, &[]).await
+        let mode = self.source_mode();
+        if matches!(mode, SourceMode::NativeOnly) {
+            return (None, Vec::new());
+        }
+        let _ = self.enrich_isrc(&mut track).await;
+        self.resolve_audio_with_trace_excluding(&track, timeout, exclude_ids, false).await
     }
 
     async fn enrich_isrc(&self, track: &mut ExtTrackInput) -> Option<String> {
@@ -835,8 +845,28 @@ impl ExtManager {
         track: &ExtTrackInput,
         timeout: Duration,
         exclude_ids: &[String],
+        allow_lossy: bool,
     ) -> (Option<ResolvedExtStream>, Vec<ResolveTraceStep>) {
         use futures_util::stream::{FuturesUnordered, StreamExt};
+
+        let lossy_rank = |s: &ResolvedExtStream| -> (u32, u8) {
+            let kbps = s.bitrate_kbps.unwrap_or(0);
+            let codec_prio = match s.codec.as_str() {
+                "AAC" | "M4A" => 2,
+                "MP3" => 1,
+                _ => 0,
+            };
+            (kbps, codec_prio)
+        };
+        let pick_best_lossy = |slot: &mut Option<(ResolvedExtStream, usize)>, cand: ResolvedExtStream, trace_idx: usize| {
+            let replace = match slot {
+                None => true,
+                Some((cur, _)) => lossy_rank(&cand) > lossy_rank(cur),
+            };
+            if replace {
+                *slot = Some((cand, trace_idx));
+            }
+        };
 
         let mode = self.source_mode();
         let is_excluded = |id: &str| exclude_ids.iter().any(|ex| ex == id);
@@ -909,35 +939,48 @@ impl ExtManager {
             "again": track.again,
             "test": track.test,
             "quality": track.quality.as_deref().unwrap_or("hi-res"),
+            "allowLossyFallback": allow_lossy,
         })
         .to_string();
 
         // Single candidate or non-hedged path runs straight through.
         if !prefs.hedged_lookup || candidates.len() <= 1 || !matches!(mode, SourceMode::Auto) {
             let mut trace = Vec::new();
+            let mut best_lossy: Option<(ResolvedExtStream, usize)> = None;
             for (ext_id, ext_name, worker) in candidates {
                 let (stream_opt, step) = self
-                    .evaluate_candidate(ext_id, ext_name, worker, payload.clone(), &track.title, timeout, track.ahead)
+                    .evaluate_candidate(ext_id, ext_name, worker, payload.clone(), &track.title, timeout, track.ahead, allow_lossy)
                     .await;
                 trace.push(step);
                 if let Some(stream) = stream_opt {
-                    return (Some(stream), trace);
+                    if stream.lossless {
+                        return (Some(stream), trace);
+                    }
+                    pick_best_lossy(&mut best_lossy, stream, trace.len() - 1);
                 }
+            }
+            if let Some((lossy, idx)) = best_lossy {
+                if let Some(step) = trace.get_mut(idx) {
+                    step.matched = true;
+                }
+                return (Some(lossy), trace);
             }
             return (None, trace);
         }
 
         // Hedged concurrent waterfall: launch #1 immediately, then hedge next candidate every 800 ms
         // (or as soon as an in-flight attempt misses) up to 4 concurrent lanes.
+        // Lossless FLAC returns immediately; HQ lossy fallback waits for remaining lossless lanes.
         const HEDGE_DELAY: Duration = Duration::from_millis(800);
         const MAX_IN_FLIGHT: usize = 4;
 
         let mut iter = candidates.into_iter();
         let mut inflight = FuturesUnordered::new();
         let mut trace = Vec::new();
+        let mut best_lossy: Option<(ResolvedExtStream, usize)> = None;
 
         if let Some((ext_id, ext_name, worker)) = iter.next() {
-            inflight.push(self.evaluate_candidate(ext_id, ext_name, worker, payload.clone(), &track.title, timeout, track.ahead));
+            inflight.push(self.evaluate_candidate(ext_id, ext_name, worker, payload.clone(), &track.title, timeout, track.ahead, allow_lossy));
         }
 
         let mut exhaust = false;
@@ -948,11 +991,14 @@ impl ExtManager {
                 Some((stream_opt, step)) = inflight.next() => {
                     trace.push(step);
                     if let Some(stream) = stream_opt {
-                        return (Some(stream), trace);
+                        if stream.lossless {
+                            return (Some(stream), trace);
+                        }
+                        pick_best_lossy(&mut best_lossy, stream, trace.len() - 1);
                     }
                     if !exhaust && inflight.len() < MAX_IN_FLIGHT {
                         if let Some((ext_id, ext_name, worker)) = iter.next() {
-                            inflight.push(self.evaluate_candidate(ext_id, ext_name, worker, payload.clone(), &track.title, timeout, track.ahead));
+                            inflight.push(self.evaluate_candidate(ext_id, ext_name, worker, payload.clone(), &track.title, timeout, track.ahead, allow_lossy));
                         } else {
                             exhaust = true;
                         }
@@ -960,7 +1006,7 @@ impl ExtManager {
                 }
                 _ = &mut hedge_timer, if !exhaust && inflight.len() < MAX_IN_FLIGHT => {
                     if let Some((ext_id, ext_name, worker)) = iter.next() {
-                        inflight.push(self.evaluate_candidate(ext_id, ext_name, worker, payload.clone(), &track.title, timeout, track.ahead));
+                        inflight.push(self.evaluate_candidate(ext_id, ext_name, worker, payload.clone(), &track.title, timeout, track.ahead, allow_lossy));
                     } else {
                         exhaust = true;
                     }
@@ -968,9 +1014,16 @@ impl ExtManager {
             }
         }
 
+        if let Some((lossy, idx)) = best_lossy {
+            if let Some(step) = trace.get_mut(idx) {
+                step.matched = true;
+            }
+            return (Some(lossy), trace);
+        }
         (None, trace)
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn evaluate_candidate(
         &self,
         ext_id: String,
@@ -980,6 +1033,7 @@ impl ExtManager {
         track_title: &str,
         timeout: Duration,
         ahead: bool,
+        allow_lossy: bool,
     ) -> (Option<ResolvedExtStream>, ResolveTraceStep) {
         let t0 = Instant::now();
         let raw = match worker.dispatch_with_options("audio-source", payload, timeout, ahead).await {
@@ -1067,32 +1121,60 @@ impl ExtManager {
             );
         }
 
-        match self.validate_audio_response(&ext_id, &ext_name, &val).await {
+        match self.validate_audio_response(&ext_id, &ext_name, &val, allow_lossy).await {
             Ok(stream) => {
                 let ms = t0.elapsed().as_millis() as u64;
                 {
                     let mut st = worker.shared.auth_state.lock().unwrap();
                     st.needs_auth = None;
                 }
-                let summary = format!(
-                    "FLAC verified ({}{}) via {} in {}ms",
-                    stream.bit_depth.map_or(String::new(), |b| format!("{b}-bit")),
-                    stream.sample_rate.map_or(String::new(), |r| format!(" / {:.1} kHz", r as f64 / 1000.0)),
-                    stream.provider,
-                    ms
-                );
-                worker.shared.push_log(&format!("Playing {track_title}: {summary}"));
-                self.health.record_flac_hit(&ext_id, ms, &summary);
-                (
-                    Some(stream),
-                    ResolveTraceStep {
-                        ext_id,
-                        ext_name,
-                        elapsed_ms: ms,
-                        outcome: summary,
-                        matched: true,
-                    },
-                )
+                if stream.lossless {
+                    let summary = format!(
+                        "FLAC verified ({}{}) via {} in {}ms",
+                        stream.bit_depth.map_or(String::new(), |b| format!("{b}-bit")),
+                        stream.sample_rate.map_or(String::new(), |r| format!(" / {:.1} kHz", r as f64 / 1000.0)),
+                        stream.provider,
+                        ms
+                    );
+                    worker.shared.push_log(&format!("Playing {track_title}: {summary}"));
+                    self.health.record_flac_hit(&ext_id, ms, &summary);
+                    (
+                        Some(stream),
+                        ResolveTraceStep {
+                            ext_id,
+                            ext_name,
+                            elapsed_ms: ms,
+                            outcome: summary,
+                            matched: true,
+                        },
+                    )
+                } else {
+                    let mut specs = vec![stream.codec.clone()];
+                    if let Some(kbps) = stream.bitrate_kbps {
+                        specs.push(format!("{kbps} kbps"));
+                    }
+                    if let Some(sr) = stream.sample_rate {
+                        specs.push(format!("{:.1} kHz", sr as f64 / 1000.0));
+                    }
+                    let summary = format!(
+                        "HQ fallback ({}) via {} in {}ms",
+                        specs.join(" / "),
+                        stream.provider,
+                        ms
+                    );
+                    worker.shared.push_log(&format!("HQ fallback {track_title}: {summary}"));
+                    self.health.record_hq_hit(&ext_id, ms, &summary);
+                    (
+                        Some(stream),
+                        ResolveTraceStep {
+                            ext_id,
+                            ext_name,
+                            elapsed_ms: ms,
+                            outcome: summary,
+                            matched: false,
+                        },
+                    )
+                }
             }
             Err(reason) => {
                 let ms = t0.elapsed().as_millis() as u64;
@@ -1118,6 +1200,7 @@ impl ExtManager {
         ext_id: &str,
         ext_name: &str,
         val: &serde_json::Value,
+        allow_lossy: bool,
     ) -> anyhow::Result<ResolvedExtStream> {
         let url = val.get("url").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
         let manifest = val.get("manifest").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
@@ -1126,33 +1209,41 @@ impl ExtManager {
         let mime_type = val.get("mimeType").and_then(|v| v.as_str()).map(str::trim);
         let codec = val.get("codec").and_then(|v| v.as_str()).map(str::trim);
         let format = val.get("format").and_then(|v| v.as_str()).map(str::trim);
+        let lossless_flag = val.get("lossless").and_then(|v| v.as_bool());
 
-        let classification = mpd::classify_lossless_descriptor(
+        let (mut is_lossless, mut resolved_codec) = match mpd::classify_audio_descriptor(
             url.as_deref(),
             manifest.is_some(),
             mime_type,
             codec,
             format,
-        );
-        anyhow::ensure!(
-            classification != Some(false),
-            "non-lossless or YouTube stream rejected ({:?} / {:?} / {:?})",
-            format,
-            codec,
-            mime_type
-        );
+            lossless_flag,
+        ) {
+            mpd::AudioDescriptorClass::Lossless => (true, "FLAC".to_owned()),
+            mpd::AudioDescriptorClass::Lossy { codec: c } if allow_lossy => (false, c),
+            mpd::AudioDescriptorClass::Lossy { .. } | mpd::AudioDescriptorClass::Rejected => {
+                anyhow::bail!(
+                    "non-lossless or YouTube stream rejected ({:?} / {:?} / {:?})",
+                    format,
+                    codec,
+                    mime_type
+                );
+            }
+            mpd::AudioDescriptorClass::Ambiguous => (true, "FLAC".to_owned()),
+        };
 
         let headers = extract_headers(val.get("headers"));
         let mut parsed_mpd = None;
         let mut final_url = url;
         let mut sample_rate = val.get("sampleRate").and_then(|v| v.as_u64()).and_then(|v| u32::try_from(v).ok());
-        let bit_depth = val.get("bitDepth").and_then(|v| v.as_u64()).and_then(|v| u32::try_from(v).ok());
+        let mut bit_depth = val.get("bitDepth").and_then(|v| v.as_u64()).and_then(|v| u32::try_from(v).ok());
         let mut duration_ms = val.get("durationMs").and_then(|v| v.as_u64()).filter(|&v| v > 0);
         let expires_in_ms = val.get("expiresInMs").and_then(|v| v.as_u64()).filter(|&v| v > 0);
         let bitrate_kbps = val
             .get("bitrateKbps")
             .and_then(|v| v.as_u64())
             .or_else(|| val.get("bitrate").and_then(|v| v.as_u64()).map(|b| if b > 10_000 { b / 1000 } else { b }))
+            .or_else(|| val.get("source").and_then(|v| v.as_str()).and_then(parse_source_kbps))
             .and_then(|v| u32::try_from(v).ok());
 
         if let Some(raw_mpd) = manifest {
@@ -1169,11 +1260,21 @@ impl ExtManager {
                 parsed_mpd = Some(mpd_info);
                 final_url = None;
             }
-        } else if classification.is_none()
+        } else if codec.is_none()
+            && format.is_none()
+            && mime_type.is_none()
+            && lossless_flag.is_none()
             && let Some(u) = final_url.as_deref()
+            && mpd::classify_audio_descriptor(Some(u), false, None, None, None, None) == mpd::AudioDescriptorClass::Ambiguous
         {
-            // Ambiguous direct URL: inspect magic bytes before declaring lossless.
-            self.verify_direct_flac_header(u, &headers).await?;
+            // Ambiguous direct URL: inspect magic bytes before declaring lossless vs HQ lossy.
+            let (hdr_lossless, hdr_codec) = self.verify_direct_audio_header(u, &headers, allow_lossy).await?;
+            is_lossless = hdr_lossless;
+            resolved_codec = hdr_codec;
+        }
+
+        if !is_lossless {
+            bit_depth = None;
         }
 
         let provider = val
@@ -1192,17 +1293,17 @@ impl ExtManager {
             url: final_url,
             parsed_mpd,
             headers,
-            codec: "FLAC".into(),
+            codec: resolved_codec,
             bit_depth,
             sample_rate,
             bitrate_kbps,
             duration_ms,
             expires_in_ms,
-            lossless: true,
+            lossless: is_lossless,
         })
     }
 
-    async fn verify_direct_flac_header(&self, url: &str, headers: &[(String, String)]) -> anyhow::Result<()> {
+    async fn verify_direct_audio_header(&self, url: &str, headers: &[(String, String)], allow_lossy: bool) -> anyhow::Result<(bool, String)> {
         let mut req = self
             .http
             .get(url)
@@ -1228,12 +1329,36 @@ impl ExtManager {
         let head = bytes.get(..32).unwrap_or(&bytes);
         let is_flac = head.starts_with(b"fLaC");
         let is_fmp4 = head.get(4..8) == Some(b"ftyp");
-        anyhow::ensure!(
-            is_flac || (is_fmp4 && ct.contains("flac")),
-            "stream header is not lossless FLAC (content-type: {ct})"
-        );
-        Ok(())
+        if is_flac || (is_fmp4 && ct.contains("flac")) {
+            return Ok((true, "FLAC".into()));
+        }
+        if allow_lossy {
+            let is_adts = head.len() >= 2 && head[0] == 0xFF && (head[1] & 0xF6) == 0xF0;
+            let is_mp3 = head.starts_with(b"ID3")
+                || (head.len() >= 2 && head[0] == 0xFF && (head[1] & 0xE0) == 0xE0 && !is_adts)
+                || ct.contains("mpeg");
+            if is_mp3 {
+                return Ok((false, "MP3".into()));
+            }
+            if is_fmp4 || is_adts || ct.contains("mp4") || ct.contains("aac") {
+                return Ok((false, "AAC".into()));
+            }
+        }
+        anyhow::bail!("stream header is not lossless FLAC (content-type: {ct})")
     }
+}
+
+fn parse_source_kbps(source: &str) -> Option<u64> {
+    for tok in source.split(|c: char| !c.is_ascii_alphanumeric()) {
+        let lower = tok.to_ascii_lowercase();
+        if let Some(num) = lower.strip_suffix('k').or_else(|| lower.strip_suffix("kbps"))
+            && let Ok(v) = num.parse::<u64>()
+            && (32..=1500).contains(&v)
+        {
+            return Some(v);
+        }
+    }
+    None
 }
 
 fn load_source_prefs(path: &Path) -> SourcePrefs {
@@ -1581,6 +1706,11 @@ myspoti.provide('audio.source', function(track) {
             quality: Some("hi-res".into()),
         };
 
+        // 1. Strict mode (allow_lossy_fallback = false): reject MP3, win via #2 FLAC.
+        let mut strict_prefs = mgr.health().prefs();
+        strict_prefs.allow_lossy_fallback = false;
+        mgr.health().set_prefs(strict_prefs);
+
         let report = rt.block_on(mgr.test_track(track.clone()));
         assert_eq!(report.trace.len(), 2, "expected both #1 and #2 in trace: {:?}", report.trace);
         assert!(!report.trace[0].matched);
@@ -1591,11 +1721,31 @@ myspoti.provide('audio.source', function(track) {
         assert_eq!(stream.codec.to_ascii_lowercase(), "flac");
         assert_eq!(stream.bit_depth, Some(24));
         assert_eq!(stream.sample_rate, Some(96_000));
+        assert!(stream.lossless);
         assert!(stream.parsed_mpd.is_some());
 
-        // Pinned to test.lossy -> must NOT cascade to test.flac and must return None cleanly.
+        // Pinned to test.lossy in strict mode -> must NOT cascade to test.flac and must return None cleanly.
         mgr.set_source_mode(SourceMode::Pinned { id: "test.lossy".into() });
         assert!(rt.block_on(mgr.resolve_audio(track.clone(), Duration::from_secs(5))).is_none());
+
+        // 2. HQ lossy fallback enabled: Auto must STILL prefer #2 FLAC over fast #1 MP3!
+        let mut hq_prefs = mgr.health().prefs();
+        hq_prefs.allow_lossy_fallback = true;
+        mgr.health().set_prefs(hq_prefs);
+        mgr.set_source_mode(SourceMode::Auto);
+        let hq_report = rt.block_on(mgr.test_track(track.clone()));
+        let hq_stream = hq_report.resolved.expect("expected FLAC to outrank lossy in Auto");
+        assert_eq!(hq_stream.ext_id, "test.flac");
+        assert!(hq_stream.lossless);
+
+        // Pinned to test.lossy with HQ fallback enabled -> resolves MP3 320 kbps fallback before YT.
+        mgr.set_source_mode(SourceMode::Pinned { id: "test.lossy".into() });
+        let fallback = rt
+            .block_on(mgr.resolve_audio(track.clone(), Duration::from_secs(5)))
+            .expect("expected HQ lossy fallback when pinned and allow_lossy_fallback=true");
+        assert!(!fallback.lossless);
+        assert_eq!(fallback.codec, "MP3");
+        assert_eq!(fallback.bitrate_kbps, Some(320));
 
         // NativeOnly -> bypasses all extensions cleanly.
         mgr.set_source_mode(SourceMode::NativeOnly);
@@ -1809,5 +1959,65 @@ myspoti.provide("audio.source", function(track) {
             bridge_trace.iter().all(|s| s.ext_id == "community.spotiflacbridge"),
             "Pinned mode must never cascade to another extension: {bridge_trace:?}"
         );
+    }
+
+    #[test]
+    #[ignore = "live network check: JioSaavn 320 kbps AAC HQ fallback"]
+    fn live_jiosaavn_hq_fallback() {
+        let tmp = std::env::temp_dir().join(format!("ytm-ext-jiosaavn-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let src = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("ytm-rs-exp-win64")
+            .join("data")
+            .join("extensions")
+            .join("audio.lossless.flac");
+        let dst = tmp.join("extensions").join("audio.lossless.flac");
+        std::fs::create_dir_all(&dst).unwrap();
+        std::fs::copy(src.join("manifest.json"), dst.join("manifest.json")).unwrap();
+        std::fs::copy(src.join("main.js"), dst.join("main.js")).unwrap();
+        std::fs::write(
+            tmp.join("extensions.json"),
+            r#"[{"id":"audio.lossless.flac","enabled":true,"settings":{"strict_lossless_stream":true,"netease_enabled":false,"tidal_enabled":false,"qobuz_enabled":false,"deezer_enabled":false,"qobuz_backup_enabled":false,"qqmusic_enabled":false,"amazon_enabled":false,"jiosaavn_enabled":true,"youtube_enabled":true}}]"#,
+        )
+        .unwrap();
+
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let http = reqwest::Client::new();
+        let catalog = Arc::new(crate::catalog::Client::new(http.clone(), &tmp));
+        let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+        let notify: Arc<dyn Fn(String, String) + Send + Sync> = Arc::new(|_, _| {});
+        let mgr = ExtManager::new(tmp.clone(), rt.handle().clone(), http, catalog, wake, notify);
+
+        let track = ExtTrackInput {
+            id: "whatdoyoumean".into(),
+            title: "What Do You Mean?".into(),
+            artist: "Justin Bieber".into(),
+            artists: vec!["Justin Bieber".into()],
+            album: Some("Purpose".into()),
+            duration_ms: Some(205_000),
+            isrc: None,
+            explicit: Some(false),
+            ahead: false,
+            again: false,
+            test: false,
+            quality: Some("hi-res".into()),
+        };
+
+        let (resolved_opt, trace) = rt.block_on(mgr.resolve_audio_excluding(track.clone(), PLAY_EXT_WAIT, &[]));
+        eprintln!("JIOSAAVN TRACE: {trace:?}");
+        let resolved = resolved_opt.expect("expected JioSaavn AAC fallback when lossless misses");
+        eprintln!(
+            "JIOSAAVN HIT: provider={} codec={} kbps={:?} sr={:?} lossless={}",
+            resolved.provider, resolved.codec, resolved.bitrate_kbps, resolved.sample_rate, resolved.lossless
+        );
+        assert!(!resolved.lossless);
+        assert_eq!(resolved.codec, "AAC");
+        assert_eq!(resolved.provider, "JioSaavn");
+        assert!(resolved.bitrate_kbps.unwrap_or(0) >= 160);
+
+        let (dl_opt, _) = rt.block_on(mgr.resolve_lossless_excluding(track, PLAY_EXT_WAIT, &[]));
+        assert!(dl_opt.is_none(), "strict lossless download resolution must skip lossy JioSaavn");
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

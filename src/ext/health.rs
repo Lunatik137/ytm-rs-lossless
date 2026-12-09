@@ -44,6 +44,7 @@ pub struct SmartRoutingPrefs {
     pub hedged_lookup: bool,
     pub buffer_mode: BufferMode,
     pub preload_queue: bool,
+    pub allow_lossy_fallback: bool,
 }
 
 impl Default for SmartRoutingPrefs {
@@ -53,6 +54,7 @@ impl Default for SmartRoutingPrefs {
             hedged_lookup: true,
             buffer_mode: BufferMode::Balanced,
             preload_queue: true,
+            allow_lossy_fallback: true,
         }
     }
 }
@@ -132,6 +134,17 @@ impl SourceHealthTracker {
         self.update_metric(ext_id, |m| {
             m.ok_count += 1;
             m.flac_count += 1;
+            m.consecutive_fails = 0;
+            m.cooldown_until = 0;
+            update_ema(&mut m.ema_ms, elapsed_ms as f64);
+            m.last_outcome = summary.to_owned();
+        });
+    }
+
+    /// Records a valid non-lossless HQ extension fallback hit without inflating FLAC metrics.
+    pub fn record_hq_hit(&self, ext_id: &str, elapsed_ms: u64, summary: &str) {
+        self.update_metric(ext_id, |m| {
+            m.ok_count += 1;
             m.consecutive_fails = 0;
             m.cooldown_until = 0;
             update_ema(&mut m.ema_ms, elapsed_ms as f64);

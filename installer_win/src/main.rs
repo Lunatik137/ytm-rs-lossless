@@ -47,7 +47,7 @@ static PAYLOAD_ZIP: &[u8] = include_bytes!("../payload.zip");
 static PAYLOAD_ZIP: &[u8] = &[];
 
 const APP_DISPLAY_NAME: &str = "ytm-rs (Lossless + Spotify)";
-const APP_VERSION: &str = "0.4.1";
+const APP_VERSION: &str = "0.4.2";
 const UNINSTALL_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\ytm-rs-exp";
 const PROTOCOL_KEY: &str = r"Software\Classes\ytm-rs";
 const SHORTCUT_NAME: &str = "ytm-rs (Lossless).lnk";
@@ -127,14 +127,14 @@ impl Strings {
 
     fn title(&self) -> &'static str {
         if self.vi {
-            "Cài đặt ytm-rs Lossless 0.4.1"
+            "Cài đặt ytm-rs Lossless 0.4.2"
         } else {
-            "ytm-rs Lossless 0.4.1 Setup"
+            "ytm-rs Lossless 0.4.2 Setup"
         }
     }
 
     fn heading(&self) -> &'static str {
-        "ytm-rs Lossless + Spotify Edition (v0.4.1)"
+        "ytm-rs Lossless + Spotify Edition (v0.4.2)"
     }
 
     fn subtitle(&self) -> &'static str {
@@ -1041,6 +1041,6 @@ mod tests {
     fn detects_uninstall_exe_name() {
         assert!(is_uninstall_binary_path(Path::new(r"C:\Apps\ytm-rs-exp\uninstall.exe")));
         assert!(is_uninstall_binary_path(Path::new("Uninstall.EXE")));
-        assert!(!is_uninstall_binary_path(Path::new("ytm-rs-exp-setup-0.4.1-win64.exe")));
+        assert!(!is_uninstall_binary_path(Path::new("ytm-rs-exp-setup-0.4.2-win64.exe")));
     }
 }
