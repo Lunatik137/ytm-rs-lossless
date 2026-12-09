@@ -1272,14 +1272,15 @@ pub fn top_bar(app: &mut App, ui: &mut Ui) {
         // before the box sees them, where they'd move the caret. Only bare arrows (Shift
         // selects text), and only suggestions for what's typed now, not ones still being replaced.
         let is_sp = app.platform == super::Platform::Spotify;
-        let sp_matches = if is_sp {
-            app.spotify_ui.filtered_searches(&app.search_text)
+        let sp_fresh = app.spotify_ui.suggest.0 == app.search_text.trim();
+        let (sp_terms, sp_hits) = if is_sp {
+            spotify_suggest_rows(app, true)
         } else {
-            Vec::new()
+            (Vec::new(), Vec::new())
         };
         let fresh = app.suggestions.0 == app.search_text.trim();
         let n = if is_sp {
-            sp_matches.len()
+            sp_terms.len() + if sp_fresh { sp_hits.len() } else { 0 }
         } else if fresh {
             app.suggestions.1.len() + app.suggestions.2.len()
         } else {
@@ -1328,8 +1329,15 @@ pub fn top_bar(app: &mut App, ui: &mut Ui) {
             edit.request_focus();
         }
         app.search_focused = edit.has_focus();
-        if !is_sp && edit.gained_focus() && app.search_text.trim().is_empty() && app.logged_in {
-            app.suggest_due = Some(ui.input(|i| i.time));
+        if edit.gained_focus() {
+            let trimmed = app.search_text.trim();
+            if is_sp {
+                if !trimmed.is_empty() && app.spotify_ui.suggest.0 != trimmed {
+                    app.suggest_due = Some(ui.input(|i| i.time));
+                }
+            } else if trimmed.is_empty() && app.logged_in {
+                app.suggest_due = Some(ui.input(|i| i.time));
+            }
         }
         // Recognize song, at the box's end: in the accent while it listens, and a click stops it.
         let busy = app.recognize.busy();
@@ -1356,6 +1364,7 @@ pub fn top_bar(app: &mut App, ui: &mut Ui) {
             if resp.clicked() {
                 app.search_text.clear();
                 app.suggestions = Default::default();
+                app.spotify_ui.suggest = Default::default();
                 app.suggest_sel = None;
                 if !is_sp {
                     app.suggest_due = Some(ui.input(|i| i.time));
@@ -1368,8 +1377,15 @@ pub fn top_bar(app: &mut App, ui: &mut Ui) {
         }
         if edit.changed() {
             app.suggest_sel = None;
-            if !is_sp {
-                let now = ui.input(|i| i.time);
+            let now = ui.input(|i| i.time);
+            if is_sp {
+                if app.search_text.trim().is_empty() {
+                    app.spotify_ui.suggest = Default::default();
+                    app.suggest_due = None;
+                } else {
+                    app.suggest_due = Some(now + 0.22);
+                }
+            } else {
                 app.suggest_due = Some(now + 0.22);
                 if app.search_text.trim().is_empty() {
                     app.suggestions = Default::default();
@@ -1378,15 +1394,23 @@ pub fn top_bar(app: &mut App, ui: &mut Ui) {
         }
         if edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
             if is_sp {
-                let q = app
-                    .suggest_sel
-                    .and_then(|s| sp_matches.get(s).cloned())
-                    .unwrap_or_else(|| app.search_text.trim().to_owned());
-                if let Some(page) = super::spotify::parse_spotify_link(&q) {
+                let sel = app.suggest_sel;
+                let hit = sel
+                    .and_then(|s| s.checked_sub(sp_terms.len()))
+                    .and_then(|h| sp_hits.get(h))
+                    .map(|c| c.target.clone());
+                let picked = sel.and_then(|s| sp_terms.get(s)).map(|(t, _)| t.clone());
+                let q = picked.unwrap_or_else(|| app.search_text.trim().to_owned());
+                if let Some(target) = hit {
+                    app.spotify_ui.suggest = Default::default();
+                    app.suggest_sel = None;
+                    app.actions.push(Action::Open(target));
+                } else if let Some(page) = super::spotify::parse_spotify_link(&q) {
                     app.suggest_sel = None;
                     app.actions.push(Action::Go(page));
                 } else if !q.is_empty() {
                     app.spotify_ui.record_search(&q);
+                    app.spotify_ui.suggest = Default::default();
                     app.suggest_sel = None;
                     app.actions.push(Action::Go(Page::SpotifySearch(q)));
                 }
@@ -1547,7 +1571,6 @@ pub fn suggestions(app: &mut App, ctx: &egui::Context) {
                     egui::ScrollArea::vertical().id_salt(("suggestions", app.platform == super::Platform::Spotify, app.search_text.trim())).max_height(room).auto_shrink([false, true]).show(ui, |ui| {
                         if app.platform == super::Platform::Spotify {
                             let filter = app.search_text.clone();
-                            let sp_terms = app.spotify_ui.filtered_searches(&filter);
                             if let Some(page) = super::spotify::parse_spotify_link(&filter) {
                                 let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 40.0), Sense::click());
                                 let resp = named(resp, &filter).on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -1561,7 +1584,10 @@ pub fn suggestions(app: &mut App, ctx: &egui::Context) {
                                 }
                                 return;
                             }
-                            for (i, term) in sp_terms.into_iter().enumerate() {
+                            let (sp_terms, sp_hits) = spotify_suggest_rows(app, false);
+                            let mut picked = false;
+                            let term_count = sp_terms.len();
+                            for (i, (term, is_history)) in sp_terms.into_iter().enumerate() {
                                 let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 40.0), Sense::click());
                                 let resp = named(resp, &term).on_hover_cursor(egui::CursorIcon::PointingHand);
                                 let h = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.contains_pointer() || app.suggest_sel == Some(i), 0.1);
@@ -1569,31 +1595,40 @@ pub fn suggestions(app: &mut App, ctx: &egui::Context) {
                                     resp.scroll_to_me(None);
                                 }
                                 ui.painter().rect_filled(r, sl.item_radius, theme::glass(0.08 * h));
-                                icon_at(ui, pos2(r.left() + 20.0, r.center().y), icon::HISTORY, 15.0, theme::text_dim());
-                                suggestion_text(ui, pos2(r.left() + 42.0, r.center().y - 9.0), &term, filter.trim(), r.width() - 88.0);
-                                let x = Rect::from_center_size(pos2(r.right() - 22.0, r.center().y), Vec2::splat(30.0));
-                                let xr = named(ui.interact(x, resp.id.with("sp-forget"), Sense::click()), crate::tr!("nav-remove-recent-search"))
-                                    .on_hover_text(crate::tr!("ui-remove"))
-                                    .on_hover_cursor(egui::CursorIcon::PointingHand);
-                                let xh = theme::anim_bool(ui.ctx(), xr.id.with("h"), xr.hovered(), 0.1);
-                                if xh > 0.0 {
-                                    ui.painter().circle_filled(x.center(), 15.0, theme::glass(0.12 * xh));
-                                }
-                                icon_at(ui, x.center(), icon::TRASH_2, 15.0, theme::lerp_color(theme::text_dim(), theme::text(), xh));
-                                if pick(&xr) && !app.forget_held {
-                                    app.forget_held = true;
-                                    app.suggest_sel = None;
-                                    app.search_refocus = true;
-                                    app.spotify_ui.remove_search(&term);
-                                    continue;
+                                let glyph = if is_history { icon::HISTORY } else { icon::SEARCH };
+                                icon_at(ui, pos2(r.left() + 20.0, r.center().y), glyph, 15.0, theme::text_dim());
+                                let room = if is_history { 88.0 } else { 52.0 };
+                                suggestion_text(ui, pos2(r.left() + 42.0, r.center().y - 9.0), &term, filter.trim(), r.width() - room);
+                                if is_history {
+                                    let x = Rect::from_center_size(pos2(r.right() - 22.0, r.center().y), Vec2::splat(30.0));
+                                    let xr = named(ui.interact(x, resp.id.with("sp-forget"), Sense::click()), crate::tr!("nav-remove-recent-search"))
+                                        .on_hover_text(crate::tr!("ui-remove"))
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                    let xh = theme::anim_bool(ui.ctx(), xr.id.with("h"), xr.hovered(), 0.1);
+                                    if xh > 0.0 {
+                                        ui.painter().circle_filled(x.center(), 15.0, theme::glass(0.12 * xh));
+                                    }
+                                    icon_at(ui, x.center(), icon::TRASH_2, 15.0, theme::lerp_color(theme::text_dim(), theme::text(), xh));
+                                    if pick(&xr) && !app.forget_held {
+                                        app.forget_held = true;
+                                        app.suggest_sel = None;
+                                        app.search_refocus = true;
+                                        app.spotify_ui.remove_search(&term);
+                                        continue;
+                                    }
                                 }
                                 if pick(&resp) {
                                     app.spotify_ui.record_search(&term);
+                                    app.spotify_ui.suggest = Default::default();
                                     app.suggest_sel = None;
                                     app.search_focused = false;
                                     app.actions.push(Action::Go(Page::SpotifySearch(term)));
+                                    picked = true;
                                     break;
                                 }
+                            }
+                            if !picked && !sp_hits.is_empty() {
+                                spotify_suggested_hits(ui, app, &sp_hits, term_count, follow);
                             }
                             return;
                         }
@@ -1691,10 +1726,86 @@ pub fn suggestions(app: &mut App, ctx: &egui::Context) {
         });
 }
 
+/// Combined Spotify dropdown rows: matching recent searches + live autocomplete terms,
+/// plus instant top hits (artists, songs, albums, playlists).
+/// When `only_fresh` is true (for keyboard selection/Enter), stale in-flight live results are excluded;
+/// when false (for rendering), previous results stay visible while typing to prevent dropdown flicker.
+fn spotify_suggest_rows(app: &App, only_fresh: bool) -> (Vec<(String, bool)>, Vec<Card>) {
+    let trimmed = app.search_text.trim();
+    let mut terms: Vec<(String, bool)> = app
+        .spotify_ui
+        .filtered_searches(trimmed)
+        .into_iter()
+        .map(|s| (s, true))
+        .collect();
+    if trimmed.is_empty() {
+        return (terms, Vec::new());
+    }
+    if only_fresh && app.spotify_ui.suggest.0 != trimmed {
+        return (terms, Vec::new());
+    }
+    for s in &app.spotify_ui.suggest.1 {
+        if !terms.iter().any(|(existing, _)| existing.eq_ignore_ascii_case(s)) {
+            terms.push((s.clone(), false));
+        }
+    }
+    (terms, app.spotify_ui.suggest.2.clone())
+}
+
+/// Instant Spotify hits (artists, songs, albums, playlists) under the Spotify search box.
+fn spotify_suggested_hits(ui: &mut Ui, app: &mut App, hits: &[Card], first: usize, follow: Option<usize>) {
+    let item_radius = app.look().app.search_look.item_radius;
+    if first > 0 {
+        let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 9.0), Sense::hover());
+        ui.painter().hline(r.x_range().shrink(12.0), r.center().y, egui::Stroke::new(1.0, theme::glass(0.08)));
+    }
+    let mut acted = None;
+    for (j, c) in hits.iter().enumerate() {
+        let resp = hit_row(ui, item_radius, c, &hit_line(c), app.suggest_sel == Some(first + j));
+        if follow == Some(first + j) {
+            resp.scroll_to_me(None);
+        }
+        if pick(&resp) {
+            app.spotify_ui.record_search(&app.search_text.clone());
+            app.spotify_ui.suggest = Default::default();
+            app.suggest_sel = None;
+            app.search_focused = false;
+            app.actions.push(Action::Open(c.target.clone()));
+            break;
+        }
+        let liked = matches!(&c.target, Target::Song(t) if app.backend.spotify().is_liked(&t.id));
+        let behavior = if matches!(c.target, Target::Song(_)) {
+            egui::PopupCloseBehavior::CloseOnClickOutside
+        } else {
+            egui::PopupCloseBehavior::CloseOnClick
+        };
+        let before = app.actions.len();
+        app.search_menu |= widgets::right_click_menu(&resp)
+            .close_behavior(behavior)
+            .show(|ui| widgets::card_menu_contents(ui, c, liked, None, &mut app.actions))
+            .is_some();
+        if app.actions.len() > before {
+            acted = Some(app.actions[before..].iter().any(|a| matches!(a, Action::Open(_) | Action::Go(_) | Action::AddToPlaylist(_))));
+        }
+    }
+    match acted {
+        Some(true) => {
+            app.spotify_ui.suggest = Default::default();
+            app.suggest_sel = None;
+            app.search_focused = false;
+            app.search_menu = false;
+        }
+        Some(false) => app.search_refocus = true,
+        None => {}
+    }
+}
+
 /// Whether the dropdown has anything to show.
 fn suggesting_any(app: &App) -> bool {
     if app.platform == super::Platform::Spotify {
-        return !app.spotify_ui.filtered_searches(&app.search_text).is_empty()
+        let (terms, hits) = spotify_suggest_rows(app, false);
+        return !terms.is_empty()
+            || !hits.is_empty()
             || super::spotify::parse_spotify_link(&app.search_text).is_some();
     }
     !app.suggestions.1.is_empty() || !app.suggestions.2.is_empty() || link::parse(&app.search_text).is_some()
@@ -2032,9 +2143,12 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64) {
     let total = status
         .duration()
         .map(|d| d.as_secs_f32())
-        .or(track.as_ref().and_then(|t| t.duration).map(|d| d as f32))
+        .or_else(|| track.as_ref().and_then(|t| t.duration).map(|d| d as f32))
+        .or_else(|| app.playing_track().and_then(|t| t.duration).map(|d| d as f32))
+        .filter(|d| d.is_finite() && *d > 0.0)
         .unwrap_or(0.0);
-    let pos = app.seek_drag.unwrap_or(status.position_smooth().as_secs_f32()).min(total.max(0.0));
+    let raw_pos = app.seek_drag.unwrap_or(status.position_smooth().as_secs_f32());
+    let pos = if raw_pos.is_finite() { raw_pos.clamp(0.0, total.max(0.0)) } else { 0.0 };
 
     // The cover showing through the bar while now playing is closed, under the progress line.
     // Its blurred colours: the picture itself, stretched across a thin bar, is an unreadable crop.
@@ -2116,8 +2230,9 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64) {
     let line_y = if at_bottom { edge_y - (thick - progress_px) } else { edge_y };
     let line = Rect::from_min_size(pos2(track_rect.left(), line_y), vec2(track_rect.width(), thick));
     ui.painter().rect_filled(line, progress_r, theme::glass(chrome.progress_track));
-    let frac = if total > 0.0 { pos / total } else { 0.0 };
-    let filled = Rect::from_min_size(line.min, vec2(line.width() * frac, thick));
+    let frac = if total > 0.0 { (pos / total).clamp(0.0, 1.0) } else { 0.0 };
+    let filled_w = if frac > 0.0 { (line.width() * frac).max(1.0) } else { 0.0 };
+    let filled = Rect::from_min_size(line.min, vec2(filled_w, thick));
     if chrome.progress_gradient.len() >= 2 {
         // Stops along the whole bar, cut off at the position: four vertices a stop.
         let stops = chrome.progress_gradient.len();

@@ -816,8 +816,15 @@ fn fullbleed_fade(ui: &Ui, id: &str, thumbs: &[crate::model::Thumb], now: f64, d
 /// A seek bar along the bottom of full screen, with the times on it.
 fn fullscreen_progress(app: &mut App, ui: &mut Ui, screen: Rect, px: f32) {
     let status = app.audio.status.clone();
-    let total = status.duration().map_or(0.0, |d| d.as_secs_f32());
-    let pos = app.seek_drag.unwrap_or(status.position_smooth().as_secs_f32()).min(total.max(0.0));
+    let total = status
+        .duration()
+        .map(|d| d.as_secs_f32())
+        .or_else(|| app.current().and_then(|t| t.duration).map(|d| d as f32))
+        .or_else(|| app.playing_track().and_then(|t| t.duration).map(|d| d as f32))
+        .filter(|d| d.is_finite() && *d > 0.0)
+        .unwrap_or(0.0);
+    let raw_pos = app.seek_drag.unwrap_or(status.position_smooth().as_secs_f32());
+    let pos = if raw_pos.is_finite() { raw_pos.clamp(0.0, total.max(0.0)) } else { 0.0 };
     let r = Rect::from_min_max(pos2(screen.left(), screen.bottom() - px), screen.max);
     let resp = ui.interact(r, ui.scope_id().with("full-seek"), Sense::click());
     let resp = named(resp, crate::tr!("ui-seek")).on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -1346,8 +1353,15 @@ fn cover_column(app: &mut App, ui: &mut Ui, col: Rect, track: &crate::model::Tra
     let near_cover = ui.input(|i| i.pointer.hover_pos()).is_some_and(|p| art.contains(p));
     if !player && np.cover_progress && near_cover {
         let status = app.audio.status.clone();
-        let total = status.duration().map_or(0.0, |d| d.as_secs_f32());
-        let pos = app.seek_drag.unwrap_or(status.position_smooth().as_secs_f32()).min(total.max(0.0));
+        let total = status
+            .duration()
+            .map(|d| d.as_secs_f32())
+            .or_else(|| track.duration.map(|d| d as f32))
+            .or_else(|| app.playing_track().and_then(|t| t.duration).map(|d| d as f32))
+            .filter(|d| d.is_finite() && *d > 0.0)
+            .unwrap_or(0.0);
+        let raw_pos = app.seek_drag.unwrap_or(status.position_smooth().as_secs_f32());
+        let pos = if raw_pos.is_finite() { raw_pos.clamp(0.0, total.max(0.0)) } else { 0.0 };
         let cap = Rect::from_center_size(pos2(art.center().x, art.bottom() - 34.0), vec2((art.width() - 40.0).max(120.0), 34.0));
         if let Some(g) = look.app.glass.tabs {
             crate::shader::frost(ui.painter(), cap, crate::shader::Frost { look: g, radius: 17.0, opacity: 1.0, fade: 0.0 });
@@ -1640,8 +1654,16 @@ pub(super) fn wake_video_controls(ctx: &egui::Context) {
 /// How far into `track` it's playing, a seek being dragged counted, and its length, in seconds.
 fn song_times(app: &App, track: &crate::model::Track) -> (f32, f32) {
     let status = app.audio.status.clone();
-    let total = status.duration().map(|d| d.as_secs_f32()).or(track.duration.map(|d| d as f32)).unwrap_or(0.0);
-    (app.seek_drag.unwrap_or(status.position_smooth().as_secs_f32()).min(total.max(0.0)), total)
+    let total = status
+        .duration()
+        .map(|d| d.as_secs_f32())
+        .or_else(|| track.duration.map(|d| d as f32))
+        .or_else(|| app.playing_track().and_then(|t| t.duration).map(|d| d as f32))
+        .filter(|d| d.is_finite() && *d > 0.0)
+        .unwrap_or(0.0);
+    let raw_pos = app.seek_drag.unwrap_or(status.position_smooth().as_secs_f32());
+    let pos = if raw_pos.is_finite() { raw_pos.clamp(0.0, total.max(0.0)) } else { 0.0 };
+    (pos, total)
 }
 
 /// A seek bar on dark, its line through the middle of `hit`, filled in `fill`, thickening
@@ -1656,8 +1678,9 @@ fn seek_line(app: &mut App, ui: &mut Ui, hit: Rect, id: egui::Id, (pos, total): 
     let thick = 3.0 + 2.0 * lit;
     let track_r = Rect::from_center_size(pos2(hit.center().x, line_y), vec2(hit.width(), thick));
     ui.painter().rect_filled(track_r, thick / 2.0, theme::with_alpha(Color32::WHITE, 0.25));
-    let frac = if total > 0.0 { pos / total } else { 0.0 };
-    let filled = Rect::from_min_size(track_r.min, vec2(track_r.width() * frac, thick));
+    let frac = if total > 0.0 { (pos / total).clamp(0.0, 1.0) } else { 0.0 };
+    let filled_w = if frac > 0.0 { (track_r.width() * frac).max(1.0) } else { 0.0 };
+    let filled = Rect::from_min_size(track_r.min, vec2(filled_w, thick));
     ui.painter().rect_filled(filled, thick / 2.0, fill);
     super::ab_loop::paint_loop(app, ui, track_r, total, pos, thick / 2.0, Color32::WHITE);
     super::ab_loop::loop_menu(app, ui, &seek, track_r, total, pos);

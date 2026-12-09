@@ -166,6 +166,7 @@ pub enum Req {
     SpotifyHome,
     SpotifyLibrary,
     SpotifySearch(String),
+    SpotifySuggest { query: String, round: u64 },
     SpotifyPlaylist(String),
     SpotifyAlbum(String),
     SpotifyArtist(String),
@@ -185,7 +186,7 @@ impl Req {
             Req::Explore(_) => crate::tr!("nav-explore"),
             Req::Mood(_) => crate::tr!("nav-mood-genres"),
             Req::Search(_) | Req::SearchIn { .. } | Req::SearchMore { .. } => crate::tr!("settings-search"),
-            Req::Suggest { .. } => crate::tr!("settings-search"),
+            Req::Suggest { .. } | Req::SpotifySuggest { .. } => crate::tr!("settings-search"),
             Req::ForgetSearch(_) => crate::tr!("nav-remove-recent-search"),
             Req::Album { .. } => crate::tr!("ui-album"),
             Req::Artist(_) | Req::ArtistReleases { .. } => crate::tr!("ui-artist"),
@@ -242,7 +243,7 @@ impl Req {
 
     /// Background requests fail quietly (logged, no toast).
     fn quiet(&self) -> bool {
-        matches!(self, Req::Suggest { .. } | Req::Account | Req::Channels | Req::ServerQueue | Req::SongRating { .. } | Req::Art { .. } | Req::Radio { smart: true, .. } | Req::Prefetch { .. } | Req::StageNext { .. } | Req::GaplessStarted { .. } | Req::HomeMore(_) | Req::Lyrics(_) | Req::Segments { .. } | Req::ArtistPicture { .. } | Req::MusicVideo(_) | Req::LyricsExtras { .. } | Req::Comments { .. } | Req::CommentsPage { .. } | Req::CommentAction { .. } | Req::Related { .. } | Req::Reachable | Req::TestExt(_) | Req::WarmTrack(_) | Req::SpotifySetLiked { .. } | Req::StoreAddRepo(_) | Req::StoreRefreshAll | Req::StoreInstall(_))
+        matches!(self, Req::Suggest { .. } | Req::SpotifySuggest { .. } | Req::Account | Req::Channels | Req::ServerQueue | Req::SongRating { .. } | Req::Art { .. } | Req::Radio { smart: true, .. } | Req::Prefetch { .. } | Req::StageNext { .. } | Req::GaplessStarted { .. } | Req::HomeMore(_) | Req::Lyrics(_) | Req::Segments { .. } | Req::ArtistPicture { .. } | Req::MusicVideo(_) | Req::LyricsExtras { .. } | Req::Comments { .. } | Req::CommentsPage { .. } | Req::CommentAction { .. } | Req::Related { .. } | Req::Reachable | Req::TestExt(_) | Req::WarmTrack(_) | Req::SpotifySetLiked { .. } | Req::StoreAddRepo(_) | Req::StoreRefreshAll | Req::StoreInstall(_))
     }
 }
 
@@ -642,6 +643,7 @@ pub enum Resp {
     SpotifyHome(Box<Result<crate::spotify::SpotifyHome, String>>),
     SpotifyLibrary(Result<crate::spotify::SpotifyLibrary, String>),
     SpotifySearch(Result<crate::spotify::SpotifySearchResults, String>),
+    SpotifySuggest { query: String, round: u64, terms: Vec<String>, hits: Vec<Card> },
     SpotifyCollection(Result<crate::spotify::SpotifyCollection, String>),
     SpotifyArtist(Result<crate::spotify::SpotifyArtistPage, String>),
     SpotifyLiked { track_id: String, like: bool, ok: Result<(), String> },
@@ -2345,6 +2347,10 @@ impl Backend {
                 Req::SpotifyHome => Resp::SpotifyHome(Box::new(self.handle_spotify_res("home", self.spotify.home().await))),
                 Req::SpotifyLibrary => Resp::SpotifyLibrary(self.handle_spotify_res("library", self.spotify.library().await)),
                 Req::SpotifySearch(q) => Resp::SpotifySearch(self.handle_spotify_res("search", self.spotify.search(&q).await)),
+                Req::SpotifySuggest { query, round } => {
+                    let (terms, hits) = self.spotify.suggest(&query).await?;
+                    Resp::SpotifySuggest { query, round, terms, hits }
+                }
                 Req::SpotifyPlaylist(id) => Resp::SpotifyCollection(self.handle_spotify_res("playlist", self.spotify.playlist(&id).await)),
                 Req::SpotifyAlbum(id) => Resp::SpotifyCollection(self.handle_spotify_res("album", self.spotify.album(&id).await)),
                 Req::SpotifyArtist(id) => Resp::SpotifyArtist(self.handle_spotify_res("artist", self.spotify.artist(&id).await)),

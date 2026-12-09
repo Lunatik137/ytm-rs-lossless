@@ -48,8 +48,9 @@ pub struct SpotifyUiState {
     pub add_track_ids: Vec<String>,
     pub add_track_label: String,
 
-    // Per-platform isolated search history
+    // Per-platform isolated search history & live suggestions
     pub recent_searches: Vec<String>,
+    pub suggest: (String, Vec<String>, Vec<crate::model::Card>),
 }
 
 impl SpotifyUiState {

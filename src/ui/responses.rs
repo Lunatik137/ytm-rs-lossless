@@ -172,21 +172,25 @@ impl App {
         for id in due {
             self.load_list(&id, false, true);
         }
-        if self.platform == super::Platform::Spotify {
-            self.suggest_due = None;
-        } else if self.suggest_due.is_some_and(|d| now >= d) {
+        if self.suggest_due.is_some_and(|d| now >= d) {
             self.suggest_due = None;
             let q = self.search_text.trim().to_owned();
-            match crate::link::parse(&q) {
-                // A link isn't searched for: its song shows instead.
-                Some(link) => {
-                    if matches!(link, Link::Song { .. }) && self.link_preview.as_ref().is_none_or(|(l, song)| *l != link || song.is_err()) {
-                        self.backend.request(Req::Link { link, to: LinkUse::Preview });
-                    }
+            if self.platform == super::Platform::Spotify {
+                if !q.is_empty() && super::spotify::parse_spotify_link(&q).is_none() {
+                    self.backend.request(Req::SpotifySuggest { query: q, round: self.suggest_round });
                 }
-                // An empty box signed in shows the account's recent searches.
-                None if !q.is_empty() || self.logged_in => self.backend.request(Req::Suggest { query: q, round: self.suggest_round }),
-                None => {}
+            } else {
+                match crate::link::parse(&q) {
+                    // A link isn't searched for: its song shows instead.
+                    Some(link) => {
+                        if matches!(link, Link::Song { .. }) && self.link_preview.as_ref().is_none_or(|(l, song)| *l != link || song.is_err()) {
+                            self.backend.request(Req::Link { link, to: LinkUse::Preview });
+                        }
+                    }
+                    // An empty box signed in shows the account's recent searches.
+                    None if !q.is_empty() || self.logged_in => self.backend.request(Req::Suggest { query: q, round: self.suggest_round }),
+                    None => {}
+                }
             }
         }
     }
@@ -294,6 +298,13 @@ impl App {
                     // with podcasts shown: see `ytm::suggestions`.)
                     hits.retain(|c| !matches!(&c.target, Target::Song(t) if self.hide_explicit && t.explicit));
                     self.suggestions = (query, terms, hits);
+                    self.suggest_sel = None;
+                }
+            }
+            Resp::SpotifySuggest { query, round, terms, mut hits } => {
+                if self.platform == super::Platform::Spotify && round == self.suggest_round && self.search_text.trim() == query {
+                    hits.retain(|c| !matches!(&c.target, Target::Song(t) if self.hide_explicit && t.explicit));
+                    self.spotify_ui.suggest = (query, terms, hits);
                     self.suggest_sel = None;
                 }
             }

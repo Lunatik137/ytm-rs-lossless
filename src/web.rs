@@ -423,6 +423,16 @@ async fn dispatch_api(state: &WebState, req: &ParsedRequest) -> anyhow::Result<V
             let lib = b.spotify().library().await?;
             Ok(sp_library_to_json(&lib))
         }
+        ("GET", "/api/spotify/suggest") => {
+            let q = qparam("q");
+            let (terms, hits) = b.spotify().suggest(&q).await?;
+            let sugs: Vec<Value> = terms
+                .into_iter()
+                .map(|text| json!({ "text": text, "forget": Value::Null }))
+                .collect();
+            let cards: Vec<Value> = hits.iter().map(card_to_json).collect();
+            Ok(json!({ "suggestions": sugs, "hits": cards }))
+        }
         ("GET", "/api/spotify/search") => {
             let q = qparam("q");
             let res = b.spotify().search(&q).await?;

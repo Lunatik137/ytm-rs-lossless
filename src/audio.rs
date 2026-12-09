@@ -2197,6 +2197,7 @@ fn run(
                 let meter_fade_in = if fade_in > 0 { fade_in | auto_flag } else { 0 };
                 fade_out = Arc::new(AtomicU32::new(0));
                 norm = Arc::new(AtomicU32::new(gain.to_bits()));
+                let dec_dur_ms = rodio::Source::total_duration(&decoder).map_or(0, |d| d.as_millis() as u64);
                 song_ms = Arc::new(AtomicU64::new(0));
                 position_start = at + lead;
                 player.append(Meter::new(tempo(decoder, position_start, &song_ms), status.clone(), meter_fade_in, fade_out.clone()).with_norm(norm.clone()));
@@ -2204,9 +2205,11 @@ fn run(
                 if let Some(destination::Stream::Chromecast(cast)) = &output.remote {
                     cast.track_ready();
                 }
-                // 0 means the stream didn't say; keep the length the UI already knows.
-                if s.duration_ms > 0 {
-                    status.duration_ms.store(s.duration_ms, Ordering::Relaxed);
+                // 0 means the stream didn't say; fall back to the decoder's container/header length,
+                // else keep whatever length the UI already knows.
+                let effective_dur_ms = if s.duration_ms > 0 { s.duration_ms } else { dec_dur_ms };
+                if effective_dur_ms > 0 {
+                    status.duration_ms.store(effective_dur_ms, Ordering::Relaxed);
                 }
                 length = status.duration();
                 quiet_from = None;
@@ -2221,7 +2224,7 @@ fn run(
                 // A new slot: a seek still being built for the last song keeps the old one.
                 prepared_seek = start_prepared_seek(&s, seekable);
                 ending_sent = false;
-                status.stream_ms.store(s.duration_ms, Ordering::Relaxed);
+                status.stream_ms.store(effective_dur_ms, Ordering::Relaxed);
                 let mut info = s.get_info().unwrap_or_else(|| crate::stream::StreamSourceInfo {
                     source_label: if s.opus { "YouTube Music".into() } else { "Stream".into() },
                     provider: None,
@@ -2258,6 +2261,8 @@ fn run(
                     }
                     continue;
                 };
+                let next_dec_dur_ms = rodio::Source::total_duration(&*next_tempo).map_or(0, |d| d.as_millis() as u64);
+                let fallback_duration_ms = if fallback_duration_ms > 0 { fallback_duration_ms } else { next_dec_dur_ms };
                 let gain = norm_gain(&status, Some(&s));
                 let (next_fade_out, next_norm) = (Arc::new(AtomicU32::new(0)), Arc::new(AtomicU32::new(gain.to_bits())));
                 let (cancelled, started) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
@@ -2334,6 +2339,11 @@ fn run(
                 let casting = output.casting();
                 if !casting {
                     output.flush();
+                }
+                let dec_dur_ms = rodio::Source::total_duration(&decoder).map_or(0, |d| d.as_millis() as u64);
+                if dec_dur_ms > 0 && status.duration_ms.load(Ordering::Relaxed) == 0 {
+                    status.duration_ms.store(dec_dur_ms, Ordering::Relaxed);
+                    length = status.duration();
                 }
                 song_ms = Arc::new(AtomicU64::new(0));
                 position_start = at;

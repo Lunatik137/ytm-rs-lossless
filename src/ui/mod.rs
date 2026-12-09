@@ -1710,6 +1710,7 @@ impl App {
         }
         self.platform = to;
         self.suggestions = Default::default();
+        self.spotify_ui.suggest = Default::default();
         self.suggest_due = None;
         self.suggest_sel = None;
         self.search_focused = false;
@@ -1739,6 +1740,7 @@ impl App {
             }
         }
         self.suggestions = Default::default();
+        self.spotify_ui.suggest = Default::default();
         self.suggest_sel = None;
     }
 

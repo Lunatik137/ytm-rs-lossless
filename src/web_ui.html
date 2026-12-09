@@ -3265,24 +3265,37 @@ input[type="range"].slider::-webkit-slider-thumb {
     const q = $("searchInput").value;
     $("btnClearSearch").style.display = q ? "flex" : "none";
     clearTimeout(suggestTimer);
-    if (!q.trim() || state.mode !== "ytm") {
+    if (!q.trim()) {
       $("suggestPop").classList.remove("open");
       return;
     }
+    const modeAtReq = state.mode;
     suggestTimer = setTimeout(async () => {
       try {
-        const res = await api("/api/ytm/suggest?q=" + encodeURIComponent(q.trim()));
+        const ep = modeAtReq === "sp" ? "/api/spotify/suggest?q=" : "/api/ytm/suggest?q=";
+        const res = await api(ep + encodeURIComponent(q.trim()));
         const sugs = res.suggestions || [];
-        if (!sugs.length || document.activeElement !== $("searchInput")) {
+        const hits = res.hits || [];
+        if ((!sugs.length && !hits.length) || document.activeElement !== $("searchInput") || state.mode !== modeAtReq) {
           $("suggestPop").classList.remove("open");
           return;
         }
-        $("suggestPop").innerHTML = sugs.slice(0, 8).map(s => `
+        const termHtml = sugs.slice(0, 6).map(s => `
           <button class="suggest-item" data-sug-text="${esc(s.text)}">
             <span style="color:var(--text-faint)">&#128269;</span>
             <span>${esc(s.text)}</span>
           </button>
         `).join("");
+        const hitHtml = hits.slice(0, 5).map(h => `
+          <button class="suggest-item" data-sug-text="${esc(h.title || "")}">
+            ${h.thumb ? `<img src="${esc(h.thumb)}" alt="">` : `<span style="color:var(--text-faint)">&#9835;</span>`}
+            <span style="display:flex;flex-direction:column;align-items:flex-start;min-width:0">
+              <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:100%">${esc(h.title || "")}</span>
+              ${h.subtitle ? `<span style="font-size:11px;color:var(--text-dim);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:100%">${esc(h.subtitle)}</span>` : ""}
+            </span>
+          </button>
+        `).join("");
+        $("suggestPop").innerHTML = termHtml + hitHtml;
         $("suggestPop").classList.add("open");
       } catch {}
     }, 180);

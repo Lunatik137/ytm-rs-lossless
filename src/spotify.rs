@@ -12,7 +12,7 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::model::{Link, Thumb, Track};
+use crate::model::{Card, Link, Target, Thumb, Track};
 use crate::transfer::spotify as base;
 
 const VAULT_KEY: &str = "spotify sp_dc";
@@ -859,6 +859,81 @@ impl SpotifyService {
         self.remember_tracks(&out.tracks);
         self.refresh_contains(&out.tracks).await;
         Ok(out)
+    }
+
+    /// Live search suggestions for the Spotify search box: query completions + instant top hits
+    /// (artists, songs, albums, playlists) in Spotify's own relevance order.
+    pub async fn suggest(&self, query: &str) -> Result<(Vec<String>, Vec<Card>)> {
+        let q = query.trim();
+        if q.is_empty() {
+            return Ok((Vec::new(), Vec::new()));
+        }
+
+        let (client, hashes) = self.connect(false).await?;
+        let mut res = SpotifySearchResults {
+            query: q.to_owned(),
+            ..Default::default()
+        };
+        let mut top_hits: Vec<Card> = Vec::new();
+
+        // Primary: Pathfinder v2 `searchDesktop` with small limit for fast autocomplete.
+        if let Some(h) = hashes.get("searchDesktop") {
+            let vars = json!({
+                "searchTerm": q,
+                "offset": 0,
+                "limit": 5,
+                "numberOfTopResults": 4,
+                "includeAudiobooks": false,
+                "includeArtistHasConcertsField": false,
+                "includePreReleases": true,
+                "includeLocalConcertsField": false,
+                "includeAuthors": false
+            });
+            if let Ok(v) = client.query_v2("searchDesktop", h, vars).await {
+                res = parse_pathfinder_search(q, &v);
+                top_hits = parse_pathfinder_top_hits(&v);
+            }
+        }
+
+        // REST fallback only if Pathfinder returned nothing.
+        if top_hits.is_empty()
+            && res.tracks.is_empty()
+            && res.albums.is_empty()
+            && res.artists.is_empty()
+            && res.playlists.is_empty()
+        {
+            let encoded: String = url::form_urlencoded::byte_serialize(q.as_bytes()).collect();
+            let url = format!("https://api.spotify.com/v1/search?q={encoded}&type=track,artist,album,playlist&limit=5");
+            if let Ok(v) = self.web_get_raw(&client, &url).await {
+                res.tracks = v["tracks"]["items"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(parse_web_track)
+                    .collect();
+                res.artists = v["artists"]["items"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(parse_web_artist_card)
+                    .collect();
+                res.albums = v["albums"]["items"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(parse_web_album_card)
+                    .collect();
+                res.playlists = v["playlists"]["items"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(parse_web_playlist_card)
+                    .collect();
+            }
+        }
+
+        self.remember_tracks(&res.tracks);
+        Ok(build_spotify_suggestions(q, &res, top_hits))
     }
 
     async fn playlist_pathfinder_only(&self, client: &base::Client, id: &str, limit: usize) -> Result<SpotifyCollection> {
@@ -2129,6 +2204,191 @@ fn parse_pathfinder_search(query: &str, v: &Value) -> SpotifySearchResults {
     out
 }
 
+fn spotify_card_to_hit(c: &SpotifyCard) -> Card {
+    let thumbs: Vec<Thumb> = c
+        .art
+        .iter()
+        .map(|u| Thumb {
+            url: u.clone(),
+            width: 300,
+            height: 300,
+        })
+        .collect();
+    match &c.kind {
+        SpotifyCardKind::Artist(id) => Card {
+            title: c.title.clone(),
+            subtitle: "Artist".into(),
+            thumbs,
+            target: Target::Artist(format!("sp:artist:{id}")),
+            round: true,
+            links: Vec::new(),
+            album: None,
+        },
+        SpotifyCardKind::Album(id) => {
+            let sub = if c.subtitle.is_empty() || c.subtitle == "Album" {
+                crate::tr!("ui-album").to_owned()
+            } else {
+                format!("{} • {}", crate::tr!("ui-album"), c.subtitle)
+            };
+            Card {
+                title: c.title.clone(),
+                subtitle: sub,
+                thumbs,
+                target: Target::Album(format!("sp:album:{id}")),
+                round: false,
+                links: Vec::new(),
+                album: None,
+            }
+        }
+        SpotifyCardKind::Playlist(id) => {
+            let sub = if c.subtitle.is_empty() {
+                crate::tr!("transfer-playlist").to_owned()
+            } else {
+                format!("{} • {}", crate::tr!("transfer-playlist"), c.subtitle)
+            };
+            Card {
+                title: c.title.clone(),
+                subtitle: sub,
+                thumbs,
+                target: Target::Playlist(format!("sp:playlist:{id}")),
+                round: false,
+                links: Vec::new(),
+                album: None,
+            }
+        }
+    }
+}
+
+fn spotify_track_to_hit(t: &SpotifyTrack) -> Card {
+    let tr = t.to_track();
+    let artists = tr.artist_line();
+    let subtitle = if artists.is_empty() {
+        crate::tr!("ui-song").to_owned()
+    } else {
+        format!("{} • {artists}", crate::tr!("ui-song"))
+    };
+    Card {
+        title: tr.title.clone(),
+        subtitle,
+        thumbs: tr.thumbs.clone(),
+        target: Target::Song(tr),
+        round: false,
+        links: Vec::new(),
+        album: None,
+    }
+}
+
+fn card_dedup_key(c: &Card) -> String {
+    match &c.target {
+        Target::Song(t) => format!("song:{}", t.id),
+        Target::Artist(id) => format!("artist:{id}"),
+        Target::Album(id) => format!("album:{id}"),
+        Target::Playlist(id) => format!("playlist:{id}"),
+    }
+}
+
+fn parse_pathfinder_top_hits(v: &Value) -> Vec<Card> {
+    let mut hits = Vec::new();
+    let items = &v["data"]["searchV2"]["topResultsV2"]["itemsV2"];
+    for it in items.as_array().into_iter().flatten() {
+        let wrapper = if it["item"].is_object() { &it["item"] } else { it };
+        let data = if wrapper["data"].is_object() { &wrapper["data"] } else { wrapper };
+        let uri = data["uri"].as_str().or_else(|| wrapper["uri"].as_str());
+        if uri.is_some_and(|u| u.starts_with("spotify:track:")) {
+            if let Some(t) = parse_pathfinder_track_with_uri(data, uri) {
+                hits.push(spotify_track_to_hit(&t));
+            }
+        } else if let Some(card) = parse_pf_card_wrapper(wrapper) {
+            hits.push(spotify_card_to_hit(&card));
+        }
+    }
+    hits
+}
+
+fn build_spotify_suggestions(
+    query: &str,
+    res: &SpotifySearchResults,
+    top_hits: Vec<Card>,
+) -> (Vec<String>, Vec<Card>) {
+    let q_low = query.trim().to_ascii_lowercase();
+    let mut terms: Vec<String> = Vec::new();
+    let mut seen_terms: HashSet<String> = HashSet::new();
+    let mut push_term = |raw: &str| {
+        let s = raw.trim();
+        if s.is_empty() || terms.len() >= 5 {
+            return;
+        }
+        let low = s.to_ascii_lowercase();
+        if seen_terms.insert(low) {
+            terms.push(s.to_owned());
+        }
+    };
+
+    // Prioritize prefix / substring matches across artists, tracks, albums, and playlists
+    // so autocomplete terms feel immediately relevant as the user types.
+    let mut prefix_candidates: Vec<String> = Vec::new();
+    let mut other_candidates: Vec<String> = Vec::new();
+    let mut classify = |s: &str| {
+        let s = s.trim();
+        if s.is_empty() {
+            return;
+        }
+        let low = s.to_ascii_lowercase();
+        if low.starts_with(&q_low) || low.contains(&q_low) {
+            prefix_candidates.push(s.to_owned());
+        } else {
+            other_candidates.push(s.to_owned());
+        }
+    };
+
+    for a in res.artists.iter().take(3) {
+        classify(&a.title);
+    }
+    for t in res.tracks.iter().take(4) {
+        classify(&t.title);
+    }
+    for a in res.albums.iter().take(2) {
+        classify(&a.title);
+    }
+    for p in res.playlists.iter().take(2) {
+        classify(&p.title);
+    }
+
+    for s in prefix_candidates.into_iter().chain(other_candidates) {
+        push_term(&s);
+    }
+
+    // Build instant hits (top results first, then top artists, songs, albums, playlists).
+    let mut hits: Vec<Card> = Vec::new();
+    let mut seen_hits: HashSet<String> = HashSet::new();
+    let mut push_hit = |c: Card| {
+        if hits.len() >= 6 {
+            return;
+        }
+        if seen_hits.insert(card_dedup_key(&c)) {
+            hits.push(c);
+        }
+    };
+
+    for c in top_hits {
+        push_hit(c);
+    }
+    for a in res.artists.iter().take(2) {
+        push_hit(spotify_card_to_hit(a));
+    }
+    for t in res.tracks.iter().take(3) {
+        push_hit(spotify_track_to_hit(t));
+    }
+    for a in res.albums.iter().take(2) {
+        push_hit(spotify_card_to_hit(a));
+    }
+    for p in res.playlists.iter().take(1) {
+        push_hit(spotify_card_to_hit(p));
+    }
+
+    (terms, hits)
+}
+
 fn parse_pf_card_wrapper(wrapper: &Value) -> Option<SpotifyCard> {
     let content = if wrapper["content"].is_object() {
         &wrapper["content"]
@@ -2477,6 +2737,52 @@ mod tests {
         svc.clear_account_caches();
         assert!(svc.load_cached_home().is_none());
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn spotify_suggestions_builds_terms_and_deduped_top_hits() {
+        let res = SpotifySearchResults {
+            query: "daft".into(),
+            artists: vec![SpotifyCard {
+                title: "Daft Punk".into(),
+                subtitle: "Artist".into(),
+                art: Some("https://img/dp.jpg".into()),
+                kind: SpotifyCardKind::Artist("4tZwfgrHOc3mvqYlEYSvVi".into()),
+                tracks_count: None,
+            }],
+            tracks: vec![SpotifyTrack {
+                id: "2Foc5Q5nqNiosCNqttzHof".into(),
+                title: "Get Lucky".into(),
+                artists: vec!["Daft Punk".into()],
+                artist_ids: vec!["4tZwfgrHOc3mvqYlEYSvVi".into()],
+                album: Some("Random Access Memories".into()),
+                album_id: Some("4m2880jivSbbyEGAKfITCa".into()),
+                art: Some("https://img/ram.jpg".into()),
+                duration_sec: Some(248),
+                isrc: None,
+                explicit: false,
+            }],
+            albums: vec![SpotifyCard {
+                title: "Discovery".into(),
+                subtitle: "Daft Punk".into(),
+                art: None,
+                kind: SpotifyCardKind::Album("2noRn2Aes5aoNVsU6iWThc".into()),
+                tracks_count: None,
+            }],
+            playlists: Vec::new(),
+        };
+        let top = vec![spotify_card_to_hit(&res.artists[0])];
+        let (terms, hits) = build_spotify_suggestions("daft", &res, top);
+        assert_eq!(terms.first().map(String::as_str), Some("Daft Punk"));
+        assert!(terms.iter().any(|t| t == "Get Lucky"));
+        // Artist from top_hits is deduplicated against res.artists
+        let artist_hits = hits
+            .iter()
+            .filter(|c| matches!(&c.target, Target::Artist(id) if id == "sp:artist:4tZwfgrHOc3mvqYlEYSvVi"))
+            .count();
+        assert_eq!(artist_hits, 1);
+        assert!(hits.iter().any(|c| matches!(&c.target, Target::Song(t) if t.id == "sp:2Foc5Q5nqNiosCNqttzHof")));
+        assert!(hits.iter().any(|c| matches!(&c.target, Target::Album(id) if id == "sp:album:2noRn2Aes5aoNVsU6iWThc")));
     }
 
     /// Live mutation round-trip (`YTM_SPOTIFY_LIVE_DATA_DIR=... cargo test spotify_mutations_live -- --ignored --nocapture`).
