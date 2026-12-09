@@ -3,7 +3,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock, Weak};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
@@ -13,7 +13,7 @@ use md5::{Digest as _, Md5};
 use rquickjs::{Context, Function, Runtime};
 use sha1::Sha1;
 use sha2::Sha256;
-use tokio::sync::{oneshot, watch};
+use tokio::sync::{Semaphore, oneshot, watch};
 
 const PRELUDE: &str = include_str!("prelude.js");
 const MAX_LOGS_PER_EXT: usize = 80;
@@ -21,7 +21,12 @@ const MAX_GLOBAL_LOGS: usize = 250;
 const DEFAULT_HTTP_TIMEOUT_MS: u64 = 8_000;
 const MAX_HTTP_TIMEOUT_MS: u64 = 30_000;
 const BOOT_TIMEOUT: Duration = Duration::from_secs(6);
-const RACE_LANE_TIMEOUT: Duration = Duration::from_secs(12);
+const RACE_LANE_TIMEOUT: Duration = Duration::from_secs(18);
+
+fn zarz_dl_gate() -> &'static Semaphore {
+    static GATE: OnceLock<Semaphore> = OnceLock::new();
+    GATE.get_or_init(|| Semaphore::new(1))
+}
 
 #[derive(Clone, Debug)]
 #[allow(dead_code)]
@@ -1158,10 +1163,10 @@ async fn execute_http_cancelable(
         tokio::select! {
             biased;
             _ = ctrl.cancelled() => HttpReplyOut::cancelled(),
-            reply = execute_http(http, input) => reply,
+            reply = execute_http(http, input, Some(ctrl)) => reply,
         }
     } else {
-        execute_http(http, input).await
+        execute_http(http, input, None).await
     }
 }
 
@@ -1189,7 +1194,7 @@ async fn execute_http_all(http: &reqwest::Client, reqs: Vec<HttpReqInput>) -> Ve
     let mut set = tokio::task::JoinSet::new();
     for (idx, req) in reqs.into_iter().enumerate() {
         let client = http.clone();
-        set.spawn(async move { (idx, execute_http(&client, req).await) });
+        set.spawn(async move { (idx, execute_http(&client, req, None).await) });
     }
     let mut indexed = Vec::new();
     while let Some(res) = set.join_next().await {
@@ -1201,7 +1206,7 @@ async fn execute_http_all(http: &reqwest::Client, reqs: Vec<HttpReqInput>) -> Ve
     indexed.into_iter().map(|(_, r)| r).collect()
 }
 
-async fn execute_http(http: &reqwest::Client, input: HttpReqInput) -> HttpReplyOut {
+async fn execute_http(http: &reqwest::Client, input: HttpReqInput, ctrl: Option<&JobControl>) -> HttpReplyOut {
     let Ok(parsed) = reqwest::Url::parse(&input.url) else {
         return HttpReplyOut {
             status: 0,
@@ -1228,11 +1233,38 @@ async fn execute_http(http: &reqwest::Client, input: HttpReqInput) -> HttpReplyO
         .trim()
         .to_ascii_uppercase();
     let req_method = method.parse::<reqwest::Method>().unwrap_or(reqwest::Method::GET);
-    let timeout_ms = input
+    let is_gateway_dl = req_method == reqwest::Method::POST && parsed.path().contains("/dl/");
+    let is_zarz_dl = is_gateway_dl
+        && parsed
+            .host_str()
+            .is_some_and(|h| h.eq_ignore_ascii_case("api.zarz.moe"));
+
+    // Serialize concurrent `/dl/` gateway calls across extensions so hedged lookup
+    // doesn't trigger `429 V2_BUSY` on api.zarz.moe for the same track.
+    let _zarz_permit = if is_zarz_dl {
+        Some(zarz_dl_gate().acquire().await.ok())
+    } else {
+        None
+    };
+
+    let mut timeout_ms = input
         .timeout_ms
         .or(input.timeout)
         .unwrap_or(DEFAULT_HTTP_TIMEOUT_MS)
         .clamp(400, MAX_HTTP_TIMEOUT_MS);
+    if is_gateway_dl {
+        // Hi-Res FLAC generation on `/dl/tid` & `/dl/qbz` routinely takes 7-11s;
+        // enforce a 12s minimum floor (capped by remaining job budget) so connect+read
+        // splitting inside JS doesn't abort the request right before it finishes.
+        timeout_ms = timeout_ms.max(12_000).min(MAX_HTTP_TIMEOUT_MS);
+        if let Some(c) = ctrl {
+            let rem = c.deadline.saturating_duration_since(Instant::now()).as_millis() as u64;
+            if rem < 400 {
+                return HttpReplyOut::cancelled();
+            }
+            timeout_ms = timeout_ms.min(rem);
+        }
+    }
 
     // Always pull the live proxy-aware client (respects VPN/proxy resets made after startup).
     let active_http = crate::proxy::http();

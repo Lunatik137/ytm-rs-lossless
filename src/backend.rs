@@ -3360,6 +3360,12 @@ impl Backend {
                 {
                     Ok(found) => return (Some(found), all_trace),
                     Err(e) => {
+                        let fail_ms = t0.elapsed().as_millis() as u64;
+                        self.ext.record_cdn_failure(
+                            &ext_id,
+                            fail_ms,
+                            &format!("cdn-probe-failed: {e:#}"),
+                        );
                         log::warn!(
                             "ext FLAC CDN probe failed for {ext_name} on {video_id} ({e:#}); {}",
                             if is_pinned && !pinned_retried {

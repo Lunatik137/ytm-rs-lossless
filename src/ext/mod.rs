@@ -16,9 +16,9 @@ use serde::{Deserialize, Serialize};
 
 use runtime::{AuthUiState, ExtLogEntry, ExtShared, ExtWorker};
 
-pub const PLAY_EXT_WAIT: Duration = Duration::from_secs(14);
-pub const PINNED_EXT_WAIT: Duration = Duration::from_secs(20);
-pub const PREFETCH_EXT_WAIT: Duration = Duration::from_secs(18);
+pub const PLAY_EXT_WAIT: Duration = Duration::from_secs(20);
+pub const PINNED_EXT_WAIT: Duration = Duration::from_secs(24);
+pub const PREFETCH_EXT_WAIT: Duration = Duration::from_secs(22);
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "mode", rename_all = "kebab-case")]
@@ -641,6 +641,10 @@ impl ExtManager {
             ext.worker.shared.logs.lock().unwrap().clear();
         }
         (self.wake)();
+    }
+
+    pub fn record_cdn_failure(&self, ext_id: &str, elapsed_ms: u64, reason: &str) {
+        self.health.record_failure(ext_id, elapsed_ms, reason, crate::unix_secs());
     }
 
     pub fn set_enabled(&self, id: &str, enabled: bool) {
@@ -2187,6 +2191,130 @@ myspoti.provide("audio.source", function(track) {
         super::seed_starter_extensions_from(&src, &exts_dir, &exts_file);
         assert!(!exts_dir.join("demo.ext").exists());
 
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    #[ignore = "live network check: resolve 24-bit Hi-Res FLAC via installed extensions"]
+    fn live_resolve_secret_24bit() {
+        let live_data = std::env::var_os("APPDATA")
+            .map(|a| PathBuf::from(a).join("ytm-rs").join("data"))
+            .expect("APPDATA env missing");
+        let tmp = std::env::temp_dir().join(format!("ytm-ext-live-secret-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join("extensions")).unwrap();
+
+        for fname in ["extensions.json", "ext_health.json", "ext_stores.json"] {
+            let p = live_data.join(fname);
+            if p.is_file() {
+                let _ = std::fs::copy(&p, tmp.join(fname));
+            }
+        }
+        for ext_id in [
+            "aura.eclipse.tigro",
+            "codeberg.kotazi_dev.lossless",
+            "community.spotiflacbridge",
+            "audio.lossless.flac",
+        ] {
+            let src = live_data.join("extensions").join(ext_id);
+            let dst = tmp.join("extensions").join(ext_id);
+            if src.is_dir() {
+                std::fs::create_dir_all(&dst).unwrap();
+                for f in ["manifest.json", "main.js", "storage.json"] {
+                    let fp = src.join(f);
+                    if fp.is_file() {
+                        let _ = std::fs::copy(&fp, dst.join(f));
+                    }
+                }
+            }
+        }
+
+        let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        let http = crate::proxy::http();
+        let catalog = Arc::new(crate::catalog::Client::new(http.clone(), &tmp));
+        let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+        let notify: Arc<dyn Fn(String, String) + Send + Sync> = Arc::new(|_, _| {});
+        let mgr = ExtManager::new(tmp.clone(), rt.handle().clone(), http.clone(), catalog, wake, notify);
+
+        let track = ExtTrackInput {
+            id: "sp:4TmcmTzr88j02kCDh19VNt".into(),
+            title: "SECRET (feat. Quang Hùng MasterD, CODYNAMVO, CONGB & Wren Evans)".into(),
+            artist: "TINH HÀ \"SAY HI\", Quang Hùng MasterD, CODYNAMVO, CONGB, Wren Evans".into(),
+            artists: vec![
+                "TINH HÀ \"SAY HI\"".into(),
+                "Quang Hùng MasterD".into(),
+                "CODYNAMVO".into(),
+                "CONGB".into(),
+                "Wren Evans".into(),
+            ],
+            album: Some("SECRET".into()),
+            duration_ms: Some(281_000),
+            isrc: Some("VNA0R2602500".into()),
+            explicit: Some(false),
+            ahead: false,
+            again: false,
+            test: false,
+            quality: Some("hi-res".into()),
+        };
+
+        let mut excluded: Vec<String> = Vec::new();
+        let mut playable_24bit = None;
+        for attempt in 0..4 {
+            let (resolved_opt, trace) = rt.block_on(mgr.resolve_audio_excluding(track.clone(), PLAY_EXT_WAIT, &excluded));
+            eprintln!("ATTEMPT {attempt} TRACE: {trace:#?}");
+            let Some(resolved) = resolved_opt else {
+                break;
+            };
+            eprintln!(
+                "ATTEMPT {attempt} CANDIDATE: ext={} provider={} codec={} lossless={} bits={:?} sr={:?} mpd={}",
+                resolved.ext_id,
+                resolved.provider,
+                resolved.codec,
+                resolved.lossless,
+                resolved.bit_depth,
+                resolved.sample_rate,
+                resolved.parsed_mpd.is_some()
+            );
+            if let Some(mpd) = &resolved.parsed_mpd {
+                let first_seg = mpd.init_url.as_ref().or_else(|| mpd.segments.first().map(|(_, u)| u)).unwrap().clone();
+                let resp = rt.block_on(async { http.get(&first_seg).send().await }).expect("DASH init GET");
+                eprintln!("DASH init probe status={} len={:?}", resp.status(), resp.content_length());
+                assert!(resp.status().is_success(), "DASH init failed: {}", resp.status());
+                playable_24bit = Some(resolved);
+                break;
+            } else if let Some(url) = &resolved.url {
+                let url = url.clone();
+                let resp = rt.block_on(async {
+                    match http.get(&url).header("Range", "bytes=0-15").send().await {
+                        Ok(r) if r.status().is_success() || r.status().as_u16() == 206 => {
+                            let bytes = r.bytes().await.unwrap_or_default();
+                            Ok((true, bytes))
+                        }
+                        Ok(r) => Err(format!("status={}", r.status())),
+                        Err(e) => Err(format!("{e:#}")),
+                    }
+                });
+                match resp {
+                    Ok((_, bytes)) => {
+                        eprintln!("Direct CDN probe OK: head={:?}", bytes.get(..4));
+                        playable_24bit = Some(resolved);
+                        break;
+                    }
+                    Err(msg) => {
+                        eprintln!("Direct CDN probe failed ({msg}) -> excluding {}", resolved.ext_id);
+                        mgr.record_cdn_failure(&resolved.ext_id, 1200, &msg);
+                        excluded.push(resolved.ext_id);
+                    }
+                }
+            } else {
+                excluded.push(resolved.ext_id);
+            }
+        }
+
+        let res = playable_24bit.expect("expected playable lossless stream for SECRET (VNA0R2602500)");
+        assert!(res.lossless, "expected lossless stream");
+        assert_eq!(res.bit_depth, Some(24), "expected 24-bit Hi-Res FLAC, got {:?}", res);
+        drop(mgr);
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }
