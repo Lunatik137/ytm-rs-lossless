@@ -15,6 +15,9 @@ import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
 import com.google.common.util.concurrent.MoreExecutors
 import com.ytmrs.lossless.data.*
+import com.ytmrs.lossless.ui.ArtworkPalette
+import com.ytmrs.lossless.ui.basePaletteFor
+import com.ytmrs.lossless.ui.extractArtworkPalette
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -23,8 +26,11 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
 import okhttp3.OkHttpClient
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.random.Random
 
 data class AppUiState(
@@ -36,12 +42,18 @@ data class AppUiState(
     val loadingCollection: Boolean = false,
     val error: String? = null,
 
-    // Account & Engine Settings (zero PC connection required)
+    // Settings & Theme
+    val settings: AppSettings = AppSettings(),
+    val artworkPalette: ArtworkPalette = ArtworkPalette(),
+    val settingsSection: String? = null,
+    val settingsQuery: String = "",
+
+    // Account state
     val ytmSignedIn: Boolean = false,
     val spotifySignedIn: Boolean = false,
-    val qualityMode: AudioQualityMode = AudioQualityMode.AUTO_LOSSLESS,
     val activeLogin: PlatformMode? = null,
-    val selectedYtmMood: String = "All",
+    val selectedYtmMood: String = "Tất cả",
+    val selectedSpotifyFilter: String = "Tất cả",
 
     // Home, Library & Detail Navigation
     val ytmHome: YtmHomeResponse = YtmHomeResponse(),
@@ -63,16 +75,24 @@ data class AppUiState(
     val queue: List<TrackItem> = emptyList(),
     val queueIndex: Int = -1,
     val isPlaying: Boolean = false,
+    val isResolving: Boolean = false,
     val isBuffering: Boolean = false,
     val positionMs: Long = 0L,
     val durationMs: Long = 0L,
     val qualityBadge: String = "",
     val sourceLabel: String = "",
     val lyrics: LyricsResponse = LyricsResponse(),
+    val translatingLyrics: Boolean = false,
     val nowPlayingOpen: Boolean = false,
     val shuffleEnabled: Boolean = false,
     val repeatOne: Boolean = false,
-    val likedIds: Set<String> = emptySet()
+    val likedIds: Set<String> = emptySet(),
+
+    // Timers & A-B Loop
+    val sleepTimerRemainingMs: Long = 0L,
+    val sleepAfterCurrentTrack: Boolean = false,
+    val abLoopStartMs: Long? = null,
+    val abLoopEndMs: Long? = null
 ) {
     val currentTrack: TrackItem?
         get() = queue.getOrNull(queueIndex)
@@ -86,12 +106,13 @@ data class AppUiState(
 
 class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     private val prefs = app.getSharedPreferences("ytm_rs_android", Context.MODE_PRIVATE)
+    private val cacheJson = Json { ignoreUnknownKeys = true; isLenient = true; encodeDefaults = true }
 
     private val http = OkHttpClient.Builder()
         .followRedirects(true)
         .followSslRedirects(true)
-        .connectTimeout(20, TimeUnit.SECONDS)
-        .readTimeout(25, TimeUnit.SECONDS)
+        .connectTimeout(12, TimeUnit.SECONDS)
+        .readTimeout(20, TimeUnit.SECONDS)
         .build()
 
     private val ytm = YtmEngine(http)
@@ -106,37 +127,58 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     private var controller: MediaController? = null
     private var suggestJob: Job? = null
     private var playJob: Job? = null
+    private var paletteJob: Job? = null
+    private var translateJob: Job? = null
+    private val playSeq = AtomicLong(0L)
+    private var activePlaySeq = 0L
 
     init {
-        restorePreferences()
+        restorePreferencesAndCaches()
         connectController()
-        startProgressTicker()
+        startTicker()
         refreshDownloads()
         refreshAll()
     }
 
-    private fun restorePreferences() {
+    private fun restorePreferencesAndCaches() {
         val ytmCookie = prefs.getString("ytm_cookie", null)?.takeIf { it.isNotBlank() }
         val spDc = prefs.getString("spotify_sp_dc", null)?.takeIf { it.isNotBlank() }
         ytm.cookie = ytmCookie
         spotify.spDc = spDc
 
-        val qMode = runCatching {
-            AudioQualityMode.valueOf(prefs.getString("quality_mode", AudioQualityMode.AUTO_LOSSLESS.name)!!)
-        }.getOrDefault(AudioQualityMode.AUTO_LOSSLESS)
+        val loadedSettings = AppSettings.load(prefs)
+        AudioFxBridge.apply(loadedSettings)
 
         val recentYt = prefs.getString("recent_yt", "")
             ?.split("\n")?.map { it.trim() }?.filter { it.isNotEmpty() }.orEmpty()
         val recentSp = prefs.getString("recent_sp", "")
             ?.split("\n")?.map { it.trim() }?.filter { it.isNotEmpty() }.orEmpty()
 
+        val cachedYtmHome = prefs.getString("cache_ytm_home", null)?.let {
+            runCatching { cacheJson.decodeFromString<YtmHomeResponse>(it) }.getOrNull()
+        } ?: YtmHomeResponse()
+        val cachedSpHome = prefs.getString("cache_sp_home", null)?.let {
+            runCatching { cacheJson.decodeFromString<SpotifyHomeResponse>(it) }.getOrNull()
+        } ?: SpotifyHomeResponse()
+        val cachedYtmLib = prefs.getString("cache_ytm_lib", null)?.let {
+            runCatching { cacheJson.decodeFromString<YtmLibraryResponse>(it) }.getOrNull()
+        } ?: YtmLibraryResponse()
+        val cachedSpLib = prefs.getString("cache_sp_lib", null)?.let {
+            runCatching { cacheJson.decodeFromString<SpotifyLibraryResponse>(it) }.getOrNull()
+        } ?: SpotifyLibraryResponse()
+
         _ui.update {
             it.copy(
+                settings = loadedSettings,
+                artworkPalette = basePaletteFor(PlatformMode.YOUTUBE, loadedSettings.themePreset),
                 ytmSignedIn = ytm.isSignedIn,
                 spotifySignedIn = spotify.isSignedIn,
-                qualityMode = qMode,
                 recentSearchesYt = recentYt,
-                recentSearchesSp = recentSp
+                recentSearchesSp = recentSp,
+                ytmHome = cachedYtmHome,
+                spotifyHome = cachedSpHome,
+                ytmLibrary = cachedYtmLib,
+                spotifyLibrary = cachedSpLib
             )
         }
     }
@@ -149,12 +191,15 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
             {
                 runCatching { future.get() }.onSuccess { mc ->
                     controller = mc
+                    mc.setPlaybackSpeed(_ui.value.settings.playbackSpeed)
                     mc.addListener(object : Player.Listener {
                         override fun onIsPlayingChanged(isPlaying: Boolean) {
+                            if (_ui.value.isResolving && isPlaying) return
                             _ui.update { it.copy(isPlaying = isPlaying) }
                         }
 
                         override fun onPlaybackStateChanged(playbackState: Int) {
+                            if (_ui.value.isResolving) return
                             val buffering = playbackState == Player.STATE_BUFFERING
                             val dur = mc.duration.takeIf { it > 0L }
                             _ui.update { st ->
@@ -172,7 +217,8 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
                             _ui.update {
                                 it.copy(
                                     isBuffering = false,
-                                    error = "Stream error: ${error.localizedMessage ?: "playback failed"}"
+                                    isResolving = false,
+                                    error = "Lỗi phát nhạc: ${error.localizedMessage ?: "không phát được luồng này"}"
                                 )
                             }
                         }
@@ -183,20 +229,40 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         )
     }
 
-    private fun startProgressTicker() {
+    private fun startTicker() {
         viewModelScope.launch {
             while (isActive) {
+                val st = _ui.value
                 val mc = controller
-                if (mc != null) {
+                if (mc != null && !st.isResolving) {
                     val pos = mc.currentPosition.coerceAtLeast(0L)
                     val playerDur = mc.duration.takeIf { it > 0L }
-                    _ui.update { st ->
-                        val fallbackDur = st.currentTrack?.effectiveDurationSec?.toLong()?.times(1000L) ?: 0L
-                        val dur = playerDur ?: st.durationMs.takeIf { it > 0L } ?: fallbackDur
-                        st.copy(
+
+                    // A-B Loop enforcement
+                    val abA = st.abLoopStartMs
+                    val abB = st.abLoopEndMs
+                    if (abA != null && abB != null && abB > abA + 500L && pos >= abB && mc.isPlaying) {
+                        mc.seekTo(abA)
+                    }
+
+                    _ui.update { cur ->
+                        val fallbackDur = cur.currentTrack?.effectiveDurationSec?.toLong()?.times(1000L) ?: 0L
+                        val dur = playerDur ?: cur.durationMs.takeIf { it > 0L } ?: fallbackDur
+                        cur.copy(
                             positionMs = if (dur > 0L) pos.coerceIn(0L, dur) else pos,
                             durationMs = dur
                         )
+                    }
+                }
+
+                // Sleep timer countdown
+                if (st.sleepTimerRemainingMs > 0L) {
+                    val nextRem = (st.sleepTimerRemainingMs - 250L).coerceAtLeast(0L)
+                    if (nextRem == 0L) {
+                        controller?.pause()
+                        _ui.update { it.copy(sleepTimerRemainingMs = 0L, isPlaying = false) }
+                    } else {
+                        _ui.update { it.copy(sleepTimerRemainingMs = nextRem) }
                     }
                 }
                 delay(250)
@@ -206,6 +272,10 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
 
     private fun handleTrackEnded() {
         val st = _ui.value
+        if (st.sleepAfterCurrentTrack) {
+            _ui.update { it.copy(sleepAfterCurrentTrack = false, isPlaying = false) }
+            return
+        }
         if (st.repeatOne) {
             controller?.seekTo(0L)
             controller?.play()
@@ -217,7 +287,52 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
             playCurrent()
             return
         }
-        nextTrack()
+        if (st.settings.autoplay) {
+            nextTrack()
+        } else {
+            _ui.update { it.copy(isPlaying = false, positionMs = 0L) }
+        }
+    }
+
+    fun updateSettings(transform: (AppSettings) -> AppSettings) {
+        val prev = _ui.value.settings
+        val next = transform(prev).clamped()
+        AppSettings.save(prefs, next)
+        AudioFxBridge.apply(next)
+        if (prev.playbackSpeed != next.playbackSpeed) {
+            controller?.setPlaybackSpeed(next.playbackSpeed)
+        }
+        _ui.update { st ->
+            val updatedPalette = if (prev.dynamicColor != next.dynamicColor || prev.themePreset != next.themePreset) {
+                basePaletteFor(st.platform, next.themePreset)
+            } else {
+                st.artworkPalette
+            }
+            st.copy(settings = next, artworkPalette = updatedPalette)
+        }
+        if ((prev.dynamicColor != next.dynamicColor && next.dynamicColor) ||
+            (prev.themePreset != next.themePreset && next.dynamicColor)
+        ) {
+            refreshArtworkPalette(_ui.value.currentTrack?.thumb)
+        }
+        if (prev.lyricsTranslateLang != next.lyricsTranslateLang) {
+            applyTranslationIfNeeded(_ui.value.currentTrack?.id, _ui.value.lyrics, next.lyricsTranslateLang)
+        }
+    }
+
+    private fun refreshArtworkPalette(thumbUrl: String?) {
+        val st = _ui.value
+        if (!st.settings.dynamicColor || thumbUrl.isNullOrBlank()) {
+            _ui.update { it.copy(artworkPalette = basePaletteFor(it.platform, it.settings.themePreset)) }
+            return
+        }
+        paletteJob?.cancel()
+        paletteJob = viewModelScope.launch {
+            val extracted = extractArtworkPalette(getApplication(), thumbUrl)
+            if (extracted != null && _ui.value.settings.dynamicColor) {
+                _ui.update { it.copy(artworkPalette = extracted) }
+            }
+        }
     }
 
     fun refreshDownloads() {
@@ -231,12 +346,14 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         if (_ui.value.platform == to) return
         suggestJob?.cancel()
         _ui.update {
+            val fallbackPal = basePaletteFor(to, it.settings.themePreset)
             it.copy(
                 platform = to,
                 searchQuery = "",
                 suggest = SuggestResponse(),
                 searchResults = null,
                 collectionDetail = null,
+                artworkPalette = if (it.settings.dynamicColor && it.currentTrack != null) it.artworkPalette else fallbackPal,
                 error = null
             )
         }
@@ -256,13 +373,16 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun setNowPlayingOpen(open: Boolean) {
-        _ui.update { it.copy(nowPlayingOpen = open) }
+    fun openSettingsSection(section: String?) {
+        _ui.update { it.copy(settingsSection = section) }
     }
 
-    fun setQualityMode(mode: AudioQualityMode) {
-        prefs.edit().putString("quality_mode", mode.name).apply()
-        _ui.update { it.copy(qualityMode = mode) }
+    fun onSettingsQueryChanged(q: String) {
+        _ui.update { it.copy(settingsQuery = q, settingsSection = null) }
+    }
+
+    fun setNowPlayingOpen(open: Boolean) {
+        _ui.update { it.copy(nowPlayingOpen = open) }
     }
 
     fun openLogin(platform: PlatformMode) {
@@ -312,12 +432,39 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     fun selectYtmMood(mood: String) {
         if (_ui.value.selectedYtmMood == mood) return
         _ui.update { it.copy(selectedYtmMood = mood) }
-        loadHome(force = true)
+        val apiMood = when (mood) {
+            "Thư giãn" -> "Relax"
+            "Nạp năng lượng" -> "Energize"
+            "Tập thể dục" -> "Workout"
+            "Tập trung" -> "Focus"
+            "Đi làm" -> "Commute"
+            else -> "All"
+        }
+        loadHome(force = true, moodOverride = apiMood)
+    }
+
+    fun selectSpotifyFilter(filter: String) {
+        _ui.update { it.copy(selectedSpotifyFilter = filter) }
     }
 
     fun refreshAll() {
         loadHome(force = true)
         loadLibrary(force = true)
+    }
+
+    fun clearSearchHistory() {
+        prefs.edit().remove("recent_yt").remove("recent_sp").apply()
+        _ui.update { it.copy(recentSearchesYt = emptyList(), recentSearchesSp = emptyList()) }
+    }
+
+    fun clearAppCache() {
+        prefs.edit()
+            .remove("cache_ytm_home")
+            .remove("cache_sp_home")
+            .remove("cache_ytm_lib")
+            .remove("cache_sp_lib")
+            .apply()
+        refreshAll()
     }
 
     private fun loadHomeIfNeeded() {
@@ -330,9 +477,16 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         if (empty) loadHome(force = false)
     }
 
-    fun loadHome(force: Boolean = true) {
+    fun loadHome(force: Boolean = true, moodOverride: String? = null) {
         val mode = _ui.value.platform
-        val mood = _ui.value.selectedYtmMood
+        val mood = moodOverride ?: when (_ui.value.selectedYtmMood) {
+            "Thư giãn" -> "Relax"
+            "Nạp năng lượng" -> "Energize"
+            "Tập thể dục" -> "Workout"
+            "Tập trung" -> "Focus"
+            "Đi làm" -> "Commute"
+            else -> "All"
+        }
         if (!force && _ui.value.loadingHome) return
         viewModelScope.launch {
             _ui.update { it.copy(loadingHome = true, error = null) }
@@ -344,13 +498,23 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
             }.onSuccess { result ->
                 _ui.update { st ->
                     when (result) {
-                        is YtmHomeResponse -> st.copy(ytmHome = result, loadingHome = false)
-                        is SpotifyHomeResponse -> st.copy(spotifyHome = result, loadingHome = false)
+                        is YtmHomeResponse -> {
+                            runCatching {
+                                prefs.edit().putString("cache_ytm_home", cacheJson.encodeToString(result)).apply()
+                            }
+                            st.copy(ytmHome = result, loadingHome = false)
+                        }
+                        is SpotifyHomeResponse -> {
+                            runCatching {
+                                prefs.edit().putString("cache_sp_home", cacheJson.encodeToString(result)).apply()
+                            }
+                            st.copy(spotifyHome = result, loadingHome = false)
+                        }
                         else -> st.copy(loadingHome = false)
                     }
                 }
             }.onFailure { e ->
-                _ui.update { it.copy(loadingHome = false, error = e.message ?: "Failed to load Home") }
+                _ui.update { it.copy(loadingHome = false, error = e.message ?: "Không tải được trang chủ") }
             }
         }
     }
@@ -375,11 +539,17 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
                     PlatformMode.YOUTUBE -> {
                         val lib = ytm.library()
                         val likedSet = lib.liked.map { it.id }.toSet()
+                        runCatching {
+                            prefs.edit().putString("cache_ytm_lib", cacheJson.encodeToString(lib)).apply()
+                        }
                         _ui.update { it.copy(ytmLibrary = lib, likedIds = it.likedIds + likedSet) }
                     }
                     PlatformMode.SPOTIFY -> {
                         val lib = spotify.library()
                         val likedSet = lib.likedTracks.map { it.id }.toSet()
+                        runCatching {
+                            prefs.edit().putString("cache_sp_lib", cacheJson.encodeToString(lib)).apply()
+                        }
                         _ui.update { it.copy(spotifyLibrary = lib, likedIds = it.likedIds + likedSet) }
                     }
                 }
@@ -439,7 +609,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         }
         val mode = _ui.value.platform
         suggestJob = viewModelScope.launch {
-            delay(220)
+            delay(200)
             runCatching {
                 when (mode) {
                     PlatformMode.YOUTUBE -> ytm.suggestions(q)
@@ -497,35 +667,58 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
 
     private fun playCurrent() {
         val track = _ui.value.currentTrack ?: return
+        val mySeq = playSeq.incrementAndGet()
+        activePlaySeq = mySeq
+
         playJob?.cancel()
+        translateJob?.cancel()
+
+        // STOP the previous track IMMEDIATELY so pressing Play while switching
+        // never resumes old audio!
+        controller?.let { mc ->
+            mc.pause()
+            mc.stop()
+            mc.clearMediaItems()
+        }
+
         val fallbackDur = track.effectiveDurationSec.toLong() * 1000L
         _ui.update {
             it.copy(
+                isPlaying = false,
+                isResolving = true,
                 isBuffering = true,
                 positionMs = 0L,
                 durationMs = fallbackDur,
-                qualityBadge = "Resolving...",
+                qualityBadge = "Đang tải...",
                 sourceLabel = "",
                 lyrics = LyricsResponse(),
+                abLoopStartMs = null,
+                abLoopEndMs = null,
                 error = null
             )
         }
+
+        refreshArtworkPalette(track.thumb)
+
         playJob = viewModelScope.launch {
+            // Fetch lyrics concurrently
             launch {
                 runCatching { lyricsEngine.fetch(track) }.onSuccess { lyr ->
-                    if (_ui.value.currentTrack?.id == track.id) {
+                    if (activePlaySeq == mySeq && _ui.value.currentTrack?.id == track.id) {
                         _ui.update { it.copy(lyrics = lyr) }
+                        applyTranslationIfNeeded(track.id, lyr, _ui.value.settings.lyricsTranslateLang)
                     }
                 }
             }
 
-            val qualityMode = _ui.value.qualityMode
-            runCatching { losslessResolver.resolve(track, qualityMode) }
+            val settings = _ui.value.settings
+            runCatching { losslessResolver.resolve(track, settings) }
                 .onSuccess { stream ->
-                    if (_ui.value.currentTrack?.id != track.id) return@onSuccess
+                    if (activePlaySeq != mySeq || _ui.value.currentTrack?.id != track.id) return@onSuccess
                     val dur = stream.durationMs.takeIf { it > 0L } ?: fallbackDur
                     _ui.update {
                         it.copy(
+                            isResolving = false,
                             durationMs = dur,
                             qualityBadge = stream.qualityBadge(),
                             sourceLabel = stream.sourceLabel
@@ -546,24 +739,59 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
                     }
                     controller?.let { mc ->
                         mc.setMediaItem(itemBuilder.build())
+                        mc.setPlaybackSpeed(_ui.value.settings.playbackSpeed)
                         mc.prepare()
                         mc.play()
                     }
                 }
                 .onFailure { e ->
+                    if (activePlaySeq != mySeq) return@onFailure
                     _ui.update {
                         it.copy(
+                            isResolving = false,
                             isBuffering = false,
                             qualityBadge = "",
-                            error = "Playback failed: ${e.message ?: "unknown error"}"
+                            error = "Không phát được: ${e.message ?: "lỗi kết nối"}"
                         )
                     }
                 }
         }
     }
 
+    private fun applyTranslationIfNeeded(trackId: String?, base: LyricsResponse, lang: String) {
+        translateJob?.cancel()
+        if (trackId == null || base.lines.isEmpty() || lang == "off") {
+            if (lang == "off" && base.lines.any { it.translation != null }) {
+                _ui.update { st ->
+                    st.copy(
+                        translatingLyrics = false,
+                        lyrics = st.lyrics.copy(lines = st.lyrics.lines.map { it.copy(translation = null) })
+                    )
+                }
+            }
+            return
+        }
+        translateJob = viewModelScope.launch {
+            _ui.update { it.copy(translatingLyrics = true) }
+            val translated = runCatching { lyricsEngine.translateLines(base.lines, lang) }.getOrNull()
+            _ui.update { st ->
+                if (st.currentTrack?.id == trackId && translated != null) {
+                    st.copy(translatingLyrics = false, lyrics = st.lyrics.copy(lines = translated))
+                } else {
+                    st.copy(translatingLyrics = false)
+                }
+            }
+        }
+    }
+
     fun togglePlayPause() {
+        val st = _ui.value
+        if (st.isResolving) return // Ignore while resolving so old track cannot restart
         val mc = controller ?: return
+        if (mc.mediaItemCount == 0) {
+            playCurrent()
+            return
+        }
         if (mc.isPlaying) mc.pause() else mc.play()
     }
 
@@ -573,6 +801,13 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         val target = (frac.coerceIn(0f, 1f) * dur).toLong()
         controller?.seekTo(target)
         _ui.update { it.copy(positionMs = target) }
+    }
+
+    fun seekToMs(targetMs: Long) {
+        val dur = _ui.value.durationMs
+        val clamped = if (dur > 0L) targetMs.coerceIn(0L, dur) else targetMs.coerceAtLeast(0L)
+        controller?.seekTo(clamped)
+        _ui.update { it.copy(positionMs = clamped) }
     }
 
     fun nextTrack() {
@@ -587,6 +822,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         val st = _ui.value
         if (st.positionMs > 3_000L) {
             controller?.seekTo(0L)
+            _ui.update { it.copy(positionMs = 0L) }
             return
         }
         if (st.queueIndex > 0) {
@@ -601,6 +837,31 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
 
     fun toggleRepeatOne() {
         _ui.update { it.copy(repeatOne = !it.repeatOne) }
+    }
+
+    fun setSleepTimerMinutes(minutes: Int) {
+        if (minutes <= 0) {
+            _ui.update { it.copy(sleepTimerRemainingMs = 0L, sleepAfterCurrentTrack = false) }
+        } else {
+            _ui.update { it.copy(sleepTimerRemainingMs = minutes * 60_000L, sleepAfterCurrentTrack = false) }
+        }
+    }
+
+    fun setSleepAfterCurrentTrack(enabled: Boolean) {
+        _ui.update { it.copy(sleepAfterCurrentTrack = enabled, sleepTimerRemainingMs = 0L) }
+    }
+
+    fun cycleAbLoop() {
+        val st = _ui.value
+        val pos = st.positionMs
+        when {
+            st.abLoopStartMs == null -> _ui.update { it.copy(abLoopStartMs = pos, abLoopEndMs = null) }
+            st.abLoopEndMs == null && pos > st.abLoopStartMs + 500L -> {
+                _ui.update { it.copy(abLoopEndMs = pos) }
+                controller?.seekTo(st.abLoopStartMs)
+            }
+            else -> _ui.update { it.copy(abLoopStartMs = null, abLoopEndMs = null) }
+        }
     }
 
     fun toggleLike(track: TrackItem) {
@@ -622,12 +883,12 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         _ui.update { it.copy(downloadingIds = it.downloadingIds + track.id) }
         viewModelScope.launch {
             runCatching {
-                val resolved = losslessResolver.resolve(track, _ui.value.qualityMode)
+                val resolved = losslessResolver.resolve(track, _ui.value.settings)
                 downloadManager.download(track, resolved)
             }.onSuccess {
                 refreshDownloads()
             }.onFailure { e ->
-                _ui.update { it.copy(error = "Download failed: ${e.message}") }
+                _ui.update { it.copy(error = "Tải xuống thất bại: ${e.message}") }
             }
             _ui.update { it.copy(downloadingIds = it.downloadingIds - track.id) }
         }

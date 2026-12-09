@@ -1,15 +1,21 @@
 package com.ytmrs.lossless.ui
 
 import android.annotation.SuppressLint
+import android.view.ViewGroup
 import android.webkit.CookieManager
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
+import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -24,7 +30,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 
 private const val MOBILE_CHROME_UA =
-    "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+    "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Mobile Safari/537.36"
 
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
@@ -43,6 +49,9 @@ fun LoginSheet(
     }
 
     var completed by remember { mutableStateOf(false) }
+    var loadProgress by remember { mutableIntStateOf(15) }
+    var showManualBar by remember { mutableStateOf(false) }
+    var manualInput by remember { mutableStateOf("") }
 
     fun checkCookies() {
         if (completed) return
@@ -50,7 +59,8 @@ fun LoginSheet(
         if (isSp) {
             val openCookie = cm.getCookie("https://open.spotify.com").orEmpty()
             val acctCookie = cm.getCookie("https://accounts.spotify.com").orEmpty()
-            val combined = "$openCookie; $acctCookie"
+            val rootCookie = cm.getCookie("https://.spotify.com").orEmpty()
+            val combined = "$openCookie; $acctCookie; $rootCookie"
             val spDc = combined.split(";")
                 .map { it.trim() }
                 .firstOrNull { it.startsWith("sp_dc=") }
@@ -78,10 +88,15 @@ fun LoginSheet(
         }
     }
 
+    // 100% opaque overlay consuming all pointer touches
     Column(
         modifier = Modifier
             .fillMaxSize()
             .background(Color(0xFF0A0B0E))
+            .clickable(
+                indication = null,
+                interactionSource = remember { MutableInteractionSource() }
+            ) {}
             .statusBarsPadding()
             .navigationBarsPadding()
     ) {
@@ -93,61 +108,137 @@ fun LoginSheet(
             verticalAlignment = Alignment.CenterVertically
         ) {
             IconButton(onClick = onDismiss) {
-                Icon(Icons.Rounded.Close, contentDescription = "Close", tint = Color.White)
+                Icon(Icons.Rounded.Close, contentDescription = "Đóng", tint = Color.White)
             }
             Spacer(Modifier.width(4.dp))
             Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    text = if (isSp) "Sign in to Spotify" else "Sign in to YouTube Music",
+                    text = if (isSp) "Đăng nhập Spotify" else "Đăng nhập YouTube Music",
                     color = Color.White,
                     fontSize = 16.sp,
                     fontWeight = FontWeight.Bold
                 )
                 Text(
-                    text = "Cookies stay locally on this device only",
+                    text = "Cookie chỉ lưu cục bộ trên máy bạn",
                     color = AppColors.TextSecondary,
                     fontSize = 11.5.sp
                 )
             }
+            IconButton(onClick = { showManualBar = !showManualBar }) {
+                Icon(Icons.Rounded.Key, contentDescription = "Nhập cookie", tint = AppColors.TextSecondary)
+            }
             TextButton(onClick = { checkCookies() }) {
-                Text("Check", color = accent, fontWeight = FontWeight.Bold)
+                Text("Xong", color = accent, fontWeight = FontWeight.Bold)
             }
         }
 
-        AndroidView(
-            factory = { ctx ->
-                WebView(ctx).apply {
-                    val cm = CookieManager.getInstance()
-                    cm.setAcceptCookie(true)
-                    cm.setAcceptThirdPartyCookies(this, true)
+        if (loadProgress in 1..99) {
+            LinearProgressIndicator(
+                progress = { loadProgress / 100f },
+                color = accent,
+                trackColor = Color(0xFF1B1E26),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(2.5.dp)
+            )
+        }
 
-                    settings.javaScriptEnabled = true
-                    settings.domStorageEnabled = true
-                    settings.databaseEnabled = true
-                    settings.userAgentString = MOBILE_CHROME_UA
-                    settings.javaScriptCanOpenWindowsAutomatically = true
-
-                    webChromeClient = WebChromeClient()
-                    webViewClient = object : WebViewClient() {
-                        override fun shouldOverrideUrlLoading(
-                            view: WebView?,
-                            request: WebResourceRequest?
-                        ): Boolean {
-                            checkCookies()
-                            return false
-                        }
-
-                        override fun onPageFinished(view: WebView?, url: String?) {
-                            super.onPageFinished(view, url)
-                            checkCookies()
-                        }
+        if (showManualBar) {
+            Surface(
+                color = Color(0xFF151820),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedTextField(
+                        value = manualInput,
+                        onValueChange = { manualInput = it },
+                        placeholder = {
+                            Text(
+                                text = if (isSp) "Dán giá trị sp_dc..." else "Dán chuỗi cookie Google...",
+                                fontSize = 12.sp
+                            )
+                        },
+                        singleLine = true,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Button(
+                        onClick = {
+                            val raw = manualInput.trim()
+                            if (raw.isNotEmpty()) {
+                                if (isSp) {
+                                    val spDc = raw.removePrefix("sp_dc=").substringBefore(";").trim()
+                                    if (spDc.isNotEmpty()) onSpotifySpDc(spDc)
+                                } else {
+                                    onGoogleCookie(raw)
+                                }
+                            }
+                        },
+                        shape = RoundedCornerShape(10.dp),
+                        colors = ButtonDefaults.buttonColors(containerColor = accent)
+                    ) {
+                        Text("Lưu", color = if (isSp) Color.Black else Color.White, fontWeight = FontWeight.Bold)
                     }
-                    loadUrl(startUrl)
                 }
-            },
+            }
+        }
+
+        Box(
             modifier = Modifier
                 .fillMaxWidth()
                 .weight(1f)
-        )
+                .background(Color.White)
+        ) {
+            AndroidView(
+                factory = { ctx ->
+                    WebView(ctx).apply {
+                        layoutParams = ViewGroup.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.MATCH_PARENT
+                        )
+                        val cm = CookieManager.getInstance()
+                        cm.setAcceptCookie(true)
+                        cm.setAcceptThirdPartyCookies(this, true)
+
+                        settings.javaScriptEnabled = true
+                        settings.domStorageEnabled = true
+                        settings.databaseEnabled = true
+                        settings.useWideViewPort = true
+                        settings.loadWithOverviewMode = true
+                        settings.loadsImagesAutomatically = true
+                        settings.mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+                        settings.setSupportMultipleWindows(false)
+                        settings.userAgentString = MOBILE_CHROME_UA
+
+                        webChromeClient = object : WebChromeClient() {
+                            override fun onProgressChanged(view: WebView?, newProgress: Int) {
+                                loadProgress = newProgress
+                            }
+                        }
+                        webViewClient = object : WebViewClient() {
+                            override fun shouldOverrideUrlLoading(
+                                view: WebView?,
+                                request: WebResourceRequest?
+                            ): Boolean {
+                                checkCookies()
+                                return false
+                            }
+
+                            override fun onPageFinished(view: WebView?, url: String?) {
+                                super.onPageFinished(view, url)
+                                checkCookies()
+                            }
+                        }
+                        loadUrl(startUrl)
+                    }
+                },
+                modifier = Modifier.fillMaxSize()
+            )
+        }
     }
 }

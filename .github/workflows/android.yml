@@ -26,9 +26,9 @@ jobs:
         with:
           gradle-version: '8.10.2'
 
-      - name: Build Debug APK
+      - name: Run Unit Tests & Build Debug APK
         working-directory: android
-        run: gradle assembleDebug --no-daemon
+        run: gradle testDebugUnitTest assembleDebug --no-daemon
 
       - name: Rename APK
         run: |

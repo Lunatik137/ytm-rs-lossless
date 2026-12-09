@@ -2,8 +2,11 @@ package com.ytmrs.lossless.data
 
 import android.net.Uri
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
@@ -23,8 +26,8 @@ class LosslessResolver(
     baseHttp: OkHttpClient
 ) {
     private val fastHttp = baseHttp.newBuilder()
-        .connectTimeout(7, TimeUnit.SECONDS)
-        .readTimeout(8, TimeUnit.SECONDS)
+        .connectTimeout(3200, TimeUnit.MILLISECONDS)
+        .readTimeout(4000, TimeUnit.MILLISECONDS)
         .build()
 
     private val json = Json {
@@ -32,9 +35,9 @@ class LosslessResolver(
         isLenient = true
     }
 
-    suspend fun resolve(track: TrackItem, qualityMode: AudioQualityMode): ResolvedAudio =
+    suspend fun resolve(track: TrackItem, settings: AppSettings): ResolvedAudio =
         withContext(Dispatchers.IO) {
-            // 1. Offline download check
+            // 1. Offline local file check (0ms)
             downloads.getLocalFile(track.id)?.let { file ->
                 val ext = file.extension.uppercase().ifBlank { "AUDIO" }
                 return@withContext ResolvedAudio(
@@ -47,17 +50,60 @@ class LosslessResolver(
                 )
             }
 
-            if (qualityMode == AudioQualityMode.AUTO_LOSSLESS) {
-                // 2. Monochrome Tidal Lossless FLAC
-                runCatching { tryMonochromeFlac(track) }.getOrNull()?.let { return@withContext it }
-
-                // 3. NetEase / GDStudio Lossless FLAC -> 320k HQ fallback
-                runCatching { tryNeteaseLosslessOrHq(track) }.getOrNull()?.let { return@withContext it }
+            if (settings.qualityMode == AudioQualityMode.YTM_ONLY) {
+                val videoId = resolveYtmVideoId(track)
+                return@withContext ytm.resolveAudioStream(videoId)
             }
 
-            // 4. Guaranteed YouTube Music Direct fallback (VISIONOS / IOS_PRODUCER / HLS)
-            val videoId = resolveYtmVideoId(track)
-            ytm.resolveAudioStream(videoId)
+            // 2. Race enabled external Lossless/HQ providers + YTM direct fallback IN PARALLEL!
+            // External providers have a tight 3.5s socket budget, while YTM resolves concurrently (~1.2s),
+            // eliminating the 10-14s stall when external hosts don't carry the song.
+            coroutineScope {
+                val monoJob = if (settings.sourceMonochrome) {
+                    async { runCatching { tryMonochromeFlac(track) }.getOrNull() }
+                } else null
+                val neteaseJob = if (settings.sourceNetease) {
+                    async { runCatching { tryNeteaseLosslessOrHq(track) }.getOrNull() }
+                } else null
+                val saavnJob = if (settings.sourceJiosaavn) {
+                    async { runCatching { tryJioSaavnHq(track) }.getOrNull() }
+                } else null
+                val ytmJob = async {
+                    runCatching {
+                        val videoId = resolveYtmVideoId(track)
+                        ytm.resolveAudioStream(videoId)
+                    }
+                }
+
+                val mono = monoJob?.await()
+                if (mono != null && mono.lossless) {
+                    ytmJob.cancel()
+                    neteaseJob?.cancel()
+                    saavnJob?.cancel()
+                    return@coroutineScope mono
+                }
+
+                val netease = neteaseJob?.await()
+                if (netease != null && netease.lossless) {
+                    ytmJob.cancel()
+                    saavnJob?.cancel()
+                    return@coroutineScope netease
+                }
+
+                // Prefer 320k HQ (NetEase / JioSaavn) over 128-160k YTM when FLAC unavailable
+                if (netease != null) {
+                    ytmJob.cancel()
+                    saavnJob?.cancel()
+                    return@coroutineScope netease
+                }
+                val saavn = saavnJob?.await()
+                if (saavn != null) {
+                    ytmJob.cancel()
+                    return@coroutineScope saavn
+                }
+
+                ytmJob.await().getOrThrow()
+            }
         }
 
     private suspend fun resolveYtmVideoId(track: TrackItem): String {
@@ -98,12 +144,14 @@ class LosslessResolver(
             .map { obj ->
                 val title = obj["title"]?.jsonPrimitive?.contentOrNull.orEmpty()
                 val artist = obj["artist"]?.jsonPrimitive?.contentOrNull
-                    ?: (obj["artists"] as? kotlinx.serialization.json.JsonArray)?.firstOrNull()?.jsonObject?.get("name")?.jsonPrimitive?.contentOrNull
+                    ?: (obj["artists"] as? JsonArray)?.firstOrNull()?.jsonObject?.get("name")?.jsonPrimitive?.contentOrNull
+                    ?: (obj["artistNames"] as? JsonArray)?.firstOrNull()?.jsonPrimitive?.contentOrNull
                     ?: obj["artistName"]?.jsonPrimitive?.contentOrNull.orEmpty()
                 val dur = obj["duration"]?.jsonPrimitive?.intOrNull
                     ?: obj["duration_sec"]?.jsonPrimitive?.intOrNull
                     ?: 0
                 val id = obj["id"]?.jsonPrimitive?.contentOrNull
+                    ?: obj["trackId"]?.jsonPrimitive?.contentOrNull
                     ?: obj["track_id"]?.jsonPrimitive?.contentOrNull.orEmpty()
                 Triple(id, scoreMatch(track, title, artist, dur), dur)
             }
@@ -178,7 +226,7 @@ class LosslessResolver(
         val ranked = candidates
             .map { obj ->
                 val title = obj["name"]?.jsonPrimitive?.contentOrNull.orEmpty()
-                val artists = (obj["artist"] as? kotlinx.serialization.json.JsonArray)
+                val artists = (obj["artist"] as? JsonArray)
                     ?.mapNotNull { it.jsonPrimitive.contentOrNull }
                     ?.joinToString(", ").orEmpty()
                 val id = obj["id"]?.jsonPrimitive?.contentOrNull.orEmpty()
@@ -201,7 +249,7 @@ class LosslessResolver(
                     val url = obj["url"]?.jsonPrimitive?.contentOrNull ?: return@use null
                     if (!url.startsWith("http")) return@use null
                     val size = obj["size"]?.jsonPrimitive?.intOrNull ?: 0
-                    if (size in 1..600_000) return@use null // likely 30s VIP preview
+                    if (size in 1..600_000) return@use null
                     val actualBr = obj["br"]?.jsonPrimitive?.intOrNull ?: br
                     val isFlac = url.contains(".flac", true) || actualBr >= 740
                     if (isFlac) {
@@ -229,6 +277,60 @@ class LosslessResolver(
             if (resolved != null) return resolved
         }
         return null
+    }
+
+    private fun tryJioSaavnHq(track: TrackItem): ResolvedAudio? {
+        val q = listOf(cleanTitle(track.title), firstArtist(track.artist))
+            .filter { it.isNotBlank() }
+            .joinToString(" ")
+        if (q.isBlank()) return null
+
+        val searchReq = Request.Builder()
+            .url("https://music-api.gdstudio.xyz/api.php?types=search&source=jiosaavn&name=${enc(q)}&count=5&pages=1")
+            .header("User-Agent", YtmEngine.VISIONOS_UA)
+            .build()
+
+        val candidates = fastHttp.newCall(searchReq).execute().use { resp ->
+            if (!resp.isSuccessful) return null
+            val raw = resp.body?.string() ?: return null
+            json.parseToJsonElement(raw).jsonArray.mapNotNull { it as? JsonObject }
+        }
+        val ranked = candidates
+            .map { obj ->
+                val title = obj["name"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                val artists = (obj["artist"] as? JsonArray)
+                    ?.mapNotNull { it.jsonPrimitive.contentOrNull }
+                    ?.joinToString(", ").orEmpty()
+                val id = obj["id"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                id to scoreMatch(track, title, artists, 0)
+            }
+            .filter { it.first.isNotBlank() && it.second >= 0.65 }
+            .sortedByDescending { it.second }
+
+        val bestId = ranked.firstOrNull()?.first ?: return null
+        val urlReq = Request.Builder()
+            .url("https://music-api.gdstudio.xyz/api.php?types=url&source=jiosaavn&id=$bestId&br=320")
+            .header("User-Agent", YtmEngine.VISIONOS_UA)
+            .build()
+        return runCatching {
+            fastHttp.newCall(urlReq).execute().use { resp ->
+                if (!resp.isSuccessful) return@use null
+                val raw = resp.body?.string() ?: return@use null
+                val obj = json.parseToJsonElement(raw).jsonObject
+                val url = obj["url"]?.jsonPrimitive?.contentOrNull ?: return@use null
+                if (!url.startsWith("http")) return@use null
+                val size = obj["size"]?.jsonPrimitive?.intOrNull ?: 0
+                if (size in 1..600_000) return@use null
+                ResolvedAudio(
+                    url = url,
+                    codec = "AAC",
+                    lossless = false,
+                    bitrateKbps = 320,
+                    sourceLabel = "JioSaavn HQ",
+                    durationMs = track.effectiveDurationSec * 1000L
+                )
+            }
+        }.getOrNull()
     }
 
     private fun scoreMatch(target: TrackItem, candTitle: String, candArtist: String, candDurSec: Int): Double {

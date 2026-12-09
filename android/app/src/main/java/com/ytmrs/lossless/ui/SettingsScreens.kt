@@ -1,0 +1,642 @@
+package com.ytmrs.lossless.ui
+
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.rounded.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.ytmrs.lossless.R
+import com.ytmrs.lossless.data.*
+import com.ytmrs.lossless.player.AppUiState
+import com.ytmrs.lossless.player.PlayerViewModel
+
+private data class SettingsCategory(
+    val id: String,
+    val group: String,
+    val title: String,
+    val subtitle: String,
+    val keywords: String,
+    val icon: ImageVector
+)
+
+private val CATEGORIES = listOf(
+    SettingsCategory("playback", "Nghe nhạc", "Phát nhạc & Chất lượng", "Auto Lossless FLAC, tốc độ phát, tự động phát, hẹn giờ", "lossless quality speed autoplay sleep ab loop", Icons.Rounded.PlayCircle),
+    SettingsCategory("sound", "Nghe nhạc", "Âm thanh & Equalizer", "EQ 5 băng tần, Bass Boost, chuẩn hoá âm lượng", "sound eq equalizer bass normalize volume", Icons.Rounded.GraphicEq),
+    SettingsCategory("lyrics", "Nghe nhạc", "Lời bài hát (Karaoke)", "Cỡ chữ, độ đậm, glow, làm mờ, độ trễ, dịch tự động", "lyrics karaoke glow translation offset font", Icons.Rounded.Lyrics),
+    SettingsCategory("themes", "Giao diện", "Chủ đề & Đổi màu động", "Đổi màu theo ảnh bìa, nền Mesh Kawarp, 6 preset", "theme color dynamic kawarp amoled mesh", Icons.Rounded.Palette),
+    SettingsCategory("appearance", "Giao diện", "Hiển thị & Biểu tượng", "Badge chất lượng, giữ sáng màn hình, icon Warp", "appearance keep screen icon warp badge", Icons.Rounded.Tune),
+    SettingsCategory("accounts", "Tài khoản & Nguồn", "Tài khoản & Nguồn nhạc", "Google YT Music, Spotify, Monochrome, NetEase, JioSaavn", "account login google spotify monochrome netease jiosaavn", Icons.Rounded.AccountCircle),
+    SettingsCategory("app", "Ứng dụng", "Tải xuống, Bộ nhớ & Thông tin", "Nhạc offline, xoá cache, lịch sử, phiên bản 0.4.4", "downloads storage cache history clear about version", Icons.Rounded.Storage)
+)
+
+@Composable
+fun SettingsScreen(state: AppUiState, vm: PlayerViewModel) {
+    val accent = rememberAnimatedPalette(state.artworkPalette).primary
+    val section = state.settingsSection
+
+    if (section != null) {
+        SettingsDetailView(section, state, vm, accent)
+        return
+    }
+
+    val q = state.settingsQuery.trim().lowercase()
+    val filtered = remember(q) {
+        if (q.isEmpty()) CATEGORIES
+        else CATEGORIES.filter {
+            it.title.lowercase().contains(q) ||
+                it.subtitle.lowercase().contains(q) ||
+                it.keywords.lowercase().contains(q)
+        }
+    }
+
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(16.dp, 8.dp, 16.dp, 148.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        item {
+            Text("Cài đặt", color = Color.White, fontSize = 26.sp, fontWeight = FontWeight.Bold)
+            Spacer(Modifier.height(6.dp))
+            SingleLineSearchPill(
+                value = state.settingsQuery,
+                onValueChange = { vm.onSettingsQueryChanged(it) },
+                placeholder = "Tìm cài đặt (EQ, lời bài hát, theme, tải xuống...)",
+                accent = accent,
+                onSubmit = {}
+            )
+            Spacer(Modifier.height(4.dp))
+        }
+
+        val grouped = filtered.groupBy { it.group }
+        grouped.forEach { (groupName, items) ->
+            item {
+                Text(
+                    text = groupName.uppercase(),
+                    color = accent,
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.Bold,
+                    letterSpacing = 0.8.sp,
+                    modifier = Modifier.padding(top = 6.dp, bottom = 2.dp, start = 4.dp)
+                )
+            }
+            items(items) { cat ->
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = Color.White.copy(alpha = 0.06f),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { vm.openSettingsSection(cat.id) }
+                ) {
+                    Row(
+                        modifier = Modifier.padding(14.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(38.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(accent.copy(alpha = 0.16f)),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(cat.icon, contentDescription = null, tint = accent, modifier = Modifier.size(21.dp))
+                        }
+                        Spacer(Modifier.width(12.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(cat.title, color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                            Text(cat.subtitle, color = AppColors.TextSecondary, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                        Icon(Icons.Rounded.ChevronRight, contentDescription = null, tint = AppColors.TextSecondary)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SettingsDetailView(
+    section: String,
+    state: AppUiState,
+    vm: PlayerViewModel,
+    accent: Color
+) {
+    val s = state.settings
+    val title = CATEGORIES.firstOrNull { it.id == section }?.title ?: "Cài đặt"
+    val bgSolid = if (s.themePreset == ThemePreset.AMOLED) Color.Black else Color(0xFF090A0F)
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(bgSolid)
+            .clickable(indication = null, interactionSource = remember { MutableInteractionSource() }) {}
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 8.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            IconButton(onClick = { vm.openSettingsSection(null) }) {
+                Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Quay lại", tint = Color.White)
+            }
+            Text(title, color = Color.White, fontSize = 19.sp, fontWeight = FontWeight.Bold)
+        }
+
+        LazyColumn(
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(16.dp, 6.dp, 16.dp, 148.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            when (section) {
+                "playback" -> {
+                    item {
+                        SettingsLabel("Chất lượng âm thanh")
+                        ChoiceTile(
+                            title = "Auto Lossless FLAC",
+                            subtitle = "Tự động lấy FLAC 24-bit/16-bit -> HQ 320k -> YouTube Music",
+                            selected = s.qualityMode == AudioQualityMode.AUTO_LOSSLESS,
+                            accent = accent
+                        ) { vm.updateSettings { it.copy(qualityMode = AudioQualityMode.AUTO_LOSSLESS) } }
+                        Spacer(Modifier.height(8.dp))
+                        ChoiceTile(
+                            title = "YouTube Music Direct",
+                            subtitle = "Phát thẳng Opus/AAC từ YouTube Music (tải nhanh nhất)",
+                            selected = s.qualityMode == AudioQualityMode.YTM_ONLY,
+                            accent = accent
+                        ) { vm.updateSettings { it.copy(qualityMode = AudioQualityMode.YTM_ONLY) } }
+                    }
+                    item {
+                        ToggleTile("Tự động phát bài tiếp theo", "Tự chuyển sang bài tiếp theo trong hàng chờ", s.autoplay, accent) { v ->
+                            vm.updateSettings { it.copy(autoplay = v) }
+                        }
+                    }
+                    item {
+                        Surface(shape = RoundedCornerShape(14.dp), color = Color.White.copy(alpha = 0.06f)) {
+                            Column(modifier = Modifier.padding(14.dp)) {
+                                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                    Text("Tốc độ phát", color = Color.White, fontWeight = FontWeight.SemiBold)
+                                    Text("${"%.2f".format(s.playbackSpeed)}x", color = accent, fontWeight = FontWeight.Bold)
+                                }
+                                Slider(
+                                    value = s.playbackSpeed,
+                                    onValueChange = { v -> vm.updateSettings { it.copy(playbackSpeed = (v * 20).toInt() / 20f) } },
+                                    valueRange = 0.75f..2.0f,
+                                    colors = SliderDefaults.colors(thumbColor = accent, activeTrackColor = accent)
+                                )
+                            }
+                        }
+                    }
+                    item {
+                        SettingsLabel("Hẹn giờ tắt nhạc")
+                        LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            items(listOf(0 to "Tắt", 15 to "15 phút", 30 to "30 phút", 45 to "45 phút", 60 to "60 phút")) { (mins, label) ->
+                                val active = mins > 0 && state.sleepTimerRemainingMs > 0L
+                                FilterChip(
+                                    selected = if (mins == 0) state.sleepTimerRemainingMs == 0L && !state.sleepAfterCurrentTrack else active,
+                                    onClick = { vm.setSleepTimerMinutes(mins) },
+                                    label = { Text(label) }
+                                )
+                            }
+                            item {
+                                FilterChip(
+                                    selected = state.sleepAfterCurrentTrack,
+                                    onClick = { vm.setSleepAfterCurrentTrack(!state.sleepAfterCurrentTrack) },
+                                    label = { Text("Hết bài này") }
+                                )
+                            }
+                        }
+                    }
+                }
+
+                "sound" -> {
+                    item {
+                        ToggleTile("Chuẩn hoá âm lượng", "Giữ mức âm lượng đồng đều giữa các bài", s.normalizeVolume, accent) { v ->
+                            vm.updateSettings { it.copy(normalizeVolume = v) }
+                        }
+                    }
+                    item {
+                        ToggleTile("Bật Equalizer & Bass Boost", "Bộ chỉnh âm thanh 5 băng tần trực tiếp", s.eqEnabled, accent) { v ->
+                            vm.updateSettings { it.copy(eqEnabled = v) }
+                        }
+                    }
+                    item {
+                        SettingsLabel("Preset Equalizer")
+                        LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            items(EqPreset.entries) { preset ->
+                                FilterChip(
+                                    selected = s.eqPreset == preset,
+                                    onClick = {
+                                        vm.updateSettings {
+                                            it.copy(eqEnabled = true, eqPreset = preset, eqBandsMb = preset.bandMillibels)
+                                        }
+                                    },
+                                    label = { Text(preset.label) }
+                                )
+                            }
+                        }
+                    }
+                    item {
+                        Surface(shape = RoundedCornerShape(14.dp), color = Color.White.copy(alpha = 0.06f)) {
+                            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Text("5 Băng tần (60Hz · 230Hz · 910Hz · 3.6kHz · 14kHz)", color = AppColors.TextSecondary, fontSize = 12.sp)
+                                val labels = listOf("60 Hz", "230 Hz", "910 Hz", "3.6 kHz", "14 kHz")
+                                s.eqBandsMb.forEachIndexed { idx, mb ->
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        Text(labels[idx], color = Color.White, fontSize = 12.sp, modifier = Modifier.width(56.dp))
+                                        Slider(
+                                            value = mb.toFloat(),
+                                            onValueChange = { v ->
+                                                vm.updateSettings { cur ->
+                                                    val next = cur.eqBandsMb.toMutableList()
+                                                    next[idx] = v.toInt()
+                                                    cur.copy(eqEnabled = true, eqBandsMb = next)
+                                                }
+                                            },
+                                            valueRange = -1200f..1200f,
+                                            colors = SliderDefaults.colors(thumbColor = accent, activeTrackColor = accent),
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        Text("${mb / 100} dB", color = accent, fontSize = 11.5.sp, modifier = Modifier.width(44.dp))
+                                    }
+                                }
+                                HorizontalDivider(color = Color.White.copy(alpha = 0.08f))
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Text("Bass Boost", color = Color.White, fontSize = 12.5.sp, modifier = Modifier.width(76.dp))
+                                    Slider(
+                                        value = s.bassBoostStrength.toFloat(),
+                                        onValueChange = { v -> vm.updateSettings { it.copy(eqEnabled = true, bassBoostStrength = v.toInt()) } },
+                                        valueRange = 0f..1000f,
+                                        colors = SliderDefaults.colors(thumbColor = accent, activeTrackColor = accent),
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                "lyrics" -> {
+                    item {
+                        Surface(shape = RoundedCornerShape(14.dp), color = Color.White.copy(alpha = 0.06f)) {
+                            Column(modifier = Modifier.padding(14.dp)) {
+                                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                    Text("Cỡ chữ lời bài hát", color = Color.White, fontWeight = FontWeight.SemiBold)
+                                    Text("${"%.1f".format(s.lyricsTextScale)}x", color = accent, fontWeight = FontWeight.Bold)
+                                }
+                                Slider(
+                                    value = s.lyricsTextScale,
+                                    onValueChange = { v -> vm.updateSettings { it.copy(lyricsTextScale = v) } },
+                                    valueRange = 0.7f..1.6f,
+                                    colors = SliderDefaults.colors(thumbColor = accent, activeTrackColor = accent)
+                                )
+                                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                    Text("Độ trễ đồng bộ (Offset)", color = Color.White, fontWeight = FontWeight.SemiBold)
+                                    Text("${"%.1f".format(s.lyricsOffsetMs / 1000f)}s", color = accent, fontWeight = FontWeight.Bold)
+                                }
+                                Slider(
+                                    value = s.lyricsOffsetMs.toFloat(),
+                                    onValueChange = { v -> vm.updateSettings { it.copy(lyricsOffsetMs = (v / 100f).toInt() * 100) } },
+                                    valueRange = -2000f..2000f,
+                                    colors = SliderDefaults.colors(thumbColor = accent, activeTrackColor = accent)
+                                )
+                            }
+                        }
+                    }
+                    item {
+                        ToggleTile("Hiệu ứng phát sáng (Glow Karaoke)", "Toả sáng mượt trên dòng đang hát giống PC", s.lyricsGlow, accent) { v ->
+                            vm.updateSettings { it.copy(lyricsGlow = v) }
+                        }
+                    }
+                    item {
+                        ToggleTile("Làm mờ các dòng ở xa", "Tạo chiều sâu tập trung vào câu hát hiện tại", s.lyricsDimDistant, accent) { v ->
+                            vm.updateSettings { it.copy(lyricsDimDistant = v) }
+                        }
+                    }
+                    item {
+                        ToggleTile("Chữ in đậm", "Tăng độ tương phản cho lời bài hát", s.lyricsBold, accent) { v ->
+                            vm.updateSettings { it.copy(lyricsBold = v) }
+                        }
+                    }
+                    item {
+                        ToggleTile("Căn giữa lời bài hát", "Căn giữa màn hình thay vì căn trái", s.lyricsCentered, accent) { v ->
+                            vm.updateSettings { it.copy(lyricsCentered = v) }
+                        }
+                    }
+                    item {
+                        SettingsLabel("Tự động dịch lời")
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            listOf("off" to "Tắt", "vi" to "Tiếng Việt", "en" to "English").forEach { (code, lbl) ->
+                                FilterChip(
+                                    selected = s.lyricsTranslateLang == code,
+                                    onClick = { vm.updateSettings { it.copy(lyricsTranslateLang = code) } },
+                                    label = { Text(lbl) }
+                                )
+                            }
+                        }
+                    }
+                }
+
+                "themes" -> {
+                    item {
+                        ToggleTile("Đổi màu động theo ảnh bìa", "Tự rút trích bảng màu từ bìa album đang phát", s.dynamicColor, accent) { v ->
+                            vm.updateSettings { it.copy(dynamicColor = v) }
+                        }
+                    }
+                    item {
+                        ToggleTile("Nền Mesh động Kawarp", "Hiệu ứng chuyển sắc luân chuyển mượt ở màn hình phát nhạc", s.kawarpMesh, accent) { v ->
+                            vm.updateSettings { it.copy(kawarpMesh = v) }
+                        }
+                    }
+                    item {
+                        SettingsLabel("Theme Preset")
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            ThemePreset.entries.forEach { preset ->
+                                ChoiceTile(
+                                    title = preset.label,
+                                    subtitle = if (preset == ThemePreset.AMOLED) "Đen tuyệt đối tiết kiệm pin OLED" else "Bảng màu ${preset.label}",
+                                    selected = s.themePreset == preset,
+                                    accent = accent
+                                ) { vm.updateSettings { it.copy(themePreset = preset) } }
+                            }
+                        }
+                    }
+                }
+
+                "appearance" -> {
+                    item {
+                        ToggleTile("Hiện badge chất lượng trên Mini-Player", "Hiển thị FLAC 24b / HQ 320k / OPUS", s.showQualityBadge, accent) { v ->
+                            vm.updateSettings { it.copy(showQualityBadge = v) }
+                        }
+                    }
+                    item {
+                        ToggleTile("Giữ màn hình sáng khi xem Lời", "Không tắt màn hình lúc mở tab Lời bài hát", s.keepScreenOnLyrics, accent) { v ->
+                            vm.updateSettings { it.copy(keepScreenOnLyrics = v) }
+                        }
+                    }
+                    item {
+                        Surface(shape = RoundedCornerShape(14.dp), color = Color.White.copy(alpha = 0.06f)) {
+                            Row(
+                                modifier = Modifier.padding(14.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(48.dp)
+                                        .clip(RoundedCornerShape(12.dp))
+                                ) {
+                                    Image(
+                                        painter = painterResource(R.drawable.ic_launcher_background),
+                                        contentDescription = null,
+                                        modifier = Modifier.fillMaxSize()
+                                    )
+                                    Image(
+                                        painter = painterResource(R.drawable.ic_launcher_foreground),
+                                        contentDescription = "Warp Icon",
+                                        modifier = Modifier.fillMaxSize()
+                                    )
+                                }
+                                Spacer(Modifier.width(12.dp))
+                                Column {
+                                    Text("Biểu tượng ứng dụng: Warp (Kawarp)", color = Color.White, fontWeight = FontWeight.SemiBold)
+                                    Text("Đã kích hoạt trên launcher Android", color = AppColors.TextSecondary, fontSize = 12.sp)
+                                }
+                            }
+                        }
+                    }
+                }
+
+                "accounts" -> {
+                    item {
+                        SettingsLabel("Tài khoản đồng bộ (Không bắt buộc)")
+                        AccountTile(
+                            name = "YouTube Music",
+                            subtitle = if (state.ytmSignedIn) "Đã đăng nhập — đồng bộ Trang chủ & Thư viện" else "Đang dùng chế độ Khách (vẫn nghe nhạc bình thường)",
+                            signedIn = state.ytmSignedIn,
+                            accent = AppColors.YtmAccent,
+                            onSignIn = { vm.openLogin(PlatformMode.YOUTUBE) },
+                            onSignOut = { vm.signOutGoogle() }
+                        )
+                        Spacer(Modifier.height(10.dp))
+                        AccountTile(
+                            name = "Spotify",
+                            subtitle = if (state.spotifySignedIn) "Đã đăng nhập — đồng bộ Playlist & Bài hát đã thích" else "Đang dùng chế độ Khách (vẫn nghe nhạc bình thường)",
+                            signedIn = state.spotifySignedIn,
+                            accent = AppColors.SpotifyGreen,
+                            onSignIn = { vm.openLogin(PlatformMode.SPOTIFY) },
+                            onSignOut = { vm.signOutSpotify() }
+                        )
+                    }
+                    item {
+                        SettingsLabel("Nguồn phát Lossless / HQ")
+                        ToggleTile("Monochrome FLAC (24-bit / 16-bit)", "Nguồn Tidal FLAC ưu tiên hàng đầu", s.sourceMonochrome, accent) { v ->
+                            vm.updateSettings { it.copy(sourceMonochrome = v) }
+                        }
+                        Spacer(Modifier.height(8.dp))
+                        ToggleTile("NetEase FLAC / MP3 320k", "Nguồn lossless & 320kbps đa vùng", s.sourceNetease, accent) { v ->
+                            vm.updateSettings { it.copy(sourceNetease = v) }
+                        }
+                        Spacer(Modifier.height(8.dp))
+                        ToggleTile("JioSaavn HQ 320k AAC", "Dự phòng 320k tốc độ cao", s.sourceJiosaavn, accent) { v ->
+                            vm.updateSettings { it.copy(sourceJiosaavn = v) }
+                        }
+                    }
+                }
+
+                "app" -> {
+                    item {
+                        Surface(
+                            shape = RoundedCornerShape(14.dp),
+                            color = Color.White.copy(alpha = 0.06f),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable {
+                                    vm.openSettingsSection(null)
+                                    vm.selectTab(MainTab.LIBRARY)
+                                }
+                        ) {
+                            Row(Modifier.padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
+                                Icon(Icons.Rounded.DownloadDone, contentDescription = null, tint = AppColors.SpotifyGreen)
+                                Spacer(Modifier.width(12.dp))
+                                Column(Modifier.weight(1f)) {
+                                    Text("Nhạc đã tải offline", color = Color.White, fontWeight = FontWeight.SemiBold)
+                                    Text("${state.downloadedTracks.size} bài đã lưu trong máy", color = AppColors.TextSecondary, fontSize = 12.sp)
+                                }
+                                Icon(Icons.Rounded.ChevronRight, contentDescription = null, tint = AppColors.TextSecondary)
+                            }
+                        }
+                    }
+                    item {
+                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            OutlinedButton(onClick = { vm.clearSearchHistory() }, modifier = Modifier.weight(1f)) {
+                                Text("Xoá lịch sử tìm", color = Color.White)
+                            }
+                            OutlinedButton(onClick = { vm.clearAppCache() }, modifier = Modifier.weight(1f)) {
+                                Text("Làm mới cache", color = Color.White)
+                            }
+                        }
+                    }
+                    item {
+                        Surface(shape = RoundedCornerShape(14.dp), color = Color.White.copy(alpha = 0.05f)) {
+                            Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                Text("ytm-rs Lossless Android v0.4.4", color = Color.White, fontWeight = FontWeight.Bold)
+                                Text("Bản độc lập trên Android · Không cần kết nối PC.", color = AppColors.TextSecondary, fontSize = 12.5.sp)
+                                Text("InnerTube + Spotify Pathfinder + Monochrome/NetEase/JioSaavn FLAC + LRCLIB Karaoke", color = AppColors.TextSecondary, fontSize = 11.5.sp)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SettingsLabel(text: String) {
+    Text(text, color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(vertical = 2.dp))
+}
+
+@Composable
+private fun ToggleTile(title: String, subtitle: String, checked: Boolean, accent: Color, onChecked: (Boolean) -> Unit) {
+    Surface(
+        shape = RoundedCornerShape(14.dp),
+        color = Color.White.copy(alpha = 0.06f),
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable { onChecked(!checked) }
+    ) {
+        Row(modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text(title, color = Color.White, fontSize = 14.5.sp, fontWeight = FontWeight.SemiBold)
+                Text(subtitle, color = AppColors.TextSecondary, fontSize = 12.sp)
+            }
+            Spacer(Modifier.width(8.dp))
+            Switch(
+                checked = checked,
+                onCheckedChange = onChecked,
+                colors = SwitchDefaults.colors(checkedThumbColor = Color.White, checkedTrackColor = accent)
+            )
+        }
+    }
+}
+
+@Composable
+private fun ChoiceTile(title: String, subtitle: String, selected: Boolean, accent: Color, onClick: () -> Unit) {
+    Surface(
+        shape = RoundedCornerShape(14.dp),
+        color = if (selected) accent.copy(alpha = 0.16f) else Color.White.copy(alpha = 0.06f),
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick)
+    ) {
+        Row(modifier = Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
+            RadioButton(selected = selected, onClick = onClick, colors = RadioButtonDefaults.colors(selectedColor = accent))
+            Spacer(Modifier.width(6.dp))
+            Column {
+                Text(title, color = Color.White, fontSize = 14.5.sp, fontWeight = FontWeight.SemiBold)
+                Text(subtitle, color = AppColors.TextSecondary, fontSize = 12.sp)
+            }
+        }
+    }
+}
+
+@Composable
+private fun AccountTile(
+    name: String,
+    subtitle: String,
+    signedIn: Boolean,
+    accent: Color,
+    onSignIn: () -> Unit,
+    onSignOut: () -> Unit
+) {
+    Surface(shape = RoundedCornerShape(14.dp), color = Color.White.copy(alpha = 0.06f), modifier = Modifier.fillMaxWidth()) {
+        Row(modifier = Modifier.padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(name, color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.Bold)
+                Text(subtitle, color = AppColors.TextSecondary, fontSize = 12.sp)
+            }
+            Spacer(Modifier.width(10.dp))
+            if (signedIn) {
+                OutlinedButton(onClick = onSignOut) { Text("Đăng xuất", color = Color.White) }
+            } else {
+                Button(onClick = onSignIn, colors = ButtonDefaults.buttonColors(containerColor = accent)) {
+                    Text("Đăng nhập", color = if (accent == AppColors.SpotifyGreen) Color.Black else Color.White, fontWeight = FontWeight.Bold)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun SingleLineSearchPill(
+    value: String,
+    onValueChange: (String) -> Unit,
+    placeholder: String,
+    accent: Color,
+    onSubmit: () -> Unit
+) {
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = Color(0xFF1C1E26),
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(46.dp)
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(horizontal = 12.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Icon(Icons.Rounded.Search, contentDescription = null, tint = AppColors.TextSecondary, modifier = Modifier.size(20.dp))
+            Spacer(Modifier.width(10.dp))
+            Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
+                if (value.isEmpty()) {
+                    Text(
+                        text = placeholder,
+                        color = AppColors.TextSecondary,
+                        fontSize = 14.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                BasicTextField(
+                    value = value,
+                    onValueChange = onValueChange,
+                    singleLine = true,
+                    maxLines = 1,
+                    textStyle = TextStyle(color = Color.White, fontSize = 14.5.sp),
+                    cursorBrush = SolidColor(accent),
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+            if (value.isNotEmpty()) {
+                IconButton(onClick = { onValueChange("") }, modifier = Modifier.size(32.dp)) {
+                    Icon(Icons.Rounded.Close, contentDescription = "Xoá", tint = AppColors.TextSecondary, modifier = Modifier.size(18.dp))
+                }
+            }
+        }
+    }
+}

@@ -130,5 +130,46 @@ class LyricsEngine(private val http: OkHttpClient) {
             .replace(Regex("""\s*\[(?:Official|Audio|Video|Lyric|MV).*?\]""", RegexOption.IGNORE_CASE), "")
             .trim()
 
+    suspend fun translateLines(lines: List<LyricLine>, targetLang: String): List<LyricLine> =
+        withContext(Dispatchers.IO) {
+            if (lines.isEmpty() || targetLang == "off") return@withContext lines
+            val chunkSize = 18
+            val translatedTexts = ArrayList<String?>(lines.size)
+            for (chunk in lines.chunked(chunkSize)) {
+                val joined = chunk.joinToString("\n") { it.text }
+                val batch = requestTranslateBatch(joined, targetLang, chunk.size)
+                translatedTexts.addAll(batch)
+            }
+            lines.mapIndexed { idx, line ->
+                val tr = translatedTexts.getOrNull(idx)?.takeIf {
+                    !it.isNullOrBlank() && !it.equals(line.text, ignoreCase = true)
+                }
+                line.copy(translation = tr)
+            }
+        }
+
+    private fun requestTranslateBatch(text: String, targetLang: String, expectedCount: Int): List<String?> {
+        val url =
+            "https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=${enc(targetLang)}&dt=t&q=${enc(text)}"
+        val req = Request.Builder()
+            .url(url)
+            .header("User-Agent", YtmEngine.VISIONOS_UA)
+            .build()
+        val full = runCatching {
+            http.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@use null
+                val raw = resp.body?.string() ?: return@use null
+                val root = json.parseToJsonElement(raw).jsonArray
+                val segments = root.firstOrNull()?.jsonArray ?: return@use null
+                segments.mapNotNull { seg ->
+                    (seg as? JsonArray)?.firstOrNull()?.jsonPrimitive?.contentOrNull
+                }.joinToString("")
+            }
+        }.getOrNull() ?: return List(expectedCount) { null }
+
+        val split = full.split("\n")
+        return List(expectedCount) { i -> split.getOrNull(i)?.trim() }
+    }
+
     private fun enc(s: String): String = URLEncoder.encode(s, StandardCharsets.UTF_8.toString())
 }

@@ -45,7 +45,10 @@ class SpotifyEngine(
         ignoreUnknownKeys = true
         isLenient = true
     }
-    private val jsonMime = "application/json; charset=utf-8".toMediaType()
+    private val jsonMime = "application/json".toMediaType()
+
+    private fun jsonBody(payload: String) =
+        payload.toByteArray(Charsets.UTF_8).toRequestBody(jsonMime)
 
     private data class Session(
         val spDcUsed: String?,
@@ -189,7 +192,7 @@ class SpotifyEngine(
         }
         val ctReq = Request.Builder()
             .url("https://clienttoken.spotify.com/v1/clienttoken")
-            .post(ctBody.toString().toRequestBody(jsonMime))
+            .post(jsonBody(ctBody.toString()))
             .header("Accept", "application/json")
             .header("User-Agent", UA)
             .build()
@@ -347,7 +350,7 @@ class SpotifyEngine(
             }
             val req = Request.Builder()
                 .url("https://api-partner.spotify.com/pathfinder/v2/query")
-                .post(body.toString().toRequestBody(jsonMime))
+                .post(jsonBody(body.toString()))
                 .header("Authorization", "Bearer ${session.accessToken}")
                 .header("Client-Token", session.clientToken)
                 .header("Spotify-App-Version", session.clientVersion)
