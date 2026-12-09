@@ -17,6 +17,7 @@ WebView2Loader.dll
 # Runtime user data, credentials, logs, webview profiles & caches (NEVER commit)
 data/
 /data/
+!android/**/data/
 *.log
 *.prev.log
 *.ron
