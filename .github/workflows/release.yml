@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag to publish (e.g. v0.4.3)'
+        description: 'Release tag to publish (e.g. v0.4.4)'
         required: false
-        default: 'v0.4.3'
+        default: 'v0.4.4'
 
 permissions:
   contents: write
@@ -189,6 +189,7 @@ jobs:
             ### What's New in ${{ needs.meta.outputs.tag }}
             - **Spotify Live Search Suggestions (Desktop & Web):** Added Spotify autocomplete query suggestions and instant top hits (Artists, Songs, Albums, Playlists with artwork, explicit badges, arrow-key/Enter navigation, and right-click context menus) via Pathfinder v2 + REST fallback (`Req::SpotifySuggest` & `/api/spotify/suggest`), matching the YouTube Music search experience.
             - **Progress Line Reliability Fix:** Fixed intermittent missing/empty progress bars by falling back to decoder container duration (`total_duration()`) across start, gapless `QueueNext`, and seek (`Replace`) flows, adding `playing_track()` duration fallback, sanitizing/clamping non-finite positions, and guaranteeing a visible minimum 1px fill once playback begins.
+            - **Playback Interruption Shield & Extension HTTP Reliability:** Auto-skips extensions waiting on re-verification in `Auto` mode, blocks unsolicited background WebView2 verification popups (plus global lock preventing concurrent popup collisions), suppresses noisy verification/network toasts outside Settings → Extensions, switches extension HTTP to the live `proxy::http()` client with automatic transient GET/HEAD retry and full error-chain logging.
             - **Built-in Web Local Player (`ytm-rs --web`):** Run `ytm-rs --web [port]` (default `http://127.0.0.1:26541/`) for a complete browser-based local player matching the desktop UI — separated YouTube Music & Spotify workflows, HTTP 206 byte-range FLAC/AAC/Opus streaming, Dual-Deck Crossfade / AutoMix, 5-Band Web Audio EQ, Word-by-Word / Pinyin / Translated Lyrics, Queue Mix modes, Offline Downloads, and full Extension & Store management.
             - **FLAC-First Fix for `Aura Eclipse · Nuvola` (v6.0.9) + Host Safeguard:** Fixed an interaction where `allowLossyFallback: true` combined with `colibriEco` / `splashWhale` toggles caused Aura Eclipse to skip `Qobuz` / `Tidal` FLAC searches on playback. Both `Aura Eclipse 6.0.9` and a host-side guard in `src/ext/mod.rs` now ensure FLAC sources are always tried first.
             - **Includes all v0.4.2 features:** HQ Lossy Extension fallback (`AAC 320k` / `MP3 320k` before YouTube Music), Lossless-first strict downloads, accurate stream telemetry badges, and Linux (`x86_64` `.deb` & `.tar.gz`) + macOS (`arm64` / `x86_64` `.dmg` & `.app.zip`) packages.
