@@ -354,12 +354,18 @@ class SpotifyEngine(
                 .header("Accept-Language", "en")
                 .header("User-Agent", UA)
                 .build()
-            http.newCall(req).execute().use { resp ->
-                if (resp.code == 401 && attempt == 0) continue
+            var shouldRetry = false
+            val parsedResult = http.newCall(req).execute().use { resp ->
+                if (resp.code == 401 && attempt == 0) {
+                    shouldRetry = true
+                    return@use null
+                }
                 val raw = resp.body?.string().orEmpty()
                 if (!resp.isSuccessful) error("Spotify $operation HTTP ${resp.code}")
-                return json.parseToJsonElement(raw).jsonObject
+                json.parseToJsonElement(raw).jsonObject
             }
+            if (shouldRetry) continue
+            if (parsedResult != null) return parsedResult
         }
         error("Spotify $operation unauthorized")
     }
@@ -817,7 +823,7 @@ class SpotifyEngine(
                     val tracks = p["content"]?.jsonObject?.get("items")?.jsonArray.orEmpty().mapNotNull { row ->
                         val rowObj = row as? JsonObject ?: return@mapNotNull null
                         val wrap = rowObj["itemV2"]?.jsonObject ?: rowObj["item"]?.jsonObject ?: rowObj
-                        val uri = wrap["_uri"]?.jsonPrimitive?.contentOrNull ?: wrap["uri"]?.jsonPrimitive?.contentOrNull ?: wrap["data"]?.jsonObject?.get("uri"]?.jsonPrimitive?.contentOrNull
+                        val uri = wrap["_uri"]?.jsonPrimitive?.contentOrNull ?: wrap["uri"]?.jsonPrimitive?.contentOrNull ?: wrap["data"]?.jsonObject?.get("uri")?.jsonPrimitive?.contentOrNull
                         val data = wrap["data"]?.jsonObject ?: wrap
                         parsePfTrack(data, uri)
                     }
@@ -925,8 +931,8 @@ class SpotifyEngine(
         val title = o["name"]?.jsonPrimitive?.contentOrNull ?: return null
         val artist = o["artists"]?.jsonArray?.mapNotNull { it.jsonObject["name"]?.jsonPrimitive?.contentOrNull }?.joinToString(", ").orEmpty()
         val albumObj = o["album"]?.jsonObject
-        val albumName = albumObj?.get("name"]?.jsonPrimitive?.contentOrNull
-        val thumb = albumObj?.get("images"]?.jsonArray?.firstOrNull()?.jsonObject?.get("url")?.jsonPrimitive?.contentOrNull
+        val albumName = albumObj?.get("name")?.jsonPrimitive?.contentOrNull
+        val thumb = albumObj?.get("images")?.jsonArray?.firstOrNull()?.jsonObject?.get("url")?.jsonPrimitive?.contentOrNull
         val durSec = o["duration_ms"]?.jsonPrimitive?.longOrNull?.let { ((it + 500) / 1000).toInt() }
         val isrc = o["external_ids"]?.jsonObject?.get("isrc")?.jsonPrimitive?.contentOrNull
         return TrackItem(
