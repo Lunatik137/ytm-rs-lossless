@@ -1,0 +1,200 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to publish (e.g. v0.4.2)'
+        required: false
+        default: 'v0.4.2'
+
+permissions:
+  contents: write
+
+jobs:
+  meta:
+    runs-on: ubuntu-22.04
+    outputs:
+      tag: ${{ steps.ver.outputs.tag }}
+      version: ${{ steps.ver.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: ver
+        run: |
+          CARGO_VER="$(sed -nE 's/^version\s*=\s*"([^"]+)".*/\1/p' Cargo.toml | head -n1)"
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" && -n "${{ inputs.tag }}" ]]; then
+            TAG="${{ inputs.tag }}"
+          elif [[ "${{ github.ref }}" == refs/tags/* ]]; then
+            TAG="${{ github.ref_name }}"
+          else
+            TAG="v${CARGO_VER}"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
+
+  build-linux-x64:
+    needs: meta
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: vtungo7/ytm-rs-extensions
+          path: _exts
+
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev libgtk-3-dev libwebkit2gtk-4.1-dev libxdo-dev libayatana-appindicator3-dev libdbus-1-dev
+
+      - name: Run unit tests
+        run: cargo test --locked
+
+      - name: Build release binary
+        run: cargo build --release --locked
+
+      - name: Package Linux tar.gz and deb
+        run: |
+          sed -i 's/\r$//' scripts/package-linux.sh
+          chmod +x scripts/package-linux.sh
+          ./scripts/package-linux.sh --version "${{ needs.meta.outputs.version }}" --arch x86_64 --bin target/release/ytm-rs --ext-dir _exts/extensions
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-linux-x64
+          path: |
+            dist/*.tar.gz
+            dist/*.deb
+
+  build-macos:
+    needs: meta
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            target: aarch64-apple-darwin
+            run_tests: true
+          - arch: x86_64
+            target: x86_64-apple-darwin
+            run_tests: false
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: vtungo7/ytm-rs-extensions
+          path: _exts
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Run unit tests
+        if: matrix.run_tests
+        run: cargo test --locked
+
+      - name: Build release binary
+        run: cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: Package macOS .dmg and .app.zip
+        run: |
+          sed -i '' 's/\r$//' scripts/package-macos.sh || true
+          chmod +x scripts/package-macos.sh
+          ./scripts/package-macos.sh --version "${{ needs.meta.outputs.version }}" --arch "${{ matrix.arch }}" --bin "target/${{ matrix.target }}/release/ytm-rs" --ext-dir _exts/extensions
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-macos-${{ matrix.arch }}
+          path: |
+            dist/*.dmg
+            dist/*.app.zip
+
+  build-windows-x64:
+    needs: meta
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: vtungo7/ytm-rs-extensions
+          path: _exts
+
+      - uses: msys2/setup-msys2@v2
+        with:
+          mssystem: UCRT64
+          install: >-
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-pkg-config
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable-x86_64-pc-windows-gnu
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Run unit tests
+        shell: pwsh
+        run: |
+          cargo test --locked
+
+      - name: Package Windows setup, portable, and source
+        shell: pwsh
+        run: |
+          $msysBin = Split-Path (Get-Command gcc.exe).Source -Parent
+          .\scripts\package-win.ps1 -MsysBin $msysBin -ExtensionsDir "_exts\extensions"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-windows-x64
+          path: |
+            dist/*.exe
+            dist/*-portable-*.zip
+            dist/*-source.zip
+
+  publish:
+    needs: [meta, build-linux-x64, build-macos, build-windows-x64]
+    if: always() && (needs.build-linux-x64.result == 'success' || needs.build-macos.result == 'success' || needs.build-windows-x64.result == 'success')
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          cd artifacts
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.meta.outputs.tag }}
+          name: ytm-rs Lossless ${{ needs.meta.outputs.tag }} (Windows / Linux / macOS)
+          files: artifacts/*
+          generate_release_notes: false
+          body: |
+            ## ytm-rs Lossless ${{ needs.meta.outputs.tag }}
+
+            ### What's New in v0.4.2
+            - **HQ Lossy Extension Fallback (`AAC 320k` / `MP3 320k`):** Plays high-quality non-lossless extension streams (such as JioSaavn 320 kbps AAC 44.1 kHz) when lossless FLAC is unavailable across extensions, **before** falling back to YouTube Music. Toggleable under **Settings → Extensions**.
+            - **Lossless-First Guarantee:** Both sequential and hedged lookups wait for true FLAC before falling back to HQ lossy, while `.flac` downloads remain strictly lossless.
+            - **Accurate Telemetry & Badges:** Displays dedicated HQ extension badges (`AAC 320k` / `HQ EXTENSION`) in the player bar and Song Info dialog.
+            - **Cross-Platform Expansion (Linux & macOS Preview):** Built automatically via GitHub Actions with pre-seeded lossless starter extensions.
+
+            ### Platform Notes
+            - **Windows (x64):** Run `ytm-rs-exp-setup-${{ needs.meta.outputs.version }}-win64.exe` or extract `ytm-rs-exp-portable-${{ needs.meta.outputs.version }}-win64.zip`.
+            - **Linux (x86_64 `.deb` / Portable `.tar.gz`):** Requires WebKitGTK & ALSA (`libwebkit2gtk-4.1-0`, `libgtk-3-0`, `libasound2`). Experimental preview built and unit-tested on Ubuntu 22.04 CI.
+            - **macOS (Apple Silicon `arm64` & Intel `x86_64` `.dmg` / `.app.zip`):** Ad-hoc signed preview build. If Gatekeeper blocks first launch, run `xattr -cr "/Applications/ytm-rs Lossless.app"` or right-click → Open.
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

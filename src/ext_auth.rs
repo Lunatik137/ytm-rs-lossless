@@ -214,9 +214,14 @@ fn run(
     let proxy_ipc = event_loop.create_proxy();
 
     #[cfg(target_os = "macos")]
-    let _ = &profile_dir;
+    let store = crate::login::store_id(&profile_dir);
     let mut context = WebContext::new(Some(profile_dir));
     let builder = WebViewBuilder::new_with_web_context(&mut context);
+    #[cfg(target_os = "macos")]
+    let builder = {
+        use wry::WebViewBuilderExtDarwin;
+        builder.with_data_store_identifier(store)
+    };
     let webview = crate::login::build_in(
         crate::proxy::webview(builder, false)
             .with_initialization_script(BRIDGE)

@@ -262,6 +262,7 @@ impl ExtManager {
         let health_file = data_dir.join("ext_health.json");
         let store_file = data_dir.join("ext_stores.json");
         let _ = std::fs::create_dir_all(&exts_dir);
+        seed_starter_extensions(&exts_dir, &exts_file);
 
         let source_prefs = load_source_prefs(&source_file);
         let health = Arc::new(health::SourceHealthTracker::load(health_file));
@@ -1348,6 +1349,87 @@ impl ExtManager {
     }
 }
 
+fn seed_starter_extensions(exts_dir: &Path, exts_file: &Path) {
+    let mut candidates = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join("starter_extensions"));
+        }
+        if let Some(app) = crate::update::bundle_of(&exe) {
+            candidates.push(app.join("Contents/Resources/starter_extensions"));
+        }
+    }
+    if cfg!(target_os = "linux") {
+        candidates.push(PathBuf::from("/usr/lib/ytm-rs/starter_extensions"));
+        candidates.push(PathBuf::from("/usr/share/ytm-rs/starter_extensions"));
+    }
+    for src in candidates {
+        if src.is_dir() {
+            seed_starter_extensions_from(&src, exts_dir, exts_file);
+            break;
+        }
+    }
+}
+
+fn seed_starter_extensions_from(src: &Path, exts_dir: &Path, exts_file: &Path) {
+    let marker = exts_dir.join(".starter_seeded");
+    if marker.exists() {
+        return;
+    }
+    let has_existing = std::fs::read_dir(exts_dir)
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|e| {
+            let p = e.path();
+            p.is_dir() && p.join("manifest.json").is_file()
+        });
+    if has_existing {
+        let _ = std::fs::write(&marker, b"1");
+        return;
+    }
+
+    let mut copied_any = false;
+    if let Ok(entries) = std::fs::read_dir(src) {
+        for entry in entries.flatten() {
+            let folder = entry.path();
+            if !folder.is_dir() || !folder.join("manifest.json").is_file() {
+                continue;
+            }
+            let Some(name) = folder.file_name() else { continue };
+            let dst = exts_dir.join(name);
+            if !dst.exists() && copy_dir_all(&folder, &dst).is_ok() {
+                copied_any = true;
+            }
+        }
+    }
+    if !exts_file.exists() {
+        let starter_cfg = src.join("extensions.json");
+        if starter_cfg.is_file() {
+            let _ = std::fs::copy(starter_cfg, exts_file);
+        }
+    }
+    if copied_any {
+        let _ = std::fs::write(marker, b"1");
+    }
+}
+
+fn copy_dir_all(src: &Path, dst: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dst)?;
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        let p = entry.path();
+        let out = dst.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            copy_dir_all(&p, &out)?;
+        } else {
+            std::fs::copy(&p, &out)?;
+        }
+    }
+    Ok(())
+}
+
 fn parse_source_kbps(source: &str) -> Option<u64> {
     for tok in source.split(|c: char| !c.is_ascii_alphanumeric()) {
         let lower = tok.to_ascii_lowercase();
@@ -2018,6 +2100,33 @@ myspoti.provide("audio.source", function(track) {
 
         let (dl_opt, _) = rt.block_on(mgr.resolve_lossless_excluding(track, PLAY_EXT_WAIT, &[]));
         assert!(dl_opt.is_none(), "strict lossless download resolution must skip lossy JioSaavn");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn seeds_starter_extensions_only_once() {
+        let tmp = std::env::temp_dir().join(format!("ytm-ext-seed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let src = tmp.join("starter_extensions");
+        let ext = src.join("demo.ext");
+        let exts_dir = tmp.join("data/extensions");
+        let exts_file = tmp.join("data/extensions.json");
+        std::fs::create_dir_all(&ext).unwrap();
+        std::fs::create_dir_all(&exts_dir).unwrap();
+        std::fs::write(ext.join("manifest.json"), r#"{"id":"demo.ext","name":"Demo","version":"1.0","main":"main.js","provides":[]}"#).unwrap();
+        std::fs::write(ext.join("main.js"), "// demo").unwrap();
+        std::fs::write(src.join("extensions.json"), r#"[{"id":"demo.ext","enabled":true,"settings":{}}]"#).unwrap();
+
+        super::seed_starter_extensions_from(&src, &exts_dir, &exts_file);
+        assert!(exts_dir.join("demo.ext/manifest.json").is_file());
+        assert!(exts_file.is_file());
+        assert!(exts_dir.join(".starter_seeded").is_file());
+
+        // Removing the extension afterwards must not cause it to re-seed on next startup.
+        std::fs::remove_dir_all(exts_dir.join("demo.ext")).unwrap();
+        super::seed_starter_extensions_from(&src, &exts_dir, &exts_file);
+        assert!(!exts_dir.join("demo.ext").exists());
+
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

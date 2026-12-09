@@ -191,7 +191,7 @@ pub fn forget(profile_dir: &std::path::Path) {
 /// named by an id kept in the folder. `forget` deletes the folder, so the next sign-in
 /// starts from a fresh store.
 #[cfg(target_os = "macos")]
-fn store_id(profile_dir: &std::path::Path) -> [u8; 16] {
+pub(crate) fn store_id(profile_dir: &std::path::Path) -> [u8; 16] {
     use sha1::Digest;
     let file = profile_dir.join("store-id");
     if let Ok(saved) = std::fs::read(&file)

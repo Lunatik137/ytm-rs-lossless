@@ -6,4 +6,5 @@ site/** linguist-documentation
 assets/ejs/** linguist-vendored
 linux/** text eol=lf
 macos/** text eol=lf
+scripts/*.sh text eol=lf
 .github/scripts/** text eol=lf
