@@ -1,0 +1,3454 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>ytm-rs Lossless — Web Player</title>
+<style>
+:root {
+  --bg: #0c0a0e;
+  --bg-elevated: #141118;
+  --bg-panel: #191520;
+  --bg-card: #1d1826;
+  --bg-hover: #272132;
+  --border: rgba(255, 255, 255, 0.08);
+  --border-strong: rgba(255, 255, 255, 0.16);
+  --text: #f2f0f5;
+  --text-dim: #b2acba;
+  --text-faint: #827c8c;
+  --yt-red: #ff3048;
+  --yt-red-soft: rgba(255, 48, 72, 0.16);
+  --sp-green: #1db954;
+  --sp-green-soft: rgba(29, 185, 84, 0.16);
+  --accent: #ff3048;
+  --accent-soft: rgba(255, 48, 72, 0.16);
+  --flac-gold: #f5c451;
+  --flac-soft: rgba(245, 196, 81, 0.15);
+  --hq-cyan: #57c7ff;
+  --hq-soft: rgba(87, 199, 255, 0.15);
+  --sidebar-w: 244px;
+  --drawer-w: 368px;
+  --topbar-h: 58px;
+  --player-h: 86px;
+  --radius: 10px;
+}
+
+* { box-sizing: border-box; }
+html, body {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  background: var(--bg);
+  color: var(--text);
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, "Noto Sans", sans-serif;
+  font-size: 14px;
+  overflow: hidden;
+  -webkit-font-smoothing: antialiased;
+}
+
+button, input, select {
+  font: inherit;
+  color: inherit;
+}
+
+button {
+  background: none;
+  border: none;
+  cursor: pointer;
+  padding: 0;
+}
+
+button:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+::-webkit-scrollbar { width: 8px; height: 8px; }
+::-webkit-scrollbar-track { background: transparent; }
+::-webkit-scrollbar-thumb { background: rgba(255,255,255,0.14); border-radius: 99px; }
+::-webkit-scrollbar-thumb:hover { background: rgba(255,255,255,0.26); }
+
+body.mode-spotify {
+  --accent: var(--sp-green);
+  --accent-soft: var(--sp-green-soft);
+}
+
+.app {
+  position: relative;
+  display: grid;
+  grid-template-rows: 1fr var(--player-h);
+  grid-template-columns: var(--sidebar-w) 1fr auto;
+  width: 100vw;
+  height: 100vh;
+  background: radial-gradient(circle at 20% -10%, rgba(255,48,72,0.08), transparent 45%), var(--bg);
+  transition: background 0.3s ease;
+}
+
+body.mode-spotify .app {
+  background: radial-gradient(circle at 20% -10%, rgba(29,185,84,0.09), transparent 45%), var(--bg);
+}
+
+/* Sidebar */
+.sidebar {
+  grid-row: 1;
+  grid-column: 1;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg-elevated);
+  border-right: 1px solid var(--border);
+  padding: 14px 12px 10px;
+  min-height: 0;
+  z-index: 20;
+}
+
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 4px 8px 14px;
+}
+
+.brand-mark {
+  width: 30px;
+  height: 30px;
+  border-radius: 8px;
+  background: linear-gradient(135deg, var(--accent), #7c2ae8);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-weight: 800;
+  font-size: 13px;
+  color: #fff;
+  box-shadow: 0 4px 14px rgba(0,0,0,0.45);
+  flex-shrink: 0;
+}
+
+.brand-text {
+  display: flex;
+  flex-direction: column;
+  line-height: 1.15;
+}
+
+.brand-title {
+  font-weight: 700;
+  font-size: 15px;
+  letter-spacing: -0.02em;
+}
+
+.brand-sub {
+  font-size: 10.5px;
+  color: var(--flac-gold);
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+/* Platform toggle */
+.platform-switch {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 4px;
+  padding: 4px;
+  background: rgba(0,0,0,0.35);
+  border: 1px solid var(--border);
+  border-radius: 99px;
+  margin-bottom: 14px;
+}
+
+.platform-btn {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 7px 8px;
+  border-radius: 99px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-dim);
+  transition: all 0.16s ease;
+}
+
+.platform-btn:hover { color: var(--text); }
+.platform-btn.active[data-mode="ytm"] {
+  background: var(--yt-red);
+  color: #fff;
+  box-shadow: 0 2px 10px rgba(255,48,72,0.35);
+}
+.platform-btn.active[data-mode="sp"] {
+  background: var(--sp-green);
+  color: #09130c;
+  box-shadow: 0 2px 10px rgba(29,185,84,0.35);
+}
+
+.nav-list {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  margin-bottom: 14px;
+}
+
+.nav-btn {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  padding: 9px 12px;
+  border-radius: 8px;
+  font-size: 13.5px;
+  font-weight: 500;
+  color: var(--text-dim);
+  text-align: left;
+  transition: background 0.14s, color 0.14s;
+}
+
+.nav-btn:hover { background: var(--bg-hover); color: var(--text); }
+.nav-btn.active {
+  background: var(--accent-soft);
+  color: var(--text);
+  font-weight: 600;
+}
+
+.nav-btn svg { width: 17px; height: 17px; flex-shrink: 0; opacity: 0.9; }
+
+.playlists-hdr {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 8px 10px 6px;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  color: var(--text-faint);
+  border-top: 1px solid var(--border);
+}
+
+.icon-btn-sm {
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-dim);
+  transition: background 0.14s, color 0.14s;
+}
+.icon-btn-sm:hover { background: var(--bg-hover); color: var(--text); }
+
+.sidebar-playlists {
+  flex: 1;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding-right: 2px;
+}
+
+.pl-item {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 6px 8px;
+  border-radius: 7px;
+  text-align: left;
+  color: var(--text-dim);
+  transition: background 0.14s, color 0.14s;
+}
+.pl-item:hover { background: var(--bg-hover); color: var(--text); }
+.pl-item img {
+  width: 32px;
+  height: 32px;
+  border-radius: 5px;
+  object-fit: cover;
+  background: var(--bg-card);
+  flex-shrink: 0;
+}
+.pl-item-meta { min-width: 0; flex: 1; }
+.pl-item-title {
+  font-size: 12.5px;
+  font-weight: 500;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.pl-item-sub {
+  font-size: 11px;
+  color: var(--text-faint);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* Center Workspace */
+.workspace {
+  grid-row: 1;
+  grid-column: 2;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  position: relative;
+}
+
+.topbar {
+  height: var(--topbar-h);
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 0 22px;
+  border-bottom: 1px solid var(--border);
+  background: rgba(12, 10, 14, 0.72);
+  backdrop-filter: blur(18px);
+  z-index: 15;
+  flex-shrink: 0;
+}
+
+.nav-arrows { display: flex; align-items: center; gap: 6px; }
+.circle-btn {
+  width: 32px;
+  height: 32px;
+  border-radius: 99px;
+  background: rgba(255,255,255,0.06);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-dim);
+  transition: background 0.14s, color 0.14s;
+}
+.circle-btn:hover { background: rgba(255,255,255,0.14); color: var(--text); }
+
+.mobile-menu-btn { display: none; }
+
+.search-wrap {
+  position: relative;
+  flex: 1;
+  max-width: 520px;
+}
+
+.search-box {
+  width: 100%;
+  height: 36px;
+  padding: 0 36px 0 36px;
+  border-radius: 99px;
+  background: var(--bg-panel);
+  border: 1px solid var(--border);
+  outline: none;
+  font-size: 13.5px;
+  transition: border-color 0.15s, background 0.15s;
+}
+.search-box:focus {
+  border-color: var(--accent);
+  background: var(--bg-card);
+}
+.search-icon {
+  position: absolute;
+  left: 12px;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 15px;
+  height: 15px;
+  color: var(--text-faint);
+  pointer-events: none;
+}
+.search-clear {
+  position: absolute;
+  right: 10px;
+  top: 50%;
+  transform: translateY(-50%);
+  color: var(--text-faint);
+  width: 20px;
+  height: 20px;
+  display: none;
+  align-items: center;
+  justify-content: center;
+  border-radius: 99px;
+}
+.search-clear:hover { background: rgba(255,255,255,0.1); color: var(--text); }
+
+.suggest-pop {
+  position: absolute;
+  top: 42px;
+  left: 0;
+  right: 0;
+  background: var(--bg-panel);
+  border: 1px solid var(--border-strong);
+  border-radius: 12px;
+  box-shadow: 0 18px 40px rgba(0,0,0,0.65);
+  max-height: 400px;
+  overflow-y: auto;
+  z-index: 60;
+  display: none;
+  padding: 6px;
+}
+.suggest-pop.open { display: block; }
+.suggest-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 8px 10px;
+  border-radius: 8px;
+  text-align: left;
+  font-size: 13px;
+}
+.suggest-item:hover { background: var(--bg-hover); }
+.suggest-item img { width: 34px; height: 34px; border-radius: 5px; object-fit: cover; }
+
+.topbar-right {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.account-pill {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 11px 4px 5px;
+  border-radius: 99px;
+  background: var(--bg-panel);
+  border: 1px solid var(--border);
+  font-size: 12.5px;
+  color: var(--text-dim);
+}
+.account-avatar {
+  width: 24px;
+  height: 24px;
+  border-radius: 99px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-weight: 700;
+  font-size: 11px;
+  overflow: hidden;
+}
+.account-avatar img { width: 100%; height: 100%; object-fit: cover; }
+
+.main-scroll {
+  flex: 1;
+  overflow-y: auto;
+  padding: 20px 26px 40px;
+  min-height: 0;
+}
+
+/* Chips */
+.chips-row {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 20px;
+}
+.chip {
+  padding: 6px 14px;
+  border-radius: 8px;
+  background: rgba(255,255,255,0.07);
+  border: 1px solid transparent;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--text-dim);
+  transition: all 0.14s;
+}
+.chip:hover { background: rgba(255,255,255,0.13); color: var(--text); }
+.chip.active {
+  background: var(--text);
+  color: #0c0a0e;
+  font-weight: 600;
+}
+
+.section-hdr {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  margin: 22px 0 12px;
+}
+.section-title {
+  font-size: 19px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  margin: 0;
+}
+.section-sub {
+  font-size: 12.5px;
+  color: var(--text-faint);
+}
+
+/* Card grid / shelf */
+.card-row {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(168px, 1fr));
+  gap: 14px;
+}
+
+.card {
+  position: relative;
+  background: var(--bg-panel);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 11px;
+  text-align: left;
+  transition: transform 0.15s ease, background 0.15s ease, border-color 0.15s ease;
+  cursor: pointer;
+}
+.card:hover {
+  background: var(--bg-hover);
+  border-color: var(--border-strong);
+  transform: translateY(-2px);
+}
+
+.card-art-wrap {
+  position: relative;
+  width: 100%;
+  aspect-ratio: 1;
+  border-radius: 7px;
+  overflow: hidden;
+  background: var(--bg-card);
+  margin-bottom: 9px;
+}
+.card.round .card-art-wrap { border-radius: 999px; }
+.card-art-wrap img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.card-play-fab {
+  position: absolute;
+  right: 8px;
+  bottom: 8px;
+  width: 38px;
+  height: 38px;
+  border-radius: 99px;
+  background: var(--accent);
+  color: #fff;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  box-shadow: 0 6px 16px rgba(0,0,0,0.55);
+  opacity: 0;
+  transform: translateY(6px);
+  transition: all 0.16s ease;
+}
+body.mode-spotify .card-play-fab { color: #08120c; }
+.card:hover .card-play-fab { opacity: 1; transform: translateY(0); }
+
+.card-title {
+  font-weight: 600;
+  font-size: 13.5px;
+  line-height: 1.3;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  margin-bottom: 3px;
+}
+.card-sub {
+  font-size: 12px;
+  color: var(--text-dim);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* Tracklist rows */
+.track-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.track-row {
+  display: grid;
+  grid-template-columns: 30px 44px minmax(0, 1.5fr) minmax(0, 1fr) 60px auto;
+  align-items: center;
+  gap: 12px;
+  padding: 7px 10px;
+  border-radius: 8px;
+  transition: background 0.12s;
+  cursor: pointer;
+}
+.track-row:hover { background: var(--bg-hover); }
+.track-row.playing { background: var(--accent-soft); }
+
+.track-idx {
+  text-align: center;
+  font-size: 12.5px;
+  color: var(--text-faint);
+  font-variant-numeric: tabular-nums;
+}
+.track-row.playing .track-idx { color: var(--accent); font-weight: 700; }
+
+.track-thumb {
+  width: 44px;
+  height: 44px;
+  border-radius: 6px;
+  object-fit: cover;
+  background: var(--bg-card);
+}
+
+.track-main { min-width: 0; }
+.track-title {
+  font-weight: 600;
+  font-size: 13.8px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.track-row.playing .track-title { color: var(--accent); }
+
+.badge-e {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 9.5px;
+  font-weight: 700;
+  padding: 1px 4px;
+  border-radius: 3px;
+  background: rgba(255,255,255,0.16);
+  color: var(--text-dim);
+  flex-shrink: 0;
+}
+
+.track-artist {
+  font-size: 12.2px;
+  color: var(--text-dim);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.track-artist a, .inline-link {
+  color: inherit;
+  text-decoration: none;
+  cursor: pointer;
+}
+.track-artist a:hover, .inline-link:hover {
+  text-decoration: underline;
+  color: var(--text);
+}
+
+.track-album {
+  font-size: 12.5px;
+  color: var(--text-dim);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.track-dur {
+  font-size: 12.5px;
+  color: var(--text-faint);
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.track-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.row-act-btn {
+  width: 28px;
+  height: 28px;
+  border-radius: 6px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-dim);
+  opacity: 0.72;
+  transition: background 0.12s, color 0.12s, opacity 0.12s;
+}
+.track-row:hover .row-act-btn, .row-act-btn.liked, .row-act-btn.saved { opacity: 1; }
+.row-act-btn:hover { background: rgba(255,255,255,0.12); color: var(--text); }
+.row-act-btn.liked { color: var(--accent); }
+.row-act-btn.saved { color: var(--flac-gold); }
+
+/* Hero Collection / Artist header */
+.hero {
+  display: flex;
+  gap: 22px;
+  align-items: flex-end;
+  padding: 16px 0 22px;
+  border-bottom: 1px solid var(--border);
+  margin-bottom: 18px;
+  flex-wrap: wrap;
+}
+.hero-art {
+  width: 180px;
+  height: 180px;
+  border-radius: 12px;
+  object-fit: cover;
+  background: var(--bg-card);
+  box-shadow: 0 18px 40px rgba(0,0,0,0.55);
+  flex-shrink: 0;
+}
+.hero-art.round { border-radius: 999px; }
+.hero-info { flex: 1; min-width: 240px; }
+.hero-kind {
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  color: var(--accent);
+  margin-bottom: 6px;
+}
+.hero-title {
+  font-size: clamp(24px, 3vw, 38px);
+  font-weight: 800;
+  letter-spacing: -0.03em;
+  margin: 0 0 8px;
+  line-height: 1.1;
+}
+.hero-sub { font-size: 13.5px; color: var(--text-dim); margin-bottom: 6px; }
+.hero-desc {
+  font-size: 12.5px;
+  color: var(--text-faint);
+  max-width: 720px;
+  line-height: 1.45;
+  margin-bottom: 14px;
+}
+.hero-btns { display: flex; gap: 10px; flex-wrap: wrap; }
+
+.btn-primary {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 9px 20px;
+  border-radius: 99px;
+  background: var(--accent);
+  color: #fff;
+  font-weight: 600;
+  font-size: 13.5px;
+  transition: transform 0.12s, filter 0.15s;
+}
+body.mode-spotify .btn-primary { color: #08120c; }
+.btn-primary:hover { filter: brightness(1.08); transform: scale(1.02); }
+
+.btn-secondary {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 8px 16px;
+  border-radius: 99px;
+  background: rgba(255,255,255,0.08);
+  border: 1px solid var(--border);
+  font-weight: 600;
+  font-size: 13px;
+  color: var(--text);
+  transition: background 0.14s, border-color 0.14s;
+}
+.btn-secondary:hover { background: rgba(255,255,255,0.14); border-color: var(--border-strong); }
+
+/* Right Drawer */
+.drawer {
+  grid-row: 1;
+  grid-column: 3;
+  width: var(--drawer-w);
+  background: var(--bg-elevated);
+  border-left: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  z-index: 20;
+}
+.drawer.closed { display: none; }
+
+.drawer-tabs {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--border);
+}
+.drawer-tab {
+  padding: 6px 12px;
+  border-radius: 8px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-dim);
+}
+.drawer-tab:hover { color: var(--text); background: var(--bg-hover); }
+.drawer-tab.active { background: var(--accent-soft); color: var(--accent); }
+
+.drawer-body {
+  flex: 1;
+  overflow-y: auto;
+  padding: 12px 14px 20px;
+  min-height: 0;
+}
+
+.mix-box {
+  background: var(--bg-panel);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 10px;
+  margin-bottom: 12px;
+}
+.mix-label {
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: var(--text-faint);
+  margin-bottom: 8px;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+}
+.mix-pills { display: flex; flex-wrap: wrap; gap: 5px; margin-bottom: 8px; }
+.mix-pill {
+  padding: 4px 10px;
+  border-radius: 99px;
+  font-size: 12px;
+  font-weight: 500;
+  background: rgba(255,255,255,0.06);
+  color: var(--text-dim);
+  border: 1px solid transparent;
+}
+.mix-pill:hover { background: rgba(255,255,255,0.12); color: var(--text); }
+.mix-pill.active { background: var(--accent); color: #fff; font-weight: 600; }
+body.mode-spotify .mix-pill.active { color: #08120c; }
+
+.mix-selects {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+}
+.mini-select {
+  width: 100%;
+  padding: 5px 8px;
+  border-radius: 7px;
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  font-size: 12px;
+  color: var(--text);
+}
+
+.queue-controls {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12.5px;
+  color: var(--text-dim);
+  margin-bottom: 8px;
+}
+
+.q-item {
+  display: grid;
+  grid-template-columns: 38px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 8px;
+  border-radius: 8px;
+  cursor: pointer;
+}
+.q-item:hover { background: var(--bg-hover); }
+.q-item.active { background: var(--accent-soft); }
+.q-item img { width: 38px; height: 38px; border-radius: 5px; object-fit: cover; background: var(--bg-card); }
+.q-title { font-size: 12.8px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.q-item.active .q-title { color: var(--accent); }
+.q-sub { font-size: 11.5px; color: var(--text-dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+/* Lyrics */
+.lyrics-controls {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-bottom: 12px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--border);
+}
+.lyrics-sources {
+  display: flex;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+.src-pill {
+  padding: 4px 9px;
+  border-radius: 6px;
+  font-size: 11.5px;
+  background: rgba(255,255,255,0.06);
+  color: var(--text-dim);
+}
+.src-pill.active { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
+
+.lyrics-toggles {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  align-items: center;
+}
+
+.lyric-lines {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 8px 4px 80px;
+}
+.lyric-line {
+  padding: 6px 8px;
+  border-radius: 8px;
+  font-size: 16.5px;
+  font-weight: 700;
+  line-height: 1.4;
+  color: rgba(242,240,245,0.34);
+  cursor: pointer;
+  transition: color 0.18s ease, background 0.15s ease, transform 0.18s ease;
+}
+.lyric-line:hover { background: rgba(255,255,255,0.04); color: rgba(242,240,245,0.7); }
+.lyric-line.active { color: #ffffff; transform: scale(1.01); }
+.lyric-line.past { color: rgba(242,240,245,0.52); }
+
+.lyric-word {
+  display: inline;
+  transition: color 0.08s linear, text-shadow 0.08s linear;
+}
+.lyric-line.active .lyric-word.sung {
+  color: #ffffff;
+  text-shadow: 0 0 12px rgba(255,255,255,0.35);
+}
+.lyric-line.active .lyric-word.unsung { color: rgba(242,240,245,0.42); }
+.lyric-line.active .lyric-word.current {
+  color: var(--accent);
+  text-shadow: 0 0 14px var(--accent-soft);
+}
+
+.lyric-extra {
+  display: block;
+  margin-top: 3px;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--text-dim);
+}
+.lyric-trans {
+  display: block;
+  margin-top: 2px;
+  font-size: 12px;
+  font-weight: 400;
+  color: var(--text-faint);
+}
+
+/* Bottom Player Bar */
+.player-bar {
+  grid-row: 2;
+  grid-column: 1 / -1;
+  background: rgba(18, 15, 23, 0.94);
+  backdrop-filter: blur(22px);
+  border-top: 1px solid var(--border);
+  display: grid;
+  grid-template-columns: minmax(220px, 1fr) minmax(280px, 1.4fr) minmax(220px, 1fr);
+  align-items: center;
+  gap: 16px;
+  padding: 0 18px;
+  z-index: 30;
+}
+
+.now-playing {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+}
+.np-cover {
+  width: 54px;
+  height: 54px;
+  border-radius: 8px;
+  object-fit: cover;
+  background: var(--bg-card);
+  flex-shrink: 0;
+  box-shadow: 0 4px 14px rgba(0,0,0,0.45);
+}
+.np-meta { min-width: 0; flex: 1; }
+.np-title {
+  font-weight: 600;
+  font-size: 14px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.np-sub {
+  font-size: 12px;
+  color: var(--text-dim);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.transport-col {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+}
+.transport-btns {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+}
+.play-btn {
+  width: 38px;
+  height: 38px;
+  border-radius: 99px;
+  background: #ffffff;
+  color: #0c0a0e;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  transition: transform 0.12s;
+}
+.play-btn:hover { transform: scale(1.06); }
+.tr-btn {
+  color: var(--text-dim);
+  width: 28px;
+  height: 28px;
+  border-radius: 6px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.tr-btn:hover { color: var(--text); }
+.tr-btn.active { color: var(--accent); }
+
+.seek-row {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  width: 100%;
+  max-width: 560px;
+}
+.time-lbl {
+  font-size: 11px;
+  color: var(--text-faint);
+  font-variant-numeric: tabular-nums;
+  min-width: 34px;
+}
+.time-lbl.r { text-align: right; }
+
+input[type="range"].slider {
+  -webkit-appearance: none;
+  appearance: none;
+  height: 4px;
+  border-radius: 99px;
+  background: rgba(255,255,255,0.18);
+  outline: none;
+  cursor: pointer;
+  flex: 1;
+}
+input[type="range"].slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  width: 12px;
+  height: 12px;
+  border-radius: 99px;
+  background: #fff;
+  cursor: pointer;
+}
+
+.player-right {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.source-chip {
+  padding: 5px 10px;
+  border-radius: 6px;
+  font-size: 11.5px;
+  font-weight: 700;
+  letter-spacing: 0.03em;
+  background: rgba(255,255,255,0.08);
+  border: 1px solid var(--border);
+  color: var(--text);
+  white-space: nowrap;
+}
+.source-chip.flac {
+  background: var(--flac-soft);
+  border-color: rgba(245,196,81,0.45);
+  color: var(--flac-gold);
+}
+.source-chip.hq {
+  background: var(--hq-soft);
+  border-color: rgba(87,199,255,0.4);
+  color: var(--hq-cyan);
+}
+.source-chip.resolving { opacity: 0.7; }
+
+.vol-wrap {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 96px;
+}
+
+/* Settings & Extensions Panels */
+.panel {
+  background: var(--bg-panel);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 16px;
+  margin-bottom: 16px;
+}
+.panel h3 {
+  margin: 0 0 12px;
+  font-size: 15.5px;
+  font-weight: 700;
+}
+.setting-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 10px 0;
+  border-top: 1px solid var(--border);
+}
+.setting-row:first-of-type { border-top: none; }
+.setting-name { font-weight: 600; font-size: 13.5px; }
+.setting-desc { font-size: 12px; color: var(--text-dim); margin-top: 2px; }
+
+.switch {
+  position: relative;
+  width: 40px;
+  height: 22px;
+  border-radius: 99px;
+  background: rgba(255,255,255,0.18);
+  transition: background 0.16s;
+  flex-shrink: 0;
+}
+.switch.on { background: var(--accent); }
+.switch::after {
+  content: "";
+  position: absolute;
+  top: 3px;
+  left: 3px;
+  width: 16px;
+  height: 16px;
+  border-radius: 99px;
+  background: #fff;
+  transition: transform 0.16s;
+}
+.switch.on::after { transform: translateX(18px); }
+
+.eq-grid {
+  display: grid;
+  grid-template-columns: repeat(5, 1fr);
+  gap: 12px;
+  padding: 14px 8px 6px;
+}
+.eq-band {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+}
+.eq-band input[type="range"] { width: 100%; accent-color: var(--accent); }
+.eq-freq { font-size: 11.5px; color: var(--text-dim); font-weight: 600; }
+.eq-val { font-size: 11px; color: var(--flac-gold); font-variant-numeric: tabular-nums; }
+
+.ext-card {
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 12px 14px;
+  margin-bottom: 10px;
+}
+.ext-hdr {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.ext-rank {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  background: rgba(255,255,255,0.08);
+  font-size: 12px;
+  font-weight: 700;
+}
+.ext-meta-pills {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-top: 7px;
+}
+.pill-tag {
+  font-size: 11px;
+  padding: 2px 8px;
+  border-radius: 99px;
+  background: rgba(255,255,255,0.07);
+  color: var(--text-dim);
+}
+.pill-tag.warn { background: rgba(255,150,50,0.16); color: #ffb366; }
+.pill-tag.ok { background: rgba(29,185,84,0.16); color: #5ce08a; }
+
+.input-txt {
+  padding: 7px 11px;
+  border-radius: 8px;
+  background: var(--bg);
+  border: 1px solid var(--border-strong);
+  font-size: 13px;
+  outline: none;
+}
+.input-txt:focus { border-color: var(--accent); }
+
+/* Modals & Popovers */
+.modal-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(0,0,0,0.7);
+  backdrop-filter: blur(6px);
+  display: none;
+  align-items: center;
+  justify-content: center;
+  z-index: 100;
+  padding: 18px;
+}
+.modal-backdrop.open { display: flex; }
+.modal {
+  width: 100%;
+  max-width: 520px;
+  max-height: 85vh;
+  overflow-y: auto;
+  background: var(--bg-panel);
+  border: 1px solid var(--border-strong);
+  border-radius: 14px;
+  padding: 20px;
+  box-shadow: 0 24px 60px rgba(0,0,0,0.8);
+}
+.modal-hdr {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 14px;
+}
+.modal-hdr h3 { margin: 0; font-size: 16.5px; }
+
+.spec-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+  margin-bottom: 14px;
+}
+.spec-cell {
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 9px 11px;
+}
+.spec-k { font-size: 11px; color: var(--text-faint); text-transform: uppercase; }
+.spec-v { font-size: 13.5px; font-weight: 700; margin-top: 2px; word-break: break-word; }
+
+.toast {
+  position: fixed;
+  right: 20px;
+  bottom: 100px;
+  background: var(--bg-card);
+  border: 1px solid var(--border-strong);
+  padding: 10px 16px;
+  border-radius: 10px;
+  box-shadow: 0 10px 28px rgba(0,0,0,0.65);
+  font-size: 13px;
+  z-index: 120;
+  opacity: 0;
+  transform: translateY(10px);
+  pointer-events: none;
+  transition: all 0.18s ease;
+}
+.toast.show { opacity: 1; transform: translateY(0); }
+
+.empty-state {
+  padding: 46px 20px;
+  text-align: center;
+  color: var(--text-dim);
+}
+.spinner {
+  display: inline-block;
+  width: 16px;
+  height: 16px;
+  border: 2px solid rgba(255,255,255,0.2);
+  border-top-color: var(--accent);
+  border-radius: 99px;
+  animation: spin 0.7s linear infinite;
+  vertical-align: middle;
+}
+@keyframes spin { to { transform: rotate(360deg); } }
+
+@media (max-width: 980px) {
+  .app { grid-template-columns: 1fr; }
+  .sidebar {
+    position: fixed;
+    left: -260px;
+    top: 0;
+    bottom: var(--player-h);
+    width: var(--sidebar-w);
+    transition: left 0.2s ease;
+  }
+  .sidebar.mobile-open { left: 0; }
+  .mobile-menu-btn { display: inline-flex; }
+  .workspace { grid-column: 1; }
+  .drawer {
+    position: fixed;
+    right: 0;
+    top: var(--topbar-h);
+    bottom: var(--player-h);
+    width: min(360px, 100vw);
+  }
+  .track-row { grid-template-columns: 24px 40px minmax(0, 1fr) 48px auto; }
+  .track-album { display: none; }
+  .player-bar { grid-template-columns: minmax(140px, 1fr) auto; }
+  .vol-wrap { display: none; }
+}
+</style>
+</head>
+<body>
+<div class="app">
+  <!-- Left Sidebar -->
+  <aside class="sidebar" id="sidebar">
+    <div class="brand">
+      <div class="brand-mark">Y</div>
+      <div class="brand-text">
+        <span class="brand-title">ytm-rs</span>
+        <span class="brand-sub">Lossless Web</span>
+      </div>
+    </div>
+
+    <div class="platform-switch">
+      <button class="platform-btn active" data-mode="ytm" id="btnModeYtm">YouTube</button>
+      <button class="platform-btn" data-mode="sp" id="btnModeSp">Spotify</button>
+    </div>
+
+    <nav class="nav-list">
+      <button class="nav-btn active" data-nav="home" id="navHome">
+        <svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 3l9 7.5V21h-6v-6H9v6H3V10.5L12 3z"/></svg>
+        <span id="navHomeLbl">Home</span>
+      </button>
+      <button class="nav-btn" data-nav="library" id="navLibrary">
+        <svg viewBox="0 0 24 24" fill="currentColor"><path d="M4 6H2v14c0 1.1.9 2 2 2h14v-2H4V6zm16-4H8c-1.1 0-2 .9-2 2v12c0 1.1.9 2 2 2h12c1.1 0 2-.9 2-2V4c0-1.1-.9-2-2-2zm-4 9h-2v4.5a2.5 2.5 0 1 1-1.5-2.29V7h4v4z"/></svg>
+        <span id="navLibLbl">Library</span>
+      </button>
+      <button class="nav-btn" data-nav="downloads" id="navDownloads">
+        <svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 16l-5-5h3V4h4v7h3l-5 5zm-7 2h14v2H5v-2z"/></svg>
+        <span>Downloads</span>
+      </button>
+      <button class="nav-btn" data-nav="settings" id="navSettings">
+        <svg viewBox="0 0 24 24" fill="currentColor"><path d="M19.14 12.94c.04-.31.06-.63.06-.94s-.02-.63-.06-.94l2.03-1.58a.5.5 0 0 0 .12-.64l-1.92-3.32a.5.5 0 0 0-.61-.22l-2.39.96a7.1 7.1 0 0 0-1.63-.94l-.36-2.54a.49.49 0 0 0-.49-.42h-3.84a.49.49 0 0 0-.49.42l-.36 2.54c-.58.23-1.12.54-1.63.94l-2.39-.96a.5.5 0 0 0-.61.22L2.71 8.84a.5.5 0 0 0 .12.64l2.03 1.58c-.04.31-.06.63-.06.94s.02.63.06.94l-2.03 1.58a.5.5 0 0 0-.12.64l1.92 3.32c.13.22.39.31.61.22l2.39-.96c.5.4 1.05.71 1.63.94l.36 2.54c.05.24.25.42.49.42h3.84c.24 0 .44-.18.49-.42l.36-2.54c.58-.23 1.12-.54 1.63-.94l2.39.96c.22.09.48 0 .61-.22l1.92-3.32a.5.5 0 0 0-.12-.64l-2.03-1.58zM12 15.5a3.5 3.5 0 1 1 0-7 3.5 3.5 0 0 1 0 7z"/></svg>
+        <span>Settings &amp; Extensions</span>
+      </button>
+    </nav>
+
+    <div class="playlists-hdr">
+      <span>PLAYLISTS</span>
+      <button class="icon-btn-sm" id="btnNewPlaylist" title="Create playlist">+</button>
+    </div>
+    <div class="sidebar-playlists" id="sidebarPlaylists"></div>
+  </aside>
+
+  <!-- Main Workspace -->
+  <div class="workspace">
+    <header class="topbar">
+      <button class="circle-btn mobile-menu-btn" id="btnMobileMenu" title="Menu">&#9776;</button>
+      <div class="nav-arrows">
+        <button class="circle-btn" id="btnBack" title="Back">&#8592;</button>
+        <button class="circle-btn" id="btnFwd" title="Forward">&#8594;</button>
+        <button class="circle-btn" id="btnReload" title="Refresh">&#8635;</button>
+      </div>
+
+      <div class="search-wrap">
+        <svg class="search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><path d="M21 21l-4.35-4.35"/></svg>
+        <input class="search-box" id="searchInput" type="text" placeholder="Search YouTube Music...">
+        <button class="search-clear" id="btnClearSearch">&#10005;</button>
+        <div class="suggest-pop" id="suggestPop"></div>
+      </div>
+
+      <div class="topbar-right">
+        <div class="account-pill" id="accountPill">
+          <div class="account-avatar" id="accountAvatar">?</div>
+          <span id="accountLabel">Connecting...</span>
+        </div>
+      </div>
+    </header>
+
+    <main class="main-scroll" id="mainScroll"></main>
+  </div>
+
+  <!-- Right Collapsible Drawer -->
+  <aside class="drawer" id="drawer">
+    <div class="drawer-tabs">
+      <button class="drawer-tab active" data-tab="queue" id="tabQueue">Queue &amp; Mix</button>
+      <button class="drawer-tab" data-tab="lyrics" id="tabLyrics">Lyrics</button>
+      <button class="icon-btn-sm" id="btnCloseDrawer" style="margin-left:auto" title="Close drawer">&#10005;</button>
+    </div>
+    <div class="drawer-body" id="drawerBody"></div>
+  </aside>
+
+  <!-- Bottom Sticky Player Bar -->
+  <footer class="player-bar">
+    <div class="now-playing">
+      <img class="np-cover" id="npCover" alt="" src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7">
+      <div class="np-meta">
+        <div class="np-title" id="npTitle">Select a song to play</div>
+        <div class="np-sub" id="npSub">YouTube Music &bull; Spotify &bull; Lossless FLAC</div>
+      </div>
+      <button class="row-act-btn" id="btnLikeNow" title="Like track">&#9829;</button>
+      <button class="row-act-btn" id="btnSongInfo" title="Stream & Codec Info">&#9432;</button>
+    </div>
+
+    <div class="transport-col">
+      <div class="transport-btns">
+        <button class="tr-btn" id="btnShuffle" title="Shuffle">&#8646;</button>
+        <button class="tr-btn" id="btnPrev" title="Previous">&#9198;</button>
+        <button class="play-btn" id="btnPlayPause" title="Play / Pause (Space)">&#9654;</button>
+        <button class="tr-btn" id="btnNext" title="Next">&#9197;</button>
+        <button class="tr-btn" id="btnRepeat" title="Repeat">&#128257;</button>
+      </div>
+      <div class="seek-row">
+        <span class="time-lbl" id="lblElapsed">0:00</span>
+        <input type="range" class="slider" id="seekBar" min="0" max="1000" value="0">
+        <span class="time-lbl r" id="lblTotal">0:00</span>
+      </div>
+    </div>
+
+    <div class="player-right">
+      <button class="source-chip" id="btnSourceChip" title="Click to switch stream source">AUTO</button>
+      <button class="tr-btn" id="btnDlNow" title="Download track">&#8595;</button>
+      <div class="vol-wrap">
+        <button class="tr-btn" id="btnMute" title="Mute">&#128266;</button>
+        <input type="range" class="slider" id="volBar" min="0" max="1" step="0.01" value="0.85">
+      </div>
+      <button class="tr-btn" id="btnToggleLyrics" title="Lyrics (L)">&#128172;</button>
+      <button class="tr-btn active" id="btnToggleQueue" title="Queue (Q)">&#9776;</button>
+    </div>
+  </footer>
+</div>
+
+<!-- Modal Dialog -->
+<div class="modal-backdrop" id="modalBackdrop">
+  <div class="modal" id="modalBox"></div>
+</div>
+
+<!-- Toast -->
+<div class="toast" id="toast"></div>
+
+<script>
+(() => {
+  "use strict";
+
+  const PRESET_MOODS = [
+    ["Chill", "Chill"], ["Focus", "Focus"], ["Workout", "Workout"],
+    ["Sad", "Sad / Melancholic"], ["Late Night", "Late Night Drive"],
+    ["Party", "Party"], ["Romantic", "Romantic"]
+  ];
+  const PRESET_GENRES = [
+    ["Pop", "Pop"], ["V-Pop", "V-Pop"], ["C-Pop", "C-Pop"], ["K-Pop", "K-Pop"],
+    ["J-Pop", "J-Pop"], ["R&B", "R&B / Soul"], ["Indie", "Indie"],
+    ["Acoustic", "Acoustic"], ["Lo-Fi", "Lo-Fi"], ["Electronic", "Electronic / EDM"],
+    ["Hip-Hop", "Hip-Hop"], ["Classical", "Classical"]
+  ];
+  const EQ_FREQS = [60, 230, 910, 3600, 14000];
+  const EQ_LABELS = ["60Hz", "230Hz", "910Hz", "3.6k", "14k"];
+  const EQ_PRESETS = {
+    Flat: [0, 0, 0, 0, 0],
+    "Bass Boost": [6, 4, 0, 1, 2],
+    Vocal: [-2, 1, 4, 4, 1],
+    Acoustic: [3, 2, 1, 3, 4],
+    Harman: [4, 1, -1, 3, 4]
+  };
+
+  function loadPref(key, fallback) {
+    try {
+      const v = localStorage.getItem("ytmrs_web_" + key);
+      return v === null ? fallback : JSON.parse(v);
+    } catch { return fallback; }
+  }
+  function savePref(key, val) {
+    try { localStorage.setItem("ytmrs_web_" + key, JSON.stringify(val)); } catch {}
+  }
+
+  const state = {
+    mode: loadPref("mode", "ytm"), // "ytm" | "sp"
+    status: null,
+    ytmHome: null,
+    ytmLibrary: null,
+    spHome: null,
+    spLibrary: null,
+    downloads: [],
+    downloadIds: new Set(),
+    extData: null,
+    extStore: null,
+    history: [],
+    histIdx: -1,
+    currentView: null,
+    searchTab: "all",
+    drawerOpen: loadPref("drawerOpen", true),
+    drawerTab: loadPref("drawerTab", "queue"),
+    queue: [],
+    queueIdx: -1,
+    mixMode: loadPref("mixMode", "similar"),
+    mixParam: loadPref("mixParam", ""),
+    autoplay: loadPref("autoplay", true),
+    shuffle: false,
+    repeat: "off", // off | all | one
+    volume: loadPref("volume", 0.85),
+    muted: false,
+    crossfadeSec: loadPref("crossfadeSec", 0),
+    bitPerfect: loadPref("bitPerfect", true),
+    eqEnabled: loadPref("eqEnabled", false),
+    eqGains: loadPref("eqGains", [0, 0, 0, 0, 0]),
+    romanize: loadPref("romanize", false),
+    translateLyrics: loadPref("translateLyrics", false),
+    translateTarget: loadPref("translateTarget", "vi"),
+    streamInfo: null,
+    streamInfoTimer: null,
+    lyricsSet: null,
+    lyricsSourceKey: null,
+    lyricsExtras: {},
+    likedCache: new Map(),
+    playSeq: 0,
+    testReport: null,
+  };
+
+  // Dual-deck audio engine
+  const decks = [new Audio(), new Audio()];
+  decks.forEach(d => { d.preload = "auto"; d.crossOrigin = "anonymous"; });
+  let activeDeckIdx = 0;
+  let audioCtx = null;
+  let deckSources = [null, null];
+  let eqFilters = [];
+  let crossfadeStartedForSeq = -1;
+  let crossfadeNextSeq = -1;
+  let crossfadeTimer = null;
+  let rafId = 0;
+  let seekDragging = false;
+  let suggestTimer = null;
+
+  const $ = id => document.getElementById(id);
+
+  function activeAudio() { return decks[activeDeckIdx]; }
+  function standByAudio() { return decks[1 - activeDeckIdx]; }
+
+  function ensureWebAudioAttached() {
+    if (audioCtx) return true;
+    const Ctx = window.AudioContext || window.webkitAudioContext;
+    if (!Ctx) return false;
+    try {
+      audioCtx = new Ctx();
+      eqFilters = EQ_FREQS.map((freq, idx) => {
+        const f = audioCtx.createBiquadFilter();
+        f.type = "peaking";
+        f.frequency.value = freq;
+        f.Q.value = 1.1;
+        f.gain.value = state.eqEnabled ? (state.eqGains[idx] || 0) : 0;
+        return f;
+      });
+      for (let i = 0; i < eqFilters.length - 1; i++) {
+        eqFilters[i].connect(eqFilters[i + 1]);
+      }
+      eqFilters[eqFilters.length - 1].connect(audioCtx.destination);
+      for (let i = 0; i < 2; i++) {
+        deckSources[i] = audioCtx.createMediaElementSource(decks[i]);
+        deckSources[i].connect(eqFilters[0]);
+      }
+      return true;
+    } catch (e) {
+      console.warn("Web Audio unavailable:", e);
+      return false;
+    }
+  }
+
+  function applyEq() {
+    if (state.eqEnabled && !state.bitPerfect) {
+      ensureWebAudioAttached();
+    }
+    if (audioCtx && eqFilters.length) {
+      if (audioCtx.state === "suspended") audioCtx.resume().catch(() => {});
+      eqFilters.forEach((f, i) => {
+        f.gain.value = (!state.bitPerfect && state.eqEnabled) ? (state.eqGains[i] || 0) : 0;
+      });
+    }
+  }
+
+  function esc(v) {
+    return String(v ?? "").replace(/[&<>"']/g, c => ({
+      "&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;", "'": "&#39;"
+    }[c]));
+  }
+
+  function fmtDur(sec) {
+    if (sec === null || sec === undefined || isNaN(sec) || sec < 0) return "--:--";
+    const s = Math.floor(sec);
+    const m = Math.floor(s / 60);
+    const r = s % 60;
+    return m + ":" + String(r).padStart(2, "0");
+  }
+
+  function thumbUrl(thumbs, fallback) {
+    if (Array.isArray(thumbs) && thumbs.length) {
+      return thumbs[thumbs.length - 1].url || thumbs[0].url || fallback || "";
+    }
+    return fallback || "";
+  }
+
+  function toast(msg) {
+    const el = $("toast");
+    el.textContent = msg;
+    el.classList.add("show");
+    clearTimeout(el._t);
+    el._t = setTimeout(() => el.classList.remove("show"), 3200);
+  }
+
+  async function api(path, opts = {}) {
+    const init = {
+      method: opts.method || (opts.body ? "POST" : "GET"),
+      headers: {},
+    };
+    if (opts.body !== undefined) {
+      init.headers["Content-Type"] = "application/json";
+      init.body = JSON.stringify(opts.body);
+    }
+    const res = await fetch(path, init);
+    const text = await res.text();
+    let data = {};
+    try { data = text ? JSON.parse(text) : {}; } catch { data = { error: text }; }
+    if (!res.ok) {
+      throw new Error(data.error || ("HTTP " + res.status));
+    }
+    return data;
+  }
+
+  function normTrack(raw, forcePlatform) {
+    if (!raw) return null;
+    let id = String(raw.id || "");
+    const artists = Array.isArray(raw.artists) ? raw.artists : [];
+    const artistNames = artists.map(a => typeof a === "string" ? a : (a?.name || "")).filter(Boolean);
+    const artist = raw.artist || artistNames.join(", ");
+    const platform = forcePlatform || ((raw.spotify || id.startsWith("sp:")) ? "sp" : "ytm");
+    if (platform === "sp" && id && !id.startsWith("sp:")) {
+      id = "sp:" + id;
+    }
+    const thumbs = Array.isArray(raw.thumbs) && raw.thumbs.length
+      ? raw.thumbs
+      : (raw.art ? [{ url: raw.art, width: 300, height: 300 }] : []);
+    return {
+      id,
+      title: raw.title || "Untitled",
+      artist,
+      artists: artists.map(a => typeof a === "string" ? { name: a, id: null } : a),
+      album: raw.album && typeof raw.album === "object"
+        ? raw.album
+        : (raw.album ? { name: raw.album, id: raw.album_id ? ("sp:album:" + raw.album_id) : null } : null),
+      thumbs,
+      duration_sec: raw.duration_sec ?? raw.duration ?? null,
+      explicit: !!raw.explicit,
+      music_video: !!raw.music_video,
+      isrc: raw.isrc || null,
+      platform,
+      liked: raw.liked ?? null,
+    };
+  }
+
+  function openModal(html) {
+    $("modalBox").innerHTML = html;
+    $("modalBackdrop").classList.add("open");
+  }
+  function closeModal() {
+    $("modalBackdrop").classList.remove("open");
+  }
+  $("modalBackdrop").addEventListener("click", e => {
+    if (e.target === $("modalBackdrop")) closeModal();
+  });
+
+  function updatePlatformChrome() {
+    document.body.classList.toggle("mode-spotify", state.mode === "sp");
+    $("btnModeYtm").classList.toggle("active", state.mode === "ytm");
+    $("btnModeSp").classList.toggle("active", state.mode === "sp");
+    $("navHomeLbl").textContent = state.mode === "sp" ? "Spotify Home" : "Home";
+    $("navLibLbl").textContent = state.mode === "sp" ? "Spotify Library" : "Library";
+    $("searchInput").placeholder = state.mode === "sp"
+      ? "Search Spotify songs, albums, artists..."
+      : "Search YouTube Music...";
+    updateAccountPill();
+    renderSidebarPlaylists();
+  }
+
+  function updateAccountPill() {
+    const st = state.status;
+    if (!st) return;
+    if (state.mode === "sp") {
+      const signed = st.spotify?.signed_in;
+      const name = st.spotify?.name || (signed ? "Spotify Account" : "Spotify (Signed Out)");
+      $("accountLabel").textContent = name;
+      $("accountAvatar").innerHTML = st.spotify?.avatar
+        ? `<img src="${esc(st.spotify.avatar)}" alt="">`
+        : esc((name[0] || "S").toUpperCase());
+    } else {
+      const signed = st.ytm?.signed_in;
+      const name = st.ytm?.name || (signed ? "YouTube Music" : "YTM (Guest)");
+      $("accountLabel").textContent = name;
+      $("accountAvatar").innerHTML = st.ytm?.avatar
+        ? `<img src="${esc(st.ytm.avatar)}" alt="">`
+        : esc((name[0] || "Y").toUpperCase());
+    }
+  }
+
+  function renderSidebarPlaylists() {
+    const box = $("sidebarPlaylists");
+    let items = [];
+    if (state.mode === "sp" && state.spLibrary?.playlists) {
+      items = state.spLibrary.playlists.map(p => ({
+        title: p.title,
+        sub: p.subtitle || "",
+        art: p.art || "",
+        kind: "playlist",
+        id: p.kind?.Playlist ? ("sp:" + p.kind.Playlist) : "",
+      }));
+    } else if (state.mode === "ytm" && state.ytmLibrary?.playlists) {
+      items = state.ytmLibrary.playlists.map(p => ({
+        title: p.title,
+        sub: p.subtitle || "",
+        art: thumbUrl(p.thumbs),
+        kind: p.target?.Playlist ? "playlist" : "album",
+        id: p.target?.Playlist || p.target?.Album || "",
+      }));
+    }
+    items = items.filter(x => x.id);
+    if (!items.length) {
+      box.innerHTML = `<div style="padding:10px;font-size:12px;color:var(--text-faint)">No playlists loaded yet</div>`;
+      return;
+    }
+    box.innerHTML = items.map(it => `
+      <button class="pl-item" data-open-kind="${esc(it.kind)}" data-open-id="${esc(it.id)}">
+        <img src="${esc(it.art)}" alt="">
+        <div class="pl-item-meta">
+          <div class="pl-item-title">${esc(it.title)}</div>
+          <div class="pl-item-sub">${esc(it.sub)}</div>
+        </div>
+      </button>
+    `).join("");
+  }
+
+  // Navigation & Views
+  function setNavActive(name) {
+    ["navHome", "navLibrary", "navDownloads", "navSettings"].forEach(id => $(id).classList.remove("active"));
+    if (name === "home") $("navHome").classList.add("active");
+    if (name === "library") $("navLibrary").classList.add("active");
+    if (name === "downloads") $("navDownloads").classList.add("active");
+    if (name === "settings") $("navSettings").classList.add("active");
+  }
+
+  function navigate(view, push = true) {
+    if (push) {
+      state.history = state.history.slice(0, state.histIdx + 1);
+      state.history.push(view);
+      state.histIdx = state.history.length - 1;
+    }
+    state.currentView = view;
+    $("sidebar").classList.remove("mobile-open");
+    renderCurrentView();
+  }
+
+  async function renderCurrentView(forceRefresh = false) {
+    const v = state.currentView || { type: "home", mode: state.mode };
+    const main = $("mainScroll");
+    setNavActive(v.type);
+
+    if (v.type === "home") {
+      if (state.mode === "sp") await renderSpotifyHome(main, forceRefresh);
+      else await renderYtmHome(main, v.params || null, forceRefresh);
+    } else if (v.type === "library") {
+      if (state.mode === "sp") await renderSpotifyLibrary(main, forceRefresh);
+      else await renderYtmLibrary(main, forceRefresh);
+    } else if (v.type === "search") {
+      if (v.mode === "sp") await renderSpotifySearch(main, v.query);
+      else await renderYtmSearch(main, v.query);
+    } else if (v.type === "collection") {
+      await renderCollection(main, v.kind, v.id);
+    } else if (v.type === "artist") {
+      await renderArtist(main, v.id);
+    } else if (v.type === "downloads") {
+      await renderDownloads(main);
+    } else if (v.type === "settings") {
+      await renderSettings(main);
+    }
+  }
+
+  function renderCardsGrid(cards, platform) {
+    if (!cards || !cards.length) return "";
+    return `<div class="card-row">` + cards.map((c, i) => {
+      let openKind = "", openId = "", round = !!c.round;
+      let trackPayload = null;
+      if (platform === "sp") {
+        if (c.kind?.Playlist) { openKind = "playlist"; openId = "sp:" + c.kind.Playlist; }
+        else if (c.kind?.Album) { openKind = "album"; openId = "sp:" + c.kind.Album; }
+        else if (c.kind?.Artist) { openKind = "artist"; openId = "sp:" + c.kind.Artist; round = true; }
+      } else {
+        const t = c.target || {};
+        if (t.Album) { openKind = "album"; openId = t.Album; }
+        else if (t.Playlist) { openKind = "playlist"; openId = t.Playlist; }
+        else if (t.Artist) { openKind = "artist"; openId = t.Artist; }
+        else if (t.Song || t.Episode) {
+          trackPayload = normTrack(t.Song || t.Episode, "ytm");
+        }
+      }
+      const img = c.art || thumbUrl(c.thumbs);
+      const dataAttrs = trackPayload
+        ? `data-play-json="${esc(JSON.stringify(trackPayload))}"`
+        : `data-open-kind="${esc(openKind)}" data-open-id="${esc(openId)}"`;
+      return `
+        <div class="card ${round ? "round" : ""}" ${dataAttrs}>
+          <div class="card-art-wrap">
+            <img src="${esc(img)}" loading="lazy" alt="">
+            <div class="card-play-fab">&#9654;</div>
+          </div>
+          <div class="card-title">${esc(c.title)}</div>
+          <div class="card-sub">${esc(c.subtitle || "")}</div>
+        </div>
+      `;
+    }).join("") + `</div>`;
+  }
+
+  function renderTrackRows(rawTracks, contextName, platform) {
+    const tracks = (rawTracks || []).map(t => normTrack(t, platform)).filter(Boolean);
+    if (!tracks.length) return `<div class="empty-state">No tracks found</div>`;
+    const activeId = state.queue[state.queueIdx]?.id;
+    window.__viewTrackMap = window.__viewTrackMap || new Map();
+    const listKey = "list_" + Math.random().toString(36).slice(2, 9);
+    window.__viewTrackMap.set(listKey, tracks);
+
+    return `<div class="track-list">` + tracks.map((t, idx) => {
+      const playing = activeId && t.id === activeId;
+      const art = thumbUrl(t.thumbs);
+      const liked = state.likedCache.has(t.id) ? state.likedCache.get(t.id) : !!t.liked;
+      const saved = state.downloadIds.has(t.id);
+      const artistHtml = t.artists.length
+        ? t.artists.map(a => a.id
+            ? `<span class="inline-link" data-open-kind="artist" data-open-id="${esc(a.id)}">${esc(a.name)}</span>`
+            : esc(a.name)).join(", ")
+        : esc(t.artist);
+      const albumHtml = t.album?.id
+        ? `<span class="inline-link" data-open-kind="album" data-open-id="${esc(t.album.id)}">${esc(t.album.name)}</span>`
+        : esc(t.album?.name || "");
+      return `
+        <div class="track-row ${playing ? "playing" : ""}" data-list-key="${listKey}" data-idx="${idx}">
+          <div class="track-idx">${playing ? "&#9835;" : (idx + 1)}</div>
+          <img class="track-thumb" src="${esc(art)}" loading="lazy" alt="">
+          <div class="track-main">
+            <div class="track-title">
+              <span>${esc(t.title)}</span>
+              ${t.explicit ? `<span class="badge-e">E</span>` : ""}
+            </div>
+            <div class="track-artist">${artistHtml}</div>
+          </div>
+          <div class="track-album">${albumHtml}</div>
+          <div class="track-dur">${fmtDur(t.duration_sec)}</div>
+          <div class="track-actions">
+            <button class="row-act-btn ${liked ? "liked" : ""}" data-track-act="like" title="Like">&#9829;</button>
+            <button class="row-act-btn ${saved ? "saved" : ""}" data-track-act="download" title="Download FLAC">${saved ? "&#10003;" : "&#8595;"}</button>
+            <button class="row-act-btn" data-track-act="queue" title="Add to Queue">+</button>
+            <button class="row-act-btn" data-track-act="addpl" title="Add to Playlist">&#9776;</button>
+          </div>
+        </div>
+      `;
+    }).join("") + `</div>`;
+  }
+
+  async function renderYtmHome(main, params, force) {
+    if (!state.ytmHome || force || params !== state.ytmHome._params) {
+      main.innerHTML = `<div class="empty-state"><span class="spinner"></span> Loading YouTube Music Home...</div>`;
+      try {
+        const data = await api("/api/ytm/home" + (params ? "?params=" + encodeURIComponent(params) : ""));
+        data._params = params;
+        state.ytmHome = data;
+      } catch (e) {
+        main.innerHTML = `<div class="empty-state">Failed to load YTM Home: ${esc(e.message)}</div>`;
+        return;
+      }
+    }
+    const h = state.ytmHome;
+    let html = "";
+    if (h.chips?.length) {
+      html += `<div class="chips-row">` + h.chips.map(c => `
+        <button class="chip ${c.active ? "active" : ""}" data-ytm-chip="${esc(c.params)}">${esc(c.label)}</button>
+      `).join("") + `</div>`;
+    }
+    for (const s of (h.shelves || [])) {
+      html += `<div class="section-hdr"><h2 class="section-title">${esc(s.title)}</h2></div>`;
+      if (s.songs?.length) html += renderTrackRows(s.songs, s.title, "ytm");
+      if (s.cards?.length) html += renderCardsGrid(s.cards, "ytm");
+    }
+    if (h.continuation) {
+      html += `<div style="text-align:center;margin-top:22px"><button class="btn-secondary" id="btnYtmHomeMore">Load more shelves</button></div>`;
+    }
+    main.innerHTML = html || `<div class="empty-state">YouTube Music home is empty.</div>`;
+  }
+
+  async function renderSpotifyHome(main, force) {
+    if (!state.spHome || force) {
+      main.innerHTML = `<div class="empty-state"><span class="spinner"></span> Loading Spotify Home...</div>`;
+      try {
+        state.spHome = await api("/api/spotify/home");
+      } catch (e) {
+        main.innerHTML = `<div class="empty-state">Spotify Home error: ${esc(e.message)}</div>`;
+        return;
+      }
+    }
+    const h = state.spHome;
+    let html = `<div class="section-hdr" style="margin-top:4px"><h2 class="section-title" style="font-size:24px">${esc(h.greeting || "Spotify Home")}</h2><span class="section-sub">${h.signed_in ? esc(h.display_name || "Connected") : "Sign in via desktop app for personal feed"}</span></div>`;
+    if (h.recommended_tracks?.length) {
+      html += `<div class="section-hdr"><h2 class="section-title">Recommended Tracks</h2></div>`;
+      html += renderTrackRows(h.recommended_tracks.slice(0, 12), "Spotify Recommended", "sp");
+    }
+    if (h.recently_played?.length) {
+      html += `<div class="section-hdr"><h2 class="section-title">Recently Played</h2></div>`;
+      html += renderTrackRows(h.recently_played.slice(0, 12), "Recently Played", "sp");
+    }
+    for (const s of (h.shelves || [])) {
+      html += `<div class="section-hdr"><h2 class="section-title">${esc(s.title)}</h2></div>`;
+      html += renderCardsGrid(s.cards, "sp");
+    }
+    main.innerHTML = html;
+  }
+
+  async function renderYtmLibrary(main, force) {
+    if (!state.ytmLibrary || force) {
+      main.innerHTML = `<div class="empty-state"><span class="spinner"></span> Loading Library...</div>`;
+      try {
+        state.ytmLibrary = await api("/api/ytm/library");
+        renderSidebarPlaylists();
+      } catch (e) {
+        main.innerHTML = `<div class="empty-state">Failed to load Library: ${esc(e.message)}</div>`;
+        return;
+      }
+    }
+    const lib = state.ytmLibrary;
+    let html = `<div class="section-hdr" style="margin-top:4px"><h2 class="section-title" style="font-size:24px">YouTube Music Library</h2></div>`;
+    if (lib.playlists?.length) html += `<div class="section-hdr"><h2 class="section-title">Playlists</h2></div>` + renderCardsGrid(lib.playlists, "ytm");
+    if (lib.albums?.length) html += `<div class="section-hdr"><h2 class="section-title">Albums</h2></div>` + renderCardsGrid(lib.albums, "ytm");
+    if (lib.artists?.length) html += `<div class="section-hdr"><h2 class="section-title">Artists</h2></div>` + renderCardsGrid(lib.artists, "ytm");
+    main.innerHTML = html;
+  }
+
+  async function renderSpotifyLibrary(main, force) {
+    if (!state.spLibrary || force) {
+      main.innerHTML = `<div class="empty-state"><span class="spinner"></span> Loading Spotify Library...</div>`;
+      try {
+        state.spLibrary = await api("/api/spotify/library");
+        if (state.spLibrary?.liked_tracks) {
+          for (const t of state.spLibrary.liked_tracks) state.likedCache.set("sp:" + t.id, true);
+        }
+        renderSidebarPlaylists();
+      } catch (e) {
+        main.innerHTML = `<div class="empty-state">Failed to load Spotify Library: ${esc(e.message)}</div>`;
+        return;
+      }
+    }
+    const lib = state.spLibrary;
+    let html = `<div class="section-hdr" style="margin-top:4px"><h2 class="section-title" style="font-size:24px">Spotify Library</h2><span class="section-sub">${esc(lib.liked_total || 0)} liked songs</span></div>`;
+    if (lib.playlists?.length) html += `<div class="section-hdr"><h2 class="section-title">Your Playlists</h2></div>` + renderCardsGrid(lib.playlists, "sp");
+    if (lib.liked_tracks?.length) html += `<div class="section-hdr"><h2 class="section-title">Liked Songs</h2></div>` + renderTrackRows(lib.liked_tracks, "Liked Songs", "sp");
+    main.innerHTML = html;
+  }
+
+  async function renderYtmSearch(main, query) {
+    main.innerHTML = `<div class="empty-state"><span class="spinner"></span> Searching YouTube Music for "${esc(query)}"...</div>`;
+    try {
+      const r = await api("/api/ytm/search?q=" + encodeURIComponent(query));
+      let html = `<div class="section-hdr" style="margin-top:4px"><h2 class="section-title">Results for "${esc(query)}"</h2></div>`;
+      if (r.tracks?.length) html += `<div class="section-hdr"><h2 class="section-title">Songs</h2></div>` + renderTrackRows(r.tracks, query, "ytm");
+      if (r.videos?.length) html += `<div class="section-hdr"><h2 class="section-title">Videos</h2></div>` + renderTrackRows(r.videos, query, "ytm");
+      if (r.albums?.length) html += `<div class="section-hdr"><h2 class="section-title">Albums</h2></div>` + renderCardsGrid(r.albums, "ytm");
+      if (r.artists?.length) html += `<div class="section-hdr"><h2 class="section-title">Artists</h2></div>` + renderCardsGrid(r.artists, "ytm");
+      if (r.playlists?.length) html += `<div class="section-hdr"><h2 class="section-title">Playlists</h2></div>` + renderCardsGrid(r.playlists, "ytm");
+      main.innerHTML = html;
+    } catch (e) {
+      main.innerHTML = `<div class="empty-state">Search error: ${esc(e.message)}</div>`;
+    }
+  }
+
+  async function renderSpotifySearch(main, query) {
+    main.innerHTML = `<div class="empty-state"><span class="spinner"></span> Searching Spotify for "${esc(query)}"...</div>`;
+    try {
+      const r = await api("/api/spotify/search?q=" + encodeURIComponent(query));
+      let html = `<div class="section-hdr" style="margin-top:4px"><h2 class="section-title" style="color:var(--sp-green)">Spotify: "${esc(query)}"</h2></div>`;
+      if (r.tracks?.length) html += `<div class="section-hdr"><h2 class="section-title">Songs</h2></div>` + renderTrackRows(r.tracks, query, "sp");
+      if (r.albums?.length) html += `<div class="section-hdr"><h2 class="section-title">Albums</h2></div>` + renderCardsGrid(r.albums, "sp");
+      if (r.artists?.length) html += `<div class="section-hdr"><h2 class="section-title">Artists</h2></div>` + renderCardsGrid(r.artists, "sp");
+      if (r.playlists?.length) html += `<div class="section-hdr"><h2 class="section-title">Playlists</h2></div>` + renderCardsGrid(r.playlists, "sp");
+      main.innerHTML = html;
+    } catch (e) {
+      main.innerHTML = `<div class="empty-state">Spotify search error: ${esc(e.message)}</div>`;
+    }
+  }
+
+  async function renderCollection(main, kind, id) {
+    main.innerHTML = `<div class="empty-state"><span class="spinner"></span> Loading ${esc(kind)}...</div>`;
+    const isSp = id.startsWith("sp:");
+    const rawSpId = id.replace(/^sp:(artist|album|playlist):/, "").replace(/^sp:/, "");
+    try {
+      const url = isSp
+        ? `/api/spotify/${kind}?id=${encodeURIComponent(rawSpId)}`
+        : `/api/ytm/${kind}?id=${encodeURIComponent(id)}`;
+      const c = await api(url);
+      const tracks = (c.tracks || []).map(t => normTrack(t, isSp ? "sp" : "ytm")).filter(Boolean);
+      window.__activeCollectionTracks = tracks;
+      const art = c.art || thumbUrl(c.thumbs);
+      const subLinks = Array.isArray(c.artists) && c.artists.length
+        ? c.artists.map(a => a.id ? `<span class="inline-link" data-open-kind="artist" data-open-id="${esc(a.id)}">${esc(a.name)}</span>` : esc(a.name)).join(" &bull; ")
+        : esc(c.subtitle || "");
+      main.innerHTML = `
+        <div class="hero">
+          <img class="hero-art" src="${esc(art)}" alt="">
+          <div class="hero-info">
+            <div class="hero-kind">${isSp ? "Spotify " : "YouTube Music "}${esc(kind)}</div>
+            <h1 class="hero-title">${esc(c.title)}</h1>
+            <div class="hero-sub">${subLinks}${tracks.length ? " &bull; " + tracks.length + " tracks" : ""}</div>
+            ${c.description ? `<div class="hero-desc">${esc(c.description)}</div>` : ""}
+            <div class="hero-btns">
+              <button class="btn-primary" id="btnColPlay">&#9654; Play All</button>
+              <button class="btn-secondary" id="btnColShuffle">&#8646; Shuffle</button>
+              <button class="btn-secondary" id="btnColDownload">&#8595; Download All FLAC</button>
+            </div>
+          </div>
+        </div>
+        ${renderTrackRows(tracks, c.title, isSp ? "sp" : "ytm")}
+      `;
+    } catch (e) {
+      main.innerHTML = `<div class="empty-state">Failed to open ${esc(kind)}: ${esc(e.message)}</div>`;
+    }
+  }
+
+  async function renderArtist(main, id) {
+    main.innerHTML = `<div class="empty-state"><span class="spinner"></span> Loading artist...</div>`;
+    const isSp = id.startsWith("sp:");
+    const rawSpId = id.replace(/^sp:(artist|album|playlist):/, "").replace(/^sp:/, "");
+    try {
+      const a = await api(isSp
+        ? `/api/spotify/artist?id=${encodeURIComponent(rawSpId)}`
+        : `/api/ytm/artist?id=${encodeURIComponent(id)}`);
+      const tracks = (a.top || a.top_tracks || []).map(t => normTrack(t, isSp ? "sp" : "ytm")).filter(Boolean);
+      window.__activeCollectionTracks = tracks;
+      const art = a.art || thumbUrl(a.banner);
+      let html = `
+        <div class="hero">
+          <img class="hero-art round" src="${esc(art)}" alt="">
+          <div class="hero-info">
+            <div class="hero-kind">${isSp ? "Spotify Artist" : "Artist"}</div>
+            <h1 class="hero-title">${esc(a.name)}</h1>
+            ${a.subscribers || a.followers ? `<div class="hero-sub">${Number(a.subscribers || a.followers).toLocaleString()} followers</div>` : ""}
+            ${a.description ? `<div class="hero-desc">${esc(a.description)}</div>` : ""}
+            <div class="hero-btns">
+              <button class="btn-primary" id="btnColPlay">&#9654; Play Top</button>
+              <button class="btn-secondary" id="btnColShuffle">&#8646; Shuffle</button>
+            </div>
+          </div>
+        </div>
+      `;
+      if (tracks.length) html += `<div class="section-hdr"><h2 class="section-title">Top Songs</h2></div>` + renderTrackRows(tracks, a.name, isSp ? "sp" : "ytm");
+      if (a.releases?.length) {
+        for (const r of a.releases) {
+          if (r.cards?.length) html += `<div class="section-hdr"><h2 class="section-title">${esc(r.title)}</h2></div>` + renderCardsGrid(r.cards, "ytm");
+        }
+      }
+      if (a.albums?.length) html += `<div class="section-hdr"><h2 class="section-title">Albums</h2></div>` + renderCardsGrid(a.albums, isSp ? "sp" : "ytm");
+      if (a.related_artists?.length) html += `<div class="section-hdr"><h2 class="section-title">Related Artists</h2></div>` + renderCardsGrid(a.related_artists, "sp");
+      if (a.similar?.length) html += `<div class="section-hdr"><h2 class="section-title">Fans might also like</h2></div>` + renderCardsGrid(a.similar, "ytm");
+      main.innerHTML = html;
+    } catch (e) {
+      main.innerHTML = `<div class="empty-state">Failed to open artist: ${esc(e.message)}</div>`;
+    }
+  }
+
+  async function renderDownloads(main) {
+    try {
+      const res = await api("/api/downloads");
+      state.downloads = res.tracks || [];
+      state.downloadIds = new Set(state.downloads.map(t => t.id));
+      window.__activeCollectionTracks = state.downloads.map(t => normTrack(t));
+      main.innerHTML = `
+        <div class="hero">
+          <div class="hero-info">
+            <div class="hero-kind">Offline Library</div>
+            <h1 class="hero-title">Downloaded Tracks</h1>
+            <div class="hero-sub">Folder: <code>${esc(res.folder || "")}</code> &bull; ${state.downloads.length} songs</div>
+            <div class="hero-btns">
+              <button class="btn-primary" id="btnColPlay">&#9654; Play All Offline</button>
+              <button class="btn-secondary" id="btnColShuffle">&#8646; Shuffle</button>
+            </div>
+          </div>
+        </div>
+        ${renderTrackRows(state.downloads, "Downloads")}
+      `;
+    } catch (e) {
+      main.innerHTML = `<div class="empty-state">Downloads error: ${esc(e.message)}</div>`;
+    }
+  }
+
+  async function renderSettings(main) {
+    main.innerHTML = `<div class="empty-state"><span class="spinner"></span> Loading Settings &amp; Extensions...</div>`;
+    try {
+      const [extData, storeData] = await Promise.all([api("/api/ext/state"), api("/api/ext/store")]);
+      state.extData = extData;
+      state.extStore = storeData;
+    } catch (e) {
+      main.innerHTML = `<div class="empty-state">Settings load error: ${esc(e.message)}</div>`;
+      return;
+    }
+
+    const ed = state.extData;
+    const p = ed.prefs || {};
+    const modeObj = ed.source_mode || { mode: "auto" };
+    const modeType = modeObj.mode || "auto";
+    const pinnedId = modeObj.id || "";
+    const nowTrack = state.queue[state.queueIdx] || null;
+
+    let html = `<div class="section-hdr" style="margin-top:4px"><h2 class="section-title" style="font-size:24px">Settings, Audio DSP &amp; Lossless Extensions</h2></div>`;
+
+    // 1. Audio Playback, Bit-Perfect, Crossfade & Equalizer
+    html += `
+      <div class="panel">
+        <h3>Audio Engine: Bit-Perfect, AutoMix &amp; Equalizer</h3>
+        <div class="setting-row">
+          <div>
+            <div class="setting-name">Bit-Perfect Pass-Through</div>
+            <div class="setting-desc">Direct browser audio output bypassing Web Audio EQ resampling</div>
+          </div>
+          <button class="switch ${state.bitPerfect ? "on" : ""}" id="swBitPerfect"></button>
+        </div>
+        <div class="setting-row">
+          <div>
+            <div class="setting-name">AutoMix / Crossfade (<span id="lblCrossfade">${state.crossfadeSec}s</span>)</div>
+            <div class="setting-desc">Dual-deck smooth blend between current and next song (${state.crossfadeSec === 0 ? "Off" : state.crossfadeSec + "s overlap"})</div>
+          </div>
+          <input type="range" min="0" max="12" step="1" value="${state.crossfadeSec}" id="rngCrossfade" style="width:160px;accent-color:var(--accent)">
+        </div>
+        <div class="setting-row">
+          <div>
+            <div class="setting-name">5-Band Graphic Equalizer</div>
+            <div class="setting-desc">Requires Bit-Perfect off &bull; Presets:
+              ${Object.keys(EQ_PRESETS).map(k => `<button class="src-pill" data-eq-preset="${esc(k)}">${esc(k)}</button>`).join(" ")}
+            </div>
+          </div>
+          <button class="switch ${(!state.bitPerfect && state.eqEnabled) ? "on" : ""}" id="swEq"></button>
+        </div>
+        <div class="eq-grid">
+          ${EQ_FREQS.map((_, i) => `
+            <div class="eq-band">
+              <span class="eq-val" id="eqVal${i}">${(state.eqGains[i] > 0 ? "+" : "") + state.eqGains[i]} dB</span>
+              <input type="range" min="-12" max="12" step="1" value="${state.eqGains[i]}" data-eq-idx="${i}">
+              <span class="eq-freq">${EQ_LABELS[i]}</span>
+            </div>
+          `).join("")}
+        </div>
+      </div>
+    `;
+
+    // 2. Source Mode & Smart Routing
+    html += `
+      <div class="panel">
+        <h3>Stream Source Mode &amp; Smart Routing</h3>
+        <div class="setting-row">
+          <div>
+            <div class="setting-name">Active Source Mode</div>
+            <div class="setting-desc">Auto cascades enabled extensions -> YouTube native. Pinned forces a single extension first.</div>
+          </div>
+          <select class="mini-select" style="width:auto" id="selSourceMode">
+            <option value="auto" ${modeType === "auto" ? "selected" : ""}>Auto (Priority Cascade)</option>
+            ${ed.extensions.map(e => `<option value="pin:${esc(e.id)}" ${(modeType === "pinned" && pinnedId === e.id) ? "selected" : ""}>Pinned: ${esc(e.name)}</option>`).join("")}
+            <option value="native-only" ${modeType === "native-only" ? "selected" : ""}>YouTube Native Only</option>
+          </select>
+        </div>
+        <div class="setting-row">
+          <div>
+            <div class="setting-name">Smart Priority Scoring</div>
+            <div class="setting-desc">Adapt priority dynamically by latency EMA &amp; FLAC hit rate (turn off for strict rank #1..#N order)</div>
+          </div>
+          <button class="switch ${p.smart_priority ? "on" : ""}" data-routing-toggle="smart_priority"></button>
+        </div>
+        <div class="setting-row">
+          <div>
+            <div class="setting-name">Hedged Parallel Lookup</div>
+            <div class="setting-desc">Start next candidate after head-start wait if #1 hasn't answered yet</div>
+          </div>
+          <button class="switch ${p.hedged_lookup ? "on" : ""}" data-routing-toggle="hedged_lookup"></button>
+        </div>
+        <div class="setting-row">
+          <div>
+            <div class="setting-name">HQ Lossy Extension Fallback (AAC 320 kbps)</div>
+            <div class="setting-desc">Try AAC 320k / M4A / MP3 from extensions (e.g. JioSaavn) when FLAC is unavailable before YouTube fallback</div>
+          </div>
+          <button class="switch ${p.allow_lossy_fallback ? "on" : ""}" data-routing-toggle="allow_lossy_fallback"></button>
+        </div>
+        <div class="setting-row">
+          <div>
+            <div class="setting-name">Pre-buffer Lead Mode</div>
+            <div class="setting-desc">Balance fast playback start vs deeper lossless anti-stutter buffer</div>
+          </div>
+          <select class="mini-select" style="width:auto" id="selBufferMode">
+            <option value="fast-start" ${p.buffer_mode === "fast-start" ? "selected" : ""}>Fast Start (~192 KiB)</option>
+            <option value="balanced" ${p.buffer_mode === "balanced" ? "selected" : ""}>Balanced (~576 KiB)</option>
+            <option value="deep-buffer" ${p.buffer_mode === "deep-buffer" ? "selected" : ""}>Deep Buffer (~1.6 MiB)</option>
+          </select>
+        </div>
+      </div>
+    `;
+
+    // 3. Installed Extensions
+    html += `<div class="panel"><h3>Installed Extensions (${ed.extensions.length})</h3>`;
+    if (!ed.extensions.length) {
+      html += `<div class="setting-desc">No extensions installed. Install from the Extension Store below.</div>`;
+    }
+    for (const ext of ed.extensions) {
+      html += `
+        <div class="ext-card">
+          <div class="ext-hdr">
+            <div style="display:flex;align-items:center;gap:10px">
+              <span class="ext-rank">#${ext.rank}</span>
+              <div>
+                <div style="font-weight:700">${esc(ext.name)} <span style="font-size:12px;color:var(--text-faint)">v${esc(ext.version)} &bull; ${esc(ext.author)}</span></div>
+                <div class="setting-desc">${esc(ext.description)}</div>
+              </div>
+            </div>
+            <div style="display:flex;align-items:center;gap:6px">
+              <button class="btn-secondary" style="padding:4px 9px" data-ext-move="${esc(ext.id)}" data-delta="-1" title="Move priority up">&uarr;</button>
+              <button class="btn-secondary" style="padding:4px 9px" data-ext-move="${esc(ext.id)}" data-delta="1" title="Move priority down">&darr;</button>
+              <button class="switch ${ext.enabled ? "on" : ""}" data-ext-enable="${esc(ext.id)}" data-next="${ext.enabled ? "0" : "1"}"></button>
+            </div>
+          </div>
+          <div class="ext-meta-pills">
+            ${ext.status_text ? `<span class="pill-tag ok">${esc(ext.status_text)}</span>` : ""}
+            ${ext.ema_ms ? `<span class="pill-tag">${ext.ema_ms} ms avg</span>` : ""}
+            ${ext.success_rate !== null && ext.success_rate !== undefined ? `<span class="pill-tag">${Math.round(ext.success_rate * 100)}% FLAC hit</span>` : ""}
+            ${ext.in_cooldown ? `<span class="pill-tag warn">In cooldown</span>` : ""}
+            ${ext.needs_auth ? `<span class="pill-tag warn">${esc(ext.needs_auth)}</span>` : ""}
+          </div>
+          ${ext.settings_defs?.length ? `
+            <div style="margin-top:10px;padding-top:10px;border-top:1px solid var(--border);display:grid;gap:8px">
+              ${ext.settings_defs.map(sd => {
+                const cur = ext.settings_vals?.[sd.key] ?? sd.default ?? "";
+                if (sd.kind === "toggle") {
+                  return `<div style="display:flex;justify-content:space-between;align-items:center"><span style="font-size:12.5px">${esc(sd.label)}</span><button class="switch ${cur ? "on" : ""}" data-ext-set="${esc(ext.id)}" data-skey="${esc(sd.key)}" data-stype="toggle" data-sval="${cur ? "1" : "0"}"></button></div>`;
+                }
+                if (sd.kind === "select") {
+                  return `<div style="display:flex;justify-content:space-between;align-items:center;gap:10px"><span style="font-size:12.5px">${esc(sd.label)}</span><select class="mini-select" style="width:auto" data-ext-set="${esc(ext.id)}" data-skey="${esc(sd.key)}" data-stype="select">${(sd.options || []).map(o => `<option value="${esc(o)}" ${String(cur) === o ? "selected" : ""}>${esc(o)}</option>`).join("")}</select></div>`;
+                }
+                if (sd.kind === "button") {
+                  return `<button class="btn-secondary" style="width:fit-content" data-ext-btn="${esc(ext.id)}" data-bkey="${esc(sd.key)}">${esc(sd.label)}</button>`;
+                }
+                return `<div style="display:flex;justify-content:space-between;align-items:center;gap:10px"><span style="font-size:12.5px">${esc(sd.label)}</span><input class="input-txt" style="width:200px" value="${esc(cur)}" data-ext-set="${esc(ext.id)}" data-skey="${esc(sd.key)}" data-stype="text"></div>`;
+              }).join("")}
+            </div>
+          ` : ""}
+        </div>
+      `;
+    }
+    html += `</div>`;
+
+    // 4. Test Track Resolver
+    html += `
+      <div class="panel">
+        <h3>Live Track Stream Diagnostic</h3>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px">
+          <input class="input-txt" id="testTitle" placeholder="Song title" value="${esc(nowTrack?.title || "What Do You Mean?")}" style="flex:1;min-width:160px">
+          <input class="input-txt" id="testArtist" placeholder="Artist" value="${esc(nowTrack?.artist || "Justin Bieber")}" style="flex:1;min-width:140px">
+          <input class="input-txt" id="testIsrc" placeholder="ISRC (optional)" value="${esc(nowTrack?.isrc || "")}" style="width:140px">
+          <button class="btn-primary" id="btnRunTest">Test Extensions</button>
+        </div>
+        <div id="testResultBox">${state.testReport ? renderTestReport(state.testReport) : `<div class="setting-desc">Click "Test Extensions" to inspect live resolution order, latency, and lossless/AAC hits.</div>`}</div>
+      </div>
+    `;
+
+    // 5. Extension Store
+    const entries = state.extStore?.entries || [];
+    const repos = (state.extStore?.repos || []).filter(r => !r.hidden);
+    const installedIds = new Set(ed.extensions.map(e => e.id));
+    html += `
+      <div class="panel">
+        <h3>Extension Store</h3>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px">
+          <input class="input-txt" id="inpStoreRepo" placeholder="GitHub owner/repo, GitLab, Codeberg, or JSON URL" style="flex:1;min-width:220px">
+          <button class="btn-secondary" id="btnAddRepo">Add Repo</button>
+          <button class="btn-secondary" id="btnRefreshStore">&#8635; Refresh</button>
+        </div>
+        ${repos.length ? `<div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:12px">${repos.map(r => `<span class="pill-tag">${esc(r.label)} (${r.entry_count}) <button style="margin-left:4px;color:var(--text-faint)" data-rm-repo="${esc(r.url)}">&#10005;</button></span>`).join("")}</div>` : ""}
+        ${entries.map((en, i) => `
+          <div class="ext-card" style="display:flex;justify-content:space-between;align-items:center;gap:12px">
+            <div>
+              <div style="font-weight:700">${esc(en.name)} <span style="font-size:12px;color:var(--text-faint)">v${esc(en.version)} &bull; ${esc(en.author)}</span></div>
+              <div class="setting-desc">${esc(en.description)}</div>
+            </div>
+            <button class="btn-secondary" data-install-idx="${i}">${installedIds.has(en.id) ? "Reinstall / Update" : "Install"}</button>
+          </div>
+        `).join("")}
+      </div>
+    `;
+
+    main.innerHTML = html;
+  }
+
+  function renderTestReport(rep) {
+    const r = rep.resolved;
+    return `
+      <div style="padding:10px;border-radius:8px;background:var(--bg-card);border:1px solid var(--border);margin-top:6px">
+        <div style="font-weight:700;margin-bottom:6px">${esc(rep.track_label)} &bull; ${rep.elapsed_ms} ms ${rep.isrc ? `&bull; ISRC ${esc(rep.isrc)}` : ""}</div>
+        ${r
+          ? `<div style="color:var(--flac-gold);font-weight:600;margin-bottom:6px">Matched: ${esc(r.ext_name)} (${esc(r.provider)}) &mdash; ${esc(r.codec)} ${r.bit_depth ? r.bit_depth + "b/" : ""}${r.sample_rate ? (r.sample_rate/1000).toFixed(1) + "kHz" : ""}</div>`
+          : `<div style="color:var(--yt-red);margin-bottom:6px">No extension match (would fall back to YouTube Native)</div>`
+        }
+        ${(rep.trace || []).map(t => `<div style="font-size:12px;color:var(--text-dim)">&bull; ${esc(t.ext_name)}: ${t.elapsed_ms} ms &mdash; ${esc(t.outcome)}</div>`).join("")}
+      </div>
+    `;
+  }
+
+  // Drawer (Queue & Mix / Lyrics)
+  function updateDrawerVisibility() {
+    $("drawer").classList.toggle("closed", !state.drawerOpen);
+    $("btnToggleQueue").classList.toggle("active", state.drawerOpen && state.drawerTab === "queue");
+    $("btnToggleLyrics").classList.toggle("active", state.drawerOpen && state.drawerTab === "lyrics");
+    $("tabQueue").classList.toggle("active", state.drawerTab === "queue");
+    $("tabLyrics").classList.toggle("active", state.drawerTab === "lyrics");
+    savePref("drawerOpen", state.drawerOpen);
+    savePref("drawerTab", state.drawerTab);
+    if (state.drawerOpen) renderDrawer();
+  }
+
+  function renderDrawer() {
+    const body = $("drawerBody");
+    if (!state.drawerOpen) return;
+    if (state.drawerTab === "queue") renderQueueTab(body);
+    else renderLyricsTab(body);
+  }
+
+  function renderQueueTab(body) {
+    const modes = [
+      ["similar", "Similar"],
+      ["ai", "AI Mix"],
+      ["artist", "Artist"],
+      ["album", "Album"],
+    ];
+    let html = `
+      <div class="mix-box">
+        <div class="mix-label">
+          <span>Queue Radio &amp; Seed Mix</span>
+          <span style="color:var(--accent)">${esc(state.mixMode === "mood" || state.mixMode === "genre" ? (state.mixMode + ": " + state.mixParam) : state.mixMode)}</span>
+        </div>
+        <div class="mix-pills">
+          ${modes.map(([k, lbl]) => `<button class="mix-pill ${state.mixMode === k ? "active" : ""}" data-mix-mode="${k}">${lbl}</button>`).join("")}
+        </div>
+        <div class="mix-selects">
+          <select class="mini-select" id="selMixMood">
+            <option value="">Mood Mix...</option>
+            ${PRESET_MOODS.map(([k, lbl]) => `<option value="${esc(k)}" ${(state.mixMode === "mood" && state.mixParam === k) ? "selected" : ""}>${esc(lbl)}</option>`).join("")}
+          </select>
+          <select class="mini-select" id="selMixGenre">
+            <option value="">Genre Mix...</option>
+            ${PRESET_GENRES.map(([k, lbl]) => `<option value="${esc(k)}" ${(state.mixMode === "genre" && state.mixParam === k) ? "selected" : ""}>${esc(lbl)}</option>`).join("")}
+          </select>
+        </div>
+      </div>
+
+      <div class="queue-controls">
+        <label style="display:flex;align-items:center;gap:7px;cursor:pointer">
+          <input type="checkbox" id="chkAutoplay" ${state.autoplay ? "checked" : ""} style="accent-color:var(--accent)">
+          Autoplay Mix
+        </label>
+        <div style="display:flex;gap:8px">
+          <button class="src-pill" id="btnRefreshMix">Remix Next</button>
+          <button class="src-pill" id="btnClearQueue">Clear Upcoming</button>
+        </div>
+      </div>
+    `;
+
+    if (!state.queue.length) {
+      html += `<div class="empty-state">Queue is empty.<br>Play any song to start!</div>`;
+    } else {
+      html += state.queue.map((t, i) => `
+        <div class="q-item ${i === state.queueIdx ? "active" : ""}" data-q-jump="${i}">
+          <img src="${esc(thumbUrl(t.thumbs))}" alt="">
+          <div style="min-width:0">
+            <div class="q-title">${esc(t.title)}</div>
+            <div class="q-sub">${esc(t.artist)} &bull; ${fmtDur(t.duration_sec)}</div>
+          </div>
+          <button class="icon-btn-sm" data-q-rm="${i}" title="Remove">&#10005;</button>
+        </div>
+      `).join("");
+    }
+    body.innerHTML = html;
+  }
+
+  function currentLyricSource() {
+    if (!state.lyricsSet?.sources?.length) return null;
+    return state.lyricsSet.sources.find(s => s.key === state.lyricsSourceKey) || state.lyricsSet.sources[0];
+  }
+
+  function renderLyricsTab(body) {
+    const track = state.queue[state.queueIdx];
+    if (!track) {
+      body.innerHTML = `<div class="empty-state">Play a song to view synced lyrics.</div>`;
+      return;
+    }
+    if (!state.lyricsSet) {
+      body.innerHTML = `<div class="empty-state"><span class="spinner"></span> Fetching synced lyrics...</div>`;
+      return;
+    }
+    const sources = state.lyricsSet.sources || [];
+    const active = currentLyricSource();
+
+    let html = `<div class="lyrics-controls">`;
+    if (sources.length) {
+      html += `<div class="lyrics-sources">${sources.map(s => `<button class="src-pill ${active && s.key === active.key ? "active" : ""}" data-lyric-src="${esc(s.key)}">${esc(s.provider_name)} &bull; ${esc(s.sync)}</button>`).join("")}</div>`;
+    }
+    html += `
+      <div class="lyrics-toggles">
+        <button class="src-pill ${state.romanize ? "active" : ""}" id="btnToggleRoman">Pinyin / Roman</button>
+        <button class="src-pill ${state.translateLyrics ? "active" : ""}" id="btnToggleTrans">Translate</button>
+        <select class="mini-select" style="width:auto" id="selTransLang">
+          ${[["vi","Vietnamese"],["en","English"],["ja","Japanese"],["ko","Korean"],["zh-CN","Chinese"]].map(([k,l]) => `<option value="${k}" ${state.translateTarget === k ? "selected" : ""}>${l}</option>`).join("")}
+        </select>
+      </div>
+    </div>`;
+
+    if (!active || !active.lines?.length) {
+      html += `<div class="empty-state">No lyrics found for this song.</div>`;
+      body.innerHTML = html;
+      return;
+    }
+
+    const extraKey = active.key + "_" + (state.translateLyrics ? state.translateTarget : "none");
+    const extras = state.lyricsExtras[extraKey];
+
+    html += `<div class="lyric-lines" id="lyricLines">` + active.lines.map((line, li) => {
+      const inner = (line.parts && line.parts.length)
+        ? line.parts.map((p, pi) => `<span class="lyric-word" data-li="${li}" data-pi="${pi}">${esc(p.text)}</span>`).join("")
+        : esc(line.text);
+      const rom = state.romanize && extras?.roman?.[li] ? `<span class="lyric-extra">${esc(extras.roman[li])}</span>` : "";
+      const tr = state.translateLyrics && extras?.trans?.[li] ? `<span class="lyric-trans">${esc(extras.trans[li])}</span>` : "";
+      return `<div class="lyric-line" data-lyric-ms="${line.start_ms ?? 0}" data-li="${li}">${inner}${rom}${tr}</div>`;
+    }).join("") + `</div>`;
+
+    body.innerHTML = html;
+    syncLyricsFrame(true);
+  }
+
+  let lastActiveLineIdx = -1;
+  function syncLyricsFrame(forceScroll = false) {
+    if (!state.drawerOpen || state.drawerTab !== "lyrics") return;
+    const src = currentLyricSource();
+    if (!src || !src.lines?.length || src.sync === "None") return;
+    const posMs = activeAudio().currentTime * 1000;
+    const lines = src.lines;
+    let activeIdx = -1;
+    for (let i = 0; i < lines.length; i++) {
+      const st = lines[i].start_ms;
+      if (st !== null && st !== undefined && st <= posMs + 90) activeIdx = i;
+    }
+    const lineEls = document.querySelectorAll("#lyricLines .lyric-line");
+    lineEls.forEach((el, i) => {
+      el.classList.toggle("active", i === activeIdx);
+      el.classList.toggle("past", activeIdx >= 0 && i < activeIdx);
+      if (i === activeIdx && src.sync === "Word" && lines[i].parts?.length) {
+        const wordEls = el.querySelectorAll(".lyric-word");
+        lines[i].parts.forEach((p, pi) => {
+          const w = wordEls[pi];
+          if (!w) return;
+          const ws = p.start_ms ?? (lines[i].start_ms ?? 0);
+          const we = p.end_ms ?? (lines[i].end_ms ?? ws + 500);
+          w.classList.toggle("sung", posMs >= we);
+          w.classList.toggle("current", posMs >= ws && posMs < we);
+          w.classList.toggle("unsung", posMs < ws);
+        });
+      }
+    });
+    if (activeIdx >= 0 && (activeIdx !== lastActiveLineIdx || forceScroll)) {
+      lastActiveLineIdx = activeIdx;
+      const target = lineEls[activeIdx];
+      if (target) target.scrollIntoView({ behavior: "smooth", block: "center" });
+    }
+  }
+
+  async function ensureLyricsExtrasIfNeeded() {
+    if (!state.romanize && !state.translateLyrics) return;
+    const track = state.queue[state.queueIdx];
+    const src = currentLyricSource();
+    if (!track || !src || !src.lines?.length) return;
+    const target = state.translateLyrics ? state.translateTarget : "none";
+    const key = src.key + "_" + target;
+    if (state.lyricsExtras[key]) { renderDrawer(); return; }
+    try {
+      const res = await api("/api/lyrics/extras", {
+        body: {
+          video_id: track.id,
+          source: src.key,
+          lines: src.lines.map(l => l.text),
+          lang: src.lang || null,
+          target: state.translateLyrics ? state.translateTarget : "en",
+        }
+      });
+      if (res) {
+        state.lyricsExtras[key] = res;
+        if (state.drawerOpen && state.drawerTab === "lyrics") renderDrawer();
+      }
+    } catch {}
+  }
+
+  // Playback Core
+  async function playQueueAt(idx, isAutoCrossfade = false) {
+    if (idx < 0 || idx >= state.queue.length) return;
+    state.queueIdx = idx;
+    const track = normTrack(state.queue[idx]);
+    state.queue[idx] = track;
+    const mySeq = ++state.playSeq;
+    crossfadeStartedForSeq = -1;
+
+    $("npTitle").textContent = track.title;
+    $("npSub").textContent = (track.artist || "Unknown") + (track.album?.name ? (" \u2022 " + track.album.name) : "");
+    $("npCover").src = thumbUrl(track.thumbs);
+    $("btnPlayPause").innerHTML = "&#10074;&#10074;";
+    $("btnSourceChip").textContent = "Resolving...";
+    $("btnSourceChip").className = "source-chip resolving";
+    state.streamInfo = null;
+    state.lyricsSet = null;
+    state.lyricsExtras = {};
+    lastActiveLineIdx = -1;
+    updateLikeButton();
+    if (state.drawerOpen) renderDrawer();
+
+    // Update playing row indicator without full re-render
+    document.querySelectorAll(".track-row").forEach(r => r.classList.remove("playing"));
+
+    // Prepare audio stream on Rust backend
+    try {
+      const prep = await api("/api/track/prepare", { body: { track } });
+      if (mySeq !== state.playSeq) return;
+      state.streamInfo = prep.info || null;
+      updateSourceChip();
+
+      const audioUrl = `/api/audio?id=${encodeURIComponent(prep.stream_id || track.id)}&seq=${mySeq}`;
+      if (!isAutoCrossfade) {
+        // Stop standby cleanly
+        standByAudio().pause();
+        standByAudio().removeAttribute("src");
+        const d = activeAudio();
+        d.src = audioUrl;
+        d.volume = state.muted ? 0 : state.volume;
+        applyEq();
+        await d.play().catch(err => console.warn("play() interrupted:", err));
+      } else {
+        // Already loaded or load on standby and fade
+        const from = activeAudio();
+        const to = standByAudio();
+        activeDeckIdx = 1 - activeDeckIdx;
+        to.src = audioUrl;
+        to.volume = 0;
+        applyEq();
+        await to.play().catch(() => {});
+        const steps = 25;
+        const stepMs = Math.max(40, Math.round((state.crossfadeSec * 1000) / steps));
+        let k = 0;
+        clearInterval(crossfadeTimer);
+        crossfadeTimer = setInterval(() => {
+          k++;
+          const ratio = Math.min(1, k / steps);
+          const targetVol = state.muted ? 0 : state.volume;
+          to.volume = targetVol * Math.sin(ratio * Math.PI / 2);
+          from.volume = targetVol * Math.cos(ratio * Math.PI / 2);
+          if (k >= steps) {
+            clearInterval(crossfadeTimer);
+            from.pause();
+            from.removeAttribute("src");
+            to.volume = targetVol;
+          }
+        }, stepMs);
+      }
+
+      // Poll stream_info shortly after start so late FLAC probing headers appear
+      clearTimeout(state.streamInfoTimer);
+      state.streamInfoTimer = setTimeout(() => pollStreamInfo(prep.stream_id || track.id, mySeq), 900);
+
+      // Refresh lyrics & rating & mix in parallel
+      loadTrackLyrics(track, mySeq);
+      loadTrackRating(track, mySeq);
+      if (state.autoplay && idx >= state.queue.length - 2) {
+        populateRadioMix(track, true);
+      }
+    } catch (e) {
+      if (mySeq !== state.playSeq) return;
+      toast("Playback error: " + e.message);
+      $("btnSourceChip").textContent = "Error";
+    }
+  }
+
+  async function pollStreamInfo(streamId, mySeq) {
+    if (mySeq !== state.playSeq) return;
+    try {
+      const info = await api("/api/stream_info?id=" + encodeURIComponent(streamId));
+      if (mySeq !== state.playSeq) return;
+      if (info && info.info) {
+        state.streamInfo = info.info;
+        updateSourceChip();
+      }
+    } catch {}
+  }
+
+  function updateSourceChip() {
+    const chip = $("btnSourceChip");
+    const inf = state.streamInfo;
+    if (!inf) {
+      const m = state.extData?.source_mode?.mode || "auto";
+      chip.textContent = m === "native-only" ? "YT" : m === "pinned" ? "PIN" : "AUTO";
+      chip.className = "source-chip";
+      return;
+    }
+    if (inf.lossless) {
+      let lbl = inf.codec || "FLAC";
+      if (inf.bit_depth) lbl += " " + inf.bit_depth + "b";
+      if (inf.sample_rate) lbl += "/" + (inf.sample_rate / 1000).toFixed(inf.sample_rate % 1000 ? 1 : 0) + "k";
+      chip.textContent = lbl;
+      chip.className = "source-chip flac";
+    } else if ((inf.bitrate_kbps || 0) >= 240 && inf.provider !== "YouTube") {
+      chip.textContent = `${inf.codec || "AAC"} ${inf.bitrate_kbps}k`;
+      chip.className = "source-chip hq";
+    } else {
+      chip.textContent = inf.source_label || inf.codec || "YT";
+      chip.className = "source-chip";
+    }
+  }
+
+  async function playTracksList(tracks, startIdx = 0, autoMix = true) {
+    const norm = (tracks || []).map(t => normTrack(t)).filter(Boolean);
+    if (!norm.length) return;
+    state.queue = norm;
+    await playQueueAt(startIdx);
+    if (autoMix && state.autoplay && norm.length === 1) {
+      await populateRadioMix(norm[0], true);
+    }
+  }
+
+  async function populateRadioMix(seedTrack, append = false) {
+    if (!seedTrack) return;
+    try {
+      const res = await api("/api/mix", {
+        body: {
+          track: seedTrack,
+          mode: state.mixMode,
+          param: state.mixParam || "",
+        }
+      });
+      const existing = new Set(state.queue.slice(0, state.queueIdx + 1).map(t => t.id));
+      const fresh = (res.tracks || []).map(t => normTrack(t)).filter(t => t && !existing.has(t.id));
+      if (append) {
+        const allIds = new Set(state.queue.map(t => t.id));
+        fresh.filter(t => !allIds.has(t.id)).forEach(t => state.queue.push(t));
+      } else {
+        state.queue = state.queue.slice(0, state.queueIdx + 1).concat(fresh);
+      }
+      if (state.drawerOpen && state.drawerTab === "queue") renderDrawer();
+    } catch (e) {
+      console.warn("Mix failed:", e);
+    }
+  }
+
+  async function loadTrackLyrics(track, mySeq) {
+    try {
+      const set = await api("/api/lyrics", { body: { track } });
+      if (mySeq !== state.playSeq) return;
+      state.lyricsSet = set;
+      state.lyricsSourceKey = set?.sources?.[0]?.key || null;
+      if (state.drawerOpen && state.drawerTab === "lyrics") renderDrawer();
+      ensureLyricsExtrasIfNeeded();
+    } catch {}
+  }
+
+  async function loadTrackRating(track, mySeq) {
+    if (!track || !track.id) return;
+    if (state.likedCache.has(track.id)) { updateLikeButton(); return; }
+    try {
+      const r = await api("/api/rating?id=" + encodeURIComponent(track.id));
+      if (mySeq !== state.playSeq) return;
+      state.likedCache.set(track.id, !!r.liked);
+      updateLikeButton();
+    } catch {}
+  }
+
+  function updateLikeButton() {
+    const t = state.queue[state.queueIdx];
+    const liked = t && state.likedCache.get(t.id);
+    $("btnLikeNow").classList.toggle("liked", !!liked);
+  }
+
+  async function toggleLikeTrack(track) {
+    if (!track || !track.id) return;
+    const next = !state.likedCache.get(track.id);
+    state.likedCache.set(track.id, next);
+    updateLikeButton();
+    try {
+      await api("/api/like", { body: { id: track.id, like: next } });
+      toast(next ? `Liked "${track.title}"` : `Removed "${track.title}" from likes`);
+    } catch (e) {
+      state.likedCache.set(track.id, !next);
+      updateLikeButton();
+      toast("Like failed: " + e.message);
+    }
+  }
+
+  async function downloadTrack(track) {
+    if (!track) return;
+    toast(`Downloading "${track.title}"...`);
+    try {
+      const res = await api("/api/download", { body: { track } });
+      state.downloadIds.add(track.id);
+      toast("Downloaded: " + (res.path || track.title));
+      if (state.currentView?.type === "downloads") renderCurrentView(true);
+    } catch (e) {
+      toast("Download failed: " + e.message);
+    }
+  }
+
+  function nextTrack(isAuto = false) {
+    if (!state.queue.length) return;
+    if (isAuto && state.repeat === "one") {
+      playQueueAt(state.queueIdx);
+      return;
+    }
+    if (state.shuffle && state.queue.length > 1) {
+      const n = Math.floor(Math.random() * state.queue.length);
+      playQueueAt(n, isAuto && state.crossfadeSec > 0);
+      return;
+    }
+    if (state.queueIdx + 1 < state.queue.length) {
+      playQueueAt(state.queueIdx + 1, isAuto && state.crossfadeSec > 0);
+    } else if (state.repeat === "all") {
+      playQueueAt(0, isAuto && state.crossfadeSec > 0);
+    }
+  }
+
+  function prevTrack() {
+    const d = activeAudio();
+    if (d.currentTime > 4 || state.queueIdx <= 0) {
+      d.currentTime = 0;
+    } else {
+      playQueueAt(state.queueIdx - 1);
+    }
+  }
+
+  // Modals: Song Info, Source Switcher, Create Playlist, Add to Playlist
+  function showSongInfoModal() {
+    const track = state.queue[state.queueIdx];
+    const inf = state.streamInfo;
+    openModal(`
+      <div class="modal-hdr">
+        <h3>Song &amp; Stream Diagnostics</h3>
+        <button class="icon-btn-sm" id="btnCloseModal">&#10005;</button>
+      </div>
+      ${track ? `<div style="margin-bottom:12px"><b>${esc(track.title)}</b><div class="setting-desc">${esc(track.artist)}</div></div>` : ""}
+      ${inf ? `
+        <div class="spec-grid">
+          <div class="spec-cell"><div class="spec-k">Source</div><div class="spec-v">${esc(inf.source_label)} (${esc(inf.mode_label)})</div></div>
+          <div class="spec-cell"><div class="spec-k">Codec &amp; Quality</div><div class="spec-v" style="color:${inf.lossless ? "var(--flac-gold)" : "inherit"}">${esc(inf.codec)} ${inf.lossless ? "LOSSLESS" : "Lossy"}</div></div>
+          <div class="spec-cell"><div class="spec-k">Sample Format</div><div class="spec-v">${inf.bit_depth ? inf.bit_depth + "-bit / " : ""}${inf.sample_rate ? (inf.sample_rate/1000).toFixed(1) + " kHz" : "--"}</div></div>
+          <div class="spec-cell"><div class="spec-k">Bitrate</div><div class="spec-v">${inf.bitrate_kbps ? inf.bitrate_kbps + " kbps" : "--"}</div></div>
+          <div class="spec-cell"><div class="spec-k">Stream Size</div><div class="spec-v">${inf.size_bytes ? (inf.size_bytes / 1048576).toFixed(2) + " MiB" : "--"}</div></div>
+          <div class="spec-cell"><div class="spec-k">Resolve Time</div><div class="spec-v">${inf.resolve_ms ? inf.resolve_ms + " ms" : "--"}</div></div>
+        </div>
+        ${inf.stream_host ? `<div class="setting-desc" style="margin-bottom:10px">CDN Host: <code>${esc(inf.stream_host)}</code></div>` : ""}
+        ${inf.trace?.length ? `
+          <div style="font-weight:700;font-size:12.5px;margin-bottom:6px">Fallback Trace</div>
+          ${inf.trace.map(t => `<div style="font-size:12px;color:var(--text-dim);padding:3px 0">&bull; ${esc(t.ext_name)} (${t.elapsed_ms} ms): ${esc(t.outcome)}</div>`).join("")}
+        ` : ""}
+      ` : `<div class="empty-state">No active stream metrics yet.</div>`}
+    `);
+  }
+
+  async function showSourceSwitcherModal() {
+    try { state.extData = await api("/api/ext/state"); } catch {}
+    const ed = state.extData || { source_mode: { mode: "auto" }, extensions: [] };
+    const m = ed.source_mode || { mode: "auto" };
+    openModal(`
+      <div class="modal-hdr">
+        <h3>Switch Playback Stream Source</h3>
+        <button class="icon-btn-sm" id="btnCloseModal">&#10005;</button>
+      </div>
+      <div style="display:flex;flex-direction:column;gap:8px;margin-bottom:14px">
+        <button class="btn-secondary" style="justify-content:space-between;${m.mode === "auto" ? "border-color:var(--accent)" : ""}" data-quick-source="auto">
+          <span>Auto (Cascade Enabled Extensions -> YouTube)</span>
+          ${m.mode === "auto" ? "<b style='color:var(--accent)'>ACTIVE</b>" : ""}
+        </button>
+        ${ed.extensions.filter(e => e.enabled).map(e => `
+          <button class="btn-secondary" style="justify-content:space-between;${(m.mode === "pinned" && m.id === e.id) ? "border-color:var(--accent)" : ""}" data-quick-source="pin:${esc(e.id)}">
+            <span>Pinned: ${esc(e.name)} ${e.ema_ms ? "(" + e.ema_ms + " ms)" : ""}</span>
+            ${(m.mode === "pinned" && m.id === e.id) ? "<b style='color:var(--accent)'>ACTIVE</b>" : ""}
+          </button>
+        `).join("")}
+        <button class="btn-secondary" style="justify-content:space-between;${m.mode === "native-only" ? "border-color:var(--accent)" : ""}" data-quick-source="native-only">
+          <span>YouTube Native Only</span>
+          ${m.mode === "native-only" ? "<b style='color:var(--accent)'>ACTIVE</b>" : ""}
+        </button>
+      </div>
+      <button class="btn-primary" id="btnOpenInfoFromSwitch">View Stream Specs &amp; Trace</button>
+    `);
+  }
+
+  function showCreatePlaylistModal(initialTrack) {
+    const plat = state.mode === "sp" ? "Spotify" : "YouTube Music";
+    openModal(`
+      <div class="modal-hdr">
+        <h3>Create ${plat} Playlist</h3>
+        <button class="icon-btn-sm" id="btnCloseModal">&#10005;</button>
+      </div>
+      <div style="display:flex;flex-direction:column;gap:12px">
+        <input class="input-txt" id="inpNewPlTitle" placeholder="Playlist title">
+        <button class="btn-primary" id="btnConfirmCreatePl" data-init-track="${initialTrack ? esc(initialTrack.id) : ""}">Create on ${plat}</button>
+      </div>
+    `);
+    setTimeout(() => $("inpNewPlTitle")?.focus(), 40);
+  }
+
+  async function showAddToPlaylistModal(track) {
+    const isSp = state.mode === "sp" || track.id.startsWith("sp:");
+    let list = [];
+    if (isSp) {
+      if (!state.spLibrary) state.spLibrary = await api("/api/spotify/library").catch(() => null);
+      list = (state.spLibrary?.playlists || []).map(p => ({ id: "sp:" + (p.kind?.Playlist || ""), title: p.title })).filter(x => x.id !== "sp:");
+    } else {
+      if (!state.ytmLibrary) state.ytmLibrary = await api("/api/ytm/library").catch(() => null);
+      list = (state.ytmLibrary?.playlists || []).map(p => ({ id: p.target?.Playlist || "", title: p.title })).filter(x => x.id);
+    }
+    window.__addPlTrack = track;
+    openModal(`
+      <div class="modal-hdr">
+        <h3>Add "${esc(track.title)}" to Playlist</h3>
+        <button class="icon-btn-sm" id="btnCloseModal">&#10005;</button>
+      </div>
+      <div style="display:flex;flex-direction:column;gap:7px;max-height:55vh;overflow-y:auto">
+        <button class="btn-primary" id="btnPlNewFromAdd">+ New Playlist</button>
+        ${list.map(p => `<button class="btn-secondary" style="justify-content:flex-start" data-pick-pl="${esc(p.id)}">${esc(p.title)}</button>`).join("")}
+      </div>
+    `);
+  }
+
+  // Event wiring
+  document.addEventListener("click", async e => {
+    const closeM = e.target.closest("#btnCloseModal");
+    if (closeM) { closeModal(); return; }
+
+    // Platform switch
+    const platBtn = e.target.closest(".platform-btn");
+    if (platBtn) {
+      const m = platBtn.dataset.mode;
+      if (m && m !== state.mode) {
+        state.mode = m;
+        savePref("mode", m);
+        updatePlatformChrome();
+        navigate({ type: "home", mode: m });
+      }
+      return;
+    }
+
+    // Sidebar nav
+    const navBtn = e.target.closest(".nav-btn");
+    if (navBtn) {
+      const v = navBtn.dataset.nav;
+      navigate({ type: v, mode: state.mode });
+      return;
+    }
+
+    // Inline open links & Cards
+    const openTarget = e.target.closest("[data-open-kind]");
+    if (openTarget) {
+      e.stopPropagation();
+      const kind = openTarget.dataset.openKind;
+      const id = openTarget.dataset.openId;
+      if (!id) return;
+      if (kind === "artist") navigate({ type: "artist", id });
+      else if (kind === "album" || kind === "playlist") navigate({ type: "collection", kind, id });
+      return;
+    }
+
+    const cardTrack = e.target.closest("[data-play-json]");
+    if (cardTrack) {
+      try {
+        const t = JSON.parse(cardTrack.dataset.playJson);
+        playTracksList([t], 0, true);
+      } catch {}
+      return;
+    }
+
+    // Track row action buttons
+    const actBtn = e.target.closest("[data-track-act]");
+    if (actBtn) {
+      e.stopPropagation();
+      const row = actBtn.closest(".track-row");
+      const list = window.__viewTrackMap?.get(row.dataset.listKey);
+      const t = list?.[Number(row.dataset.idx)];
+      if (!t) return;
+      const act = actBtn.dataset.trackAct;
+      if (act === "like") toggleLikeTrack(t);
+      else if (act === "download") downloadTrack(t);
+      else if (act === "queue") {
+        state.queue.push(t);
+        if (state.drawerOpen && state.drawerTab === "queue") renderDrawer();
+        toast(`Added "${t.title}" to queue`);
+      }
+      else if (act === "addpl") showAddToPlaylistModal(t);
+      return;
+    }
+
+    // Click track row -> play list from clicked index
+    const trRow = e.target.closest(".track-row");
+    if (trRow) {
+      const list = window.__viewTrackMap?.get(trRow.dataset.listKey);
+      if (list) playTracksList(list, Number(trRow.dataset.idx), true);
+      return;
+    }
+
+    // Collection buttons
+    if (e.target.closest("#btnColPlay")) {
+      if (window.__activeCollectionTracks?.length) playTracksList(window.__activeCollectionTracks, 0, true);
+      return;
+    }
+    if (e.target.closest("#btnColShuffle")) {
+      const arr = [...(window.__activeCollectionTracks || [])];
+      for (let i = arr.length - 1; i > 0; i--) {
+        const j = Math.floor(Math.random() * (i + 1));
+        [arr[i], arr[j]] = [arr[j], arr[i]];
+      }
+      if (arr.length) playTracksList(arr, 0, true);
+      return;
+    }
+    if (e.target.closest("#btnColDownload")) {
+      const arr = window.__activeCollectionTracks || [];
+      toast(`Queued ${arr.length} tracks for download`);
+      for (const t of arr) { await downloadTrack(t); }
+      return;
+    }
+
+    // YTM chips / home more
+    const chip = e.target.closest("[data-ytm-chip]");
+    if (chip) {
+      navigate({ type: "home", mode: "ytm", params: chip.dataset.ytmChip || null });
+      return;
+    }
+    if (e.target.closest("#btnYtmHomeMore") && state.ytmHome?.continuation) {
+      const more = await api("/api/ytm/home_more?token=" + encodeURIComponent(state.ytmHome.continuation));
+      state.ytmHome.shelves.push(...(more.shelves || []));
+      state.ytmHome.continuation = more.continuation;
+      renderCurrentView(false);
+      return;
+    }
+
+    // Suggest item
+    const sug = e.target.closest(".suggest-item");
+    if (sug) {
+      $("suggestPop").classList.remove("open");
+      if (sug.dataset.sugText) {
+        $("searchInput").value = sug.dataset.sugText;
+        navigate({ type: "search", mode: state.mode, query: sug.dataset.sugText });
+      }
+      return;
+    }
+
+    // Queue & Mix events
+    const mixPill = e.target.closest("[data-mix-mode]");
+    if (mixPill) {
+      state.mixMode = mixPill.dataset.mixMode;
+      state.mixParam = "";
+      savePref("mixMode", state.mixMode);
+      savePref("mixParam", "");
+      renderDrawer();
+      const seed = state.queue[state.queueIdx];
+      if (seed) await populateRadioMix(seed, false);
+      return;
+    }
+    if (e.target.closest("#btnRefreshMix")) {
+      const seed = state.queue[state.queueIdx];
+      if (seed) { await populateRadioMix(seed, false); toast("Mix updated"); }
+      return;
+    }
+    if (e.target.closest("#btnClearQueue")) {
+      if (state.queueIdx >= 0) state.queue = state.queue.slice(0, state.queueIdx + 1);
+      else state.queue = [];
+      renderDrawer();
+      return;
+    }
+    const qRm = e.target.closest("[data-q-rm]");
+    if (qRm) {
+      e.stopPropagation();
+      const i = Number(qRm.dataset.qRm);
+      if (i === state.queueIdx) return;
+      state.queue.splice(i, 1);
+      if (i < state.queueIdx) state.queueIdx--;
+      renderDrawer();
+      return;
+    }
+    const qJump = e.target.closest("[data-q-jump]");
+    if (qJump) {
+      playQueueAt(Number(qJump.dataset.qJump));
+      return;
+    }
+
+    // Lyrics events
+    const lSrc = e.target.closest("[data-lyric-src]");
+    if (lSrc) {
+      state.lyricsSourceKey = lSrc.dataset.lyricSrc;
+      renderDrawer();
+      ensureLyricsExtrasIfNeeded();
+      return;
+    }
+    const lLine = e.target.closest("[data-lyric-ms]");
+    if (lLine) {
+      const ms = Number(lLine.dataset.lyricMs);
+      if (!isNaN(ms)) activeAudio().currentTime = ms / 1000;
+      return;
+    }
+    if (e.target.closest("#btnToggleRoman")) {
+      state.romanize = !state.romanize;
+      savePref("romanize", state.romanize);
+      renderDrawer();
+      ensureLyricsExtrasIfNeeded();
+      return;
+    }
+    if (e.target.closest("#btnToggleTrans")) {
+      state.translateLyrics = !state.translateLyrics;
+      savePref("translateLyrics", state.translateLyrics);
+      renderDrawer();
+      ensureLyricsExtrasIfNeeded();
+      return;
+    }
+
+    // Settings / DSP / Extensions actions
+    if (e.target.closest("#swBitPerfect")) {
+      state.bitPerfect = !state.bitPerfect;
+      savePref("bitPerfect", state.bitPerfect);
+      applyEq();
+      renderCurrentView();
+      return;
+    }
+    if (e.target.closest("#swEq")) {
+      if (state.bitPerfect) {
+        state.bitPerfect = false;
+        savePref("bitPerfect", false);
+        state.eqEnabled = true;
+      } else {
+        state.eqEnabled = !state.eqEnabled;
+      }
+      savePref("eqEnabled", state.eqEnabled);
+      applyEq();
+      renderCurrentView();
+      return;
+    }
+    const eqPre = e.target.closest("[data-eq-preset]");
+    if (eqPre) {
+      const gains = EQ_PRESETS[eqPre.dataset.eqPreset] || [0,0,0,0,0];
+      state.eqGains = [...gains];
+      state.bitPerfect = false;
+      state.eqEnabled = eqPre.dataset.eqPreset !== "Flat";
+      savePref("eqGains", state.eqGains);
+      savePref("bitPerfect", state.bitPerfect);
+      savePref("eqEnabled", state.eqEnabled);
+      applyEq();
+      renderCurrentView();
+      return;
+    }
+    const rtTgl = e.target.closest("[data-routing-toggle]");
+    if (rtTgl) {
+      const k = rtTgl.dataset.routingToggle;
+      const p = { ...state.extData.prefs };
+      p[k] = !p[k];
+      await api("/api/ext/prefs", { body: p });
+      renderCurrentView();
+      return;
+    }
+    const extMove = e.target.closest("[data-ext-move]");
+    if (extMove) {
+      await api("/api/ext/move", { body: { id: extMove.dataset.extMove, delta: Number(extMove.dataset.delta) } });
+      renderCurrentView();
+      return;
+    }
+    const extEn = e.target.closest("[data-ext-enable]");
+    if (extEn) {
+      await api("/api/ext/enable", { body: { id: extEn.dataset.extEnable, enabled: extEn.dataset.next === "1" } });
+      renderCurrentView();
+      return;
+    }
+    const extBtn = e.target.closest("[data-ext-btn]");
+    if (extBtn) {
+      await api("/api/ext/button", { body: { id: extBtn.dataset.extBtn, key: extBtn.dataset.bkey } });
+      toast("Extension action triggered");
+      setTimeout(() => renderCurrentView(), 800);
+      return;
+    }
+    const extSetBtn = e.target.closest("[data-ext-set][data-stype='toggle']");
+    if (extSetBtn) {
+      const val = extSetBtn.dataset.sval !== "1";
+      await api("/api/ext/setting", { body: { id: extSetBtn.dataset.extSet, key: extSetBtn.dataset.skey, value: val } });
+      renderCurrentView();
+      return;
+    }
+    if (e.target.closest("#btnRunTest")) {
+      const title = $("testTitle").value.trim();
+      const artist = $("testArtist").value.trim();
+      const isrc = $("testIsrc").value.trim();
+      $("testResultBox").innerHTML = `<div class="empty-state" style="padding:14px"><span class="spinner"></span> Testing active extensions...</div>`;
+      try {
+        state.testReport = await api("/api/ext/test", { body: { title, artist, isrc: isrc || null } });
+        $("testResultBox").innerHTML = renderTestReport(state.testReport);
+      } catch (err) {
+        $("testResultBox").innerHTML = `<div class="setting-desc" style="color:var(--yt-red)">${esc(err.message)}</div>`;
+      }
+      return;
+    }
+    if (e.target.closest("#btnAddRepo")) {
+      const url = $("inpStoreRepo").value.trim();
+      if (!url) return;
+      try {
+        const res = await api("/api/ext/store/add", { body: { url } });
+        toast(`Added repo (${res.count} extensions)`);
+        renderCurrentView();
+      } catch (err) { toast("Repo error: " + err.message); }
+      return;
+    }
+    if (e.target.closest("#btnRefreshStore")) {
+      await api("/api/ext/store/refresh", { body: {} });
+      toast("Extension store refreshed");
+      renderCurrentView();
+      return;
+    }
+    const rmRepo = e.target.closest("[data-rm-repo]");
+    if (rmRepo) {
+      await api("/api/ext/store/remove", { body: { url: rmRepo.dataset.rmRepo } });
+      renderCurrentView();
+      return;
+    }
+    const instBtn = e.target.closest("[data-install-idx]");
+    if (instBtn) {
+      const entry = state.extStore?.entries?.[Number(instBtn.dataset.installIdx)];
+      if (!entry) return;
+      instBtn.disabled = true;
+      instBtn.textContent = "Installing...";
+      try {
+        await api("/api/ext/store/install", { body: { entry } });
+        toast(`Installed ${entry.name}`);
+        renderCurrentView();
+      } catch (err) {
+        toast("Install failed: " + err.message);
+        instBtn.disabled = false;
+        instBtn.textContent = "Install";
+      }
+      return;
+    }
+
+    // Source Switcher Modal Actions
+    const qSrc = e.target.closest("[data-quick-source]");
+    if (qSrc) {
+      const v = qSrc.dataset.quickSource;
+      const body = v === "auto"
+        ? { mode: "auto" }
+        : v === "native-only"
+          ? { mode: "native-only" }
+          : { mode: "pinned", id: v.slice(4) };
+      await api("/api/ext/source_mode", { body });
+      closeModal();
+      const cur = state.queue[state.queueIdx];
+      if (cur) playQueueAt(state.queueIdx);
+      toast("Source switched -> " + v);
+      return;
+    }
+    if (e.target.closest("#btnOpenInfoFromSwitch")) {
+      showSongInfoModal();
+      return;
+    }
+
+    // Playlist Modals
+    if (e.target.closest("#btnConfirmCreatePl")) {
+      const title = $("inpNewPlTitle").value.trim();
+      const initId = e.target.closest("#btnConfirmCreatePl").dataset.initTrack;
+      if (!title) return;
+      try {
+        const ep = state.mode === "sp" ? "/api/spotify/create_playlist" : "/api/ytm/create_playlist";
+        await api(ep, { body: { title, tracks: initId ? [initId] : [] } });
+        closeModal();
+        toast(`Created "${title}"`);
+        if (state.mode === "sp") state.spLibrary = null; else state.ytmLibrary = null;
+        renderCurrentView(true);
+      } catch (err) { toast("Create failed: " + err.message); }
+      return;
+    }
+    if (e.target.closest("#btnPlNewFromAdd")) {
+      showCreatePlaylistModal(window.__addPlTrack);
+      return;
+    }
+    const pickPl = e.target.closest("[data-pick-pl]");
+    if (pickPl && window.__addPlTrack) {
+      const pid = pickPl.dataset.pickPl;
+      const tid = window.__addPlTrack.id;
+      const ep = pid.startsWith("sp:") ? "/api/spotify/add_to_playlist" : "/api/ytm/add_to_playlist";
+      try {
+        await api(ep, { body: { playlist_id: pid.replace(/^sp:/, ""), track_id: tid } });
+        closeModal();
+        toast("Added to playlist");
+      } catch (err) { toast("Add failed: " + err.message); }
+      return;
+    }
+  });
+
+  // Change / Input handlers
+  document.addEventListener("change", async e => {
+    if (e.target.id === "selMixMood" && e.target.value) {
+      state.mixMode = "mood";
+      state.mixParam = e.target.value;
+      savePref("mixMode", "mood");
+      savePref("mixParam", state.mixParam);
+      renderDrawer();
+      const seed = state.queue[state.queueIdx];
+      if (seed) await populateRadioMix(seed, false);
+    } else if (e.target.id === "selMixGenre" && e.target.value) {
+      state.mixMode = "genre";
+      state.mixParam = e.target.value;
+      savePref("mixMode", "genre");
+      savePref("mixParam", state.mixParam);
+      renderDrawer();
+      const seed = state.queue[state.queueIdx];
+      if (seed) await populateRadioMix(seed, false);
+    } else if (e.target.id === "chkAutoplay") {
+      state.autoplay = e.target.checked;
+      savePref("autoplay", state.autoplay);
+    } else if (e.target.id === "selTransLang") {
+      state.translateTarget = e.target.value;
+      savePref("translateTarget", state.translateTarget);
+      renderDrawer();
+      ensureLyricsExtrasIfNeeded();
+    } else if (e.target.id === "selSourceMode") {
+      const v = e.target.value;
+      const body = v === "auto" ? { mode: "auto" } : v === "native-only" ? { mode: "native-only" } : { mode: "pinned", id: v.slice(4) };
+      await api("/api/ext/source_mode", { body });
+      renderCurrentView();
+    } else if (e.target.id === "selBufferMode") {
+      const p = { ...state.extData.prefs, buffer_mode: e.target.value };
+      await api("/api/ext/prefs", { body: p });
+      renderCurrentView();
+    } else if (e.target.matches("[data-ext-set][data-stype='select'], [data-ext-set][data-stype='text']")) {
+      await api("/api/ext/setting", {
+        body: { id: e.target.dataset.extSet, key: e.target.dataset.skey, value: e.target.value }
+      });
+      toast("Extension setting saved");
+    }
+  });
+
+  document.addEventListener("input", e => {
+    if (e.target.id === "rngCrossfade") {
+      state.crossfadeSec = Number(e.target.value);
+      savePref("crossfadeSec", state.crossfadeSec);
+      if ($("lblCrossfade")) $("lblCrossfade").textContent = state.crossfadeSec + "s";
+    } else if (e.target.matches("[data-eq-idx]")) {
+      const i = Number(e.target.dataset.eqIdx);
+      const val = Number(e.target.value);
+      state.eqGains[i] = val;
+      if ($("eqVal" + i)) $("eqVal" + i).textContent = (val > 0 ? "+" : "") + val + " dB";
+      state.bitPerfect = false;
+      state.eqEnabled = true;
+      savePref("eqGains", state.eqGains);
+      savePref("bitPerfect", false);
+      savePref("eqEnabled", true);
+      applyEq();
+    }
+  });
+
+  // Search box & Suggestions
+  $("searchInput").addEventListener("input", () => {
+    const q = $("searchInput").value;
+    $("btnClearSearch").style.display = q ? "flex" : "none";
+    clearTimeout(suggestTimer);
+    if (!q.trim() || state.mode !== "ytm") {
+      $("suggestPop").classList.remove("open");
+      return;
+    }
+    suggestTimer = setTimeout(async () => {
+      try {
+        const res = await api("/api/ytm/suggest?q=" + encodeURIComponent(q.trim()));
+        const sugs = res.suggestions || [];
+        if (!sugs.length || document.activeElement !== $("searchInput")) {
+          $("suggestPop").classList.remove("open");
+          return;
+        }
+        $("suggestPop").innerHTML = sugs.slice(0, 8).map(s => `
+          <button class="suggest-item" data-sug-text="${esc(s.text)}">
+            <span style="color:var(--text-faint)">&#128269;</span>
+            <span>${esc(s.text)}</span>
+          </button>
+        `).join("");
+        $("suggestPop").classList.add("open");
+      } catch {}
+    }, 180);
+  });
+
+  $("searchInput").addEventListener("keydown", e => {
+    if (e.key === "Enter") {
+      const q = $("searchInput").value.trim();
+      $("suggestPop").classList.remove("open");
+      if (q) navigate({ type: "search", mode: state.mode, query: q });
+    } else if (e.key === "Escape") {
+      $("suggestPop").classList.remove("open");
+    }
+  });
+
+  $("btnClearSearch").addEventListener("click", () => {
+    $("searchInput").value = "";
+    $("btnClearSearch").style.display = "none";
+    $("suggestPop").classList.remove("open");
+  });
+
+  document.addEventListener("click", e => {
+    if (!e.target.closest(".search-wrap")) $("suggestPop").classList.remove("open");
+  });
+
+  // Topbar / Sidebar / Player bar static controls
+  $("btnMobileMenu").addEventListener("click", () => $("sidebar").classList.toggle("mobile-open"));
+  $("btnBack").addEventListener("click", () => {
+    if (state.histIdx > 0) { state.histIdx--; navigate(state.history[state.histIdx], false); }
+  });
+  $("btnFwd").addEventListener("click", () => {
+    if (state.histIdx + 1 < state.history.length) { state.histIdx++; navigate(state.history[state.histIdx], false); }
+  });
+  $("btnReload").addEventListener("click", () => renderCurrentView(true));
+  $("btnNewPlaylist").addEventListener("click", () => showCreatePlaylistModal(null));
+  $("btnCloseDrawer").addEventListener("click", () => { state.drawerOpen = false; updateDrawerVisibility(); });
+  $("tabQueue").addEventListener("click", () => { state.drawerTab = "queue"; state.drawerOpen = true; updateDrawerVisibility(); });
+  $("tabLyrics").addEventListener("click", () => { state.drawerTab = "lyrics"; state.drawerOpen = true; updateDrawerVisibility(); });
+  $("btnToggleQueue").addEventListener("click", () => {
+    if (state.drawerOpen && state.drawerTab === "queue") state.drawerOpen = false;
+    else { state.drawerOpen = true; state.drawerTab = "queue"; }
+    updateDrawerVisibility();
+  });
+  $("btnToggleLyrics").addEventListener("click", () => {
+    if (state.drawerOpen && state.drawerTab === "lyrics") state.drawerOpen = false;
+    else { state.drawerOpen = true; state.drawerTab = "lyrics"; }
+    updateDrawerVisibility();
+  });
+
+  $("btnPlayPause").addEventListener("click", () => {
+    const d = activeAudio();
+    if (!d.src && state.queue.length) { playQueueAt(Math.max(0, state.queueIdx)); return; }
+    if (d.paused) {
+      d.play().catch(() => {});
+      $("btnPlayPause").innerHTML = "&#10074;&#10074;";
+    } else {
+      d.pause();
+      $("btnPlayPause").innerHTML = "&#9654;";
+    }
+  });
+  $("btnPrev").addEventListener("click", prevTrack);
+  $("btnNext").addEventListener("click", () => nextTrack(false));
+  $("btnShuffle").addEventListener("click", () => {
+    state.shuffle = !state.shuffle;
+    $("btnShuffle").classList.toggle("active", state.shuffle);
+  });
+  $("btnRepeat").addEventListener("click", () => {
+    state.repeat = state.repeat === "off" ? "all" : state.repeat === "all" ? "one" : "off";
+    $("btnRepeat").classList.toggle("active", state.repeat !== "off");
+    $("btnRepeat").textContent = state.repeat === "one" ? "1" : "\uD83D\uDD01";
+  });
+  $("btnLikeNow").addEventListener("click", () => toggleLikeTrack(state.queue[state.queueIdx]));
+  $("btnSongInfo").addEventListener("click", showSongInfoModal);
+  $("btnSourceChip").addEventListener("click", showSourceSwitcherModal);
+  $("btnDlNow").addEventListener("click", () => downloadTrack(state.queue[state.queueIdx]));
+
+  $("volBar").value = String(state.volume);
+  $("volBar").addEventListener("input", () => {
+    state.volume = Number($("volBar").value);
+    state.muted = false;
+    savePref("volume", state.volume);
+    activeAudio().volume = state.volume;
+  });
+  $("btnMute").addEventListener("click", () => {
+    state.muted = !state.muted;
+    activeAudio().volume = state.muted ? 0 : state.volume;
+    $("btnMute").innerHTML = state.muted ? "&#128263;" : "&#128266;";
+  });
+
+  $("seekBar").addEventListener("mousedown", () => { seekDragging = true; });
+  $("seekBar").addEventListener("touchstart", () => { seekDragging = true; });
+  $("seekBar").addEventListener("change", () => {
+    seekDragging = false;
+    const d = activeAudio();
+    const dur = d.duration || state.queue[state.queueIdx]?.duration_sec || 0;
+    if (dur > 0) d.currentTime = (Number($("seekBar").value) / 1000) * dur;
+  });
+
+  decks.forEach((d, idx) => {
+    d.addEventListener("ended", () => {
+      if (idx === activeDeckIdx) nextTrack(true);
+    });
+    d.addEventListener("play", () => {
+      if (idx === activeDeckIdx) $("btnPlayPause").innerHTML = "&#10074;&#10074;";
+    });
+    d.addEventListener("pause", () => {
+      if (idx === activeDeckIdx) $("btnPlayPause").innerHTML = "&#9654;";
+    });
+  });
+
+  // Keyboard shortcuts
+  document.addEventListener("keydown", e => {
+    if (["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement?.tagName)) return;
+    if (e.code === "Space") { e.preventDefault(); $("btnPlayPause").click(); }
+    else if (e.key === "/") { e.preventDefault(); $("searchInput").focus(); }
+    else if (e.key === "l" || e.key === "L") { $("btnToggleLyrics").click(); }
+    else if (e.key === "q" || e.key === "Q") { $("btnToggleQueue").click(); }
+    else if (e.key === "ArrowRight") { activeAudio().currentTime += 5; }
+    else if (e.key === "ArrowLeft") { activeAudio().currentTime = Math.max(0, activeAudio().currentTime - 5); }
+  });
+
+  function tick() {
+    const d = activeAudio();
+    const t = state.queue[state.queueIdx];
+    const cur = d.currentTime || 0;
+    const dur = (d.duration && isFinite(d.duration)) ? d.duration : (t?.duration_sec || 0);
+    $("lblElapsed").textContent = fmtDur(cur);
+    $("lblTotal").textContent = fmtDur(dur);
+    if (!seekDragging && dur > 0) {
+      $("seekBar").value = String(Math.min(1000, Math.round((cur / dur) * 1000)));
+    }
+    // Dual-deck Crossfade / AutoMix trigger
+    if (state.crossfadeSec > 0 && !d.paused && dur > state.crossfadeSec + 3
+        && (dur - cur) <= state.crossfadeSec && crossfadeStartedForSeq !== state.playSeq) {
+      crossfadeStartedForSeq = state.playSeq;
+      nextTrack(true);
+    }
+    syncLyricsFrame(false);
+    rafId = requestAnimationFrame(tick);
+  }
+
+  async function boot() {
+    updatePlatformChrome();
+    updateDrawerVisibility();
+    try {
+      state.status = await api("/api/status");
+      updateAccountPill();
+    } catch {}
+    try {
+      const dl = await api("/api/downloads");
+      state.downloads = dl.tracks || [];
+      state.downloadIds = new Set(state.downloads.map(t => t.id));
+    } catch {}
+    // Preload library for sidebar playlists in background
+    api(state.mode === "sp" ? "/api/spotify/library" : "/api/ytm/library")
+      .then(res => {
+        if (state.mode === "sp") state.spLibrary = res; else state.ytmLibrary = res;
+        renderSidebarPlaylists();
+      })
+      .catch(() => {});
+    navigate({ type: "home", mode: state.mode });
+    tick();
+  }
+
+  boot();
+})();
+</script>
+</body>
+</html>

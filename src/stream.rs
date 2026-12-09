@@ -435,11 +435,30 @@ impl Shared {
         !inner.cancelled && inner.error.is_none() && (0..inner.limit).any(|i| inner.blocks[i].is_none() && inner.in_window(i))
     }
 
-    /// Stop downloading (e.g. a prefetch that was superseded).
+    /// Stops downloading (e.g. a prefetch that was superseded).
     pub fn cancel(&self) {
         self.inner.lock().unwrap().cancelled = true;
         self.ready.notify_all();
         self.changed.notify_waiters();
+    }
+
+    /// Reads currently-buffered prefix bytes of block 0 (for MIME/container sniffing without creating a reader).
+    pub fn peek_head_bytes(&self, max: usize) -> Option<Vec<u8>> {
+        let inner = self.inner.lock().unwrap();
+        let b0 = inner.blocks.first()?.as_ref()?;
+        let n = b0.len().min(max);
+        Some(b0[..n].to_vec())
+    }
+
+    /// Holds a non-window-pinning reader reference so transient HTTP range readers do not cancel workers on drop.
+    pub fn keep_alive(self: &Arc<Self>) -> KeepAliveGuard {
+        {
+            let mut inner = self.inner.lock().unwrap();
+            inner.readers += 1;
+            inner.limit = inner.blocks.len();
+        }
+        self.changed.notify_waiters();
+        KeepAliveGuard(self.clone())
     }
 
     /// Interrupt all the workers, including requests and retries already in progress.
@@ -1184,6 +1203,20 @@ impl Drop for StreamReader {
             inner.cancelled = true;
         }
         self.shared.changed.notify_waiters();
+    }
+}
+
+/// Keeps a [`Shared`] buffer alive across multiple transient readers (e.g. HTTP Range requests).
+pub struct KeepAliveGuard(Arc<Shared>);
+
+impl Drop for KeepAliveGuard {
+    fn drop(&mut self) {
+        let mut inner = self.0.inner.lock().unwrap();
+        inner.readers = inner.readers.saturating_sub(1);
+        if inner.readers == 0 {
+            inner.cancelled = true;
+        }
+        self.0.changed.notify_waiters();
     }
 }
 

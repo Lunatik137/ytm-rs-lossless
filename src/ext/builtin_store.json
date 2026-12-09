@@ -38,7 +38,7 @@
                        {
                            "id":  "aura.eclipse.tigro",
                            "name":  "Aura Eclipse · Nuvola",
-                           "version":  "6.0.8",
+                           "version":  "6.0.9",
                            "author":  "kekkox88",
                            "description":  "Aura Eclipse · Nuvola ☁️ — 3-in-1 MySpoti audio extension!\n🐯 TIGRO: fast FLAC \u0026 Hi-Res (default).\n🐳 WHALE: rare tracks; MP3/AAC rescue after HQ search.\n🐦 COLIBRÌ: data-saving MP3 streaming.\n☁️ NUVOLA: automatic smart coordinator.\n🌞 SOLE: legacy mode in Maintenance.\n🔐 VAULT: manage Qobuz, Tidal and Deezer accounts.",
                            "provides":  [

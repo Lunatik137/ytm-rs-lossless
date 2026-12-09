@@ -678,6 +678,15 @@ pub struct AudioHandle {
 }
 
 impl AudioHandle {
+    /// A no-op handle for headless modes (`--web`), avoiding opening local audio devices.
+    pub fn headless() -> Self {
+        let (tx, _rx) = unbounded();
+        Self {
+            tx,
+            status: Arc::new(AudioStatus::default()),
+        }
+    }
+
     pub fn send(&self, cmd: AudioCmd) {
         let _ = self.tx.send(cmd);
     }

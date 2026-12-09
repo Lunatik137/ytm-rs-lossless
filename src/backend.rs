@@ -1240,6 +1240,174 @@ impl Backend {
         &self.spotify
     }
 
+    pub(crate) fn runtime(&self) -> &tokio::runtime::Handle {
+        self.rt.handle()
+    }
+
+    pub(crate) fn is_ytm_signed_in(&self) -> bool {
+        self.is_logged_in()
+    }
+
+    pub(crate) async fn web_ytm_account(&self) -> Option<(Option<String>, Option<String>)> {
+        if !self.is_logged_in() {
+            return None;
+        }
+        ytm::account(&self.api).await.ok()
+    }
+
+    pub(crate) async fn web_ytm_home(&self, params: Option<&str>) -> anyhow::Result<ytm::HomePage> {
+        ytm::home(&self.api, params, self.is_logged_in()).await
+    }
+
+    pub(crate) async fn web_ytm_home_more(&self, token: &str) -> anyhow::Result<ytm::HomePage> {
+        ytm::home_more(&self.api, token, self.is_logged_in()).await
+    }
+
+    pub(crate) async fn web_ytm_search(&self, query: &str) -> anyhow::Result<SearchResults> {
+        match self.search(query.to_owned(), self.is_logged_in()).await? {
+            Resp::Search(s) => Ok(s),
+            _ => anyhow::bail!("unexpected search response"),
+        }
+    }
+
+    pub(crate) async fn web_ytm_suggest(&self, query: &str) -> anyhow::Result<(Vec<ytm::Suggestion>, Vec<Card>)> {
+        ytm::suggestions(&self.api, query, self.is_logged_in()).await
+    }
+
+    pub(crate) async fn web_ytm_library(&self) -> anyhow::Result<Library> {
+        match self.library().await? {
+            Resp::Library(lib) => Ok(lib),
+            _ => anyhow::bail!("unexpected library response"),
+        }
+    }
+
+    pub(crate) async fn web_ytm_album(&self, id: &str) -> anyhow::Result<Collection> {
+        ytm::album(&self.api, id).await
+    }
+
+    pub(crate) async fn web_ytm_playlist(&self, id: &str) -> anyhow::Result<Collection> {
+        ytm::playlist(&self.api, id, self.is_logged_in(), None).await
+    }
+
+    pub(crate) async fn web_ytm_artist(&self, id: &str) -> anyhow::Result<ArtistPage> {
+        ytm::artist(&self.api, id, self.is_logged_in()).await
+    }
+
+    pub(crate) async fn web_ytm_song_rating(&self, video_id: &str) -> Option<ytm::SongRating> {
+        if video_id.starts_with("sp:") {
+            return None;
+        }
+        tokio::time::timeout(std::time::Duration::from_secs(8), ytm::song_rating(&self.api, video_id))
+            .await
+            .ok()
+            .and_then(|r| r.ok())
+            .flatten()
+    }
+
+    pub(crate) async fn web_ytm_like(&self, video_id: &str, like: bool) -> anyhow::Result<()> {
+        ytm::set_like(&self.api, video_id, like).await?;
+        Ok(())
+    }
+
+    pub(crate) async fn web_ytm_create_playlist(&self, title: &str, video_ids: &[String]) -> anyhow::Result<String> {
+        match video_ids {
+            [] => ytm::create_playlist(&self.api, title, None).await,
+            [one] => ytm::create_playlist(&self.api, title, Some(one)).await,
+            many => ytm::create_playlist_with(&self.api, title, many).await,
+        }
+    }
+
+    pub(crate) async fn web_ytm_add_to_playlist(&self, playlist_id: &str, video_ids: &[String]) -> anyhow::Result<bool> {
+        ytm::add_videos(&self.api, playlist_id, video_ids, ytm::Duplicates::Skip).await
+    }
+
+    pub(crate) async fn web_open_stream(&self, video_id: &str) -> anyhow::Result<Arc<Shared>> {
+        if let Some(track) = self.track_meta(video_id)
+            && track.music_video
+            && let Some(song) = self.song_version(video_id, Some(&track), PLAY_SONG_WAIT).await
+        {
+            self.remember_track(&song);
+            let shared = self.open_stream(&song.id, false).await?;
+            *self.current.lock().unwrap() = Some((song.id, shared.clone()));
+            return Ok(shared);
+        }
+        let shared = self.open_stream(video_id, false).await?;
+        *self.current.lock().unwrap() = Some((video_id.to_owned(), shared.clone()));
+        Ok(shared)
+    }
+
+    pub(crate) async fn web_fetch_lyrics(&self, track: &Track) -> LyricsSet {
+        if crate::downloads::path(&track.id).is_some()
+            && let Some(saved) = tokio::task::spawn_blocking({
+                let id = track.id.clone();
+                move || crate::downloads::saved_lyrics(&id)
+            })
+            .await
+            .ok()
+            .flatten()
+        {
+            return saved;
+        }
+        let partial_slot = Arc::new(std::sync::Mutex::new(LyricsSet::default()));
+        let slot_cb = partial_slot.clone();
+        match tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            self.fetch_lyrics_with(track, move |partial| {
+                *slot_cb.lock().unwrap() = partial;
+            }),
+        )
+        .await
+        {
+            Ok(full) => full,
+            Err(_) => {
+                let best = partial_slot.lock().unwrap().clone();
+                log::info!("web lyrics timed out after 10s, returning {} partial sources", best.sources.len());
+                best
+            }
+        }
+    }
+
+    pub(crate) async fn web_lyrics_extras(
+        &self,
+        video_id: &str,
+        source: &str,
+        lines: &[String],
+        lang: Option<&str>,
+        target: &str,
+    ) -> Option<crate::translate::Extras> {
+        let key = format!("{video_id}_{source}");
+        self.translate.extras(&key, lines, lang, target).await
+    }
+
+    pub(crate) async fn web_radio_mix(&self, track: &Track, mode: &crate::mix::QueueMixMode) -> anyhow::Result<Vec<Track>> {
+        self.remember_track(track);
+        let me = self.is_logged_in();
+        if track.id.starts_with("sp:") {
+            let mixed = self.spotify.radio_mix(track, mode).await?;
+            for t in &mixed {
+                self.remember_track(t);
+            }
+            return Ok(mixed);
+        }
+        let mut tracks = match mode {
+            crate::mix::QueueMixMode::Similar => Vec::new(),
+            m => self.ytm_mix_tracks(&track.id, track, m, me).await,
+        };
+        if tracks.is_empty() {
+            tracks = self.radio(&track.id, None, me).await?;
+        }
+        for t in &tracks {
+            self.remember_track(t);
+        }
+        Ok(tracks)
+    }
+
+    pub(crate) async fn web_download_track(&self, track: &Track) -> anyhow::Result<PathBuf> {
+        self.remember_track(track);
+        let (path, _) = self.download(track, None, false, None, true).await?;
+        Ok(path)
+    }
+
     pub fn remember_track(&self, track: &Track) {
         let mut map = self.tracks.lock().unwrap();
         if map.len() >= 2000 {
@@ -2461,6 +2629,17 @@ impl Backend {
     }
 
     async fn fetch_lyrics(&self, t: &Track) -> LyricsSet {
+        let tx = self.tx.clone();
+        let wake = self.wake.clone();
+        let vid = t.id.clone();
+        self.fetch_lyrics_with(t, move |partial| {
+            let _ = tx.send(Resp::Lyrics { video_id: vid.clone(), lyrics: partial });
+            (wake)();
+        })
+        .await
+    }
+
+    async fn fetch_lyrics_with(&self, t: &Track, on_update: impl FnMut(LyricsSet)) -> LyricsSet {
         let artist = t.artist_line();
         let (bare_song, main_artist) = ytm::lyrics_names(t);
         let query = lyrics::Query {
@@ -2475,23 +2654,13 @@ impl Backend {
             bare_song: &bare_song,
             main_artist: &main_artist,
         };
-        let is_spotify = t.id.starts_with("sp:");
-        let tx = self.tx.clone();
-        let wake = self.wake.clone();
-        let vid = t.id.clone();
-        let mut set = if is_spotify {
+        let mut set = if t.id.starts_with("sp:") {
             self.lyrics
-                .fetch_streaming(&query, async { Ok(None) }, move |partial| {
-                    let _ = tx.send(Resp::Lyrics { video_id: vid.clone(), lyrics: partial });
-                    (wake)();
-                })
+                .fetch_streaming(&query, async { Ok(None) }, on_update)
                 .await
         } else {
             self.lyrics
-                .fetch_streaming(&query, ytm::lyrics(&self.api, &t.id), move |partial| {
-                    let _ = tx.send(Resp::Lyrics { video_id: vid.clone(), lyrics: partial });
-                    (wake)();
-                })
+                .fetch_streaming(&query, ytm::lyrics(&self.api, &t.id), on_update)
                 .await
         }
         .unwrap_or_else(|e| {

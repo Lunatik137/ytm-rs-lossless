@@ -151,8 +151,9 @@ Switch how **Up Next** mixes tracks on the fly for both **YouTube Music** and **
 
 Precompiled packages are available on **[Releases](https://github.com/vtungo7/ytm-rs-lossless/releases)**:
 
-- **Windows Installer (`ytm-rs-exp-setup-0.4.2-win64.exe`):** Per-user install without admin rights, adds Start Menu & optional Desktop shortcuts, registers cleanly in Windows Apps & Features (`--silent`, `--uninstall` supported), and stores runtime data under `%APPDATA%\ytm-rs\data`.
-- **Windows Portable (`ytm-rs-exp-portable-0.4.2-win64.zip`):** Extract anywhere and run `ytm-rs.exe`; uses `portable.txt` to store settings and caches inside its own local `data/` folder.
+- **Windows Installer (`ytm-rs-exp-setup-0.4.3-win64.exe`):** Per-user install without admin rights, adds Start Menu & optional Desktop shortcuts, registers cleanly in Windows Apps & Features (`--silent`, `--uninstall` supported), and stores runtime data under `%APPDATA%\ytm-rs\data`.
+- **Windows Portable (`ytm-rs-exp-portable-0.4.3-win64.zip`):** Extract anywhere and run `ytm-rs.exe`; uses `portable.txt` to store settings and caches inside its own local `data/` folder.
+- **Built-in Web Local Player (`ytm-rs --web [port]`):** Launch a local browser player at `http://127.0.0.1:26541/` (add `--no-open` to skip opening a tab) sharing your local tokens, lossless extensions, queue mix, synced lyrics, EQ, and downloads.
 - **Linux Preview (`.deb` & Portable `.tar.gz`):** Built on Ubuntu 22.04 CI (`x86_64`) with pre-seeded lossless extensions. Requires system runtime libraries `libwebkit2gtk-4.1-0`, `libgtk-3-0`, `libasound2`, `libdbus-1-3` (and `libayatana-appindicator3-1` for tray).
 - **macOS Preview (`.dmg` & `.app.zip` for Apple Silicon `arm64` / Intel `x86_64`):** Built on macOS CI with pre-seeded extensions and ad-hoc signing (`codesign -`). On first launch, right-click → **Open** or run `xattr -cr "/Applications/ytm-rs Lossless.app"` if macOS Gatekeeper prompts.
 

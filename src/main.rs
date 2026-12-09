@@ -64,6 +64,7 @@ mod turnstile;
 mod ui;
 mod update;
 mod video;
+mod web;
 mod webmusic;
 mod ytdlp;
 mod ytm;
@@ -131,6 +132,16 @@ fn main() -> eframe::Result {
     // A jam link (`ytm-rs://jam/CODE` or the https share link): hand it to the running
     // instance if there is one, else join once this one is up. Before `init_logging`,
     // which would truncate the running instance's log file.
+    if let Some(web_cfg) = parse_web_args() {
+        if let Err(e) = run_web_player(web_cfg) {
+            log::error!("web local player failed: {e:#}");
+            eprintln!("ytm-rs --web failed: {e:#}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
+
+    // Check deeplink::from_args() after --web so side-by-side web launches don't forward.
     if let Some(code) = deeplink::from_args() {
         if deeplink::forward_to_running(&code) {
             return Ok(());
@@ -489,6 +500,134 @@ fn saved_on(app_ron: &str, key: &str) -> bool {
     app_ron.split_whitespace().collect::<String>().contains(&format!("\"{key}\":\"1\""))
 }
 
+fn saved_str(app_ron: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{key}\"");
+    let idx = app_ron.find(&needle)?;
+    let rest = app_ron[idx + needle.len()..].trim_start();
+    let rest = rest.strip_prefix(':')?.trim_start();
+    let rest = rest.strip_prefix('"')?;
+    let mut out = String::new();
+    let mut chars = rest.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => return Some(out),
+            '\\' => match chars.next() {
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                Some('t') => out.push('\t'),
+                Some('\\') => out.push('\\'),
+                Some('"') => out.push('"'),
+                Some(other) => out.push(other),
+                None => break,
+            },
+            other => out.push(other),
+        }
+    }
+    None
+}
+
+struct WebCliConfig {
+    addr: std::net::SocketAddr,
+    open_browser: bool,
+}
+
+fn parse_web_args_from<I, S>(iter: I) -> Option<WebCliConfig>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let args: Vec<String> = iter.into_iter().map(|s| s.as_ref().to_owned()).collect();
+    if !args.iter().any(|a| a == "--web" || a.starts_with("--web=")) {
+        return None;
+    }
+    let mut addr = std::net::SocketAddr::from(([127, 0, 0, 1], web::DEFAULT_PORT));
+    let mut open_browser = !args.iter().any(|a| a == "--no-open") && std::env::var_os("YTM_BACKGROUND").is_none();
+    for (i, a) in args.iter().enumerate() {
+        if a == "--web" {
+            if let Some(next) = args.get(i + 1)
+                && !next.starts_with('-')
+            {
+                if let Ok(port) = next.parse::<u16>() {
+                    addr.set_port(port);
+                } else if let Ok(parsed) = next.parse::<std::net::SocketAddr>() {
+                    addr = parsed;
+                }
+            }
+        } else if let Some(val) = a.strip_prefix("--web=") {
+            if let Ok(port) = val.parse::<u16>() {
+                addr.set_port(port);
+            } else if let Ok(parsed) = val.parse::<std::net::SocketAddr>() {
+                addr = parsed;
+            }
+        } else if a == "--port"
+            && let Some(next) = args.get(i + 1)
+            && let Ok(port) = next.parse::<u16>()
+        {
+            addr.set_port(port);
+        }
+        if a == "--no-open" {
+            open_browser = false;
+        }
+    }
+    Some(WebCliConfig { addr, open_browser })
+}
+
+fn parse_web_args() -> Option<WebCliConfig> {
+    let args: Vec<String> = std::env::args_os()
+        .skip(1)
+        .filter_map(|s| s.into_string().ok())
+        .collect();
+    parse_web_args_from(args)
+}
+
+fn run_web_player(cfg: WebCliConfig) -> anyhow::Result<()> {
+    init_logging();
+    stream::init_dev_hooks();
+    let dir = data_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    proxy::init(&dir);
+
+    let app_ron = std::fs::read_to_string(dir.join("app.ron")).unwrap_or_default();
+    let language = saved_str(&app_ron, "language");
+    i18n::init(language.as_deref());
+
+    downloads::init(
+        &dir,
+        &saved_str(&app_ron, "download_dir").unwrap_or_default(),
+        saved_on(&app_ron, "download_folder_per_list"),
+        downloads::FileLyrics::from_key(&saved_str(&app_ron, "download_lyrics").unwrap_or_else(|| "synced".to_owned())),
+        downloads::FileFormat::from_key(&saved_str(&app_ron, "download_format").unwrap_or_else(|| "flac".to_owned())),
+        saved_on(&app_ron, "download_opus_only"),
+    );
+    lastfm::init(&dir);
+    listenbrainz::init(&dir);
+
+    let (resp_tx, _resp_rx) = unbounded();
+    let backend = Arc::new(backend::Backend::new(dir, resp_tx, audio::AudioHandle::headless(), Arc::new(|| {}))?);
+    let hq = saved_str(&app_ron, "high_quality").is_none_or(|v| v == "1");
+    backend.set_high_quality(hq);
+    backend.set_backup_stream(saved_on(&app_ron, "backup_stream"));
+    backend.set_hide_explicit(saved_on(&app_ron, "hide_explicit"), saved_on(&app_ron, "restricted_mode"));
+    let locale = locale::Locale::from_codes(
+        saved_str(&app_ron, "content_language").as_deref(),
+        saved_str(&app_ron, "content_country").as_deref(),
+    );
+    backend.set_locale(locale);
+    ytm::set_podcasts(saved_on(&app_ron, "podcasts"));
+
+    // Pre-warm Spotify catalog & cookies silently so Spotify Home loads immediately.
+    if backend.spotify().has_cookie() {
+        let sp = backend.spotify().clone();
+        backend.runtime().spawn(async move {
+            let _ = sp.home().await;
+            let _ = sp.library().await;
+        });
+    }
+
+    let rt = backend.runtime().clone();
+    rt.block_on(web::serve(backend, cfg.addr, cfg.open_browser))
+}
+
 /// Linux: every few minutes, give the system back the memory glibc keeps after it's freed
 /// (#107). Two heaps and the early release of big blocks (`main`) leave the small pieces:
 /// glibc only shrinks a heap from its end, so a freed page between live ones stays with
@@ -557,7 +696,7 @@ pub fn data_dir() -> std::path::PathBuf {
 
 #[cfg(test)]
 mod tests {
-    use super::{saved_on, use_x11};
+    use super::{parse_web_args_from, saved_on, saved_str, use_x11, web};
 
     #[test]
     fn an_x11_window_on_wayland_only_when_wanted() {
@@ -571,10 +710,25 @@ mod tests {
 
     #[test]
     fn the_saved_settings_are_read_from_the_settings_file() {
-        let ron = "{\n    \"play_songs\": \"1\",\n    \"close_to_tray\": \"1\",\n    \"mini_x11\": \"0\",\n}";
+        let ron = "{\n    \"play_songs\": \"1\",\n    \"close_to_tray\": \"1\",\n    \"mini_x11\": \"0\",\n    \"download_dir\": \"C:\\\\Music\\\\FLAC\",\n}";
         assert!(saved_on(ron, "close_to_tray"));
         assert!(!saved_on(ron, "mini_x11"));
         assert!(saved_on("{\n    \"mini_x11\": \"1\",\n}", "mini_x11"));
         assert!(!saved_on("", "close_to_tray"));
+        assert_eq!(saved_str(ron, "download_dir").as_deref(), Some("C:\\Music\\FLAC"));
+    }
+
+    #[test]
+    fn web_cli_arguments_parse_ports_and_no_open() {
+        assert!(parse_web_args_from(["--other"]).is_none());
+        let def = parse_web_args_from(["--web"]).unwrap();
+        assert_eq!(def.addr.port(), web::DEFAULT_PORT);
+
+        let custom = parse_web_args_from(["--web", "8088", "--no-open"]).unwrap();
+        assert_eq!(custom.addr.to_string(), "127.0.0.1:8088");
+        assert!(!custom.open_browser);
+
+        let bind_ip = parse_web_args_from(["--web=0.0.0.0:9090", "--no-open"]).unwrap();
+        assert_eq!(bind_ip.addr.to_string(), "0.0.0.0:9090");
     }
 }

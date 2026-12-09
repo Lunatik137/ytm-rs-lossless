@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag to publish (e.g. v0.4.2)'
+        description: 'Release tag to publish (e.g. v0.4.3)'
         required: false
-        default: 'v0.4.2'
+        default: 'v0.4.3'
 
 permissions:
   contents: write
@@ -186,11 +186,10 @@ jobs:
           body: |
             ## ytm-rs Lossless ${{ needs.meta.outputs.tag }}
 
-            ### What's New in v0.4.2
-            - **HQ Lossy Extension Fallback (`AAC 320k` / `MP3 320k`):** Plays high-quality non-lossless extension streams (such as JioSaavn 320 kbps AAC 44.1 kHz) when lossless FLAC is unavailable across extensions, **before** falling back to YouTube Music. Toggleable under **Settings → Extensions**.
-            - **Lossless-First Guarantee:** Both sequential and hedged lookups wait for true FLAC before falling back to HQ lossy, while `.flac` downloads remain strictly lossless.
-            - **Accurate Telemetry & Badges:** Displays dedicated HQ extension badges (`AAC 320k` / `HQ EXTENSION`) in the player bar and Song Info dialog.
-            - **Cross-Platform Expansion (Linux & macOS Preview):** Built automatically via GitHub Actions with pre-seeded lossless starter extensions.
+            ### What's New in ${{ needs.meta.outputs.tag }}
+            - **Built-in Web Local Player (`ytm-rs --web`):** Run `ytm-rs --web [port]` (default `http://127.0.0.1:26541/`) for a complete browser-based local player matching the desktop UI — separated YouTube Music & Spotify workflows, HTTP 206 byte-range FLAC/AAC/Opus streaming, Dual-Deck Crossfade / AutoMix, 5-Band Web Audio EQ, Word-by-Word / Pinyin / Translated Lyrics, Queue Mix modes, Offline Downloads, and full Extension & Store management.
+            - **FLAC-First Fix for `Aura Eclipse · Nuvola` (v6.0.9) + Host Safeguard:** Fixed an interaction where `allowLossyFallback: true` combined with `colibriEco` / `splashWhale` toggles caused Aura Eclipse to skip `Qobuz` / `Tidal` FLAC searches on playback. Both `Aura Eclipse 6.0.9` and a host-side guard in `src/ext/mod.rs` now ensure FLAC sources are always tried first.
+            - **Includes all v0.4.2 features:** HQ Lossy Extension fallback (`AAC 320k` / `MP3 320k` before YouTube Music), Lossless-first strict downloads, accurate stream telemetry badges, and Linux (`x86_64` `.deb` & `.tar.gz`) + macOS (`arm64` / `x86_64` `.dmg` & `.app.zip`) packages.
 
             ### Platform Notes
             - **Windows (x64):** Run `ytm-rs-exp-setup-${{ needs.meta.outputs.version }}-win64.exe` or extract `ytm-rs-exp-portable-${{ needs.meta.outputs.version }}-win64.zip`.

@@ -924,7 +924,7 @@ impl ExtManager {
             track.isrc.as_deref().unwrap_or("-")
         );
 
-        let payload = serde_json::json!({
+        let mut base_payload = serde_json::json!({
             "uri": format!("ytm:track:{}", track.id),
             "id": track.id,
             "videoId": track.id,
@@ -940,17 +940,25 @@ impl ExtManager {
             "again": track.again,
             "test": track.test,
             "quality": track.quality.as_deref().unwrap_or("hi-res"),
-            "allowLossyFallback": allow_lossy,
-        })
-        .to_string();
+            "allowLossyFallback": false,
+        });
+        let payload_strict = base_payload.to_string();
+        base_payload["allowLossyFallback"] = serde_json::json!(true);
+        let payload_lossy = base_payload.to_string();
+        let payload_for = |ext_id: &str, version: &str| -> (String, bool) {
+            let eff_lossy = effective_allow_lossy(ext_id, version, allow_lossy);
+            let s = if eff_lossy { payload_lossy.clone() } else { payload_strict.clone() };
+            (s, eff_lossy)
+        };
 
         // Single candidate or non-hedged path runs straight through.
         if !prefs.hedged_lookup || candidates.len() <= 1 || !matches!(mode, SourceMode::Auto) {
             let mut trace = Vec::new();
             let mut best_lossy: Option<(ResolvedExtStream, usize)> = None;
             for (ext_id, ext_name, worker) in candidates {
+                let (payload, eff_lossy) = payload_for(&ext_id, &worker.shared.version);
                 let (stream_opt, step) = self
-                    .evaluate_candidate(ext_id, ext_name, worker, payload.clone(), &track.title, timeout, track.ahead, allow_lossy)
+                    .evaluate_candidate(ext_id, ext_name, worker, payload, &track.title, timeout, track.ahead, eff_lossy)
                     .await;
                 trace.push(step);
                 if let Some(stream) = stream_opt {
@@ -981,7 +989,8 @@ impl ExtManager {
         let mut best_lossy: Option<(ResolvedExtStream, usize)> = None;
 
         if let Some((ext_id, ext_name, worker)) = iter.next() {
-            inflight.push(self.evaluate_candidate(ext_id, ext_name, worker, payload.clone(), &track.title, timeout, track.ahead, allow_lossy));
+            let (payload, eff_lossy) = payload_for(&ext_id, &worker.shared.version);
+            inflight.push(self.evaluate_candidate(ext_id, ext_name, worker, payload, &track.title, timeout, track.ahead, eff_lossy));
         }
 
         let mut exhaust = false;
@@ -999,7 +1008,8 @@ impl ExtManager {
                     }
                     if !exhaust && inflight.len() < MAX_IN_FLIGHT {
                         if let Some((ext_id, ext_name, worker)) = iter.next() {
-                            inflight.push(self.evaluate_candidate(ext_id, ext_name, worker, payload.clone(), &track.title, timeout, track.ahead, allow_lossy));
+                            let (payload, eff_lossy) = payload_for(&ext_id, &worker.shared.version);
+                            inflight.push(self.evaluate_candidate(ext_id, ext_name, worker, payload, &track.title, timeout, track.ahead, eff_lossy));
                         } else {
                             exhaust = true;
                         }
@@ -1007,7 +1017,8 @@ impl ExtManager {
                 }
                 _ = &mut hedge_timer, if !exhaust && inflight.len() < MAX_IN_FLIGHT => {
                     if let Some((ext_id, ext_name, worker)) = iter.next() {
-                        inflight.push(self.evaluate_candidate(ext_id, ext_name, worker, payload.clone(), &track.title, timeout, track.ahead, allow_lossy));
+                        let (payload, eff_lossy) = payload_for(&ext_id, &worker.shared.version);
+                        inflight.push(self.evaluate_candidate(ext_id, ext_name, worker, payload, &track.title, timeout, track.ahead, eff_lossy));
                     } else {
                         exhaust = true;
                     }
@@ -1413,6 +1424,35 @@ fn seed_starter_extensions_from(src: &Path, exts_dir: &Path, exts_file: &Path) {
     if copied_any {
         let _ = std::fs::write(marker, b"1");
     }
+}
+
+/// Guards legacy Aura Eclipse releases (`<= 6.0.8`) where `allowLossyFallback: true` caused
+/// `strictLosslessStream` overrides into `COLIBRI` / `WHALE` modes that skipped Qobuz/Tidal FLAC.
+fn effective_allow_lossy(ext_id: &str, ext_version: &str, allow_lossy: bool) -> bool {
+    if !allow_lossy {
+        return false;
+    }
+    if ext_id == "aura.eclipse.tigro" && version_lt(ext_version, (6, 0, 9)) {
+        return false;
+    }
+    true
+}
+
+fn version_lt(raw: &str, target: (u32, u32, u32)) -> bool {
+    let mut parts = raw
+        .trim()
+        .trim_start_matches('v')
+        .split('.')
+        .filter_map(|p| {
+            let digits: String = p.chars().take_while(|c| c.is_ascii_digit()).collect();
+            digits.parse::<u32>().ok()
+        });
+    let parsed = (
+        parts.next().unwrap_or(0),
+        parts.next().unwrap_or(0),
+        parts.next().unwrap_or(0),
+    );
+    parsed < target
 }
 
 fn copy_dir_all(src: &Path, dst: &Path) -> std::io::Result<()> {
@@ -1834,6 +1874,16 @@ myspoti.provide('audio.source', function(track) {
         assert!(rt.block_on(mgr.resolve_audio(track, Duration::from_secs(5))).is_none());
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn legacy_aura_eclipse_keeps_lossless_first_when_lossy_fallback_enabled() {
+        assert!(!effective_allow_lossy("aura.eclipse.tigro", "6.0.8", true));
+        assert!(!effective_allow_lossy("aura.eclipse.tigro", "6.0.7", true));
+        assert!(effective_allow_lossy("aura.eclipse.tigro", "6.0.9", true));
+        assert!(effective_allow_lossy("aura.eclipse.tigro", "6.1.0", true));
+        assert!(!effective_allow_lossy("aura.eclipse.tigro", "6.0.9", false));
+        assert!(effective_allow_lossy("audio.lossless.flac", "1.1.1", true));
     }
 
     #[test]

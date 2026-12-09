@@ -137,8 +137,9 @@ Tùy biến hàng chờ chỉ bằng một cú bấm cho cả **Spotify** và **
 
 Các bản cài đặt dựng sẵn được phát hành tại trang **[GitHub Releases](https://github.com/vtungo7/ytm-rs-lossless/releases)**:
 
-- **Bộ cài Windows (`ytm-rs-exp-setup-0.4.2-win64.exe`):** Cài cho user hiện tại không cần quyền Admin, hỗ trợ Start Menu / Desktop shortcut, gỡ cài đặt sạch qua Windows Settings (`--silent`, `--uninstall`), dữ liệu lưu tại `%APPDATA%\ytm-rs\data`.
-- **Bản Portable Windows (`ytm-rs-exp-portable-0.4.2-win64.zip`):** Giải nén ra bất kỳ đâu và chạy `ytm-rs.exe`; lưu toàn bộ cấu hình và cache ngay trong thư mục `data/` đi kèm (`portable.txt`).
+- **Bộ cài Windows (`ytm-rs-exp-setup-0.4.3-win64.exe`):** Cài cho user hiện tại không cần quyền Admin, hỗ trợ Start Menu / Desktop shortcut, gỡ cài đặt sạch qua Windows Settings (`--silent`, `--uninstall`), dữ liệu lưu tại `%APPDATA%\ytm-rs\data`.
+- **Bản Portable Windows (`ytm-rs-exp-portable-0.4.3-win64.zip`):** Giải nén ra bất kỳ đâu và chạy `ytm-rs.exe`; lưu toàn bộ cấu hình và cache ngay trong thư mục `data/` đi kèm (`portable.txt`).
+- **Chế độ Web Local Player (`ytm-rs --web [port]`):** Mở giao diện trình phát nhạc trên trình duyệt tại `http://127.0.0.1:26541/` (thêm `--no-open` để không tự mở tab), dùng chung tài khoản, extension lossless, Queue Mix, Lyrics, EQ và thư mục tải về của client.
 - **Linux Preview (`.deb` & Portable `.tar.gz`):** Build tự động trên GitHub Actions (`ubuntu-22.04`, `x86_64`) kèm sẵn gói extension. Yêu cầu thư viện hệ thống `libwebkit2gtk-4.1-0`, `libgtk-3-0`, `libasound2`, `libdbus-1-3` (khuyến nghị `libayatana-appindicator3-1` cho khay hệ thống).
 - **macOS Preview (`.dmg` & `.app.zip` bản Apple Silicon `arm64` / Intel `x86_64`):** Build tự động trên macOS CI kèm sẵn extension và ký ad-hoc. Lần đầu mở nếu macOS Gatekeeper cảnh báo, bấm chuột phải → **Open** hoặc chạy `xattr -cr "/Applications/ytm-rs Lossless.app"`.
 
