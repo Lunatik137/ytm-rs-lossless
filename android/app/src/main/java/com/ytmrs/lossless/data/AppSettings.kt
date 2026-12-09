@@ -46,6 +46,8 @@ data class AppSettings(
     val lyricsCentered: Boolean = false,
     val lyricsGlow: Boolean = true,
     val lyricsDimDistant: Boolean = true,
+    val lyricsBlurDistant: Boolean = true,
+    val lyricsWordWave: Boolean = true,
     val lyricsOffsetMs: Int = 0, // -2000..2000
     val lyricsTranslateLang: String = "off", // "off", "vi", "en"
 
@@ -57,6 +59,7 @@ data class AppSettings(
     val keepScreenOnLyrics: Boolean = true,
 
     // 5. Sources
+    val sourceQobuzHiRes: Boolean = true,
     val sourceMonochrome: Boolean = true,
     val sourceNetease: Boolean = true,
     val sourceJiosaavn: Boolean = true

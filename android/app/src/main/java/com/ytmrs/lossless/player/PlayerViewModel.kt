@@ -62,7 +62,7 @@ data class AppUiState(
     val spotifyLibrary: SpotifyLibraryResponse = SpotifyLibraryResponse(),
     val collectionDetail: CollectionDetail? = null,
     val downloadedTracks: List<TrackItem> = emptyList(),
-    val downloadingIds: Set<String> = emptySet(),
+    val downloadProgress: Map<String, Float> = emptyMap(),
 
     // Search & live suggestions (isolated per platform)
     val searchQuery: String = "",
@@ -70,6 +70,17 @@ data class AppUiState(
     val recentSearchesSp: List<String> = emptyList(),
     val suggest: SuggestResponse = SuggestResponse(),
     val searchResults: SearchResponse? = null,
+
+    // Navigation overlays & Stream Diagnostics
+    val activeAudio: ResolvedAudio? = null,
+    val availableSources: List<ResolvedAudio> = emptyList(),
+    val resolveTrace: List<ResolveTraceEntry> = emptyList(),
+    val resolveMs: Long = 0L,
+    val activeSourceOverride: AudioSourceId = AudioSourceId.AUTO,
+    val probingSources: Boolean = false,
+    val sourceSheetOpen: Boolean = false,
+    val detailTrack: TrackItem? = null,
+    val statusMessage: String? = null,
 
     // Playback state
     val queue: List<TrackItem> = emptyList(),
@@ -127,6 +138,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     private var controller: MediaController? = null
     private var suggestJob: Job? = null
     private var playJob: Job? = null
+    private var probeJob: Job? = null
     private var paletteJob: Job? = null
     private var translateJob: Job? = null
     private val playSeq = AtomicLong(0L)
@@ -601,7 +613,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun onSearchQueryChanged(q: String) {
-        _ui.update { it.copy(searchQuery = q) }
+        _ui.update { it.copy(searchQuery = q, searchResults = null, error = null) }
         suggestJob?.cancel()
         if (q.trim().isEmpty()) {
             _ui.update { it.copy(suggest = SuggestResponse(), searchResults = null) }
@@ -618,6 +630,10 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
             }.onSuccess { res ->
                 if (_ui.value.platform == mode && _ui.value.searchQuery == q) {
                     _ui.update { it.copy(suggest = res) }
+                }
+            }.onFailure { e ->
+                if (_ui.value.platform == mode && _ui.value.searchQuery == q && _ui.value.suggest.suggestions.isEmpty()) {
+                    _ui.update { it.copy(error = e.message) }
                 }
             }
         }
@@ -665,12 +681,62 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         playQueue(listOf(track), 0)
     }
 
-    private fun playCurrent() {
+    fun openSourceSwitcher(open: Boolean) {
+        _ui.update { it.copy(sourceSheetOpen = open) }
+    }
+
+    fun openTrackDetail(track: TrackItem?) {
+        _ui.update { it.copy(detailTrack = track) }
+    }
+
+    fun dismissStatusMessage() {
+        _ui.update { it.copy(statusMessage = null) }
+    }
+
+    fun switchActiveSource(sourceId: AudioSourceId) {
+        if (_ui.value.currentTrack == null) return
+        val resumeMs = _ui.value.positionMs.takeIf { it > 1500L } ?: 0L
+        playCurrent(sourceOverride = sourceId, seekToMsOnReady = resumeMs)
+    }
+
+    fun probeCurrentTrackSources(force: Boolean = false) {
+        val track = _ui.value.currentTrack ?: return
+        if (!force && (_ui.value.probingSources || _ui.value.availableSources.size >= 3)) return
+        probeJob?.cancel()
+        probeJob = viewModelScope.launch {
+            _ui.update { it.copy(probingSources = true) }
+            runCatching {
+                losslessResolver.probeAllSources(track, _ui.value.settings)
+            }.onSuccess { probed ->
+                if (_ui.value.currentTrack?.id == track.id) {
+                    _ui.update { st ->
+                        val mergedCandidates = (listOfNotNull(st.activeAudio) + probed.candidates)
+                            .distinctBy { it.sourceId }
+                        st.copy(
+                            probingSources = false,
+                            availableSources = mergedCandidates,
+                            resolveTrace = probed.trace.ifEmpty { st.resolveTrace }
+                        )
+                    }
+                } else {
+                    _ui.update { it.copy(probingSources = false) }
+                }
+            }.onFailure {
+                _ui.update { it.copy(probingSources = false) }
+            }
+        }
+    }
+
+    private fun playCurrent(
+        sourceOverride: AudioSourceId = AudioSourceId.AUTO,
+        seekToMsOnReady: Long = 0L
+    ) {
         val track = _ui.value.currentTrack ?: return
         val mySeq = playSeq.incrementAndGet()
         activePlaySeq = mySeq
 
         playJob?.cancel()
+        probeJob?.cancel()
         translateJob?.cancel()
 
         // STOP the previous track IMMEDIATELY so pressing Play while switching
@@ -682,44 +748,58 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         }
 
         val fallbackDur = track.effectiveDurationSec.toLong() * 1000L
+        val keepLyrics = seekToMsOnReady > 0L && _ui.value.lyrics.lines.isNotEmpty()
         _ui.update {
             it.copy(
                 isPlaying = false,
                 isResolving = true,
                 isBuffering = true,
-                positionMs = 0L,
+                positionMs = seekToMsOnReady,
                 durationMs = fallbackDur,
-                qualityBadge = "Đang tải...",
-                sourceLabel = "",
-                lyrics = LyricsResponse(),
-                abLoopStartMs = null,
-                abLoopEndMs = null,
+                qualityBadge = "Đang dò nguồn...",
+                sourceLabel = if (sourceOverride != AudioSourceId.AUTO) sourceOverride.label else "",
+                activeSourceOverride = sourceOverride,
+                probingSources = false,
+                availableSources = if (seekToMsOnReady > 0L) it.availableSources else emptyList(),
+                resolveTrace = if (seekToMsOnReady > 0L) it.resolveTrace else emptyList(),
+                lyrics = if (keepLyrics) it.lyrics else LyricsResponse(),
+                abLoopStartMs = if (seekToMsOnReady > 0L) it.abLoopStartMs else null,
+                abLoopEndMs = if (seekToMsOnReady > 0L) it.abLoopEndMs else null,
                 error = null
             )
         }
 
-        refreshArtworkPalette(track.thumb)
+        if (seekToMsOnReady == 0L) {
+            refreshArtworkPalette(track.thumb)
+        }
 
         playJob = viewModelScope.launch {
-            // Fetch lyrics concurrently
-            launch {
-                runCatching { lyricsEngine.fetch(track) }.onSuccess { lyr ->
-                    if (activePlaySeq == mySeq && _ui.value.currentTrack?.id == track.id) {
-                        _ui.update { it.copy(lyrics = lyr) }
-                        applyTranslationIfNeeded(track.id, lyr, _ui.value.settings.lyricsTranslateLang)
+            if (!keepLyrics) {
+                launch {
+                    runCatching { lyricsEngine.fetch(track) }.onSuccess { lyr ->
+                        if (activePlaySeq == mySeq && _ui.value.currentTrack?.id == track.id) {
+                            _ui.update { it.copy(lyrics = lyr) }
+                            applyTranslationIfNeeded(track.id, lyr, _ui.value.settings.lyricsTranslateLang)
+                        }
                     }
                 }
             }
 
             val settings = _ui.value.settings
-            runCatching { losslessResolver.resolve(track, settings) }
-                .onSuccess { stream ->
+            runCatching { losslessResolver.resolve(track, settings, sourceOverride) }
+                .onSuccess { res ->
                     if (activePlaySeq != mySeq || _ui.value.currentTrack?.id != track.id) return@onSuccess
+                    val stream = res.selected
                     val dur = stream.durationMs.takeIf { it > 0L } ?: fallbackDur
-                    _ui.update {
-                        it.copy(
+                    _ui.update { st ->
+                        val merged = (res.candidates + st.availableSources).distinctBy { it.sourceId }
+                        st.copy(
                             isResolving = false,
                             durationMs = dur,
+                            activeAudio = stream,
+                            availableSources = merged,
+                            resolveTrace = res.trace.ifEmpty { st.resolveTrace },
+                            resolveMs = res.totalMs,
                             qualityBadge = stream.qualityBadge(),
                             sourceLabel = stream.sourceLabel
                         )
@@ -741,6 +821,9 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
                         mc.setMediaItem(itemBuilder.build())
                         mc.setPlaybackSpeed(_ui.value.settings.playbackSpeed)
                         mc.prepare()
+                        if (seekToMsOnReady > 0L) {
+                            mc.seekTo(seekToMsOnReady)
+                        }
                         mc.play()
                     }
                 }
@@ -879,18 +962,41 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun downloadTrack(track: TrackItem) {
-        if (track.id in _ui.value.downloadingIds || downloadManager.isDownloaded(track.id)) return
-        _ui.update { it.copy(downloadingIds = it.downloadingIds + track.id) }
+        if (track.id in _ui.value.downloadProgress || downloadManager.isDownloaded(track.id)) return
+        _ui.update { it.copy(downloadProgress = it.downloadProgress + (track.id to -1f), error = null) }
         viewModelScope.launch {
             runCatching {
-                val resolved = losslessResolver.resolve(track, _ui.value.settings)
-                downloadManager.download(track, resolved)
+                val active = _ui.value.activeAudio?.takeIf {
+                    _ui.value.currentTrack?.id == track.id && !it.isLocal && it.url.isNotBlank()
+                }
+                val resolved = active ?: losslessResolver.resolve(track, _ui.value.settings).selected
+                downloadManager.download(track, resolved) { frac ->
+                    _ui.update { st ->
+                        st.copy(downloadProgress = st.downloadProgress + (track.id to frac))
+                    }
+                }
             }.onSuccess {
                 refreshDownloads()
+                _ui.update { st ->
+                    st.copy(
+                        downloadProgress = st.downloadProgress - track.id,
+                        statusMessage = "Đã tải xong: ${track.title}"
+                    )
+                }
+                launch {
+                    delay(2800)
+                    _ui.update { st ->
+                        if (st.statusMessage?.contains(track.title) == true) st.copy(statusMessage = null) else st
+                    }
+                }
             }.onFailure { e ->
-                _ui.update { it.copy(error = "Tải xuống thất bại: ${e.message}") }
+                _ui.update { st ->
+                    st.copy(
+                        downloadProgress = st.downloadProgress - track.id,
+                        error = "Tải xuống thất bại: ${e.message ?: "lỗi kết nối"}"
+                    )
+                }
             }
-            _ui.update { it.copy(downloadingIds = it.downloadingIds - track.id) }
         }
     }
 

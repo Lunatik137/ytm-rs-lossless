@@ -20,6 +20,7 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import java.net.URI
 import java.security.MessageDigest
 
 class YtmEngine(private val http: OkHttpClient) {
@@ -41,6 +42,8 @@ class YtmEngine(private val http: OkHttpClient) {
             "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15"
         const val IOS_PRODUCER_UA =
             "com.google.ios.youtubeproducer/0.147.945 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)"
+        const val ANDROID_VR_UA =
+            "com.google.android.apps.youtube.vr.oculus/1.61.48 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip"
 
         private val MOOD_QUERIES = mapOf(
             "Relax" to "relax chill music mix",
@@ -297,7 +300,34 @@ class YtmEngine(private val http: OkHttpClient) {
         }.getOrNull()
         visionRes?.let { extractStreamFromPlayer(it)?.let { audio -> return@withContext audio } }
 
-        // 2. IOS_PRODUCER fallback
+        // 2. ANDROID_VR client (reliable progressive streams, zero PO token)
+        val vrBody = buildJsonObject {
+            put("videoId", cleanId)
+            put("context", buildJsonObject {
+                put("client", buildJsonObject {
+                    put("clientName", "ANDROID_VR")
+                    put("clientVersion", "1.61.48")
+                    put("deviceMake", "Oculus")
+                    put("deviceModel", "Quest 3")
+                    put("osName", "Android")
+                    put("osVersion", "12L")
+                    put("platform", "MOBILE")
+                    put("hl", "en")
+                    put("gl", "US")
+                })
+            })
+        }
+        val vrRes = runCatching {
+            callPlayer(
+                vrBody,
+                clientNameHeader = "28",
+                clientVersionHeader = "1.61.48",
+                userAgent = ANDROID_VR_UA
+            )
+        }.getOrNull()
+        vrRes?.let { extractStreamFromPlayer(it)?.let { audio -> return@withContext audio } }
+
+        // 3. IOS_PRODUCER fallback
         val iosProducerBody = buildJsonObject {
             put("videoId", cleanId)
             put("context", buildJsonObject {
@@ -323,6 +353,7 @@ class YtmEngine(private val http: OkHttpClient) {
         extractStreamFromPlayer(iosRes)?.let { return@withContext it }
 
         val reason = iosRes["playabilityStatus"]?.jsonObject?.get("reason")?.jsonPrimitive?.contentOrNull
+            ?: vrRes?.get("playabilityStatus"]?.jsonObject?.get("reason")?.jsonPrimitive?.contentOrNull
             ?: visionRes?.get("playabilityStatus")?.jsonObject?.get("reason")?.jsonPrimitive?.contentOrNull
             ?: "No playable stream found for $cleanId"
         error(reason)
@@ -361,6 +392,7 @@ class YtmEngine(private val http: OkHttpClient) {
             val durMs = picked["approxDurationMs"]?.jsonPrimitive?.contentOrNull?.toLongOrNull()
                 ?: resp["videoDetails"]?.jsonObject?.get("lengthSeconds")?.jsonPrimitive?.contentOrNull?.toLongOrNull()?.times(1000L)
                 ?: 0L
+            val contentLength = picked["contentLength"]?.jsonPrimitive?.contentOrNull?.toLongOrNull()
             val codec = if (itag in listOf(249, 250, 251) || mime.contains("opus", true)) "OPUS" else "AAC"
             return ResolvedAudio(
                 url = url,
@@ -368,8 +400,11 @@ class YtmEngine(private val http: OkHttpClient) {
                 lossless = false,
                 bitrateKbps = (bitrateBps / 1000).coerceAtLeast(48),
                 sourceLabel = "YouTube Music",
+                sourceId = AudioSourceId.YOUTUBE,
                 durationMs = durMs,
-                isHls = false
+                isHls = false,
+                sizeBytes = contentLength,
+                streamHost = runCatching { URI(url).host?.lowercase() }.getOrNull()
             )
         }
 
@@ -384,8 +419,10 @@ class YtmEngine(private val http: OkHttpClient) {
                 lossless = false,
                 bitrateKbps = 128,
                 sourceLabel = "YouTube Music HLS",
+                sourceId = AudioSourceId.YOUTUBE,
                 durationMs = durMs,
-                isHls = true
+                isHls = true,
+                streamHost = runCatching { URI(hls).host?.lowercase() }.getOrNull()
             )
         }
 

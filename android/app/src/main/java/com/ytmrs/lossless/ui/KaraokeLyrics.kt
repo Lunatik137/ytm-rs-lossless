@@ -1,5 +1,6 @@
 package com.ytmrs.lossless.ui
 
+import android.os.Build
 import androidx.compose.animation.core.*
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -9,34 +10,44 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.Shadow
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.ytmrs.lossless.data.AppSettings
+import com.ytmrs.lossless.data.LyricLine
+import com.ytmrs.lossless.data.LyricWord
 import com.ytmrs.lossless.data.LyricsResponse
 import kotlinx.coroutines.launch
+import kotlin.math.PI
 import kotlin.math.abs
+import kotlin.math.sin
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun KaraokeLyricsView(
     lyrics: LyricsResponse,
     positionMs: Long,
     durationMs: Long,
+    isPlaying: Boolean,
+    playbackSpeed: Float,
     palette: ArtworkPalette,
     settings: AppSettings,
     translating: Boolean,
@@ -48,41 +59,64 @@ fun KaraokeLyricsView(
     val scope = rememberCoroutineScope()
     var userScrolledAway by remember { mutableStateOf(false) }
 
-    // Apply user timing offset + 120ms lookahead matching PC karaoke.rs
-    val effectivePosMs = positionMs + settings.lyricsOffsetMs + 120L
-    val activeIdx = remember(lyrics.lines, effectivePosMs) {
-        if (lyrics.lines.isEmpty()) -1
-        else lyrics.lines.indexOfLast { it.startMs <= effectivePosMs }
+    // 60-120fps smooth Choreographer clock between ExoPlayer 250ms ticks (matches PC vsync smoothness)
+    var smoothPosMs by remember { mutableLongStateOf(positionMs) }
+    var anchorPosMs by remember { mutableLongStateOf(positionMs) }
+    var anchorNano by remember { mutableLongStateOf(0L) }
+
+    LaunchedEffect(positionMs) {
+        anchorPosMs = positionMs
+        anchorNano = 0L
+        smoothPosMs = positionMs
     }
 
-    // Track user manual scrolling so auto-scroll doesn't fight the finger
+    LaunchedEffect(isPlaying, playbackSpeed, anchorPosMs, durationMs) {
+        if (!isPlaying) {
+            smoothPosMs = anchorPosMs
+            return@LaunchedEffect
+        }
+        while (true) {
+            withFrameNanos { frameNano ->
+                if (anchorNano == 0L) anchorNano = frameNano
+                val elapsedMs = ((frameNano - anchorNano) / 1_000_000.0 * playbackSpeed).toLong()
+                val next = anchorPosMs + elapsedMs
+                smoothPosMs = if (durationMs > 0L) next.coerceIn(0L, durationMs) else next.coerceAtLeast(0L)
+            }
+        }
+    }
+
+    // PC Better Lyrics lookahead: +150ms for word-synced, +115ms for line-synced
+    val lookaheadMs = if (lyrics.isWordSynced) 150L else 115L
+    val effectivePosMs = smoothPosMs + settings.lyricsOffsetMs + lookaheadMs
+
+    val activeIdx = remember(lyrics.lines, effectivePosMs) {
+        if (lyrics.lines.isEmpty()) -1
+        else {
+            val idx = lyrics.lines.indexOfLast { it.startMs <= effectivePosMs }
+            idx
+        }
+    }
+
     LaunchedEffect(listState.isScrollInProgress) {
         if (listState.isScrollInProgress) {
             userScrolledAway = true
         }
     }
 
+    // Anchor active line cleanly in the upper-middle zone (32% from top, matching PC target_ratio)
     LaunchedEffect(activeIdx, userScrolledAway) {
         if (activeIdx >= 0 && !userScrolledAway) {
             runCatching {
                 listState.animateScrollToItem(
                     index = activeIdx,
-                    scrollOffset = -180
+                    scrollOffset = -170
                 )
             }
         }
     }
 
-    // Check if there is an instrumental intro or gap > 4.5s
-    val nextStartMs = lyrics.lines.getOrNull(activeIdx + 1)?.startMs
-    val currentStartMs = lyrics.lines.getOrNull(activeIdx)?.startMs ?: 0L
-    val isInstrumental = lyrics.lines.isNotEmpty() && (
-        (activeIdx < 0 && (lyrics.lines.firstOrNull()?.startMs ?: 0L) > 3500L && positionMs > 400L) ||
-            (activeIdx >= 0 && nextStartMs != null && (nextStartMs - currentStartMs) > 6500L && (effectivePosMs - currentStartMs) > 4000L && (nextStartMs - effectivePosMs) > 1500L)
-        )
-
     Column(modifier = modifier.fillMaxSize()) {
-        // Header row: source label + recenter pill
+        // Header row: provider + sync mode pill + recenter button
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -94,7 +128,7 @@ fun KaraokeLyricsView(
                 Text(
                     text = lyrics.source?.let { "Lời bài hát · $it" } ?: "Lời bài hát",
                     color = Color.White,
-                    fontSize = 16.sp,
+                    fontSize = 15.5.sp,
                     fontWeight = FontWeight.Bold
                 )
                 if (translating) {
@@ -107,9 +141,7 @@ fun KaraokeLyricsView(
                     color = palette.primary.copy(alpha = 0.28f),
                     modifier = Modifier.clickable {
                         userScrolledAway = false
-                        scope.launch {
-                            listState.animateScrollToItem(activeIdx, -180)
-                        }
+                        scope.launch { listState.animateScrollToItem(activeIdx, -170) }
                     }
                 ) {
                     Text(
@@ -123,112 +155,157 @@ fun KaraokeLyricsView(
             }
         }
 
-        if (isInstrumental) {
-            InstrumentalDotsBar(palette.glow)
-        }
-
-        Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+        // Top & bottom vertical edge fade mask matching PC Better Lyrics edge_fade
+        Box(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth()
+                .graphicsLayer(compositingStrategy = CompositingStrategy.Offscreen)
+                .drawWithContent {
+                    drawContent()
+                    drawRect(
+                        brush = Brush.verticalGradient(
+                            0f to Color.Transparent,
+                            0.09f to Color.Black,
+                            0.88f to Color.Black,
+                            1f to Color.Transparent
+                        ),
+                        blendMode = BlendMode.DstIn
+                    )
+                }
+        ) {
             when {
                 lyrics.lines.isNotEmpty() -> {
                     LazyColumn(
                         state = listState,
                         modifier = Modifier.fillMaxSize(),
-                        contentPadding = PaddingValues(top = 28.dp, bottom = 52.dp),
-                        verticalArrangement = Arrangement.spacedBy(18.dp)
+                        contentPadding = PaddingValues(top = 44.dp, bottom = 72.dp),
+                        verticalArrangement = Arrangement.spacedBy(20.dp)
                     ) {
                         itemsIndexed(lyrics.lines) { idx, line ->
-                            val isActive = idx == activeIdx
-                            val dist = if (activeIdx < 0) idx else abs(idx - activeIdx)
-                            val targetAlpha = when {
-                                isActive -> 1f
-                                !settings.lyricsDimDistant -> 0.58f
-                                dist == 1 -> 0.56f
-                                dist == 2 -> 0.38f
-                                else -> 0.22f
-                            }
-                            val animAlpha by animateFloatAsState(
-                                targetValue = targetAlpha,
-                                animationSpec = tween(280),
-                                label = "lAlpha"
-                            )
-                            val animScale by animateFloatAsState(
-                                targetValue = if (isActive) 1.0f else 0.93f,
-                                animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
-                                label = "lScale"
-                            )
-
-                            val nextStart = lyrics.lines.getOrNull(idx + 1)?.startMs
-                                ?: durationMs.takeIf { it > line.startMs }
-                                ?: (line.startMs + 4000L)
-                            val lineSpan = (nextStart - line.startMs).coerceAtLeast(600L)
-                            val lineProgress = if (isActive) {
-                                ((effectivePosMs - line.startMs).toFloat() / lineSpan.toFloat()).coerceIn(0f, 1f)
+                            if (line.instrumental) {
+                                val isActiveGap = idx == activeIdx
+                                if (isActiveGap) {
+                                    InstrumentalDotsBar(
+                                        startMs = line.startMs,
+                                        endMs = line.endMs,
+                                        posMs = effectivePosMs,
+                                        glow = palette.glow
+                                    )
+                                } else {
+                                    Spacer(Modifier.height(10.dp))
+                                }
                             } else {
-                                0f
-                            }
+                                val isActive = idx == activeIdx
+                                val isJustPast = activeIdx > idx && (effectivePosMs - line.endMs) in 0L..500L
+                                val dist = if (activeIdx < 0) idx else abs(idx - activeIdx)
 
-                            val baseFontSize = (22f * settings.lyricsTextScale).sp
-                            val inactiveFontSize = (18.5f * settings.lyricsTextScale).sp
-                            val align = if (settings.lyricsCentered) TextAlign.Center else TextAlign.Start
+                                // PC soften_neighbors distance ladder (clear when user scrolls manually)
+                                val targetAlpha = when {
+                                    isActive -> 1f
+                                    userScrolledAway -> 0.80f
+                                    !settings.lyricsDimDistant -> 0.60f
+                                    dist == 1 -> 0.62f
+                                    dist == 2 -> 0.40f
+                                    else -> 0.22f
+                                }
+                                val targetBlurDp = when {
+                                    isActive || userScrolledAway || !settings.lyricsBlurDistant -> 0f
+                                    dist == 1 -> 0.9f
+                                    dist == 2 -> 1.8f
+                                    else -> 2.8f
+                                }
 
-                            val activeBrush = if (isActive) {
-                                val edge = (lineProgress + 0.08f).coerceAtMost(1f)
-                                Brush.horizontalGradient(
-                                    0f to Color.White,
-                                    lineProgress.coerceIn(0f, 0.98f) to palette.glow.copy(alpha = 0.98f),
-                                    edge.coerceIn(0.01f, 0.99f) to Color.White.copy(alpha = 0.72f),
-                                    1f to Color.White.copy(alpha = 0.58f)
+                                val animAlpha by animateFloatAsState(
+                                    targetValue = targetAlpha,
+                                    animationSpec = tween(240, easing = FastOutSlowInEasing),
+                                    label = "lAlpha"
                                 )
-                            } else {
-                                null
-                            }
+                                val animScale by animateFloatAsState(
+                                    targetValue = if (isActive) 1.0f else 0.94f,
+                                    animationSpec = tween(170, easing = FastOutSlowInEasing),
+                                    label = "lScale"
+                                )
+                                val animBlur by animateFloatAsState(
+                                    targetValue = targetBlurDp,
+                                    animationSpec = tween(240),
+                                    label = "lBlur"
+                                )
 
-                            Column(
-                                horizontalAlignment = if (settings.lyricsCentered) Alignment.CenterHorizontally else Alignment.Start,
-                                modifier = Modifier
+                                val isDuetRight = !settings.lyricsCentered && line.agent == "v2"
+                                val textAlign = when {
+                                    settings.lyricsCentered -> TextAlign.Center
+                                    isDuetRight -> TextAlign.End
+                                    else -> TextAlign.Start
+                                }
+                                val colAlign = when {
+                                    settings.lyricsCentered -> Alignment.CenterHorizontally
+                                    isDuetRight -> Alignment.End
+                                    else -> Alignment.Start
+                                }
+                                val flowArrangement = when {
+                                    settings.lyricsCentered -> Arrangement.Center
+                                    isDuetRight -> Arrangement.End
+                                    else -> Arrangement.Start
+                                }
+
+                                val lineModifier = Modifier
                                     .fillMaxWidth()
                                     .scale(animScale)
                                     .alpha(animAlpha)
+                                    .let { mod ->
+                                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && animBlur > 0.2f) {
+                                            mod.blur(animBlur.dp)
+                                        } else mod
+                                    }
                                     .clip(RoundedCornerShape(10.dp))
                                     .clickable {
                                         userScrolledAway = false
                                         onSeekMs(line.startMs)
                                     }
                                     .padding(vertical = 4.dp, horizontal = 4.dp)
-                            ) {
-                                val baseStyle = TextStyle(
-                                    color = Color.White,
-                                    fontSize = if (isActive) baseFontSize else inactiveFontSize,
-                                    lineHeight = if (isActive) (30f * settings.lyricsTextScale).sp else (25f * settings.lyricsTextScale).sp,
-                                    fontWeight = when {
-                                        isActive && settings.lyricsBold -> FontWeight.ExtraBold
-                                        isActive -> FontWeight.Bold
-                                        settings.lyricsBold -> FontWeight.SemiBold
-                                        else -> FontWeight.Medium
-                                    },
-                                    textAlign = align,
-                                    shadow = if (isActive && settings.lyricsGlow) {
-                                        Shadow(
-                                            color = palette.glow.copy(alpha = 0.65f),
-                                            offset = Offset(0f, 0f),
-                                            blurRadius = 24f
+
+                                Column(
+                                    horizontalAlignment = colAlign,
+                                    modifier = lineModifier
+                                ) {
+                                    if (isActive || isJustPast) {
+                                        ActiveKaraokeWordsRow(
+                                            line = line,
+                                            effectivePosMs = effectivePosMs,
+                                            isActive = isActive,
+                                            isWordSynced = lyrics.isWordSynced,
+                                            palette = palette,
+                                            settings = settings,
+                                            arrangement = flowArrangement
                                         )
                                     } else {
-                                        null
+                                        val pastOrUpcomingAlpha = if (activeIdx > idx) 0.50f else 0.62f
+                                        val style = TextStyle(
+                                            color = Color.White.copy(alpha = pastOrUpcomingAlpha),
+                                            fontSize = (18.5f * settings.lyricsTextScale).sp,
+                                            lineHeight = (26f * settings.lyricsTextScale).sp,
+                                            fontWeight = if (settings.lyricsBold) FontWeight.SemiBold else FontWeight.Medium,
+                                            textAlign = textAlign
+                                        )
+                                        Text(
+                                            text = line.text,
+                                            style = style,
+                                            modifier = Modifier.fillMaxWidth()
+                                        )
                                     }
-                                )
-                                val style = if (activeBrush != null) baseStyle.copy(brush = activeBrush) else baseStyle
-                                Text(text = line.text, style = style, modifier = Modifier.fillMaxWidth())
-                                if (!line.translation.isNullOrBlank()) {
-                                    Spacer(Modifier.height(4.dp))
-                                    Text(
-                                        text = line.translation,
-                                        color = if (isActive) palette.glow else Color.White.copy(alpha = 0.65f),
-                                        fontSize = (14f * settings.lyricsTextScale).sp,
-                                        fontWeight = FontWeight.Medium,
-                                        textAlign = align,
-                                        modifier = Modifier.fillMaxWidth()
-                                    )
+
+                                    if (!line.translation.isNullOrBlank()) {
+                                        Spacer(Modifier.height(4.dp))
+                                        Text(
+                                            text = line.translation,
+                                            color = if (isActive) palette.glow.copy(alpha = 0.9f) else Color.White.copy(alpha = 0.60f),
+                                            fontSize = (13.5f * settings.lyricsTextScale).sp,
+                                            fontWeight = FontWeight.Medium,
+                                            textAlign = textAlign,
+                                            modifier = Modifier.fillMaxWidth()
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -238,14 +315,14 @@ fun KaraokeLyricsView(
                 !lyrics.plain.isNullOrBlank() -> {
                     LazyColumn(
                         modifier = Modifier.fillMaxSize(),
-                        contentPadding = PaddingValues(vertical = 16.dp)
+                        contentPadding = PaddingValues(top = 24.dp, bottom = 52.dp)
                     ) {
                         item {
                             Text(
                                 text = lyrics.plain,
                                 color = Color.White.copy(alpha = 0.9f),
                                 fontSize = (17f * settings.lyricsTextScale).sp,
-                                lineHeight = (27f * settings.lyricsTextScale).sp,
+                                lineHeight = (28f * settings.lyricsTextScale).sp,
                                 textAlign = if (settings.lyricsCentered) TextAlign.Center else TextAlign.Start,
                                 modifier = Modifier.fillMaxWidth()
                             )
@@ -265,15 +342,14 @@ fun KaraokeLyricsView(
             }
         }
 
-        // Inline PC-style quick controls for Lyrics (Translate, Sync Offset, Glow)
+        // Inline PC-style quick controls (Translate, Glow, Blur, Sync Offset)
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(top = 6.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            // Translation language cycle pill
             val nextLang = when (settings.lyricsTranslateLang) {
                 "off" -> "vi"
                 "vi" -> "en"
@@ -282,59 +358,198 @@ fun KaraokeLyricsView(
             val langLabel = when (settings.lyricsTranslateLang) {
                 "vi" -> "Dịch: Việt"
                 "en" -> "Dịch: EN"
-                else -> "Dịch: Tắt"
+                else -> "Dịch"
             }
-            QuickLyricsPill(
-                label = langLabel,
-                active = settings.lyricsTranslateLang != "off",
-                accent = palette.primary
-            ) {
+            QuickLyricsPill(langLabel, settings.lyricsTranslateLang != "off", palette.primary) {
                 onUpdateSettings { it.copy(lyricsTranslateLang = nextLang) }
             }
 
-            // Glow toggle
-            QuickLyricsPill(
-                label = "Glow",
-                active = settings.lyricsGlow,
-                accent = palette.primary
-            ) {
+            QuickLyricsPill("Glow", settings.lyricsGlow, palette.primary) {
                 onUpdateSettings { it.copy(lyricsGlow = !it.lyricsGlow) }
+            }
+
+            QuickLyricsPill("Mờ sâu", settings.lyricsBlurDistant, palette.primary) {
+                onUpdateSettings { it.copy(lyricsBlurDistant = !it.lyricsBlurDistant) }
             }
 
             Spacer(Modifier.weight(1f))
 
-            // Timing offset stepper (-0.2s / +0.2s)
             Surface(
                 shape = RoundedCornerShape(50),
                 color = Color.White.copy(alpha = 0.1f)
             ) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier.padding(horizontal = 4.dp)
+                    modifier = Modifier.padding(horizontal = 3.dp)
                 ) {
                     Text(
                         text = "-",
                         color = Color.White,
                         fontWeight = FontWeight.Bold,
                         modifier = Modifier
-                            .clickable { onUpdateSettings { it.copy(lyricsOffsetMs = it.lyricsOffsetMs - 200) } }
-                            .padding(horizontal = 10.dp, vertical = 5.dp)
+                            .clickable { onUpdateSettings { it.copy(lyricsOffsetMs = (it.lyricsOffsetMs - 200).coerceAtLeast(-2000)) } }
+                            .padding(horizontal = 9.dp, vertical = 5.dp)
                     )
                     Text(
                         text = "${"%.1f".format(settings.lyricsOffsetMs / 1000f)}s",
                         color = AppColors.TextSecondary,
-                        fontSize = 11.5.sp
+                        fontSize = 11.sp
                     )
                     Text(
                         text = "+",
                         color = Color.White,
                         fontWeight = FontWeight.Bold,
                         modifier = Modifier
-                            .clickable { onUpdateSettings { it.copy(lyricsOffsetMs = it.lyricsOffsetMs + 200) } }
-                            .padding(horizontal = 10.dp, vertical = 5.dp)
+                            .clickable { onUpdateSettings { it.copy(lyricsOffsetMs = (it.lyricsOffsetMs + 200).coerceAtMost(2000)) } }
+                            .padding(horizontal = 9.dp, vertical = 5.dp)
                     )
                 }
             }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun ActiveKaraokeWordsRow(
+    line: LyricLine,
+    effectivePosMs: Long,
+    isActive: Boolean,
+    isWordSynced: Boolean,
+    palette: ArtworkPalette,
+    settings: AppSettings,
+    arrangement: Arrangement.Horizontal
+) {
+    val words: List<LyricWord> = line.words.ifEmpty {
+        listOf(LyricWord(startMs = line.startMs, durMs = (line.endMs - line.startMs).coerceAtLeast(1500L), text = line.text))
+    }
+    val hasExplicitSpaces = words.any { it.text.endsWith(" ") || it.text.startsWith(" ") }
+    val activeFontSize = (22.5f * settings.lyricsTextScale).sp
+    val activeLineHeight = (31f * settings.lyricsTextScale).sp
+
+    // Decay factor once the next line has started (PC fade-out 0.5s)
+    val postFade = if (!isActive && effectivePosMs > line.endMs) {
+        (1f - ((effectivePosMs - line.endMs).toFloat() / 500f)).coerceIn(0f, 1f)
+    } else 1f
+
+    FlowRow(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = arrangement
+    ) {
+        words.forEachIndexed { wIdx, word ->
+            val rawDur = word.durMs.coerceAtLeast(180L).toFloat()
+            val lead = rawDur * 0.10f
+            val sweepDur = (rawDur * 1.60f).coerceAtLeast(240f)
+            val rawP = (effectivePosMs - (word.startMs - lead)) / sweepDur
+            val p = rawP.coerceIn(0f, 1f)
+
+            // Vertical wave float & slight swell during active singing (PC LETTER_WAVE_CREST / SWIPE)
+            val activeSinging = settings.lyricsWordWave && isActive && p in 0.02f..0.98f
+            val liftWave = if (activeSinging) sin(p * PI.toFloat()) else 0f
+            val floatYDp = -3.5f * liftWave
+            val popScale = 1.0f + 0.045f * liftWave
+
+            // Glow intensity decays over max(1.2 * wordDur, 1200ms)
+            val glowDur = (rawDur * 1.2f).coerceAtLeast(1200f)
+            val glowProgress = if (effectivePosMs >= word.startMs) {
+                (1f - ((effectivePosMs - word.startMs) / glowDur)).coerceIn(0f, 1f)
+            } else 0f
+            val heldBoost = if (rawDur >= 1500f && p > 0f && p < 1f) 0.90f else 0.65f
+            val glowAlpha = if (settings.lyricsGlow) glowProgress * heldBoost * postFade else 0f
+
+            // Soft karaoke gradient sweep from -0.2..-0.1 to 1.4..1.5
+            val sweepHead = (-0.15f + p * 1.55f).coerceIn(-0.15f, 1.45f)
+            val s0 = (sweepHead - 0.12f).coerceIn(0f, 0.97f)
+            val s1 = (sweepHead + 0.02f).coerceIn((s0 + 0.01f), 0.99f)
+
+            val litColor = if (word.isBg) Color.White.copy(alpha = 0.85f) else Color.White
+            val midColor = palette.glow.copy(alpha = 0.98f)
+            val dimColor = Color.White.copy(alpha = 0.36f)
+
+            val brush = when {
+                !isActive && postFade < 0.05f -> null
+                p <= 0.001f -> Brush.horizontalGradient(listOf(dimColor, dimColor))
+                p >= 0.999f -> Brush.horizontalGradient(listOf(litColor.copy(alpha = (0.38f + 0.62f * postFade)), litColor))
+                else -> Brush.horizontalGradient(
+                    0f to litColor,
+                    s0 to midColor,
+                    s1 to dimColor,
+                    1f to dimColor
+                )
+            }
+
+            val baseStyle = TextStyle(
+                color = if (word.isBg) Color.White.copy(alpha = 0.68f) else dimColor,
+                fontSize = if (word.isBg) (17f * settings.lyricsTextScale).sp else activeFontSize,
+                lineHeight = activeLineHeight,
+                fontWeight = when {
+                    word.isBg -> FontWeight.Medium
+                    settings.lyricsBold -> FontWeight.ExtraBold
+                    else -> FontWeight.Bold
+                },
+                shadow = if (glowAlpha > 0.02f) {
+                    Shadow(
+                        color = palette.glow.copy(alpha = glowAlpha),
+                        offset = Offset.Zero,
+                        blurRadius = 26f
+                    )
+                } else null
+            )
+            val wordStyle = if (brush != null) baseStyle.copy(brush = brush) else baseStyle
+            val shown = if (!hasExplicitSpaces && !isWordSynced && wIdx < words.lastIndex) "${word.text} " else word.text
+
+            Text(
+                text = shown,
+                style = wordStyle,
+                modifier = Modifier.graphicsLayer {
+                    translationY = floatYDp.dp.toPx()
+                    scaleX = popScale
+                    scaleY = popScale
+                }
+            )
+        }
+    }
+}
+
+@Composable
+private fun InstrumentalDotsBar(
+    startMs: Long,
+    endMs: Long,
+    posMs: Long,
+    glow: Color
+) {
+    val inf = rememberInfiniteTransition(label = "instDots")
+    val pulse by inf.animateFloat(
+        initialValue = 0.86f,
+        targetValue = 1.18f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(900, easing = FastOutSlowInEasing),
+            repeatMode = RepeatMode.Reverse
+        ),
+        label = "instPulse"
+    )
+    val span = (endMs - startMs).coerceAtLeast(1000L).toFloat()
+    val frac = ((posMs - startMs).toFloat() / span).coerceIn(0f, 1f)
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 10.dp),
+        horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterHorizontally),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        for (i in 0..2) {
+            val segStart = i / 3f
+            val localFill = ((frac - segStart) * 3f).coerceIn(0f, 1f)
+            val alpha = 0.25f + 0.75f * localFill
+            val scale = if (localFill in 0.05f..0.95f) pulse else 1f
+            Box(
+                modifier = Modifier
+                    .size(10.dp)
+                    .scale(scale)
+                    .clip(CircleShape)
+                    .background(glow.copy(alpha = alpha))
+            )
         }
     }
 }
@@ -354,41 +569,9 @@ private fun QuickLyricsPill(
         Text(
             text = label,
             color = Color.White,
-            fontSize = 12.sp,
+            fontSize = 11.5.sp,
             fontWeight = FontWeight.SemiBold,
-            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+            modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp)
         )
-    }
-}
-
-@Composable
-private fun InstrumentalDotsBar(glow: Color) {
-    val inf = rememberInfiniteTransition(label = "dots")
-    val p by inf.animateFloat(
-        initialValue = 0f,
-        targetValue = 3f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(1500, easing = LinearEasing),
-            repeatMode = RepeatMode.Restart
-        ),
-        label = "dotsPhase"
-    )
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(vertical = 8.dp),
-        horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        for (i in 0..2) {
-            val d = abs(p - i.toFloat()).coerceIn(0f, 1f)
-            val a = 0.3f + 0.7f * (1f - d)
-            Box(
-                modifier = Modifier
-                    .size((8f + 4f * (1f - d)).dp)
-                    .clip(CircleShape)
-                    .background(glow.copy(alpha = a))
-            )
-        }
     }
 }

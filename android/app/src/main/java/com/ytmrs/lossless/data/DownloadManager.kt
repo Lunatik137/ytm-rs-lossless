@@ -11,6 +11,7 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.File
 import java.io.FileOutputStream
+import java.net.URL
 
 class DownloadManager(
     context: Context,
@@ -52,7 +53,7 @@ class DownloadManager(
 
     fun getLocalFile(trackId: String): File? {
         val base = safeId(trackId)
-        for (ext in listOf("flac", "m4a", "webm", "mp3", "opus")) {
+        for (ext in listOf("flac", "m4a", "webm", "mp3", "opus", "ts")) {
             val f = File(dir, "$base.$ext")
             if (f.exists() && f.length() > 4096L) return f
         }
@@ -61,15 +62,20 @@ class DownloadManager(
 
     fun isDownloaded(trackId: String): Boolean = getLocalFile(trackId) != null
 
-    suspend fun download(track: TrackItem, audio: ResolvedAudio): File = withContext(Dispatchers.IO) {
-        if (audio.isHls) {
-            error("HLS streams cannot be saved directly as single files")
-        }
+    suspend fun download(
+        track: TrackItem,
+        audio: ResolvedAudio,
+        onProgress: (Float) -> Unit = {}
+    ): File = withContext(Dispatchers.IO) {
         if (audio.isLocal) {
             val existing = getLocalFile(track.id)
-            if (existing != null) return@withContext existing
+            if (existing != null) {
+                onProgress(1f)
+                return@withContext existing
+            }
         }
         val ext = when {
+            audio.isHls -> "ts"
             audio.lossless || audio.codec.contains("FLAC", ignoreCase = true) -> "flac"
             audio.codec.contains("MP3", ignoreCase = true) -> "mp3"
             audio.codec.contains("OPUS", ignoreCase = true) -> "webm"
@@ -77,29 +83,54 @@ class DownloadManager(
         }
         val target = File(dir, "${safeId(track.id)}.$ext")
         val tmp = File(dir, "${safeId(track.id)}.$ext.part")
+        if (tmp.exists()) tmp.delete()
 
-        val req = Request.Builder()
-            .url(audio.url)
-            .header("User-Agent", YtmEngine.VISIONOS_UA)
-            .build()
+        if (audio.isHls) {
+            downloadHlsSegments(audio.url, tmp, onProgress)
+        } else {
+            val req = Request.Builder()
+                .url(audio.url)
+                .header("User-Agent", YtmEngine.VISIONOS_UA)
+                .build()
 
-        http.newCall(req).execute().use { resp ->
-            if (!resp.isSuccessful) {
-                error("Download HTTP ${resp.code}")
-            }
-            val body = resp.body ?: error("Empty download body")
-            body.byteStream().use { input ->
-                FileOutputStream(tmp).use { out ->
-                    input.copyTo(out, bufferSize = 32 * 1024)
+            http.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    error("Download HTTP ${resp.code}")
+                }
+                val body = resp.body ?: error("Empty download body")
+                val total = body.contentLength().takeIf { it > 0L } ?: audio.sizeBytes ?: -1L
+                val buf = ByteArray(32 * 1024)
+                var written = 0L
+                var lastEmit = 0L
+                onProgress(0.01f)
+                body.byteStream().use { input ->
+                    FileOutputStream(tmp).use { out ->
+                        while (true) {
+                            val read = input.read(buf)
+                            if (read < 0) break
+                            out.write(buf, 0, read)
+                            written += read
+                            val now = System.currentTimeMillis()
+                            if (now - lastEmit >= 65L) {
+                                lastEmit = now
+                                val pct = if (total > 0L) {
+                                    (written.toFloat() / total.toFloat()).coerceIn(0.01f, 0.99f)
+                                } else {
+                                    (written.toFloat() / (written.toFloat() + 2_500_000f)).coerceIn(0.02f, 0.92f)
+                                }
+                                onProgress(pct)
+                            }
+                        }
+                    }
                 }
             }
         }
         if (!tmp.exists() || tmp.length() < 4096L) {
             tmp.delete()
-            error("Downloaded file too small")
+            error("Tệp tải xuống quá nhỏ")
         }
         // Remove older format variants for this track
-        for (oldExt in listOf("flac", "m4a", "webm", "mp3", "opus")) {
+        for (oldExt in listOf("flac", "m4a", "webm", "mp3", "opus", "ts")) {
             val f = File(dir, "${safeId(track.id)}.$oldExt")
             if (f != target && f.exists()) f.delete()
         }
@@ -114,12 +145,84 @@ class DownloadManager(
             current.add(0, track.copy(localPath = target.absolutePath))
             writeIndexLocked(current)
         }
+        onProgress(1f)
         target
+    }
+
+    private fun downloadHlsSegments(manifestUrl: String, outFile: File, onProgress: (Float) -> Unit) {
+        var playlistUrl = manifestUrl
+        var playlistText = fetchText(playlistUrl)
+
+        // If master playlist, pick best audio / highest-bandwidth variant
+        if (playlistText.contains("#EXT-X-STREAM-INF") || playlistText.contains("#EXT-X-MEDIA:")) {
+            val mediaUri = Regex("""#EXT-X-MEDIA:[^\n]*TYPE=AUDIO[^\n]*URI="([^"]+)"""")
+                .find(playlistText)?.groupValues?.getOrNull(1)
+            val chosenVariant = mediaUri ?: run {
+                val lines = playlistText.lines()
+                var bestBw = -1L
+                var bestUri: String? = null
+                for (i in lines.indices) {
+                    if (lines[i].startsWith("#EXT-X-STREAM-INF")) {
+                        val bw = Regex("""BANDWIDTH=(\d+)""").find(lines[i])?.groupValues?.getOrNull(1)?.toLongOrNull() ?: 0L
+                        val nextLine = lines.getOrNull(i + 1)?.trim().orEmpty()
+                        if (nextLine.isNotBlank() && !nextLine.startsWith("#") && bw >= bestBw) {
+                            bestBw = bw
+                            bestUri = nextLine
+                        }
+                    }
+                }
+                bestUri
+            }
+            if (!chosenVariant.isNullOrBlank()) {
+                playlistUrl = URL(URL(playlistUrl), chosenVariant).toString()
+                playlistText = fetchText(playlistUrl)
+            }
+        }
+
+        val initUri = Regex("""#EXT-X-MAP:[^\n]*URI="([^"]+)"""")
+            .find(playlistText)?.groupValues?.getOrNull(1)
+            ?.let { URL(URL(playlistUrl), it).toString() }
+        val segments = playlistText.lines()
+            .map { it.trim() }
+            .filter { it.isNotEmpty() && !it.startsWith("#") }
+            .map { URL(URL(playlistUrl), it).toString() }
+        if (segments.isEmpty()) error("Playlist HLS không có phân đoạn âm thanh")
+
+        val allUrls = buildList {
+            if (initUri != null) add(initUri)
+            addAll(segments)
+        }
+        val buf = ByteArray(16 * 1024)
+        FileOutputStream(outFile).use { out ->
+            allUrls.forEachIndexed { idx, segUrl ->
+                val req = Request.Builder().url(segUrl).header("User-Agent", YtmEngine.VISIONOS_UA).build()
+                http.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) error("HLS segment HTTP ${resp.code}")
+                    val body = resp.body ?: return@use
+                    body.byteStream().use { input ->
+                        while (true) {
+                            val r = input.read(buf)
+                            if (r < 0) break
+                            out.write(buf, 0, r)
+                        }
+                    }
+                }
+                onProgress(((idx + 1).toFloat() / allUrls.size.toFloat()).coerceIn(0.02f, 0.99f))
+            }
+        }
+    }
+
+    private fun fetchText(url: String): String {
+        val req = Request.Builder().url(url).header("User-Agent", YtmEngine.VISIONOS_UA).build()
+        return http.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) error("Manifest HTTP ${resp.code}")
+            resp.body?.string().orEmpty()
+        }
     }
 
     suspend fun delete(trackId: String) = withContext(Dispatchers.IO) {
         val base = safeId(trackId)
-        for (ext in listOf("flac", "m4a", "webm", "mp3", "opus")) {
+        for (ext in listOf("flac", "m4a", "webm", "mp3", "opus", "ts")) {
             File(dir, "$base.$ext").delete()
         }
         mutex.withLock {

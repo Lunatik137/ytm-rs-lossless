@@ -45,10 +45,10 @@ private data class SettingsCategory(
 private val CATEGORIES = listOf(
     SettingsCategory("playback", "Nghe nhạc", "Phát nhạc & Chất lượng", "Auto Lossless FLAC, tốc độ phát, tự động phát, hẹn giờ", "lossless quality speed autoplay sleep ab loop", Icons.Rounded.PlayCircle),
     SettingsCategory("sound", "Nghe nhạc", "Âm thanh & Equalizer", "EQ 5 băng tần, Bass Boost, chuẩn hoá âm lượng", "sound eq equalizer bass normalize volume", Icons.Rounded.GraphicEq),
-    SettingsCategory("lyrics", "Nghe nhạc", "Lời bài hát (Karaoke)", "Cỡ chữ, độ đậm, glow, làm mờ, độ trễ, dịch tự động", "lyrics karaoke glow translation offset font", Icons.Rounded.Lyrics),
+    SettingsCategory("lyrics", "Nghe nhạc", "Lời bài hát (Karaoke)", "Cỡ chữ, word-sync, glow, mờ chiều sâu, độ trễ, dịch tự động", "lyrics karaoke glow blur wave translation offset font", Icons.Rounded.Lyrics),
     SettingsCategory("themes", "Giao diện", "Chủ đề & Đổi màu động", "Đổi màu theo ảnh bìa, nền Mesh Kawarp, 6 preset", "theme color dynamic kawarp amoled mesh", Icons.Rounded.Palette),
     SettingsCategory("appearance", "Giao diện", "Hiển thị & Biểu tượng", "Badge chất lượng, giữ sáng màn hình, icon Warp", "appearance keep screen icon warp badge", Icons.Rounded.Tune),
-    SettingsCategory("accounts", "Tài khoản & Nguồn", "Tài khoản & Nguồn nhạc", "Google YT Music, Spotify, Monochrome, NetEase, JioSaavn", "account login google spotify monochrome netease jiosaavn", Icons.Rounded.AccountCircle),
+    SettingsCategory("accounts", "Tài khoản & Nguồn", "Tài khoản & Nguồn nhạc", "Google YT Music, Spotify, Qobuz 24-bit, Monochrome, NetEase", "account login google spotify qobuz monochrome netease jiosaavn", Icons.Rounded.AccountCircle),
     SettingsCategory("app", "Ứng dụng", "Tải xuống, Bộ nhớ & Thông tin", "Nhạc offline, xoá cache, lịch sử, phiên bản 0.4.4", "downloads storage cache history clear about version", Icons.Rounded.Storage)
 )
 
@@ -331,6 +331,16 @@ private fun SettingsDetailView(
                         }
                     }
                     item {
+                        ToggleTile("Làm mờ chiều sâu dòng xa", "Lọc mờ quang học (Blur) theo khoảng cách dòng giống PC", s.lyricsBlurDistant, accent) { v ->
+                            vm.updateSettings { it.copy(lyricsBlurDistant = v) }
+                        }
+                    }
+                    item {
+                        ToggleTile("Hiệu ứng sóng từ (Word Wave)", "Từng từ nhô nhẹ & quét sáng Karaoke theo nhịp", s.lyricsWordWave, accent) { v ->
+                            vm.updateSettings { it.copy(lyricsWordWave = v) }
+                        }
+                    }
+                    item {
                         ToggleTile("Làm mờ các dòng ở xa", "Tạo chiều sâu tập trung vào câu hát hiện tại", s.lyricsDimDistant, accent) { v ->
                             vm.updateSettings { it.copy(lyricsDimDistant = v) }
                         }
@@ -451,7 +461,11 @@ private fun SettingsDetailView(
                     }
                     item {
                         SettingsLabel("Nguồn phát Lossless / HQ")
-                        ToggleTile("Monochrome FLAC (24-bit / 16-bit)", "Nguồn Tidal FLAC ưu tiên hàng đầu", s.sourceMonochrome, accent) { v ->
+                        ToggleTile("Qobuz Hi-Res (24-bit / 96kHz FLAC)", "Nguồn Hi-Res ưu tiên hàng đầu như PC (hỗ trợ SECRET...)", s.sourceQobuzHiRes, accent) { v ->
+                            vm.updateSettings { it.copy(sourceQobuzHiRes = v) }
+                        }
+                        Spacer(Modifier.height(8.dp))
+                        ToggleTile("Monochrome FLAC (24-bit / 16-bit)", "Nguồn Tidal FLAC ưu tiên tiếp theo", s.sourceMonochrome, accent) { v ->
                             vm.updateSettings { it.copy(sourceMonochrome = v) }
                         }
                         Spacer(Modifier.height(8.dp))

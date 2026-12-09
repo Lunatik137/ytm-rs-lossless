@@ -1,6 +1,7 @@
 package com.ytmrs.lossless.ui
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -22,9 +23,14 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -51,61 +57,21 @@ fun PlatformTopBar(state: AppUiState, vm: PlayerViewModel) {
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween
     ) {
-        // Left: authentic YT Music logo / Spotify badge + compact platform switcher
+        // Left: fixed-size icon-only brand badge (zero horizontal shift when switching platforms)
         Row(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            if (!isSp) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier.clickable { vm.selectTab(MainTab.HOME) }
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .size(28.dp)
-                            .clip(CircleShape)
-                            .background(AppColors.YtmAccent),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Icon(
-                            Icons.Rounded.PlayArrow,
-                            contentDescription = null,
-                            tint = Color.White,
-                            modifier = Modifier.size(19.dp)
-                        )
-                    }
-                    Spacer(Modifier.width(7.dp))
-                    Text(
-                        text = "Music",
-                        color = Color.White,
-                        fontSize = 21.sp,
-                        fontWeight = FontWeight.Bold,
-                        letterSpacing = (-0.4).sp
-                    )
-                }
-            } else {
-                Surface(
-                    shape = CircleShape,
-                    color = AppColors.SpotifyGreen,
-                    modifier = Modifier
-                        .size(30.dp)
-                        .clickable {
-                            if (!signedIn) vm.openLogin(PlatformMode.SPOTIFY)
-                            else {
-                                vm.selectTab(MainTab.SETTINGS)
-                                vm.openSettingsSection("accounts")
-                            }
-                        }
-                ) {
-                    Box(contentAlignment = Alignment.Center) {
-                        Text(
-                            text = if (signedIn) "S" else "G",
-                            color = Color(0xFF07140B),
-                            fontWeight = FontWeight.ExtraBold,
-                            fontSize = 14.sp
-                        )
-                    }
+            Box(
+                modifier = Modifier
+                    .size(34.dp)
+                    .clickable { vm.selectTab(MainTab.HOME) },
+                contentAlignment = Alignment.Center
+            ) {
+                if (!isSp) {
+                    YouTubeMusicLogoIcon(Modifier.size(32.dp))
+                } else {
+                    SpotifyLogoIcon(Modifier.size(32.dp))
                 }
             }
 
@@ -182,11 +148,64 @@ private fun PlatformPill(label: String, selected: Boolean, accent: Color, onClic
 fun HomeScreen(state: AppUiState, vm: PlayerViewModel) {
     val isSp = state.platform == PlatformMode.SPOTIFY
     val accent = rememberAnimatedPalette(state.artworkPalette).primary
-    val shortcutCards = remember(state.spotifyHome) {
-        val shelfCards = state.spotifyHome.shelves.firstOrNull()?.cards.orEmpty()
-        if (shelfCards.size >= 4) shelfCards.take(8)
-        else state.spotifyHome.recommendedTracks.take(8).map { t ->
-            CardItem(t.title, t.artist, t.thumb, "song", t.id, track = t)
+    val downloadedIds = remember(state.downloadedTracks) { state.downloadedTracks.map { it.id }.toSet() }
+    val allShelfCards = remember(state.spotifyHome, state.spotifyLibrary) {
+        (state.spotifyHome.shelves.flatMap { it.cards } + state.spotifyLibrary.playlists)
+            .distinctBy { "${it.kind}:${it.id}" }
+    }
+    val shortcutCards = remember(state.spotifyHome, state.spotifyLibrary, state.selectedSpotifyFilter) {
+        when (state.selectedSpotifyFilter) {
+            "Nhạc" -> {
+                val musicCards = allShelfCards.filter { it.kind in setOf("song", "album", "artist") }
+                if (musicCards.size >= 4) musicCards.take(8)
+                else state.spotifyHome.recommendedTracks.take(8).map { t ->
+                    CardItem(t.title, t.artist, t.thumb, "song", t.id, track = t)
+                }
+            }
+            "Playlist" -> {
+                val plCards = allShelfCards.filter { it.kind.equals("playlist", true) }
+                plCards.take(8)
+            }
+            else -> {
+                val shelfCards = state.spotifyHome.shelves.firstOrNull()?.cards.orEmpty()
+                if (shelfCards.size >= 4) shelfCards.take(8)
+                else state.spotifyHome.recommendedTracks.take(8).map { t ->
+                    CardItem(t.title, t.artist, t.thumb, "song", t.id, track = t)
+                }
+            }
+        }
+    }
+    val filteredSpotifyTracks = remember(state.spotifyHome, state.selectedSpotifyFilter) {
+        if (state.selectedSpotifyFilter == "Playlist") emptyList()
+        else {
+            val songCards = state.spotifyHome.shelves.flatMap { it.cards }.mapNotNull { it.track }
+            (state.spotifyHome.recommendedTracks + state.spotifyHome.recentlyPlayed + songCards)
+                .distinctBy { it.id }
+        }
+    }
+    val filteredSpotifyShelves = remember(state.spotifyHome, state.spotifyLibrary, state.selectedSpotifyFilter) {
+        val baseShelves = if (state.selectedSpotifyFilter == "Tất cả" &&
+            (state.spotifyHome.shelves.firstOrNull()?.cards?.size ?: 0) >= 4
+        ) {
+            state.spotifyHome.shelves.drop(1)
+        } else {
+            state.spotifyHome.shelves
+        }
+        when (state.selectedSpotifyFilter) {
+            "Nhạc" -> baseShelves.mapNotNull { s ->
+                val cards = s.cards.filter { it.kind in setOf("song", "album", "artist") }
+                if (cards.isNotEmpty()) s.copy(cards = cards) else null
+            }
+            "Playlist" -> buildList {
+                if (state.spotifyLibrary.playlists.isNotEmpty()) {
+                    add(ShelfItem("Playlist của bạn", cards = state.spotifyLibrary.playlists))
+                }
+                baseShelves.forEach { s ->
+                    val cards = s.cards.filter { it.kind.equals("playlist", true) }
+                    if (cards.isNotEmpty()) add(s.copy(cards = cards))
+                }
+            }
+            else -> baseShelves
         }
     }
 
@@ -251,23 +270,37 @@ fun HomeScreen(state: AppUiState, vm: PlayerViewModel) {
                 }
             }
 
-            if (state.selectedSpotifyFilter != "Playlist" && state.spotifyHome.recommendedTracks.isNotEmpty()) {
+            if (filteredSpotifyTracks.isNotEmpty()) {
                 item {
-                    SpotifySectionHeader(eyebrow = "Gợi ý hôm nay", title = state.spotifyHome.greeting.ifBlank { "Dành riêng cho bạn" })
+                    SpotifySectionHeader(
+                        eyebrow = if (state.selectedSpotifyFilter == "Nhạc") "Tuyển chọn nhạc" else "Gợi ý hôm nay",
+                        title = state.spotifyHome.greeting.ifBlank { "Dành riêng cho bạn" }
+                    )
                 }
-                itemsIndexed(state.spotifyHome.recommendedTracks.take(8)) { idx, t ->
-                    TrackRow(t, state.currentTrack?.id == t.id, AppColors.SpotifyGreen) {
-                        vm.playQueue(state.spotifyHome.recommendedTracks, idx)
+                val shownTracks = filteredSpotifyTracks.take(if (state.selectedSpotifyFilter == "Nhạc") 14 else 8)
+                itemsIndexed(shownTracks) { idx, t ->
+                    TrackRow(
+                        track = t,
+                        highlight = state.currentTrack?.id == t.id,
+                        accent = AppColors.SpotifyGreen,
+                        trailingIcon = {
+                            TrackActionButtons(
+                                track = t,
+                                isDownloaded = t.id in downloadedIds,
+                                downloadProgress = state.downloadProgress[t.id],
+                                accent = AppColors.SpotifyGreen,
+                                onDownload = { vm.downloadTrack(t) },
+                                onDeleteDownload = { vm.deleteDownload(t.id) },
+                                onInfo = { vm.openTrackDetail(t) }
+                            )
+                        }
+                    ) {
+                        vm.playQueue(shownTracks, idx)
                     }
                 }
             }
 
-            val shelvesToShow = if (state.spotifyHome.shelves.firstOrNull()?.cards?.size ?: 0 >= 4) {
-                state.spotifyHome.shelves.drop(1)
-            } else {
-                state.spotifyHome.shelves
-            }
-            shelvesToShow.forEach { shelf ->
+            filteredSpotifyShelves.forEach { shelf ->
                 if (shelf.cards.isNotEmpty()) {
                     item { SpotifySectionHeader(eyebrow = "Khám phá thêm", title = shelf.title) }
                     item { CardShelfRow(shelf.cards, cardSizeDp = 152) { c -> vm.openCard(c) } }
@@ -488,10 +521,14 @@ fun SearchScreen(state: AppUiState, vm: PlayerViewModel) {
             }
         }
 
+        val downloadedIds = remember(state.downloadedTracks) { state.downloadedTracks.map { it.id }.toSet() }
         LazyColumn(
             modifier = Modifier.fillMaxSize(),
             contentPadding = PaddingValues(bottom = 148.dp)
         ) {
+            if (state.error != null) {
+                item { ErrorBanner(state.error) { vm.submitSearch() } }
+            }
             if (state.loadingSearch) {
                 item {
                     Box(Modifier.fillMaxWidth().padding(24.dp), contentAlignment = Alignment.Center) {
@@ -523,7 +560,22 @@ fun SearchScreen(state: AppUiState, vm: PlayerViewModel) {
                 if (res.tracks.isNotEmpty()) {
                     item { SectionHeader("Bài hát") }
                     itemsIndexed(res.tracks) { idx, t ->
-                        TrackRow(t, state.currentTrack?.id == t.id, accent) {
+                        TrackRow(
+                            track = t,
+                            highlight = state.currentTrack?.id == t.id,
+                            accent = accent,
+                            trailingIcon = {
+                                TrackActionButtons(
+                                    track = t,
+                                    isDownloaded = t.id in downloadedIds,
+                                    downloadProgress = state.downloadProgress[t.id],
+                                    accent = accent,
+                                    onDownload = { vm.downloadTrack(t) },
+                                    onDeleteDownload = { vm.deleteDownload(t.id) },
+                                    onInfo = { vm.openTrackDetail(t) }
+                                )
+                            }
+                        ) {
                             vm.playQueue(res.tracks, idx)
                         }
                     }
@@ -678,9 +730,25 @@ fun LibraryScreen(state: AppUiState, vm: PlayerViewModel) {
         }
 
         if (likedTracks.isNotEmpty()) {
+            val downloadedIds = remember(state.downloadedTracks) { state.downloadedTracks.map { it.id }.toSet() }
             item { SectionHeader("Danh sách đã thích") }
             itemsIndexed(likedTracks) { idx, t ->
-                TrackRow(t, state.currentTrack?.id == t.id, accent) {
+                TrackRow(
+                    track = t,
+                    highlight = state.currentTrack?.id == t.id,
+                    accent = accent,
+                    trailingIcon = {
+                        TrackActionButtons(
+                            track = t,
+                            isDownloaded = t.id in downloadedIds,
+                            downloadProgress = state.downloadProgress[t.id],
+                            accent = accent,
+                            onDownload = { vm.downloadTrack(t) },
+                            onDeleteDownload = { vm.deleteDownload(t.id) },
+                            onInfo = { vm.openTrackDetail(t) }
+                        )
+                    }
+                ) {
                     vm.playQueue(likedTracks, idx)
                 }
             }
@@ -811,33 +879,20 @@ fun CollectionDetailScreen(
 
             itemsIndexed(detail.tracks) { idx, t ->
                 val isDl = t.id in downloadedIds
-                val isBusy = t.id in state.downloadingIds
                 TrackRow(
                     track = t,
                     highlight = state.currentTrack?.id == t.id,
                     accent = accent,
                     trailingIcon = {
-                        when {
-                            isBusy -> CircularProgressIndicator(
-                                color = accent,
-                                strokeWidth = 2.dp,
-                                modifier = Modifier.size(18.dp)
-                            )
-                            isDl -> Icon(
-                                Icons.Rounded.CheckCircle,
-                                contentDescription = "Đã tải",
-                                tint = AppColors.SpotifyGreen,
-                                modifier = Modifier.size(20.dp)
-                            )
-                            else -> IconButton(onClick = { vm.downloadTrack(t) }) {
-                                Icon(
-                                    Icons.Rounded.Download,
-                                    contentDescription = "Tải về",
-                                    tint = AppColors.TextSecondary,
-                                    modifier = Modifier.size(20.dp)
-                                )
-                            }
-                        }
+                        TrackActionButtons(
+                            track = t,
+                            isDownloaded = isDl,
+                            downloadProgress = state.downloadProgress[t.id],
+                            accent = accent,
+                            onDownload = { vm.downloadTrack(t) },
+                            onDeleteDownload = { vm.deleteDownload(t.id) },
+                            onInfo = { vm.openTrackDetail(t) }
+                        )
                     }
                 ) {
                     vm.playQueue(detail.tracks, idx)
@@ -1137,6 +1192,154 @@ private fun SectionHeader(title: String) {
         fontWeight = FontWeight.Bold,
         modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp)
     )
+}
+
+@Composable
+fun CircularDownloadButton(
+    progress: Float?,
+    isDownloaded: Boolean,
+    accent: Color,
+    onClick: () -> Unit
+) {
+    Box(
+        modifier = Modifier
+            .size(36.dp)
+            .clip(CircleShape)
+            .clickable(onClick = onClick),
+        contentAlignment = Alignment.Center
+    ) {
+        when {
+            progress != null && progress < 0f -> {
+                CircularProgressIndicator(
+                    color = accent,
+                    strokeWidth = 2.5.dp,
+                    modifier = Modifier.size(22.dp)
+                )
+            }
+            progress != null -> {
+                val pct = (progress.coerceIn(0f, 1f) * 100f).toInt()
+                Canvas(modifier = Modifier.size(28.dp)) {
+                    val strokePx = 2.6.dp.toPx()
+                    drawArc(
+                        color = Color.White.copy(alpha = 0.22f),
+                        startAngle = 0f,
+                        sweepAngle = 360f,
+                        useCenter = false,
+                        style = Stroke(width = strokePx)
+                    )
+                    drawArc(
+                        color = accent,
+                        startAngle = -90f,
+                        sweepAngle = (progress.coerceIn(0.02f, 1f) * 360f),
+                        useCenter = false,
+                        style = Stroke(width = strokePx, cap = StrokeCap.Round)
+                    )
+                }
+                Text(
+                    text = "$pct%",
+                    color = Color.White,
+                    fontSize = 8.5.sp,
+                    fontWeight = FontWeight.Bold
+                )
+            }
+            isDownloaded -> Icon(
+                Icons.Rounded.DownloadDone,
+                contentDescription = "Đã tải",
+                tint = AppColors.SpotifyGreen,
+                modifier = Modifier.size(21.dp)
+            )
+            else -> Icon(
+                Icons.Rounded.Download,
+                contentDescription = "Tải xuống",
+                tint = AppColors.TextSecondary,
+                modifier = Modifier.size(21.dp)
+            )
+        }
+    }
+}
+
+@Composable
+private fun TrackActionButtons(
+    track: TrackItem,
+    isDownloaded: Boolean,
+    downloadProgress: Float?,
+    accent: Color,
+    onDownload: () -> Unit,
+    onDeleteDownload: () -> Unit,
+    onInfo: () -> Unit
+) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        CircularDownloadButton(
+            progress = downloadProgress,
+            isDownloaded = isDownloaded,
+            accent = accent
+        ) {
+            if (isDownloaded) onDeleteDownload() else onDownload()
+        }
+        IconButton(onClick = onInfo, modifier = Modifier.size(32.dp)) {
+            Icon(
+                Icons.Rounded.Info,
+                contentDescription = "Chi tiết",
+                tint = AppColors.TextSecondary.copy(alpha = 0.8f),
+                modifier = Modifier.size(17.dp)
+            )
+        }
+    }
+}
+
+@Composable
+private fun YouTubeMusicLogoIcon(modifier: Modifier = Modifier) {
+    Canvas(modifier = modifier) {
+        val r = size.minDimension / 2f
+        val c = Offset(size.width / 2f, size.height / 2f)
+        drawCircle(color = AppColors.YtmAccent, radius = r, center = c)
+        drawCircle(
+            color = Color.White.copy(alpha = 0.92f),
+            radius = r * 0.64f,
+            center = c,
+            style = Stroke(width = r * 0.09f)
+        )
+        val tri = Path().apply {
+            moveTo(c.x - r * 0.19f, c.y - r * 0.30f)
+            lineTo(c.x + r * 0.33f, c.y)
+            lineTo(c.x - r * 0.19f, c.y + r * 0.30f)
+            close()
+        }
+        drawPath(tri, color = Color.White)
+    }
+}
+
+@Composable
+private fun SpotifyLogoIcon(modifier: Modifier = Modifier) {
+    Canvas(modifier = modifier) {
+        val w = size.width
+        val h = size.height
+        val r = size.minDimension / 2f
+        drawCircle(color = AppColors.SpotifyGreen, radius = r, center = Offset(w / 2f, h / 2f))
+
+        fun wave(yFrac: Float, spanFrac: Float, archFrac: Float, strokeFrac: Float) {
+            val path = Path().apply {
+                val startX = w * (0.5f - spanFrac / 2f)
+                val endX = w * (0.5f + spanFrac / 2f)
+                val baseY = h * yFrac
+                moveTo(startX, baseY + h * archFrac * 0.45f)
+                quadraticTo(
+                    w * 0.48f,
+                    baseY - h * archFrac,
+                    endX,
+                    baseY + h * archFrac * 0.65f
+                )
+            }
+            drawPath(
+                path = path,
+                color = Color(0xFF0A0C0E),
+                style = Stroke(width = h * strokeFrac, cap = StrokeCap.Round)
+            )
+        }
+        wave(0.39f, 0.56f, 0.10f, 0.105f)
+        wave(0.55f, 0.47f, 0.085f, 0.09f)
+        wave(0.70f, 0.38f, 0.07f, 0.078f)
+    }
 }
 
 @Composable

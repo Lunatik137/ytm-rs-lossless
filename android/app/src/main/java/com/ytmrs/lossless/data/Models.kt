@@ -21,6 +21,17 @@ enum class AudioQualityMode {
 }
 
 @Serializable
+enum class AudioSourceId(val key: String, val label: String) {
+    AUTO("auto", "Tự động (Lossless ưu tiên)"),
+    QOBUZ_HIRES("qobuz_hires", "Qobuz Hi-Res (24-bit FLAC)"),
+    MONOCHROME("monochrome", "Monochrome (Tidal FLAC)"),
+    NETEASE("netease", "NetEase (FLAC / 320k)"),
+    JIOSAAVN("jiosaavn", "JioSaavn (320k HQ)"),
+    YOUTUBE("youtube", "YouTube Music Direct"),
+    OFFLINE("offline", "Offline (Đã tải)")
+}
+
+@Serializable
 data class TrackItem(
     val id: String = "",
     val title: String = "",
@@ -122,17 +133,30 @@ data class CollectionDetail(
 )
 
 @Serializable
+data class LyricWord(
+    @SerialName("start_ms") val startMs: Long = 0L,
+    @SerialName("dur_ms") val durMs: Long = 0L,
+    val text: String = "",
+    @SerialName("is_bg") val isBg: Boolean = false
+)
+
+@Serializable
 data class LyricLine(
     @SerialName("start_ms") val startMs: Long = 0,
+    @SerialName("end_ms") val endMs: Long = 0,
     val text: String = "",
-    val translation: String? = null
+    val translation: String? = null,
+    val words: List<LyricWord> = emptyList(),
+    val instrumental: Boolean = false,
+    val agent: String? = null
 )
 
 @Serializable
 data class LyricsResponse(
     val lines: List<LyricLine> = emptyList(),
     val plain: String? = null,
-    val source: String? = null
+    val source: String? = null,
+    @SerialName("is_word_synced") val isWordSynced: Boolean = false
 )
 
 data class ResolvedAudio(
@@ -143,9 +167,14 @@ data class ResolvedAudio(
     val sampleRate: Int? = null,
     val bitrateKbps: Int? = null,
     val sourceLabel: String = "",
+    val sourceId: AudioSourceId = AudioSourceId.YOUTUBE,
     val durationMs: Long = 0L,
     val isHls: Boolean = false,
-    val isLocal: Boolean = false
+    val isLocal: Boolean = false,
+    val sizeBytes: Long? = null,
+    val channels: Int? = 2,
+    val streamHost: String? = null,
+    val resolveMs: Long = 0L
 ) {
     fun qualityBadge(): String = buildString {
         if (isLocal && !lossless) {
@@ -166,3 +195,18 @@ data class ResolvedAudio(
         if (isLocal) append(" · Offline")
     }
 }
+
+data class ResolveTraceEntry(
+    val sourceId: AudioSourceId,
+    val sourceName: String,
+    val elapsedMs: Long,
+    val matched: Boolean,
+    val outcome: String
+)
+
+data class ResolveResult(
+    val selected: ResolvedAudio,
+    val candidates: List<ResolvedAudio> = emptyList(),
+    val trace: List<ResolveTraceEntry> = emptyList(),
+    val totalMs: Long = 0L
+)

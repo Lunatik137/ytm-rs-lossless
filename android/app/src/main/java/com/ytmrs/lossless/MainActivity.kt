@@ -40,12 +40,16 @@ class MainActivity : ComponentActivity() {
 
             BackHandler(
                 enabled = state.activeLogin != null ||
+                    state.sourceSheetOpen ||
+                    state.detailTrack != null ||
                     state.nowPlayingOpen ||
                     state.collectionDetail != null ||
                     (state.tab == MainTab.SETTINGS && state.settingsSection != null)
             ) {
                 when {
                     state.activeLogin != null -> vm.dismissLogin()
+                    state.sourceSheetOpen -> vm.openSourceSwitcher(false)
+                    state.detailTrack != null -> vm.openTrackDetail(null)
                     state.nowPlayingOpen -> vm.setNowPlayingOpen(false)
                     state.collectionDetail != null -> vm.closeCollection()
                     state.tab == MainTab.SETTINGS && state.settingsSection != null -> vm.openSettingsSection(null)
@@ -135,6 +139,21 @@ class MainActivity : ComponentActivity() {
                         exit = slideOutVertically(tween(240)) { it } + fadeOut(tween(180))
                     ) {
                         NowPlayingSheet(state, vm) { vm.setNowPlayingOpen(false) }
+                    }
+
+                    AnimatedVisibility(
+                        visible = state.detailTrack != null,
+                        enter = slideInVertically(tween(240)) { it / 2 } + fadeIn(tween(180)),
+                        exit = slideOutVertically(tween(220)) { it / 2 } + fadeOut(tween(160))
+                    ) {
+                        state.detailTrack?.let { dt ->
+                            TrackDetailSheet(
+                                track = dt,
+                                state = state,
+                                vm = vm,
+                                onDismiss = { vm.openTrackDetail(null) }
+                            )
+                        }
                     }
 
                     AnimatedVisibility(

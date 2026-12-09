@@ -36,12 +36,64 @@ class CoreLogicTest {
             kawarpMesh = true,
             themePreset = ThemePreset.KAWARP,
             lyricsTranslateLang = "vi",
+            lyricsBlurDistant = true,
+            lyricsWordWave = true,
+            sourceQobuzHiRes = true,
             eqEnabled = true,
             eqPreset = EqPreset.BASS_BOOST
         )
         val encoded = json.encodeToString(original)
         val decoded = json.decodeFromString<AppSettings>(encoded)
         assertEquals(original, decoded)
+    }
+
+    @Test
+    fun spotifyStrictChunkParserPairsMapsAndPrioritizesSearchChunks() {
+        val sampleJs = """
+            var a={1:"xpui-home",2:"xpui-routes-search",99:"ignored-noise"};
+            var b={1:"deadbeef",2:"af0afc44"};
+        """.trimIndent()
+        val urls = SpotifyEngine.parseStrictChunkUrls(sampleJs)
+        assertEquals(2, urls.size)
+        assertTrue(urls.first().endsWith("xpui-routes-search.af0afc44.js"))
+        assertTrue(urls.any { it.endsWith("xpui-home.deadbeef.js") })
+    }
+
+    @Test
+    fun losslessResolverMatchesSecretWithFeatAndMillisecondDuration() {
+        assertEquals(260, LosslessMatching.normalizeDurationSec(259764))
+        assertEquals(227, LosslessMatching.normalizeDurationSec(227))
+        assertEquals("SECRET", LosslessMatching.stripFeaturing("SECRET (feat. Quang Hùng MasterD, CODYNAMVO)"))
+
+        val target = TrackItem(
+            id = "sp:123",
+            title = "SECRET (feat. Quang Hùng MasterD, CODYNAMVO, CONGB & Wren Evans)",
+            artist = "TINH HÀ \"SAY HI\"",
+            durationSec = 227,
+            spotify = true
+        )
+        val qScore = LosslessMatching.scoreMatch(target, "SECRET", "TINH HÀ \"SAY HI\"", 227)
+        assertTrue("Expected high score for SECRET on Qobuz, got $qScore", qScore >= 0.85)
+    }
+
+    @Test
+    fun lyricsEngineParsesWordSyncedYrcAndSynthesizesWords() {
+        val yrc = """
+            [1000,2000](1000,400,0)Hello (1400,600,0)world
+            [8500,1500](8500,1500,0)Again
+        """.trimIndent()
+        val yrcLines = LyricsParser.parseYrc(yrc, 12_000L)
+        // Instrumental break (> 5000ms) between 3000ms and 8500ms should be inserted
+        assertEquals(3, yrcLines.size)
+        assertEquals("Hello world", yrcLines[0].text)
+        assertEquals(2, yrcLines[0].words.size)
+        assertTrue(yrcLines[1].instrumental)
+        assertEquals("Again", yrcLines[2].text)
+
+        val synth = LyricsParser.synthesizeWords("Em ơi đừng khóc", 1000L, 4000L)
+        assertEquals(4, synth.size)
+        assertTrue(synth.first().startMs == 1000L)
+        assertTrue(synth.last().startMs > synth.first().startMs)
     }
 
     @Test

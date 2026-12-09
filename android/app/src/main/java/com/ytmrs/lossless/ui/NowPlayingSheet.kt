@@ -50,7 +50,6 @@ fun NowPlayingSheet(
     val downloaded = remember(state.downloadedTracks, track.id) {
         state.downloadedTracks.any { it.id == track.id }
     }
-    val downloading = track.id in state.downloadingIds
 
     // Keep screen on when viewing Karaoke Lyrics
     val view = LocalView.current
@@ -88,7 +87,7 @@ fun NowPlayingSheet(
                 .navigationBarsPadding()
                 .padding(horizontal = 20.dp, vertical = 10.dp)
         ) {
-            // Top bar: collapse + quality badge + offline download
+            // Top bar: collapse + clickable quality/source switcher + info & circular download progress
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
@@ -103,48 +102,79 @@ fun NowPlayingSheet(
                     )
                 }
 
-                if (state.qualityBadge.isNotBlank()) {
-                    Surface(
-                        shape = RoundedCornerShape(50),
-                        color = accent.copy(alpha = 0.25f)
+                Surface(
+                    shape = RoundedCornerShape(50),
+                    color = accent.copy(alpha = 0.25f),
+                    modifier = Modifier.clickable {
+                        vm.openSourceSwitcher(true)
+                    }
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
                         Text(
                             text = buildString {
-                                append(state.qualityBadge)
+                                append(state.qualityBadge.ifBlank { "Nguồn phát" })
                                 if (state.sourceLabel.isNotBlank()) append(" · ${state.sourceLabel}")
                             },
                             color = Color.White,
                             fontSize = 11.5.sp,
                             fontWeight = FontWeight.SemiBold,
-                            modifier = Modifier.padding(horizontal = 13.dp, vertical = 5.dp),
                             maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.widthIn(max = 190.dp)
+                        )
+                        Icon(
+                            Icons.Rounded.KeyboardArrowDown,
+                            contentDescription = "Chuyển nguồn phát",
+                            tint = Color.White.copy(alpha = 0.85f),
+                            modifier = Modifier.size(16.dp)
                         )
                     }
                 }
 
-                IconButton(
-                    onClick = {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    IconButton(onClick = { vm.openTrackDetail(track) }) {
+                        Icon(
+                            Icons.Rounded.Info,
+                            contentDescription = "Chi tiết bài hát",
+                            tint = Color.White.copy(alpha = 0.9f),
+                            modifier = Modifier.size(21.dp)
+                        )
+                    }
+                    CircularDownloadButton(
+                        progress = state.downloadProgress[track.id],
+                        isDownloaded = downloaded,
+                        accent = accent
+                    ) {
                         if (downloaded) vm.deleteDownload(track.id) else vm.downloadTrack(track)
                     }
+                }
+            }
+
+            if (state.error != null || state.statusMessage != null) {
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = if (state.error != null) Color(0xFF3A1A20) else AppColors.SpotifyGreen.copy(alpha = 0.22f),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 4.dp)
+                        .clickable {
+                            vm.dismissError()
+                            vm.dismissStatusMessage()
+                        }
                 ) {
-                    when {
-                        downloading -> CircularProgressIndicator(
-                            color = Color.White,
-                            strokeWidth = 2.dp,
-                            modifier = Modifier.size(20.dp)
-                        )
-                        downloaded -> Icon(
-                            Icons.Rounded.DownloadDone,
-                            contentDescription = "Đã tải",
-                            tint = AppColors.SpotifyGreen
-                        )
-                        else -> Icon(
-                            Icons.Rounded.Download,
-                            contentDescription = "Tải offline",
-                            tint = Color.White
-                        )
-                    }
+                    Text(
+                        text = state.error ?: state.statusMessage.orEmpty(),
+                        color = Color.White,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp)
+                    )
                 }
             }
 
@@ -387,6 +417,8 @@ fun NowPlayingSheet(
                             lyrics = state.lyrics,
                             positionMs = state.positionMs,
                             durationMs = state.durationMs,
+                            isPlaying = state.isPlaying,
+                            playbackSpeed = state.settings.playbackSpeed,
                             palette = palette,
                             settings = state.settings,
                             translating = state.translatingLyrics,
@@ -421,6 +453,15 @@ fun NowPlayingSheet(
                     }
                 }
             }
+        }
+
+        if (state.sourceSheetOpen) {
+            SourceSwitcherSheet(
+                state = state,
+                vm = vm,
+                onOpenTrackDetail = { vm.openTrackDetail(track) },
+                onDismiss = { vm.openSourceSwitcher(false) }
+            )
         }
     }
 }

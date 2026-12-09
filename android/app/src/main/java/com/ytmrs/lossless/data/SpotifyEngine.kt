@@ -2,6 +2,9 @@ package com.ytmrs.lossless.data
 
 import android.content.SharedPreferences
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -93,6 +96,88 @@ class SpotifyEngine(
             "addToLibrary",
             "removeFromLibrary"
         )
+
+        private val FALLBACK_HASHES = mapOf(
+            "searchDesktop" to "dd4baf2c2759133c5422531bda654eadd8363589991778e0496abb8b9d9a40bc",
+            "home" to "b15801631eddd11480e2ffff75f2e7e68678c3f2fa4e9893829ee6b7dff1ff0b",
+            "getAlbum" to "0b6ce3511e1b02e4a40fa95440f992acbe85080eb308af9194322d708fc1914f",
+            "queryArtistOverview" to "eafb1620d783ece118e72fbfede2b0064483e029d3c1aafafa1c2de0e25a89e7",
+            "addToLibrary" to "896ebcb47815681340860d121cb5d494e157e2a78d3950385cd54e0393c67148",
+            "removeFromLibrary" to "896ebcb47815681340860d121cb5d494e157e2a78d3950385cd54e0393c67148"
+        )
+
+        internal fun parseStrictChunkUrls(js: String): List<String> {
+            val nameMaps = mutableListOf<List<Pair<String, String>>>()
+            val hashMaps = mutableListOf<Map<String, String>>()
+            var idx = 0
+            while (idx < js.length) {
+                val start = js.indexOf('{', idx)
+                if (start < 0) break
+                val end = js.indexOf('}', start + 1)
+                if (end < 0) break
+                idx = start + 1
+                val len = end - start - 1
+                if (len < 8 || len > 25000) continue
+                val body = js.substring(start + 1, end)
+                if ('"' !in body) continue
+                val pairs = parseIdMapBody(body) ?: continue
+                val allHex8 = pairs.all { (_, v) -> isHex8(v) }
+                if (allHex8) {
+                    hashMaps.add(pairs.toMap())
+                } else {
+                    nameMaps.add(pairs)
+                }
+            }
+            val urls = LinkedHashSet<String>()
+            for (nm in nameMaps) {
+                for (hm in hashMaps) {
+                    for ((id, name) in nm) {
+                        val h = hm[id] ?: continue
+                        if (h == name) continue
+                        urls.add("$CDN_BASE$name.$h.js")
+                    }
+                }
+            }
+            val priorityHints = listOf("search", "home", "playlist", "album", "artist", "library")
+            return urls.sortedBy { u ->
+                val lower = u.lowercase()
+                val prio = priorityHints.indexOfFirst { lower.contains(it) }
+                if (prio >= 0) prio else 100
+            }
+        }
+
+        private fun parseIdMapBody(body: String): List<Pair<String, String>>? {
+            val out = ArrayList<Pair<String, String>>()
+            var pos = 0
+            while (pos < body.length) {
+                val comma = body.indexOf(',', pos).let { if (it < 0) body.length else it }
+                val colon = body.indexOf(':', pos)
+                if (colon <= pos || colon >= comma) return null
+                // Validate numeric ID
+                for (i in pos until colon) {
+                    if (!body[i].isDigit()) return null
+                }
+                // Validate quoted value
+                if (colon + 2 >= comma || body[colon + 1] != '"' || body[comma - 1] != '"') return null
+                for (i in (colon + 2) until (comma - 1)) {
+                    if (body[i] == '"') return null
+                }
+                val id = body.substring(pos, colon)
+                val valStr = body.substring(colon + 2, comma - 1)
+                if (id.isEmpty() || valStr.isEmpty()) return null
+                out.add(id to valStr)
+                pos = comma + 1
+            }
+            return if (out.size >= 2) out else null
+        }
+
+        private fun isHex8(s: String): Boolean {
+            if (s.length != 8) return false
+            for (c in s) {
+                if (c !in '0'..'9' && c !in 'a'..'f' && c !in 'A'..'F') return false
+            }
+            return true
+        }
     }
 
     fun invalidateSession() {
@@ -146,7 +231,7 @@ class SpotifyEngine(
             ?: error("Could not locate Spotify web-player JS bundle")
 
         // 2. Discover or reuse persisted GraphQL query hashes
-        val hashes = loadOrScanHashes(bundleUrl)
+        val hashes = loadOrScanHashes(bundleUrl, force = force)
 
         // 3. TOTP + /api/token
         val (ver, secretBytes) = getTotpSecret()
@@ -263,13 +348,13 @@ class SpotifyEngine(
         return "%06d".format(bin % 1_000_000)
     }
 
-    private fun loadOrScanHashes(bundleUrl: String): Map<String, String> {
-        val cachedBundle = prefs.getString("sp_hashes_bundle", null)
-        val cachedJson = prefs.getString("sp_hashes_map", null)
-        if (cachedBundle == bundleUrl && !cachedJson.isNullOrBlank()) {
+    private suspend fun loadOrScanHashes(bundleUrl: String, force: Boolean = false): Map<String, String> {
+        val cachedBundle = prefs.getString("sp_hashes_bundle_v2", null)
+        val cachedJson = prefs.getString("sp_hashes_map_v2", null)
+        if (!force && cachedBundle == bundleUrl && !cachedJson.isNullOrBlank()) {
             val map = runCatching { json.decodeFromString<Map<String, String>>(cachedJson) }.getOrNull()
             if (map != null && map.containsKey("searchDesktop") && map.containsKey("fetchPlaylist")) {
-                return map
+                return FALLBACK_HASHES + map
             }
         }
 
@@ -279,28 +364,35 @@ class SpotifyEngine(
                 resp.body?.string().orEmpty()
             }
 
-        val found = mutableMapOf<String, String>()
+        val found = java.util.concurrent.ConcurrentHashMap<String, String>()
         scanOps(bundleJs, found)
 
-        if (REQUIRED_OPS.any { it !in found }) {
-            val chunks = extractChunkUrls(bundleJs)
-            for (chunkUrl in chunks.take(24)) {
-                if (REQUIRED_OPS.all { it in found }) break
-                runCatching {
-                    http.newCall(Request.Builder().url(chunkUrl).header("User-Agent", UA).build()).execute().use { r ->
-                        if (r.isSuccessful) r.body?.string()?.let { scanOps(it, found) }
-                    }
+        if (REQUIRED_OPS.any { !found.containsKey(it) }) {
+            val chunks = parseStrictChunkUrls(bundleJs)
+            for (batch in chunks.take(80).chunked(8)) {
+                if (REQUIRED_OPS.all { found.containsKey(it) }) break
+                coroutineScope {
+                    batch.map { chunkUrl ->
+                        async(Dispatchers.IO) {
+                            runCatching {
+                                http.newCall(Request.Builder().url(chunkUrl).header("User-Agent", UA).build()).execute().use { r ->
+                                    if (r.isSuccessful) r.body?.string()?.let { scanOps(it, found) }
+                                }
+                            }
+                        }
+                    }.awaitAll()
                 }
             }
         }
 
+        val merged = LinkedHashMap<String, String>(FALLBACK_HASHES).apply { putAll(found) }
         if (found.isNotEmpty()) {
             prefs.edit()
-                .putString("sp_hashes_bundle", bundleUrl)
-                .putString("sp_hashes_map", json.encodeToString(found))
+                .putString("sp_hashes_bundle_v2", bundleUrl)
+                .putString("sp_hashes_map_v2", json.encodeToString(merged))
                 .apply()
         }
-        return found
+        return merged
     }
 
     private fun scanOps(js: String, out: MutableMap<String, String>) {
@@ -308,26 +400,10 @@ class SpotifyEngine(
         for (m in hashRegex.findAll(js)) {
             val op = m.groupValues[1]
             val hash = m.groupValues[2]
-            if (op in REQUIRED_OPS && op !in out) {
+            if (op in REQUIRED_OPS && !out.containsKey(op)) {
                 out[op] = hash
             }
         }
-    }
-
-    private fun extractChunkUrls(js: String): List<String> {
-        val hashEntry = Regex("""(\d+):"([0-9a-f]{8})"""")
-        val nameEntry = Regex("""(\d+):"([A-Za-z0-9_./-]+)"""")
-        val hashes = hashEntry.findAll(js).associate { it.groupValues[1] to it.groupValues[2] }
-        if (hashes.isEmpty()) return emptyList()
-        val urls = LinkedHashSet<String>()
-        for (m in nameEntry.findAll(js)) {
-            val id = m.groupValues[1]
-            val name = m.groupValues[2]
-            val h = hashes[id] ?: continue
-            if (h == name) continue
-            urls.add("$CDN_BASE$name.$h.js")
-        }
-        return urls.toList()
     }
 
     private suspend fun pathfinder(operation: String, variables: JsonObject): JsonObject {
@@ -364,8 +440,17 @@ class SpotifyEngine(
                     return@use null
                 }
                 val raw = resp.body?.string().orEmpty()
+                if (attempt == 0 && raw.contains("PersistedQueryNotFound", ignoreCase = true)) {
+                    shouldRetry = true
+                    return@use null
+                }
                 if (!resp.isSuccessful) error("Spotify $operation HTTP ${resp.code}")
-                json.parseToJsonElement(raw).jsonObject
+                val parsed = json.parseToJsonElement(raw).jsonObject
+                if (attempt == 0 && parsed["errors"] != null && parsed["data"] == null) {
+                    shouldRetry = true
+                    return@use null
+                }
+                parsed
             }
             if (shouldRetry) continue
             if (parsedResult != null) return parsedResult
@@ -569,7 +654,12 @@ class SpotifyEngine(
             if (s != null) {
                 val tracks = s["tracksV2"]?.jsonObject?.get("items")?.jsonArray.orEmpty().mapNotNull { it ->
                     val item = (it as? JsonObject)?.get("item")?.jsonObject ?: return@mapNotNull null
-                    parsePfTrack(item["data"]?.jsonObject, item["uri"]?.jsonPrimitive?.contentOrNull)
+                    val rawData = item["data"]?.jsonObject
+                    val data = rawData?.get("track")?.jsonObject ?: rawData
+                    val uri = item["uri"]?.jsonPrimitive?.contentOrNull
+                        ?: item["_uri"]?.jsonPrimitive?.contentOrNull
+                        ?: data?.get("uri")?.jsonPrimitive?.contentOrNull
+                    parsePfTrack(data, uri)
                 }
                 val artists = s["artists"]?.jsonObject?.get("items")?.jsonArray.orEmpty().mapNotNull {
                     parsePfArtistCard((it as? JsonObject)?.get("data")?.jsonObject)
@@ -582,10 +672,12 @@ class SpotifyEngine(
                 }
                 val topHits = s["topResultsV2"]?.jsonObject?.get("itemsV2")?.jsonArray.orEmpty().mapNotNull { item ->
                     val wrap = (item as? JsonObject)?.get("item")?.jsonObject ?: return@mapNotNull null
-                    val data = wrap["data"]?.jsonObject ?: return@mapNotNull null
+                    val rawData = wrap["data"]?.jsonObject ?: return@mapNotNull null
+                    val data = rawData["track"]?.jsonObject ?: rawData
                     val tn = data["__typename"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                    val uri = wrap["uri"]?.jsonPrimitive?.contentOrNull ?: wrap["_uri"]?.jsonPrimitive?.contentOrNull ?: data["uri"]?.jsonPrimitive?.contentOrNull
                     when {
-                        tn.contains("Track", true) -> parsePfTrack(data, wrap["uri"]?.jsonPrimitive?.contentOrNull)?.let { tr ->
+                        tn.contains("Track", true) || uri?.contains(":track:") == true -> parsePfTrack(data, uri)?.let { tr ->
                             CardItem(tr.title, "Song · ${tr.artist}", tr.thumb, "song", tr.id, track = tr)
                         }
                         tn.contains("Artist", true) -> parsePfArtistCard(data)
