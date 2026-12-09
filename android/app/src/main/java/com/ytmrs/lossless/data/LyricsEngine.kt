@@ -402,15 +402,6 @@ class LyricsEngine(private val http: OkHttpClient) {
         }
     }
 
-    /**
-     * Finalize lines matching PC `karaoke.rs` & `lyrics.rs`:
-     * 1. Fill missing `endMs` using next line's `startMs`.
-     * 2. Synthesize character-proportioned `words` for line-synced lyrics so sweep & word wave run smoothly.
-     * 3. Insert explicit `instrumental = true` rows for intro >= 3.5s or breaks > 5.0s.
-     */
-    internal fun synthesizeWords(text: String, startMs: Long, endMs: Long): List<LyricWord> =
-        LyricsParser.synthesizeWords(text, startMs, endMs)
-
     private fun requestJsonObject(url: String): JsonObject? = runCatching {
         val req = Request.Builder()
             .url(url)
