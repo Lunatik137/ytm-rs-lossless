@@ -15,6 +15,11 @@ enum class MainTab {
     SETTINGS
 }
 
+enum class AudioQualityMode {
+    AUTO_LOSSLESS,
+    YTM_ONLY
+}
+
 @Serializable
 data class TrackItem(
     val id: String = "",
@@ -25,13 +30,18 @@ data class TrackItem(
     @SerialName("duration_sec") val durationSec: Int? = null,
     val duration: Int? = null,
     val explicit: Boolean = false,
-    val spotify: Boolean = false
+    val spotify: Boolean = false,
+    val isrc: String? = null,
+    @SerialName("local_path") val localPath: String? = null
 ) {
     val effectiveDurationSec: Int
         get() = durationSec ?: duration ?: 0
 
     val isSpotify: Boolean
         get() = spotify || id.startsWith("sp:")
+
+    val spotifyTrackId: String
+        get() = id.removePrefix("sp:")
 }
 
 @Serializable
@@ -101,6 +111,17 @@ data class YtmLibraryResponse(
 )
 
 @Serializable
+data class CollectionDetail(
+    val id: String = "",
+    val kind: String = "",
+    val title: String = "",
+    val subtitle: String = "",
+    val thumb: String? = null,
+    val tracks: List<TrackItem> = emptyList(),
+    val platform: PlatformMode = PlatformMode.YOUTUBE
+)
+
+@Serializable
 data class LyricLine(
     @SerialName("start_ms") val startMs: Long = 0,
     val text: String = "",
@@ -114,21 +135,26 @@ data class LyricsResponse(
     val source: String? = null
 )
 
-@Serializable
-data class StreamPrepareResponse(
+data class ResolvedAudio(
     val url: String = "",
     val codec: String = "",
     val lossless: Boolean = false,
-    @SerialName("bit_depth") val bitDepth: Int? = null,
-    @SerialName("sample_rate") val sampleRate: Int? = null,
-    @SerialName("bitrate_kbps") val bitrateKbps: Int? = null,
-    @SerialName("source_label") val sourceLabel: String = "",
-    @SerialName("duration_ms") val durationMs: Long = 0
+    val bitDepth: Int? = null,
+    val sampleRate: Int? = null,
+    val bitrateKbps: Int? = null,
+    val sourceLabel: String = "",
+    val durationMs: Long = 0L,
+    val isHls: Boolean = false,
+    val isLocal: Boolean = false
 ) {
     fun qualityBadge(): String = buildString {
+        if (isLocal && !lossless) {
+            append(codec.ifBlank { "Offline" })
+            return@buildString
+        }
         if (lossless) {
             append(codec.ifBlank { "FLAC" })
-            if (bitDepth != null && sampleRate != null) {
+            if (bitDepth != null && sampleRate != null && sampleRate > 0) {
                 append(" ${bitDepth}b/${"%.1f".format(sampleRate / 1000.0)}k")
             }
         } else {
@@ -137,5 +163,6 @@ data class StreamPrepareResponse(
                 append(" ${bitrateKbps}k")
             }
         }
+        if (isLocal) append(" · Offline")
     }
 }

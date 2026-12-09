@@ -2,6 +2,7 @@ package com.ytmrs.lossless
 
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.background
@@ -29,6 +30,16 @@ class MainActivity : ComponentActivity() {
             val vm: PlayerViewModel = viewModel()
             val state by vm.ui.collectAsState()
 
+            BackHandler(
+                enabled = state.activeLogin != null || state.nowPlayingOpen || state.collectionDetail != null
+            ) {
+                when {
+                    state.activeLogin != null -> vm.dismissLogin()
+                    state.nowPlayingOpen -> vm.setNowPlayingOpen(false)
+                    state.collectionDetail != null -> vm.closeCollection()
+                }
+            }
+
             YtmRsTheme(platform = state.platform) {
                 val accent = if (state.platform == PlatformMode.SPOTIFY) AppColors.SpotifyGreen else AppColors.YtmAccent
                 Box(
@@ -47,11 +58,16 @@ class MainActivity : ComponentActivity() {
                     Column(modifier = Modifier.fillMaxSize()) {
                         PlatformTopBar(state, vm)
                         Box(modifier = Modifier.weight(1f)) {
-                            when (state.tab) {
-                                MainTab.HOME -> HomeScreen(state, vm)
-                                MainTab.SEARCH -> SearchScreen(state, vm)
-                                MainTab.LIBRARY -> LibraryScreen(state, vm)
-                                MainTab.SETTINGS -> SettingsScreen(state, vm)
+                            val detail = state.collectionDetail
+                            if (detail != null) {
+                                CollectionDetailScreen(detail, state, vm)
+                            } else {
+                                when (state.tab) {
+                                    MainTab.HOME -> HomeScreen(state, vm)
+                                    MainTab.SEARCH -> SearchScreen(state, vm)
+                                    MainTab.LIBRARY -> LibraryScreen(state, vm)
+                                    MainTab.SETTINGS -> SettingsScreen(state, vm)
+                                }
                             }
                         }
                     }
@@ -74,7 +90,7 @@ class MainActivity : ComponentActivity() {
                             )
                             tabs.forEach { (tab, label, icon) ->
                                 NavigationBarItem(
-                                    selected = state.tab == tab,
+                                    selected = state.tab == tab && state.collectionDetail == null,
                                     onClick = { vm.selectTab(tab) },
                                     icon = { Icon(icon, contentDescription = label) },
                                     label = { Text(label) },
@@ -92,6 +108,15 @@ class MainActivity : ComponentActivity() {
 
                     if (state.nowPlayingOpen) {
                         NowPlayingSheet(state, vm) { vm.setNowPlayingOpen(false) }
+                    }
+
+                    state.activeLogin?.let { loginPlatform ->
+                        LoginSheet(
+                            platform = loginPlatform,
+                            onGoogleCookie = { vm.onGoogleSignedIn(it) },
+                            onSpotifySpDc = { vm.onSpotifySignedIn(it) },
+                            onDismiss = { vm.dismissLogin() }
+                        )
                     }
                 }
             }

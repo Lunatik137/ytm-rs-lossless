@@ -39,6 +39,10 @@ fun NowPlayingSheet(
     var tab by remember { mutableStateOf(NpTab.PLAYER) }
     var draggingFraction by remember { mutableStateOf<Float?>(null) }
     val liked = track.id in state.likedIds
+    val downloaded = remember(state.downloadedTracks, track.id) {
+        state.downloadedTracks.any { it.id == track.id }
+    }
+    val downloading = track.id in state.downloadingIds
 
     Box(
         modifier = Modifier
@@ -60,7 +64,7 @@ fun NowPlayingSheet(
                 .fillMaxSize()
                 .padding(horizontal = 20.dp, vertical = 10.dp)
         ) {
-            // Top bar: collapse + quality badge
+            // Top bar: collapse + quality badge + offline download
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
@@ -88,12 +92,34 @@ fun NowPlayingSheet(
                         )
                     }
                 }
-                Spacer(Modifier.size(48.dp))
+                IconButton(
+                    onClick = {
+                        if (downloaded) vm.deleteDownload(track.id) else vm.downloadTrack(track)
+                    }
+                ) {
+                    when {
+                        downloading -> CircularProgressIndicator(
+                            color = Color.White,
+                            strokeWidth = 2.dp,
+                            modifier = Modifier.size(20.dp)
+                        )
+                        downloaded -> Icon(
+                            Icons.Rounded.DownloadDone,
+                            contentDescription = "Downloaded",
+                            tint = AppColors.SpotifyGreen
+                        )
+                        else -> Icon(
+                            Icons.Rounded.Download,
+                            contentDescription = "Download offline",
+                            tint = Color.White
+                        )
+                    }
+                }
             }
 
             when (tab) {
                 NpTab.PLAYER -> {
-                    Spacer(Modifier.height(16.dp))
+                    Spacer(Modifier.height(14.dp))
                     AsyncImage(
                         model = track.thumb,
                         contentDescription = track.title,
@@ -104,7 +130,7 @@ fun NowPlayingSheet(
                             .clip(RoundedCornerShape(16.dp))
                             .background(Color(0xFF1A1B22))
                     )
-                    Spacer(Modifier.height(22.dp))
+                    Spacer(Modifier.height(20.dp))
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically
@@ -136,7 +162,7 @@ fun NowPlayingSheet(
                         }
                     }
 
-                    Spacer(Modifier.height(16.dp))
+                    Spacer(Modifier.height(14.dp))
                     val sliderVal = draggingFraction ?: state.progressFraction
                     Slider(
                         value = sliderVal,
@@ -161,18 +187,26 @@ fun NowPlayingSheet(
                         Text(fmtMs(state.durationMs), color = AppColors.TextSecondary, fontSize = 12.sp)
                     }
 
-                    Spacer(Modifier.height(12.dp))
+                    Spacer(Modifier.height(10.dp))
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceEvenly,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        IconButton(onClick = { vm.prevTrack() }, modifier = Modifier.size(52.dp)) {
+                        IconButton(onClick = { vm.toggleShuffle() }) {
+                            Icon(
+                                Icons.Rounded.Shuffle,
+                                contentDescription = "Shuffle",
+                                tint = if (state.shuffleEnabled) accent else AppColors.TextSecondary,
+                                modifier = Modifier.size(24.dp)
+                            )
+                        }
+                        IconButton(onClick = { vm.prevTrack() }, modifier = Modifier.size(48.dp)) {
                             Icon(Icons.Rounded.SkipPrevious, contentDescription = "Previous", tint = Color.White, modifier = Modifier.size(34.dp))
                         }
                         Box(
                             modifier = Modifier
-                                .size(68.dp)
+                                .size(66.dp)
                                 .clip(CircleShape)
                                 .background(Color.White)
                                 .clickable { vm.togglePlayPause() },
@@ -189,8 +223,16 @@ fun NowPlayingSheet(
                                 )
                             }
                         }
-                        IconButton(onClick = { vm.nextTrack() }, modifier = Modifier.size(52.dp)) {
+                        IconButton(onClick = { vm.nextTrack() }, modifier = Modifier.size(48.dp)) {
                             Icon(Icons.Rounded.SkipNext, contentDescription = "Next", tint = Color.White, modifier = Modifier.size(34.dp))
+                        }
+                        IconButton(onClick = { vm.toggleRepeatOne() }) {
+                            Icon(
+                                Icons.Rounded.RepeatOne,
+                                contentDescription = "Repeat One",
+                                tint = if (state.repeatOne) accent else AppColors.TextSecondary,
+                                modifier = Modifier.size(24.dp)
+                            )
                         }
                     }
                     Spacer(Modifier.weight(1f))

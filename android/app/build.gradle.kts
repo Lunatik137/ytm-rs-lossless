@@ -55,9 +55,10 @@ dependencies {
     implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.8.7")
     implementation("androidx.core:core-ktx:1.15.0")
 
-    // Media3 ExoPlayer + MediaSession (background playback, lockscreen controls, FLAC/AAC/Opus)
+    // Media3 ExoPlayer + MediaSession (background playback, lockscreen controls, FLAC/AAC/Opus/HLS)
     val media3 = "1.5.1"
     implementation("androidx.media3:media3-exoplayer:$media3")
+    implementation("androidx.media3:media3-exoplayer-hls:$media3")
     implementation("androidx.media3:media3-session:$media3")
     implementation("androidx.media3:media3-datasource-okhttp:$media3")
 
