@@ -36,6 +36,15 @@ jobs:
           cp android/app/build/outputs/apk/debug/app-debug.apk dist/ytm-rs-lossless-0.4.4-android.apk
 
       - uses: actions/upload-artifact@v4
+        continue-on-error: true
         with:
           name: ytm-rs-lossless-android-apk
           path: dist/ytm-rs-lossless-0.4.4-android.apk
+
+      - name: Attach APK to GitHub Release v0.4.4
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v0.4.4
+          files: dist/ytm-rs-lossless-0.4.4-android.apk
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
