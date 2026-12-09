@@ -300,10 +300,7 @@ class LosslessResolver(
         if (!track.isSpotify && track.id.isNotBlank() && !track.id.startsWith("sp:")) {
             return track.id
         }
-        val bare = stripFeaturing(cleanTitle(track.title))
-        val query = listOf(bare, firstArtist(track.artist))
-            .filter { it.isNotBlank() }
-            .joinToString(" ")
+        val query = LosslessMatching.buildQueries(track).firstOrNull().orEmpty()
         val res = ytm.search(query)
         val best = res.tracks.maxByOrNull { LosslessMatching.scoreMatch(track, it.title, it.artist, it.effectiveDurationSec) }
             ?: res.tracks.firstOrNull()

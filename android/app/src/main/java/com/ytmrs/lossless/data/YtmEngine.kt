@@ -352,10 +352,10 @@ class YtmEngine(private val http: OkHttpClient) {
         )
         extractStreamFromPlayer(iosRes)?.let { return@withContext it }
 
-        val reason = iosRes["playabilityStatus"]?.jsonObject?.get("reason")?.jsonPrimitive?.contentOrNull
-            ?: vrRes?.get("playabilityStatus"]?.jsonObject?.get("reason")?.jsonPrimitive?.contentOrNull
-            ?: visionRes?.get("playabilityStatus")?.jsonObject?.get("reason")?.jsonPrimitive?.contentOrNull
-            ?: "No playable stream found for $cleanId"
+        val r1 = iosRes["playabilityStatus"]?.jsonObject?.get("reason")?.jsonPrimitive?.contentOrNull
+        val r2 = vrRes?.get("playabilityStatus")?.jsonObject?.get("reason")?.jsonPrimitive?.contentOrNull
+        val r3 = visionRes?.get("playabilityStatus")?.jsonObject?.get("reason")?.jsonPrimitive?.contentOrNull
+        val reason = r1 ?: r2 ?: r3 ?: "No playable stream found for $cleanId"
         error(reason)
     }
 

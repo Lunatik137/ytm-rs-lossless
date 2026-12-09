@@ -237,7 +237,7 @@ class LyricsEngine(private val http: OkHttpClient) {
     internal fun synthesizeWords(text: String, startMs: Long, endMs: Long): List<LyricWord> =
         LyricsParser.synthesizeWords(text, startMs, endMs)
 
-    internal fun finalizeLines(rawLines: List<LyricLine>, songDurMs: Long): List<LyricLine> =
+    private fun finalizeLines(rawLines: List<LyricLine>, songDurMs: Long): List<LyricLine> =
         LyricsParser.finalizeLines(rawLines, songDurMs)
 
     private fun parseLrc(lrc: String): List<LyricLine> = LyricsParser.parseLrc(lrc)
@@ -408,54 +408,8 @@ class LyricsEngine(private val http: OkHttpClient) {
      * 2. Synthesize character-proportioned `words` for line-synced lyrics so sweep & word wave run smoothly.
      * 3. Insert explicit `instrumental = true` rows for intro >= 3.5s or breaks > 5.0s.
      */
-    internal fun finalizeLines(rawLines: List<LyricLine>, songDurMs: Long): List<LyricLine> {
-        if (rawLines.isEmpty()) return emptyList()
-        val withTiming = rawLines.mapIndexed { idx, line ->
-            val nextStart = rawLines.getOrNull(idx + 1)?.startMs
-            val effectiveEnd = when {
-                line.endMs > line.startMs -> line.endMs
-                nextStart != null && nextStart > line.startMs -> nextStart
-                songDurMs > line.startMs -> songDurMs
-                else -> line.startMs + 3600L
-            }
-            val words = if (line.words.isNotEmpty()) {
-                line.words
-            } else {
-                synthesizeWords(line.text, line.startMs, effectiveEnd)
-            }
-            line.copy(endMs = effectiveEnd, words = words)
-        }
-
-        val out = ArrayList<LyricLine>(withTiming.size + 4)
-        val firstStart = withTiming.first().startMs
-        if (firstStart >= 3500L) {
-            out.add(LyricLine(startMs = 0L, endMs = firstStart, instrumental = true))
-        }
-        for (i in withTiming.indices) {
-            val cur = withTiming[i]
-            out.add(cur)
-            val next = withTiming.getOrNull(i + 1)
-            if (next != null && next.startMs - cur.endMs > 5000L) {
-                out.add(LyricLine(startMs = cur.endMs, endMs = next.startMs, instrumental = true))
-            }
-        }
-        return out
-    }
-
-    internal fun synthesizeWords(text: String, startMs: Long, endMs: Long): List<LyricWord> {
-        val tokens = text.split(Regex("(?<=\\s)")).filter { it.isNotEmpty() }
-        if (tokens.isEmpty()) return emptyList()
-        val activeSpan = (endMs - startMs).coerceAtLeast(350L).coerceAtMost(7500L)
-        val totalChars = tokens.sumOf { it.trim().length.coerceAtLeast(1) }.coerceAtLeast(1)
-        var cursor = startMs
-        return tokens.map { tok ->
-            val w = tok.trim().length.coerceAtLeast(1)
-            val d = (activeSpan * w) / totalChars
-            val word = LyricWord(startMs = cursor, durMs = d.coerceAtLeast(90L), text = tok)
-            cursor += d
-            word
-        }
-    }
+    internal fun synthesizeWords(text: String, startMs: Long, endMs: Long): List<LyricWord> =
+        LyricsParser.synthesizeWords(text, startMs, endMs)
 
     private fun requestJsonObject(url: String): JsonObject? = runCatching {
         val req = Request.Builder()

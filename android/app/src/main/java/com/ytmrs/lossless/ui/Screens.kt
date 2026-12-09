@@ -604,6 +604,7 @@ fun LibraryScreen(state: AppUiState, vm: PlayerViewModel) {
     val signedIn = if (isSp) state.spotifySignedIn else state.ytmSignedIn
     val likedTracks = if (isSp) state.spotifyLibrary.likedTracks else state.ytmLibrary.liked
     val playlists = if (isSp) state.spotifyLibrary.playlists else state.ytmLibrary.playlists
+    val downloadedIds = remember(state.downloadedTracks) { state.downloadedTracks.map { it.id }.toSet() }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -730,7 +731,6 @@ fun LibraryScreen(state: AppUiState, vm: PlayerViewModel) {
         }
 
         if (likedTracks.isNotEmpty()) {
-            val downloadedIds = remember(state.downloadedTracks) { state.downloadedTracks.map { it.id }.toSet() }
             item { SectionHeader("Danh sách đã thích") }
             itemsIndexed(likedTracks) { idx, t ->
                 TrackRow(
