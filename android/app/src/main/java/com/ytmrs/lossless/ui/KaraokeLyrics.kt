@@ -196,9 +196,8 @@ fun KaraokeLyricsView(
                                     }
                                     .padding(vertical = 4.dp, horizontal = 4.dp)
                             ) {
-                                val style = TextStyle(
-                                    brush = activeBrush,
-                                    color = if (activeBrush == null) Color.White else Color.Unspecified,
+                                val baseStyle = TextStyle(
+                                    color = Color.White,
                                     fontSize = if (isActive) baseFontSize else inactiveFontSize,
                                     lineHeight = if (isActive) (30f * settings.lyricsTextScale).sp else (25f * settings.lyricsTextScale).sp,
                                     fontWeight = when {
@@ -218,6 +217,7 @@ fun KaraokeLyricsView(
                                         null
                                     }
                                 )
+                                val style = if (activeBrush != null) baseStyle.copy(brush = activeBrush) else baseStyle
                                 Text(text = line.text, style = style, modifier = Modifier.fillMaxWidth())
                                 if (!line.translation.isNullOrBlank()) {
                                     Spacer(Modifier.height(4.dp))

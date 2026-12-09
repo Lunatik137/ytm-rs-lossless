@@ -182,6 +182,13 @@ private fun PlatformPill(label: String, selected: Boolean, accent: Color, onClic
 fun HomeScreen(state: AppUiState, vm: PlayerViewModel) {
     val isSp = state.platform == PlatformMode.SPOTIFY
     val accent = rememberAnimatedPalette(state.artworkPalette).primary
+    val shortcutCards = remember(state.spotifyHome) {
+        val shelfCards = state.spotifyHome.shelves.firstOrNull()?.cards.orEmpty()
+        if (shelfCards.size >= 4) shelfCards.take(8)
+        else state.spotifyHome.recommendedTracks.take(8).map { t ->
+            CardItem(t.title, t.artist, t.thumb, "song", t.id, track = t)
+        }
+    }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -220,13 +227,6 @@ fun HomeScreen(state: AppUiState, vm: PlayerViewModel) {
             }
 
             // 2-column compact shortcut grid (up to 8 tiles matching real Spotify Android)
-            val shortcutCards = remember(state.spotifyHome) {
-                val shelfCards = state.spotifyHome.shelves.firstOrNull()?.cards.orEmpty()
-                if (shelfCards.size >= 4) shelfCards.take(8)
-                else state.spotifyHome.recommendedTracks.take(8).map { t ->
-                    CardItem(t.title, t.artist, t.thumb, "song", t.id, track = t)
-                }
-            }
             if (shortcutCards.isNotEmpty()) {
                 item {
                     Column(
