@@ -62,16 +62,12 @@ jobs:
           INST_CARGO_VER="$(sed -nE 's/^version\s*=\s*"([^"]+)".*/\1/p' installer_win/Cargo.toml | head -n1)"
           INST_APP_VER="$(sed -nE 's/^const APP_VERSION: &str = "([^"]+)".*/\1/p' installer_win/src/main.rs | head -n1)"
           ANDROID_VER="$(sed -nE 's/.*versionName\s*=\s*"([^"]+)".*/\1/p' android/app/build.gradle.kts | head -n1)"
-          IOS_MKT_VER="$(sed -nE 's/.*MARKETING_VERSION:\s*"([^"]+)".*/\1/p' ios/project.yml | head -n1)"
-          IOS_BUNDLE_VER="$(sed -nE 's/.*CFBundleShortVersionString:\s*"([^"]+)".*/\1/p' ios/project.yml | head -n1)"
 
           for pair in \
             "Cargo.toml:${CARGO_VER}" \
             "installer_win/Cargo.toml:${INST_CARGO_VER}" \
             "installer_win/src/main.rs:${INST_APP_VER}" \
-            "android/app/build.gradle.kts:${ANDROID_VER}" \
-            "ios/project.yml(MARKETING_VERSION):${IOS_MKT_VER}" \
-            "ios/project.yml(CFBundleShortVersionString):${IOS_BUNDLE_VER}"
+            "android/app/build.gradle.kts:${ANDROID_VER}"
           do
             NAME="${pair%%:*}"
             VAL="${pair#*:}"
@@ -115,6 +111,11 @@ jobs:
         shell: pwsh
         run: |
           cargo test --locked
+
+      - name: Fetch Windows installer dependencies
+        shell: pwsh
+        run: |
+          cargo fetch --manifest-path installer_win/Cargo.toml --locked
 
       - name: Package Windows setup, portable, and source
         shell: pwsh
@@ -223,88 +224,8 @@ jobs:
           name: dist-android
           path: dist/Spotube-*-android.apk
 
-  build-ios:
-    needs: meta
-    runs-on: macos-15
-    outputs:
-      ios_signed: ${{ steps.pkg.outputs.ios_signed }}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ needs.meta.outputs.sha }}
-
-      - name: Generate Xcode Project (XcodeGen)
-        working-directory: ios
-        run: |
-          if ! command -v xcodegen >/dev/null 2>&1; then
-            brew install xcodegen
-          fi
-          xcodegen generate
-
-      - name: Run Unit Tests on iOS Simulator
-        working-directory: ios
-        run: |
-          SIM_ID=$(python3 - <<'PY'
-          import json, subprocess
-          data = json.loads(subprocess.check_output(["xcrun", "simctl", "list", "devices", "available", "-j"]).decode())
-          best = None
-          for rt, devs in sorted(data.get("devices", {}).items(), reverse=True):
-              if "iOS" not in rt:
-                  continue
-              for d in devs:
-                  if d.get("isAvailable") and "iPhone" in d.get("name", ""):
-                      best = d["udid"]
-                      break
-              if best:
-                  break
-          print(best or "")
-          PY
-          )
-          if [ -n "$SIM_ID" ]; then
-            xcodebuild test \
-              -project YtmRsLossless.xcodeproj \
-              -scheme YtmRsLossless \
-              -destination "platform=iOS Simulator,id=$SIM_ID" \
-              CODE_SIGNING_ALLOWED=NO
-          else
-            xcodebuild test \
-              -project YtmRsLossless.xcodeproj \
-              -scheme YtmRsLossless \
-              -destination "generic/platform=iOS Simulator" \
-              CODE_SIGNING_ALLOWED=NO
-          fi
-
-      - name: Build Unsigned Release iOS App (arm64)
-        working-directory: ios
-        run: |
-          xcodebuild \
-            -project YtmRsLossless.xcodeproj \
-            -scheme YtmRsLossless \
-            -configuration Release \
-            -sdk iphoneos \
-            -arch arm64 \
-            -derivedDataPath build \
-            CODE_SIGNING_ALLOWED=NO \
-            CODE_SIGNING_REQUIRED=NO \
-            CODE_SIGN_IDENTITY="" \
-            clean build
-
-      - name: Package Unsigned IPA
-        id: pkg
-        working-directory: ios
-        run: |
-          mkdir -p build/ipa/Payload ../dist
-          cp -R build/Build/Products/Release-iphoneos/YtmRsLossless.app build/ipa/Payload/
-          (cd build/ipa && zip -qry "../../../dist/Spotube-${{ needs.meta.outputs.version }}-ios-unsigned.ipa" Payload)
-          echo "ios_signed=false" >> "$GITHUB_OUTPUT"
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: dist-ios
-          path: dist/Spotube-*-ios-unsigned.ipa
-
   release:
-    needs: [meta, build-windows-x64, build-android, build-ios]
+    needs: [meta, build-windows-x64, build-android]
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/download-artifact@v4
@@ -320,7 +241,6 @@ jobs:
             "Spotube-portable-${V}-win64.zip"
             "ytm-rs-lossless-${V}-source.zip"
             "Spotube-${V}-android.apk"
-            "Spotube-${V}-ios-unsigned.ipa"
           )
           for f in "${REQUIRED[@]}"; do
             if [[ ! -s "artifacts/${f}" ]]; then
@@ -345,7 +265,6 @@ jobs:
           ANDROID_OLD_SHA="${{ needs.build-android.outputs.old_sha256 }}"
           ANDROID_NEW_SHA="${{ needs.build-android.outputs.new_sha256 }}"
           ANDROID_MODE="${{ needs.build-android.outputs.signed_mode }}"
-          IOS_SIGNED="${{ needs.build-ios.outputs.ios_signed }}"
 
           if EXISTING_DRAFT="$(gh release view "$TAG" --json isDraft --jq '.isDraft' 2>/dev/null)"; then
             if [[ "$EXISTING_DRAFT" == "false" ]]; then
@@ -354,28 +273,28 @@ jobs:
             fi
           fi
 
-          if [[ "$ANDROID_OK" == "true" && "$IOS_SIGNED" == "true" ]]; then
+          if [[ "$ANDROID_OK" == "true" ]]; then
             DRAFT="false"
-            STATUS_LINE="Published: all platform build, test, and signing upgrade checks passed."
+            STATUS_LINE="Published: Windows & Android build, test, and signing upgrade checks passed."
           else
             DRAFT="true"
-            STATUS_LINE="DRAFT: held in draft because mobile signing upgrade gates are not satisfied."
+            STATUS_LINE="DRAFT: held in draft because Android APK signing certificate does not match previous release v0.4.4."
           fi
           echo "draft=${DRAFT}" >> "$GITHUB_OUTPUT"
 
           cat > /tmp/release_body.md <<EOF
-          ## Spotube ${TAG} (Windows / Android / iOS)
+          ## Spotube ${TAG} (Windows / Android)
 
           Commit: \`${SHA}\`
           Release Gate: **${STATUS_LINE}**
 
           ### What's New in ${TAG} (AutoMix V1)
-          - **Apple Music-style AutoMix V1 across PC (Rust), Android (Media3), and iOS (AVFoundation):**
+          - **Apple Music-style AutoMix V1 across PC (Rust) and Android (Media3):**
             - Out-of-thread tail A / head B PCM onset-flux BPM + confidence + beat-phase + silence analysis with per-source result caching.
             - Supports close-tempo and half-time/double-time beat matching within a small pitch-preserved tempo range (\`[0.92x, 1.08x]\`), equal-power overlap with headroom attenuation (\`1 - 0.14 * sin(pi * p)\`), and smooth tempo glide back to \`1.0x\`.
             - Gapless priority preserved for sequential album tracks, Repeat One, and Bit-Perfect output; falls back to short equal-power crossfade on low confidence/wide BPM delta; keeps deck A at full normal volume when deck B is not ready.
             - Unified \`Tắt / Crossfade / AutoMix\` controls in Playback Settings + quick AutoMix toggle in Up Next, plus engine-driven Liquid-Glass **Mixing** badge, shimmering progress line, artwork morph, and backdrop blending (respecting reduced-motion settings).
-          - **FLAC & Playback Reliability:** Fixed FLAC AutoMix/tail-scan routing on PC, dual-deck listener rotation on Android under a single \`MediaSession\` + AudioFocus owner, and \`.spectral\` pitch-preserved timing + standby error recovery on iOS.
+          - **FLAC & Playback Reliability:** Fixed FLAC AutoMix/tail-scan routing on PC and dual-deck listener rotation on Android under a single \`MediaSession\` + AudioFocus owner.
 
           ### Platform Upgrade & Signing Verification
           - **Windows (\`Spotube-setup-${VER}-win64.exe\` / \`Spotube-portable-${VER}-win64.zip\`):** Preserves \`UNINSTALL_KEY\`, \`%LOCALAPPDATA%\\ytm-rs-exp\`, and AppData settings/extensions; version updated cleanly to \`${VER}\`.
@@ -384,14 +303,13 @@ jobs:
             - Previous release cert SHA-256: \`${ANDROID_OLD_SHA}\`
             - Current APK cert SHA-256: \`${ANDROID_NEW_SHA}\`
             - Direct in-place upgrade over \`v0.4.4\` compatible: **${ANDROID_OK}** $( [[ "$ANDROID_OK" != "true" ]] && echo "(BLOCKED: \`v0.4.4\` was signed with an ephemeral GitHub runner debug keystore and no persistent keystore secret exists in repository secrets; installing over \`v0.4.4\` requires uninstalling the old APK or signing with the original key.)" )
-          - **iOS (\`Spotube-${VER}-ios-unsigned.ipa\`):** Built and simulator unit-tested cleanly; **unsigned IPA** (\`CODE_SIGNING_ALLOWED=NO\`) — requires user re-signing/sideloading (no direct App Store/AltStore/Sideloadly key-verified in-place upgrade claim).
           EOF
 
       - name: Create or Update GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ needs.meta.outputs.tag }}
-          name: Spotube ${{ needs.meta.outputs.tag }} (Windows / Android / iOS)
+          name: Spotube ${{ needs.meta.outputs.tag }} (Windows / Android)
           draft: ${{ steps.gate.outputs.draft == 'true' }}
           generate_release_notes: false
           body_path: /tmp/release_body.md
