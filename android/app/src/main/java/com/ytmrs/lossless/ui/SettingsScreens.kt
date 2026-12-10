@@ -515,7 +515,7 @@ private fun SettingsDetailView(
                     item {
                         Surface(shape = RoundedCornerShape(14.dp), color = Color.White.copy(alpha = 0.05f)) {
                             Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                Text("ytm-rs Lossless Android v0.4.4", color = Color.White, fontWeight = FontWeight.Bold)
+                                Text("Spotube Android v0.4.4", color = Color.White, fontWeight = FontWeight.Bold)
                                 Text("Bản độc lập trên Android · Không cần kết nối PC.", color = AppColors.TextSecondary, fontSize = 12.5.sp)
                                 Text("InnerTube + Spotify Pathfinder + Monochrome/NetEase/JioSaavn FLAC + LRCLIB Karaoke", color = AppColors.TextSecondary, fontSize = 11.5.sp)
                             }

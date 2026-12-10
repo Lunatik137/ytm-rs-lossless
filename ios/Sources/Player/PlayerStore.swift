@@ -104,6 +104,26 @@ final class PlayerStore: ObservableObject {
     private var downloadTasks: [String: Task<Void, Never>] = [:]
     private var sleepTimerTask: Task<Void, Never>?
     private var activePlaySeq: UInt64 = 0
+    private var localLikedYt: [TrackItem] = []
+    private var localLikedSp: [TrackItem] = []
+    private var localUnlikedIds: Set<String> = []
+
+    nonisolated static func mergeLikedTracks(
+        remote: [TrackItem],
+        local: [TrackItem],
+        unlikedIds: Set<String>
+    ) -> [TrackItem] {
+        var out: [TrackItem] = []
+        out.reserveCapacity(local.count + remote.count)
+        var seen = Set<String>()
+        for t in local where !t.id.isEmpty && !unlikedIds.contains(t.id) {
+            if seen.insert(t.id).inserted { out.append(t) }
+        }
+        for t in remote where !t.id.isEmpty && !unlikedIds.contains(t.id) {
+            if seen.insert(t.id).inserted { out.append(t) }
+        }
+        return out
+    }
 
     init() {
         let cfg = URLSessionConfiguration.default
@@ -149,14 +169,39 @@ final class PlayerStore: ObservableObject {
            let home = try? JSONDecoder().decode(SpotifyHomeResponse.self, from: data) {
             spotifyHome = home
         }
+        var cachedYtmLib = YtmLibraryResponse()
         if let data = defaults.data(forKey: "cache_ytm_lib"),
            let lib = try? JSONDecoder().decode(YtmLibraryResponse.self, from: data) {
-            ytmLibrary = lib
+            cachedYtmLib = lib
         }
+        var cachedSpLib = SpotifyLibraryResponse()
         if let data = defaults.data(forKey: "cache_sp_lib"),
            let lib = try? JSONDecoder().decode(SpotifyLibraryResponse.self, from: data) {
-            spotifyLibrary = lib
+            cachedSpLib = lib
         }
+        if let data = defaults.data(forKey: "local_liked_yt"),
+           let list = try? JSONDecoder().decode([TrackItem].self, from: data) {
+            localLikedYt = list
+        }
+        if let data = defaults.data(forKey: "local_liked_sp"),
+           let list = try? JSONDecoder().decode([TrackItem].self, from: data) {
+            localLikedSp = list
+        }
+        localUnlikedIds = Set(
+            (defaults.string(forKey: "local_unliked_ids") ?? "")
+                .components(separatedBy: "\n")
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+        )
+        let mergedYtmLiked = Self.mergeLikedTracks(remote: cachedYtmLib.liked, local: localLikedYt, unlikedIds: localUnlikedIds)
+        ytmLibrary = YtmLibraryResponse(liked: mergedYtmLiked, playlists: cachedYtmLib.playlists)
+        let mergedSpLiked = Self.mergeLikedTracks(remote: cachedSpLib.likedTracks, local: localLikedSp, unlikedIds: localUnlikedIds)
+        spotifyLibrary = SpotifyLibraryResponse(
+            likedTotal: max(cachedSpLib.likedTotal, mergedSpLiked.count),
+            likedTracks: mergedSpLiked,
+            playlists: cachedSpLib.playlists
+        )
+        likedIds = Set(ytmLibrary.liked.map { $0.id } + spotifyLibrary.likedTracks.map { $0.id })
     }
 
     private func wirePlayerCallbacks() {
@@ -315,7 +360,10 @@ final class PlayerStore: ObservableObject {
         ytm.cookie = nil
         defaults.removeObject(forKey: "ytm_cookie")
         ytmSignedIn = false
-        ytmLibrary = YtmLibraryResponse()
+        let localOnly = localLikedYt.filter { !localUnlikedIds.contains($0.id) }
+        ytmLibrary = YtmLibraryResponse(liked: localOnly)
+        if let d = try? JSONEncoder().encode(ytmLibrary) { defaults.set(d, forKey: "cache_ytm_lib") }
+        likedIds = Set(ytmLibrary.liked.map { $0.id } + spotifyLibrary.likedTracks.map { $0.id })
         if platform == .YOUTUBE { loadHome(force: true) }
     }
 
@@ -335,7 +383,10 @@ final class PlayerStore: ObservableObject {
         spotify.invalidateSession()
         defaults.removeObject(forKey: "spotify_sp_dc")
         spotifySignedIn = false
-        spotifyLibrary = SpotifyLibraryResponse()
+        let localOnly = localLikedSp.filter { !localUnlikedIds.contains($0.id) }
+        spotifyLibrary = SpotifyLibraryResponse(likedTotal: localOnly.count, likedTracks: localOnly)
+        if let d = try? JSONEncoder().encode(spotifyLibrary) { defaults.set(d, forKey: "cache_sp_lib") }
+        likedIds = Set(ytmLibrary.liked.map { $0.id } + spotifyLibrary.likedTracks.map { $0.id })
         if platform == .SPOTIFY { loadHome(force: true) }
     }
 
@@ -436,15 +487,23 @@ final class PlayerStore: ObservableObject {
         Task {
             loadingLibrary = true
             if mode == .YOUTUBE {
-                let lib = await ytm.library()
-                likedIds.formUnion(lib.liked.map { $0.id })
-                if let d = try? JSONEncoder().encode(lib) { defaults.set(d, forKey: "cache_ytm_lib") }
-                ytmLibrary = lib
+                let remoteLib = ytm.isSignedIn ? await ytm.library() : YtmLibraryResponse()
+                let mergedLiked = Self.mergeLikedTracks(remote: remoteLib.liked, local: localLikedYt, unlikedIds: localUnlikedIds)
+                let merged = YtmLibraryResponse(liked: mergedLiked, playlists: remoteLib.playlists)
+                if let d = try? JSONEncoder().encode(merged) { defaults.set(d, forKey: "cache_ytm_lib") }
+                ytmLibrary = merged
+                likedIds = Set(merged.liked.map { $0.id } + spotifyLibrary.likedTracks.map { $0.id })
             } else {
-                let lib = await spotify.library()
-                likedIds.formUnion(lib.likedTracks.map { $0.id })
-                if let d = try? JSONEncoder().encode(lib) { defaults.set(d, forKey: "cache_sp_lib") }
-                spotifyLibrary = lib
+                let remoteLib = spotify.isSignedIn ? await spotify.library() : SpotifyLibraryResponse()
+                let mergedLiked = Self.mergeLikedTracks(remote: remoteLib.likedTracks, local: localLikedSp, unlikedIds: localUnlikedIds)
+                let merged = SpotifyLibraryResponse(
+                    likedTotal: max(remoteLib.likedTotal, mergedLiked.count),
+                    likedTracks: mergedLiked,
+                    playlists: remoteLib.playlists
+                )
+                if let d = try? JSONEncoder().encode(merged) { defaults.set(d, forKey: "cache_sp_lib") }
+                spotifyLibrary = merged
+                likedIds = Set(ytmLibrary.liked.map { $0.id } + merged.likedTracks.map { $0.id })
             }
             loadingLibrary = false
         }
@@ -819,12 +878,63 @@ final class PlayerStore: ObservableObject {
 
     func toggleLike(_ track: TrackItem) {
         let nowLiked = !likedIds.contains(track.id)
-        if nowLiked { likedIds.insert(track.id) } else { likedIds.remove(track.id) }
+        if nowLiked {
+            likedIds.insert(track.id)
+            localUnlikedIds.remove(track.id)
+        } else {
+            likedIds.remove(track.id)
+            localUnlikedIds.insert(track.id)
+        }
+        defaults.set(localUnlikedIds.joined(separator: "\n"), forKey: "local_unliked_ids")
+
+        if track.isSpotify {
+            localLikedSp = nowLiked
+                ? ([track] + localLikedSp.filter { $0.id != track.id })
+                : localLikedSp.filter { $0.id != track.id }
+            if let d = try? JSONEncoder().encode(localLikedSp) { defaults.set(d, forKey: "local_liked_sp") }
+
+            let hadBefore = spotifyLibrary.likedTracks.contains { $0.id == track.id }
+            let updatedTracks = nowLiked
+                ? ([track] + spotifyLibrary.likedTracks.filter { $0.id != track.id })
+                : spotifyLibrary.likedTracks.filter { $0.id != track.id }
+            let newTotal: Int
+            if nowLiked {
+                newTotal = max(spotifyLibrary.likedTotal + (hadBefore ? 0 : 1), updatedTracks.count)
+            } else {
+                newTotal = spotifyLibrary.likedTotal > updatedTracks.count
+                    ? max(0, spotifyLibrary.likedTotal - 1)
+                    : updatedTracks.count
+            }
+            spotifyLibrary = SpotifyLibraryResponse(
+                likedTotal: newTotal,
+                likedTracks: updatedTracks,
+                playlists: spotifyLibrary.playlists
+            )
+            if let d = try? JSONEncoder().encode(spotifyLibrary) { defaults.set(d, forKey: "cache_sp_lib") }
+        } else {
+            localLikedYt = nowLiked
+                ? ([track] + localLikedYt.filter { $0.id != track.id })
+                : localLikedYt.filter { $0.id != track.id }
+            if let d = try? JSONEncoder().encode(localLikedYt) { defaults.set(d, forKey: "local_liked_yt") }
+
+            let updatedTracks = nowLiked
+                ? ([track] + ytmLibrary.liked.filter { $0.id != track.id })
+                : ytmLibrary.liked.filter { $0.id != track.id }
+            ytmLibrary = YtmLibraryResponse(liked: updatedTracks, playlists: ytmLibrary.playlists)
+            if let d = try? JSONEncoder().encode(ytmLibrary) { defaults.set(d, forKey: "cache_ytm_lib") }
+        }
+
+        statusMessage = nowLiked ? "Đã thêm vào Bài hát đã thích" : "Đã bỏ khỏi Bài hát đã thích"
+
         Task {
             if track.isSpotify {
-                _ = await spotify.setLiked(spotifyTrackId: track.spotifyTrackId, like: nowLiked)
+                if spotify.isSignedIn {
+                    _ = await spotify.setLiked(spotifyTrackId: track.spotifyTrackId, like: nowLiked)
+                }
             } else {
-                _ = await ytm.setLiked(videoId: track.id, like: nowLiked)
+                if ytm.isSignedIn {
+                    _ = await ytm.setLiked(videoId: track.id, like: nowLiked)
+                }
             }
         }
     }

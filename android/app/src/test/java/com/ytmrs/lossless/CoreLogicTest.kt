@@ -1,6 +1,7 @@
 package com.ytmrs.lossless
 
 import com.ytmrs.lossless.data.*
+import com.ytmrs.lossless.player.PlayerViewModel
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonNull
@@ -212,5 +213,21 @@ class CoreLogicTest {
         assertNull(payload["images"]?.primOrNull)
         assertNull(payload["count"]?.arrOrNull)
         assertNull(payload["count"]?.primOrNull?.intOrNull)
+    }
+
+    @Test
+    fun mergeLikedTracksPrependsLocalDedupesAndExcludesUnliked() {
+        val local = listOf(
+            TrackItem(id = "yt:new1", title = "Local New", artist = "A"),
+            TrackItem(id = "yt:dup", title = "Dup Local", artist = "B")
+        )
+        val remote = listOf(
+            TrackItem(id = "yt:dup", title = "Dup Remote", artist = "B"),
+            TrackItem(id = "yt:removed", title = "Removed", artist = "C"),
+            TrackItem(id = "yt:keep", title = "Keep", artist = "D")
+        )
+        val merged = PlayerViewModel.mergeLikedTracks(remote, local, setOf("yt:removed"))
+        assertEquals(listOf("yt:new1", "yt:dup", "yt:keep"), merged.map { it.id })
+        assertEquals("Dup Local", merged[1].title)
     }
 }

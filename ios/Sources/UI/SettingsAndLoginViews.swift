@@ -389,7 +389,7 @@ private struct SettingsDetailView: View {
                         }
 
                         VStack(alignment: .leading, spacing: 4) {
-                            Text("ytm-rs Lossless iOS v0.4.4").fontWeight(.bold).foregroundColor(.white)
+                            Text("Spotube iOS v0.4.4").fontWeight(.bold).foregroundColor(.white)
                             Text("Bản độc lập trên iOS · Không cần kết nối PC.").font(.system(size: 12.5)).foregroundColor(AppColors.textSecondary)
                             Text("InnerTube + Spotify Pathfinder + Qobuz/Monochrome/NetEase/JioSaavn FLAC + Unison/NetEase/LRCLIB Karaoke")
                                 .font(.system(size: 11.5)).foregroundColor(AppColors.textSecondary)

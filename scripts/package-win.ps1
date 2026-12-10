@@ -53,7 +53,7 @@ foreach ($dll in @("libgcc_s_seh-1.dll", "libstdc++-6.dll", "libwinpthread-1.dll
     }
 }
 
-$portableNote = "ytm-rs portable: its data (settings, extensions, cache) lives in the data folder beside this file."
+$portableNote = "Spotube portable: its data (settings, extensions, cache) lives in the data folder beside this file."
 [IO.File]::WriteAllText((Join-Path $StagePort "portable.txt"), $portableNote, (New-Object Text.UTF8Encoding($false)))
 
 if ($ExtensionsDir -and (Test-Path $ExtensionsDir)) {
@@ -75,7 +75,7 @@ if ($ExtensionsDir -and (Test-Path $ExtensionsDir)) {
 }
 
 Add-Type -AssemblyName System.IO.Compression.FileSystem
-$PortZip = Join-Path $DistDir "ytm-rs-exp-portable-$Version-win64.zip"
+$PortZip = Join-Path $DistDir "Spotube-portable-$Version-win64.zip"
 $PayZip  = Join-Path $RepoRoot "installer_win\payload.zip"
 Remove-Item $PortZip, $PayZip -Force -ErrorAction SilentlyContinue
 [IO.Compression.ZipFile]::CreateFromDirectory($StagePort, $PortZip, [IO.Compression.CompressionLevel]::Optimal, $false)
@@ -96,7 +96,7 @@ $ErrorActionPreference = "Stop"
 Pop-Location
 if ($instEc -ne 0) { throw "installer_win build failed ($instEc)" }
 
-$SetupDest = Join-Path $DistDir "ytm-rs-exp-setup-$Version-win64.exe"
+$SetupDest = Join-Path $DistDir "Spotube-setup-$Version-win64.exe"
 Copy-Item (Join-Path $RepoRoot "installer_win\target\release\ytm-rs-installer.exe") $SetupDest -Force
 Remove-Item $StagePort, $StagePay -Recurse -Force
 

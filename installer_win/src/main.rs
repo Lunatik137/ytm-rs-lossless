@@ -46,11 +46,12 @@ static PAYLOAD_ZIP: &[u8] = include_bytes!("../payload.zip");
 #[cfg(not(has_payload_zip))]
 static PAYLOAD_ZIP: &[u8] = &[];
 
-const APP_DISPLAY_NAME: &str = "ytm-rs (Lossless + Spotify)";
-const APP_VERSION: &str = "0.4.2";
+const APP_DISPLAY_NAME: &str = "Spotube";
+const APP_VERSION: &str = "0.4.4";
 const UNINSTALL_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\ytm-rs-exp";
 const PROTOCOL_KEY: &str = r"Software\Classes\ytm-rs";
-const SHORTCUT_NAME: &str = "ytm-rs (Lossless).lnk";
+const SHORTCUT_NAME: &str = "Spotube.lnk";
+const LEGACY_SHORTCUT_NAME: &str = "ytm-rs (Lossless).lnk";
 
 const ID_PATH_EDIT: isize = 101;
 const ID_BROWSE_BTN: isize = 102;
@@ -127,14 +128,14 @@ impl Strings {
 
     fn title(&self) -> &'static str {
         if self.vi {
-            "Cài đặt ytm-rs Lossless 0.4.2"
+            "Cài đặt Spotube 0.4.4"
         } else {
-            "ytm-rs Lossless 0.4.2 Setup"
+            "Spotube 0.4.4 Setup"
         }
     }
 
     fn heading(&self) -> &'static str {
-        "ytm-rs Lossless + Spotify Edition (v0.4.2)"
+        "Spotube (v0.4.4)"
     }
 
     fn subtitle(&self) -> &'static str {
@@ -166,7 +167,7 @@ impl Strings {
     }
 
     fn opt_launch(&self) -> &'static str {
-        if self.vi { "Mở ứng dụng ngay sau khi cài đặt" } else { "Launch ytm-rs when setup completes" }
+        if self.vi { "Mở ứng dụng ngay sau khi cài đặt" } else { "Launch Spotube when setup completes" }
     }
 
     fn ready(&self) -> &'static str {
@@ -200,19 +201,19 @@ impl Strings {
     fn confirm_uninstall(&self, dir: &Path) -> String {
         if self.vi {
             format!(
-                "Bạn có chắc muốn gỡ cài đặt ytm-rs khỏi:\n{}\n\n(Dữ liệu cá nhân, đăng nhập và playlist trong AppData sẽ được giữ nguyên.)",
+                "Bạn có chắc muốn gỡ cài đặt Spotube khỏi:\n{}\n\n(Dữ liệu cá nhân, đăng nhập và playlist trong AppData sẽ được giữ nguyên.)",
                 dir.display()
             )
         } else {
             format!(
-                "Uninstall ytm-rs from:\n{}\n\n(Your AppData settings and logins will be preserved.)",
+                "Uninstall Spotube from:\n{}\n\n(Your AppData settings and logins will be preserved.)",
                 dir.display()
             )
         }
     }
 
     fn uninstall_done(&self) -> &'static str {
-        if self.vi { "Đã gỡ cài đặt ytm-rs thành công!" } else { "ytm-rs has been uninstalled." }
+        if self.vi { "Đã gỡ cài đặt Spotube thành công!" } else { "Spotube has been uninstalled." }
     }
 }
 
@@ -328,12 +329,14 @@ fn install_all(
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
     }
     if let Some(programs) = known_folder(&FOLDERID_Programs) {
+        let _ = std::fs::remove_file(programs.join(LEGACY_SHORTCUT_NAME));
         let lnk = programs.join(SHORTCUT_NAME);
         let _ = create_shortcut(&lnk, &exe_path, install_dir);
     }
     if desktop
         && let Some(desk) = known_folder(&FOLDERID_Desktop)
     {
+        let _ = std::fs::remove_file(desk.join(LEGACY_SHORTCUT_NAME));
         let lnk = desk.join(SHORTCUT_NAME);
         let _ = create_shortcut(&lnk, &exe_path, install_dir);
     }
@@ -372,9 +375,11 @@ fn run_uninstall(args: &SetupArgs, s: &Strings) -> Result<()> {
 
     if let Some(programs) = known_folder(&FOLDERID_Programs) {
         let _ = std::fs::remove_file(programs.join(SHORTCUT_NAME));
+        let _ = std::fs::remove_file(programs.join(LEGACY_SHORTCUT_NAME));
     }
     if let Some(desk) = known_folder(&FOLDERID_Desktop) {
         let _ = std::fs::remove_file(desk.join(SHORTCUT_NAME));
+        let _ = std::fs::remove_file(desk.join(LEGACY_SHORTCUT_NAME));
     }
     unsafe {
         let _ = RegDeleteTreeW(HKEY_CURRENT_USER, &HSTRING::from(PROTOCOL_KEY));
@@ -502,7 +507,7 @@ fn register_uninstall(install_dir: &Path, exe: &Path) -> Result<()> {
     let uninst = install_dir.join("uninstall.exe");
     reg_set_sz(UNINSTALL_KEY, "DisplayName", APP_DISPLAY_NAME)?;
     reg_set_sz(UNINSTALL_KEY, "DisplayVersion", APP_VERSION)?;
-    reg_set_sz(UNINSTALL_KEY, "Publisher", "ytm-rs Experimental")?;
+    reg_set_sz(UNINSTALL_KEY, "Publisher", "Spotube")?;
     reg_set_sz(UNINSTALL_KEY, "DisplayIcon", &format!("\"{}\",0", exe.display()))?;
     reg_set_sz(UNINSTALL_KEY, "InstallLocation", &install_dir.to_string_lossy())?;
     reg_set_sz(UNINSTALL_KEY, "UninstallString", &format!("\"{}\" --uninstall", uninst.display()))?;

@@ -149,6 +149,27 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     private val downloadJobs = HashMap<String, Job>()
     private val playSeq = AtomicLong(0L)
     private var activePlaySeq = 0L
+    private var localLikedYt: List<TrackItem> = emptyList()
+    private var localLikedSp: List<TrackItem> = emptyList()
+    private var localUnlikedIds: Set<String> = emptySet()
+
+    companion object {
+        internal fun mergeLikedTracks(
+            remote: List<TrackItem>,
+            local: List<TrackItem>,
+            unlikedIds: Set<String>
+        ): List<TrackItem> {
+            val out = ArrayList<TrackItem>(local.size + remote.size)
+            val seen = HashSet<String>()
+            for (t in local) {
+                if (t.id.isNotBlank() && t.id !in unlikedIds && seen.add(t.id)) out.add(t)
+            }
+            for (t in remote) {
+                if (t.id.isNotBlank() && t.id !in unlikedIds && seen.add(t.id)) out.add(t)
+            }
+            return out
+        }
+    }
 
     init {
         restorePreferencesAndCaches()
@@ -185,6 +206,24 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
             runCatching { cacheJson.decodeFromString<SpotifyLibraryResponse>(it) }.getOrNull()
         } ?: SpotifyLibraryResponse()
 
+        localLikedYt = prefs.getString("local_liked_yt", null)?.let {
+            runCatching { cacheJson.decodeFromString<List<TrackItem>>(it) }.getOrNull()
+        }.orEmpty()
+        localLikedSp = prefs.getString("local_liked_sp", null)?.let {
+            runCatching { cacheJson.decodeFromString<List<TrackItem>>(it) }.getOrNull()
+        }.orEmpty()
+        localUnlikedIds = prefs.getString("local_unliked_ids", "")
+            ?.split("\n")?.map { it.trim() }?.filter { it.isNotEmpty() }?.toSet().orEmpty()
+
+        val mergedYtmLiked = mergeLikedTracks(cachedYtmLib.liked, localLikedYt, localUnlikedIds)
+        val mergedYtmLib = cachedYtmLib.copy(liked = mergedYtmLiked)
+        val mergedSpLiked = mergeLikedTracks(cachedSpLib.likedTracks, localLikedSp, localUnlikedIds)
+        val mergedSpLib = cachedSpLib.copy(
+            likedTracks = mergedSpLiked,
+            likedTotal = maxOf(cachedSpLib.likedTotal, mergedSpLiked.size)
+        )
+        val initialLikedIds = (mergedYtmLib.liked.map { it.id } + mergedSpLib.likedTracks.map { it.id }).toSet()
+
         _ui.update {
             it.copy(
                 settings = loadedSettings,
@@ -195,8 +234,9 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
                 recentSearchesSp = recentSp,
                 ytmHome = cachedYtmHome,
                 spotifyHome = cachedSpHome,
-                ytmLibrary = cachedYtmLib,
-                spotifyLibrary = cachedSpLib
+                ytmLibrary = mergedYtmLib,
+                spotifyLibrary = mergedSpLib,
+                likedIds = initialLikedIds
             )
         }
     }
@@ -209,6 +249,13 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
             {
                 runCatching { future.get() }.onSuccess { mc ->
                     controller = mc
+                    // Defensive guard: if a leftover MediaSessionService somehow survived a task kill
+                    // while the fresh UI has no active track, stop it immediately so audio is never orphaned.
+                    if (_ui.value.currentTrack == null && (mc.isPlaying || mc.playWhenReady || mc.mediaItemCount > 0)) {
+                        mc.playWhenReady = false
+                        mc.stop()
+                        mc.clearMediaItems()
+                    }
                     mc.setPlaybackSpeed(_ui.value.settings.playbackSpeed)
                     mc.addListener(object : Player.Listener {
                         override fun onIsPlayingChanged(isPlaying: Boolean) {
@@ -428,7 +475,12 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     fun signOutGoogle() {
         ytm.cookie = null
         prefs.edit().remove("ytm_cookie").apply()
-        _ui.update { it.copy(ytmSignedIn = false, ytmLibrary = YtmLibraryResponse()) }
+        val fallbackLib = YtmLibraryResponse(liked = localLikedYt.filter { it.id !in localUnlikedIds })
+        runCatching { prefs.edit().putString("cache_ytm_lib", cacheJson.encodeToString(fallbackLib)).apply() }
+        _ui.update { st ->
+            val likedIds = (fallbackLib.liked.map { it.id } + st.spotifyLibrary.likedTracks.map { it.id }).toSet()
+            st.copy(ytmSignedIn = false, ytmLibrary = fallbackLib, likedIds = likedIds)
+        }
         if (_ui.value.platform == PlatformMode.YOUTUBE) {
             loadHome(force = true)
         }
@@ -447,7 +499,13 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         spotify.spDc = null
         spotify.invalidateSession()
         prefs.edit().remove("spotify_sp_dc").apply()
-        _ui.update { it.copy(spotifySignedIn = false, spotifyLibrary = SpotifyLibraryResponse()) }
+        val localSp = localLikedSp.filter { it.id !in localUnlikedIds }
+        val fallbackLib = SpotifyLibraryResponse(likedTotal = localSp.size, likedTracks = localSp)
+        runCatching { prefs.edit().putString("cache_sp_lib", cacheJson.encodeToString(fallbackLib)).apply() }
+        _ui.update { st ->
+            val likedIds = (st.ytmLibrary.liked.map { it.id } + fallbackLib.likedTracks.map { it.id }).toSet()
+            st.copy(spotifySignedIn = false, spotifyLibrary = fallbackLib, likedIds = likedIds)
+        }
         if (_ui.value.platform == PlatformMode.SPOTIFY) {
             loadHome(force = true)
         }
@@ -561,20 +619,32 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
             runCatching {
                 when (mode) {
                     PlatformMode.YOUTUBE -> {
-                        val lib = ytm.library()
-                        val likedSet = lib.liked.map { it.id }.toSet()
+                        val remoteLib = if (ytm.isSignedIn) ytm.library() else YtmLibraryResponse()
+                        val merged = remoteLib.copy(
+                            liked = mergeLikedTracks(remoteLib.liked, localLikedYt, localUnlikedIds)
+                        )
                         runCatching {
-                            prefs.edit().putString("cache_ytm_lib", cacheJson.encodeToString(lib)).apply()
+                            prefs.edit().putString("cache_ytm_lib", cacheJson.encodeToString(merged)).apply()
                         }
-                        _ui.update { it.copy(ytmLibrary = lib, likedIds = it.likedIds + likedSet) }
+                        _ui.update { st ->
+                            val likedSet = (merged.liked.map { it.id } + st.spotifyLibrary.likedTracks.map { it.id }).toSet()
+                            st.copy(ytmLibrary = merged, likedIds = likedSet)
+                        }
                     }
                     PlatformMode.SPOTIFY -> {
-                        val lib = spotify.library()
-                        val likedSet = lib.likedTracks.map { it.id }.toSet()
+                        val remoteLib = if (spotify.isSignedIn) spotify.library() else SpotifyLibraryResponse()
+                        val mergedTracks = mergeLikedTracks(remoteLib.likedTracks, localLikedSp, localUnlikedIds)
+                        val merged = remoteLib.copy(
+                            likedTracks = mergedTracks,
+                            likedTotal = maxOf(remoteLib.likedTotal, mergedTracks.size)
+                        )
                         runCatching {
-                            prefs.edit().putString("cache_sp_lib", cacheJson.encodeToString(lib)).apply()
+                            prefs.edit().putString("cache_sp_lib", cacheJson.encodeToString(merged)).apply()
                         }
-                        _ui.update { it.copy(spotifyLibrary = lib, likedIds = it.likedIds + likedSet) }
+                        _ui.update { st ->
+                            val likedSet = (st.ytmLibrary.liked.map { it.id } + merged.likedTracks.map { it.id }).toSet()
+                            st.copy(spotifyLibrary = merged, likedIds = likedSet)
+                        }
                     }
                 }
             }
@@ -998,14 +1068,65 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
 
     fun toggleLike(track: TrackItem) {
         val nowLiked = track.id !in _ui.value.likedIds
-        _ui.update { st ->
-            st.copy(likedIds = if (nowLiked) st.likedIds + track.id else st.likedIds - track.id)
+        localUnlikedIds = if (nowLiked) localUnlikedIds - track.id else localUnlikedIds + track.id
+        prefs.edit().putString("local_unliked_ids", localUnlikedIds.joinToString("\n")).apply()
+
+        if (track.isSpotify) {
+            localLikedSp = if (nowLiked) {
+                listOf(track) + localLikedSp.filter { it.id != track.id }
+            } else {
+                localLikedSp.filter { it.id != track.id }
+            }
+            runCatching { prefs.edit().putString("local_liked_sp", cacheJson.encodeToString(localLikedSp)).apply() }
+            _ui.update { st ->
+                val updatedList = if (nowLiked) {
+                    listOf(track) + st.spotifyLibrary.likedTracks.filter { it.id != track.id }
+                } else {
+                    st.spotifyLibrary.likedTracks.filter { it.id != track.id }
+                }
+                val newTotal = if (nowLiked) {
+                    maxOf(st.spotifyLibrary.likedTotal + if (st.spotifyLibrary.likedTracks.any { it.id == track.id }) 0 else 1, updatedList.size)
+                } else {
+                    maxOf(0, minOf(st.spotifyLibrary.likedTotal, updatedList.size).let {
+                        if (st.spotifyLibrary.likedTotal > updatedList.size) st.spotifyLibrary.likedTotal - 1 else updatedList.size
+                    })
+                }
+                val updatedLib = st.spotifyLibrary.copy(likedTotal = newTotal, likedTracks = updatedList)
+                runCatching { prefs.edit().putString("cache_sp_lib", cacheJson.encodeToString(updatedLib)).apply() }
+                st.copy(
+                    likedIds = if (nowLiked) st.likedIds + track.id else st.likedIds - track.id,
+                    spotifyLibrary = updatedLib,
+                    statusMessage = if (nowLiked) "Đã thêm vào Bài hát đã thích" else "Đã bỏ khỏi Bài hát đã thích"
+                )
+            }
+        } else {
+            localLikedYt = if (nowLiked) {
+                listOf(track) + localLikedYt.filter { it.id != track.id }
+            } else {
+                localLikedYt.filter { it.id != track.id }
+            }
+            runCatching { prefs.edit().putString("local_liked_yt", cacheJson.encodeToString(localLikedYt)).apply() }
+            _ui.update { st ->
+                val updatedList = if (nowLiked) {
+                    listOf(track) + st.ytmLibrary.liked.filter { it.id != track.id }
+                } else {
+                    st.ytmLibrary.liked.filter { it.id != track.id }
+                }
+                val updatedLib = st.ytmLibrary.copy(liked = updatedList)
+                runCatching { prefs.edit().putString("cache_ytm_lib", cacheJson.encodeToString(updatedLib)).apply() }
+                st.copy(
+                    likedIds = if (nowLiked) st.likedIds + track.id else st.likedIds - track.id,
+                    ytmLibrary = updatedLib,
+                    statusMessage = if (nowLiked) "Đã thêm vào Bài hát đã thích" else "Đã bỏ khỏi Bài hát đã thích"
+                )
+            }
         }
+
         viewModelScope.launch {
             if (track.isSpotify) {
-                spotify.setLiked(track.spotifyTrackId, nowLiked)
+                if (spotify.isSignedIn) spotify.setLiked(track.spotifyTrackId, nowLiked)
             } else {
-                ytm.setLiked(track.id, nowLiked)
+                if (ytm.isSignedIn) ytm.setLiked(track.id, nowLiked)
             }
         }
     }

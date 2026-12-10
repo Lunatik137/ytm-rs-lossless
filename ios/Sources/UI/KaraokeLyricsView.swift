@@ -150,15 +150,27 @@ struct KaraokeLyricsView: View {
                         )
                         .onChange(of: activeIdx) { newIdx in
                             guard !userScrolledAway, newIdx >= 0 else { return }
-                            withAnimation(.easeInOut(duration: 0.35)) {
+                            withAnimation(.spring(response: 0.52, dampingFraction: 0.88)) {
                                 proxy.scrollTo(newIdx, anchor: .center)
                             }
                         }
+                        .mask(
+                            LinearGradient(
+                                stops: [
+                                    .init(color: .clear, location: 0.0),
+                                    .init(color: .black, location: 0.08),
+                                    .init(color: .black, location: 0.88),
+                                    .init(color: .clear, location: 1.0)
+                                ],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            )
+                        )
 
                         if userScrolledAway && activeIdx >= 0 {
                             Button {
                                 userScrolledAway = false
-                                withAnimation(.easeInOut(duration: 0.35)) {
+                                withAnimation(.spring(response: 0.48, dampingFraction: 0.88)) {
                                     proxy.scrollTo(activeIdx, anchor: .center)
                                 }
                             } label: {
@@ -247,11 +259,12 @@ struct KaraokeLyricsView: View {
                 } else {
                     Text(line.text)
                         .font(.system(
-                            size: 18.5 * CGFloat(settings.lyricsTextScale),
-                            weight: settings.lyricsBold ? .semibold : .medium
+                            size: 21.0 * CGFloat(settings.lyricsTextScale),
+                            weight: settings.lyricsBold ? .bold : .semibold
                         ))
                         .foregroundColor(.white.opacity(activeIdx > idx ? 0.52 : 0.65))
                         .multilineTextAlignment(textAlign)
+                        .lineSpacing(2)
                 }
 
                 if let tr = line.translation, !tr.isEmpty {
@@ -262,10 +275,10 @@ struct KaraokeLyricsView: View {
                 }
             }
             .frame(maxWidth: .infinity, alignment: alignment)
-            .scaleEffect(isActive ? 1.0 : 0.96, anchor: settings.lyricsCentered ? .center : .leading)
+            .scaleEffect(isActive ? 1.0 : 0.91, anchor: settings.lyricsCentered ? .center : .leading)
             .opacity(lineOpacity)
             .blur(radius: blurRadius)
-            .animation(.easeOut(duration: 0.22), value: isActive)
+            .animation(.interpolatingSpring(stiffness: 190, damping: 24), value: activeIdx)
         }
     }
 
@@ -366,7 +379,7 @@ private struct ActiveKaraokeWordsView: View {
             ? [LyricWord(startMs: line.startMs, durMs: max(line.endMs - line.startMs, 1500), text: line.text)]
             : mainWords
         let hasSpaces = wordsToShow.contains { $0.text.hasPrefix(" ") || $0.text.hasSuffix(" ") }
-        let baseFontSize = 22.0 * CGFloat(settings.lyricsTextScale)
+        let baseFontSize = 21.0 * CGFloat(settings.lyricsTextScale)
         let weight: Font.Weight = settings.lyricsBold ? .bold : .semibold
 
         WordFlowLayout(horizontalSpacing: 0, verticalSpacing: 2, centered: settings.lyricsCentered) {

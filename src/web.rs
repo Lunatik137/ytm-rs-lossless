@@ -104,7 +104,7 @@ pub async fn serve(backend: Arc<Backend>, addr: SocketAddr, open_browser: bool) 
     let bound = listener.local_addr()?;
     let url = format!("http://127.0.0.1:{}/", bound.port());
     log::info!("web local player listening at {url}");
-    eprintln!("ytm-rs Web Local Player listening at {url}");
+    eprintln!("Spotube Web Local Player listening at {url}");
     eprintln!("Press Ctrl+C to stop.");
 
     if open_browser {
@@ -1341,7 +1341,7 @@ mod tests {
         s1.read_to_end(&mut out1).await.unwrap();
         let s1_txt = String::from_utf8_lossy(&out1);
         assert!(s1_txt.starts_with("HTTP/1.1 200 OK"));
-        assert!(s1_txt.contains("ytm-rs Lossless"));
+        assert!(s1_txt.contains("Spotube"));
 
         // 2. Verify GET /api/audio with byte range returns 206 Partial Content + audio/flac
         let mut s2 = TcpStream::connect(addr).await.unwrap();

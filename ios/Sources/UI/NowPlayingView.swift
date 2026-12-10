@@ -22,16 +22,15 @@ struct NowPlayingView: View {
             VStack(spacing: 0) {
                 headerBar(track: track, accent: accent)
 
-                Group {
-                    switch innerTab {
-                    case .PLAYER:
-                        playerBody(track: track, accent: accent)
-                    case .UP_NEXT:
-                        upNextBody(accent: accent)
-                    case .LYRICS:
-                        KaraokeLyricsView(store: store)
-                    }
+                TabView(selection: $innerTab) {
+                    playerBody(track: track, accent: accent)
+                        .tag(NowPlayingInnerTab.PLAYER)
+                    upNextBody(accent: accent)
+                        .tag(NowPlayingInnerTab.UP_NEXT)
+                    KaraokeLyricsView(store: store)
+                        .tag(NowPlayingInnerTab.LYRICS)
                 }
+                .tabViewStyle(.page(indexDisplayMode: .never))
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
 
                 bottomTabs(accent: accent)
@@ -338,7 +337,9 @@ struct NowPlayingView: View {
         HStack {
             ForEach(NowPlayingInnerTab.allCases, id: \.self) { t in
                 Button {
-                    innerTab = t
+                    withAnimation(.easeInOut(duration: 0.22)) {
+                        innerTab = t
+                    }
                 } label: {
                     VStack(spacing: 4) {
                         Text(t.rawValue)

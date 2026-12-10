@@ -16,6 +16,9 @@ fn main() {
         }
         winresource::WindowsResource::new()
             .set_icon("assets/icon/icon.ico")
+            .set("ProductName", "Spotube")
+            .set("FileDescription", "Spotube")
+            .set("InternalName", "Spotube")
             .set_manifest(MANIFEST)
             .compile()
             .expect("failed to embed Windows icon");

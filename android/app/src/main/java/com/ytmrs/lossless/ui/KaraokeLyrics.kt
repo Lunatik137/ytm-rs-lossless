@@ -4,6 +4,7 @@ import android.os.Build
 import androidx.compose.animation.core.*
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.animateScrollBy
 import androidx.compose.foundation.interaction.DragInteraction
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -26,6 +27,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.Shadow
+import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -62,45 +64,65 @@ fun KaraokeLyricsView(
     val scope = rememberCoroutineScope()
     var userScrolledAway by remember { mutableStateOf(false) }
 
-    // 60-120fps smooth Choreographer clock between ExoPlayer 250ms ticks (matches PC vsync smoothness)
+    // Drift-free 60-120fps Choreographer clock (continuous loop, phase-locked to ExoPlayer)
     var smoothPosMs by remember { mutableLongStateOf(positionMs) }
-    var anchorPosMs by remember { mutableLongStateOf(positionMs) }
-    var anchorNano by remember { mutableLongStateOf(0L) }
+    val latestPositionMs by rememberUpdatedState(positionMs)
+    val latestDurationMs by rememberUpdatedState(durationMs)
 
     LaunchedEffect(positionMs) {
-        anchorPosMs = positionMs
-        anchorNano = 0L
-        smoothPosMs = positionMs
+        if (!isPlaying || abs(positionMs - smoothPosMs) > 260L) {
+            smoothPosMs = positionMs
+        }
     }
 
-    LaunchedEffect(isPlaying, playbackSpeed, anchorPosMs, durationMs) {
+    LaunchedEffect(isPlaying, playbackSpeed) {
         if (!isPlaying) {
-            smoothPosMs = anchorPosMs
+            smoothPosMs = latestPositionMs
             return@LaunchedEffect
         }
+        smoothPosMs = latestPositionMs
+        var lastFrameNano = 0L
         while (true) {
             withFrameNanos { frameNano ->
-                if (anchorNano == 0L) anchorNano = frameNano
-                val elapsedMs = ((frameNano - anchorNano) / 1_000_000.0 * playbackSpeed).toLong()
-                val next = anchorPosMs + elapsedMs
-                smoothPosMs = if (durationMs > 0L) next.coerceIn(0L, durationMs) else next.coerceAtLeast(0L)
+                if (lastFrameNano == 0L) {
+                    lastFrameNano = frameNano
+                    return@withFrameNanos
+                }
+                val dtMs = ((frameNano - lastFrameNano) / 1_000_000.0) * playbackSpeed
+                lastFrameNano = frameNano
+                if (dtMs <= 0.0 || dtMs > 250.0) return@withFrameNanos
+
+                val target = latestPositionMs
+                val dur = latestDurationMs
+                var next = smoothPosMs.toDouble() + dtMs
+                val drift = target.toDouble() - next
+                if (abs(drift) > 260.0) {
+                    next = target.toDouble()
+                } else {
+                    next += drift * 0.08
+                }
+                val rounded = next.toLong().coerceAtLeast(0L)
+                smoothPosMs = if (dur > 0L) rounded.coerceAtMost(dur) else rounded
             }
         }
     }
 
     // PC Better Lyrics lookahead: +150ms for word-synced, +115ms for line-synced
     val lookaheadMs = if (lyrics.isWordSynced) 150L else 115L
-    val effectivePosMs = smoothPosMs + settings.lyricsOffsetMs + lookaheadMs
+    val currentEffectivePosMs = { smoothPosMs + settings.lyricsOffsetMs + lookaheadMs }
 
-    val activeIdx = remember(lyrics.lines, effectivePosMs) {
-        if (lyrics.lines.isEmpty()) -1
-        else {
-            val idx = lyrics.lines.indexOfLast { it.startMs <= effectivePosMs }
-            idx
+    // Recompose parent list ONLY when activeIdx switches lines (zero 120fps list recomposition)
+    val activeIdx by remember(lyrics.lines, settings.lyricsOffsetMs, lookaheadMs) {
+        derivedStateOf {
+            if (lyrics.lines.isEmpty()) -1
+            else {
+                val eff = smoothPosMs + settings.lyricsOffsetMs + lookaheadMs
+                lyrics.lines.indexOfLast { it.startMs <= eff }
+            }
         }
     }
 
-    // Detect only genuine user touch drags (never programmatic animateScrollToItem!)
+    // Detect only genuine user touch drags (never programmatic scroll)
     LaunchedEffect(listState.interactionSource) {
         listState.interactionSource.interactions.collect { interaction ->
             if (interaction is DragInteraction.Start) {
@@ -116,14 +138,30 @@ fun KaraokeLyricsView(
         }
     }
 
-    // Anchor active line cleanly in the upper-middle zone (matching PC target_ratio)
+    // Butter-smooth eased pixel scroll so line changes never stutter or snap
     LaunchedEffect(activeIdx, userScrolledAway) {
         if (activeIdx >= 0 && !userScrolledAway) {
             runCatching {
-                listState.animateScrollToItem(
-                    index = activeIdx,
-                    scrollOffset = -170
-                )
+                val layoutInfo = listState.layoutInfo
+                val targetTop = (layoutInfo.viewportSize.height * 0.24f).toInt().coerceAtLeast(120)
+                val visible = layoutInfo.visibleItemsInfo.firstOrNull { it.index == activeIdx }
+                if (visible != null) {
+                    val delta = (visible.offset - targetTop).toFloat()
+                    if (abs(delta) > 3f) {
+                        listState.animateScrollBy(
+                            value = delta,
+                            animationSpec = tween(
+                                durationMillis = 480,
+                                easing = CubicBezierEasing(0.22f, 1f, 0.36f, 1f)
+                            )
+                        )
+                    }
+                } else {
+                    listState.animateScrollToItem(
+                        index = activeIdx,
+                        scrollOffset = -targetTop
+                    )
+                }
             }
         }
     }
@@ -160,7 +198,19 @@ fun KaraokeLyricsView(
                     color = palette.primary.copy(alpha = 0.28f),
                     modifier = Modifier.clickable {
                         userScrolledAway = false
-                        scope.launch { listState.animateScrollToItem(activeIdx, -170) }
+                        scope.launch {
+                            val layoutInfo = listState.layoutInfo
+                            val targetTop = (layoutInfo.viewportSize.height * 0.24f).toInt().coerceAtLeast(120)
+                            val visible = layoutInfo.visibleItemsInfo.firstOrNull { it.index == activeIdx }
+                            if (visible != null) {
+                                listState.animateScrollBy(
+                                    value = (visible.offset - targetTop).toFloat(),
+                                    animationSpec = tween(420, easing = CubicBezierEasing(0.22f, 1f, 0.36f, 1f))
+                                )
+                            } else {
+                                listState.animateScrollToItem(activeIdx, -targetTop)
+                            }
+                        }
                     }
                 ) {
                     Text(
@@ -203,14 +253,17 @@ fun KaraokeLyricsView(
                         contentPadding = PaddingValues(top = 44.dp, bottom = 72.dp),
                         verticalArrangement = Arrangement.spacedBy(20.dp)
                     ) {
-                        itemsIndexed(lyrics.lines) { idx, line ->
+                        itemsIndexed(
+                            items = lyrics.lines,
+                            key = { idx, line -> "${idx}_${line.startMs}" }
+                        ) { idx, line ->
                             if (line.instrumental) {
                                 val isActiveGap = idx == activeIdx
                                 if (isActiveGap) {
                                     InstrumentalDotsBar(
                                         startMs = line.startMs,
                                         endMs = line.endMs,
-                                        posMs = effectivePosMs,
+                                        posProvider = currentEffectivePosMs,
                                         glow = palette.glow
                                     )
                                 } else {
@@ -218,7 +271,7 @@ fun KaraokeLyricsView(
                                 }
                             } else {
                                 val isActive = idx == activeIdx
-                                val isJustPast = activeIdx > idx && (effectivePosMs - line.endMs) in 0L..500L
+                                val isPrevLine = idx == activeIdx - 1
                                 val dist = if (activeIdx < 0) idx else abs(idx - activeIdx)
 
                                 // PC soften_neighbors distance ladder (clear when user scrolls manually)
@@ -230,40 +283,43 @@ fun KaraokeLyricsView(
                                     dist == 2 -> 0.40f
                                     else -> 0.22f
                                 }
-                                val targetBlurDp = when {
-                                    isActive || userScrolledAway || !settings.lyricsBlurDistant -> 0f
-                                    dist == 1 -> 0.9f
-                                    dist == 2 -> 1.8f
-                                    else -> 2.8f
+                                // Keep active & adjacent line crisp without per-frame RenderEffect blur thrashing
+                                val staticBlurDp = when {
+                                    isActive || userScrolledAway || !settings.lyricsBlurDistant || dist <= 1 -> 0f
+                                    dist == 2 -> 1.5f
+                                    else -> 2.4f
                                 }
 
+                                val lineEase = remember { CubicBezierEasing(0.22f, 1f, 0.36f, 1f) }
                                 val animAlpha by animateFloatAsState(
                                     targetValue = targetAlpha,
-                                    animationSpec = tween(240, easing = FastOutSlowInEasing),
+                                    animationSpec = tween(260, easing = lineEase),
                                     label = "lAlpha"
                                 )
                                 val animScale by animateFloatAsState(
-                                    targetValue = if (isActive) 1.0f else 0.94f,
-                                    animationSpec = tween(170, easing = FastOutSlowInEasing),
+                                    targetValue = if (isActive) 1.0f else 0.90f,
+                                    animationSpec = tween(260, easing = lineEase),
                                     label = "lScale"
-                                )
-                                val animBlur by animateFloatAsState(
-                                    targetValue = targetBlurDp,
-                                    animationSpec = tween(240),
-                                    label = "lBlur"
                                 )
 
                                 val textAlign = if (settings.lyricsCentered) TextAlign.Center else TextAlign.Start
                                 val colAlign = if (settings.lyricsCentered) Alignment.CenterHorizontally else Alignment.Start
                                 val flowArrangement = if (settings.lyricsCentered) Arrangement.Center else Arrangement.Start
+                                val scaleOrigin = remember(settings.lyricsCentered) {
+                                    if (settings.lyricsCentered) TransformOrigin(0.5f, 0.5f) else TransformOrigin(0f, 0.5f)
+                                }
 
                                 val lineModifier = Modifier
                                     .fillMaxWidth()
-                                    .scale(animScale)
-                                    .alpha(animAlpha)
+                                    .graphicsLayer {
+                                        alpha = animAlpha
+                                        scaleX = animScale
+                                        scaleY = animScale
+                                        transformOrigin = scaleOrigin
+                                    }
                                     .let { mod ->
-                                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && animBlur > 0.2f) {
-                                            mod.blur(animBlur.dp)
+                                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && staticBlurDp > 0.2f) {
+                                            mod.blur(staticBlurDp.dp)
                                         } else mod
                                     }
                                     .clip(RoundedCornerShape(10.dp))
@@ -277,23 +333,23 @@ fun KaraokeLyricsView(
                                     horizontalAlignment = colAlign,
                                     modifier = lineModifier
                                 ) {
-                                    if (isActive || isJustPast) {
+                                    if (isActive || isPrevLine) {
                                         ActiveKaraokeWordsRow(
                                             line = line,
-                                            effectivePosMs = effectivePosMs,
+                                            posProvider = currentEffectivePosMs,
                                             isActive = isActive,
-                                            isWordSynced = lyrics.isWordSynced,
                                             palette = palette,
                                             settings = settings,
                                             arrangement = flowArrangement
                                         )
                                     } else {
+                                        // Match exact typography metrics of ActiveKaraokeWordsRow so transitions never jump height
                                         val pastOrUpcomingAlpha = if (activeIdx > idx) 0.50f else 0.62f
                                         val style = TextStyle(
                                             color = Color.White.copy(alpha = pastOrUpcomingAlpha),
-                                            fontSize = (18.5f * settings.lyricsTextScale).sp,
-                                            lineHeight = (26f * settings.lyricsTextScale).sp,
-                                            fontWeight = if (settings.lyricsBold) FontWeight.SemiBold else FontWeight.Medium,
+                                            fontSize = (21.5f * settings.lyricsTextScale).sp,
+                                            lineHeight = (30f * settings.lyricsTextScale).sp,
+                                            fontWeight = if (settings.lyricsBold) FontWeight.ExtraBold else FontWeight.Bold,
                                             textAlign = textAlign
                                         )
                                         Text(
@@ -421,13 +477,13 @@ fun KaraokeLyricsView(
 @Composable
 private fun ActiveKaraokeWordsRow(
     line: LyricLine,
-    effectivePosMs: Long,
+    posProvider: () -> Long,
     isActive: Boolean,
-    isWordSynced: Boolean,
     palette: ArtworkPalette,
     settings: AppSettings,
     arrangement: Arrangement.Horizontal
 ) {
+    val effectivePosMs = posProvider()
     val allWords: List<LyricWord> = line.words.ifEmpty {
         listOf(LyricWord(startMs = line.startMs, durMs = (line.endMs - line.startMs).coerceAtLeast(1500L), text = line.text))
     }
@@ -435,8 +491,8 @@ private fun ActiveKaraokeWordsRow(
     val bgWords = remember(allWords, mainWords) {
         if (mainWords.size < allWords.size) allWords.filter { it.isBg } else emptyList()
     }
-    val activeFontSize = (22.5f * settings.lyricsTextScale).sp
-    val activeLineHeight = (31f * settings.lyricsTextScale).sp
+    val activeFontSize = (21.5f * settings.lyricsTextScale).sp
+    val activeLineHeight = (30f * settings.lyricsTextScale).sp
 
     // Decay factor once the next line has started (PC fade-out 0.5s)
     val postFade = if (!isActive && effectivePosMs > line.endMs) {
@@ -537,9 +593,10 @@ private fun ActiveKaraokeWordsRow(
 private fun InstrumentalDotsBar(
     startMs: Long,
     endMs: Long,
-    posMs: Long,
+    posProvider: () -> Long,
     glow: Color
 ) {
+    val posMs = posProvider()
     val inf = rememberInfiniteTransition(label = "instDots")
     val pulse by inf.animateFloat(
         initialValue = 0.86f,

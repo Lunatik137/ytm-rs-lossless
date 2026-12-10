@@ -937,17 +937,37 @@ class SpotifyEngine(
 
     suspend fun setLiked(spotifyTrackId: String, like: Boolean): Boolean = withContext(Dispatchers.IO) {
         if (!isSignedIn) return@withContext false
+        val cleanId = spotifyTrackId.removePrefix("sp:").trim()
+        if (cleanId.isBlank()) return@withContext false
         val op = if (like) "addToLibrary" else "removeFromLibrary"
-        runCatching {
+        val pfOk = runCatching {
             pathfinder(
                 op,
                 buildJsonObject {
                     put("libraryItemUris", buildJsonArray {
-                        add(kotlinx.serialization.json.JsonPrimitive("spotify:track:$spotifyTrackId"))
+                        add(kotlinx.serialization.json.JsonPrimitive("spotify:track:$cleanId"))
                     })
                 }
             )
             true
+        }.getOrDefault(false)
+        if (pfOk) return@withContext true
+
+        runCatching {
+            val session = ensureSession(force = false)
+            val url = "https://api.spotify.com/v1/me/tracks?ids=$cleanId"
+            val builder = Request.Builder()
+                .url(url)
+                .header("Authorization", "Bearer ${session.accessToken}")
+                .header("Client-Token", session.clientToken)
+                .header("Spotify-App-Version", session.clientVersion)
+                .header("User-Agent", UA)
+            if (like) {
+                builder.put(jsonBody("{\"ids\":[\"$cleanId\"]}"))
+            } else {
+                builder.delete()
+            }
+            http.newCall(builder.build()).execute().use { it.isSuccessful }
         }.getOrDefault(false)
     }
 

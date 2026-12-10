@@ -130,4 +130,19 @@ final class CoreLogicTests: XCTestCase {
         XCTAssertTrue(urls.contains("https://open.spotifycdn.com/cdn/build/web-player/search.a1b2c3d4.js"))
         XCTAssertTrue(urls.contains("https://open.spotifycdn.com/cdn/build/web-player/home-page.deadbeef.js"))
     }
+
+    func testMergeLikedTracksPreservesLocalAndExcludesUnliked() {
+        let local = [
+            TrackItem(id: "yt:new1", title: "Local New", artist: "A"),
+            TrackItem(id: "yt:dup", title: "Dup Local", artist: "B")
+        ]
+        let remote = [
+            TrackItem(id: "yt:dup", title: "Dup Remote", artist: "B"),
+            TrackItem(id: "yt:removed", title: "Removed", artist: "C"),
+            TrackItem(id: "yt:keep", title: "Keep", artist: "D")
+        ]
+        let merged = PlayerStore.mergeLikedTracks(remote: remote, local: local, unlikedIds: ["yt:removed"])
+        XCTAssertEqual(merged.map { $0.id }, ["yt:new1", "yt:dup", "yt:keep"])
+        XCTAssertEqual(merged[1].title, "Dup Local")
+    }
 }

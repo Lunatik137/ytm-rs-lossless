@@ -8,12 +8,15 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import kotlinx.coroutines.launch
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -42,7 +45,10 @@ fun NowPlayingSheet(
     val palette = rememberAnimatedPalette(state.artworkPalette)
     val accent = palette.primary
     val amoled = state.settings.themePreset == ThemePreset.AMOLED
-    var tab by remember { mutableStateOf(NpTab.PLAYER) }
+    val tabs = remember { NpTab.entries }
+    val pagerState = rememberPagerState(initialPage = 0, pageCount = { tabs.size })
+    val pagerScope = rememberCoroutineScope()
+    val tab = tabs[pagerState.currentPage]
     var draggingFraction by remember { mutableStateOf<Float?>(null) }
     var showSleepSheet by remember { mutableStateOf(false) }
 
@@ -85,11 +91,13 @@ fun NowPlayingSheet(
                 .fillMaxSize()
                 .statusBarsPadding()
                 .navigationBarsPadding()
-                .padding(horizontal = 20.dp, vertical = 10.dp)
+                .padding(vertical = 10.dp)
         ) {
             // Top bar: collapse + flexible quality/source switcher + fixed-size info & circular download
             Row(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
@@ -174,7 +182,7 @@ fun NowPlayingSheet(
                     color = if (state.error != null) Color(0xFF3A1A20) else AppColors.SpotifyGreen.copy(alpha = 0.22f),
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(vertical = 4.dp)
+                        .padding(horizontal = 20.dp, vertical = 4.dp)
                         .clickable {
                             vm.dismissError()
                             vm.dismissStatusMessage()
@@ -192,10 +200,20 @@ fun NowPlayingSheet(
                 }
             }
 
-            Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
-                when (tab) {
+            HorizontalPager(
+                state = pagerState,
+                beyondViewportPageCount = 1,
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+            ) { page ->
+                when (tabs[page]) {
                     NpTab.PLAYER -> {
-                        Column(modifier = Modifier.fillMaxSize()) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .padding(horizontal = 20.dp)
+                        ) {
                             Spacer(Modifier.height(10.dp))
                             Box(
                                 modifier = Modifier
@@ -404,7 +422,11 @@ fun NowPlayingSheet(
                     }
 
                     NpTab.UP_NEXT -> {
-                        Column(modifier = Modifier.fillMaxSize()) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .padding(horizontal = 20.dp)
+                        ) {
                             Spacer(Modifier.height(8.dp))
                             Text(
                                 text = "Tiếp theo (${state.queue.size})",
@@ -438,7 +460,9 @@ fun NowPlayingSheet(
                             translating = state.translatingLyrics,
                             onSeekMs = { vm.seekToMs(it) },
                             onUpdateSettings = { vm.updateSettings(it) },
-                            modifier = Modifier.fillMaxSize()
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .padding(horizontal = 20.dp)
                         )
                     }
                 }
@@ -448,6 +472,7 @@ fun NowPlayingSheet(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .padding(horizontal = 20.dp)
                     .padding(top = 6.dp),
                 horizontalArrangement = Arrangement.SpaceEvenly
             ) {
@@ -457,13 +482,23 @@ fun NowPlayingSheet(
                     NpTab.LYRICS to "LỜI BÀI HÁT"
                 ).forEach { (t, label) ->
                     val sel = tab == t
-                    TextButton(onClick = { tab = t }) {
-                        Text(
-                            text = label,
-                            color = if (sel) Color.White else Color.White.copy(alpha = 0.55f),
-                            fontWeight = if (sel) FontWeight.Bold else FontWeight.Medium,
-                            fontSize = 13.sp
-                        )
+                    TextButton(onClick = { pagerScope.launch { pagerState.animateScrollToPage(t.ordinal) } }) {
+                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            Text(
+                                text = label,
+                                color = if (sel) Color.White else Color.White.copy(alpha = 0.55f),
+                                fontWeight = if (sel) FontWeight.Bold else FontWeight.Medium,
+                                fontSize = 13.sp
+                            )
+                            Spacer(Modifier.height(4.dp))
+                            Box(
+                                modifier = Modifier
+                                    .width(28.dp)
+                                    .height(2.5.dp)
+                                    .clip(RoundedCornerShape(2.dp))
+                                    .background(if (sel) accent else Color.Transparent)
+                            )
+                        }
                     }
                 }
             }

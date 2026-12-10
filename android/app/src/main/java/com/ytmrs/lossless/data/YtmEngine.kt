@@ -254,12 +254,14 @@ class YtmEngine(private val http: OkHttpClient) {
 
     suspend fun setLiked(videoId: String, like: Boolean): Boolean = withContext(Dispatchers.IO) {
         if (!isSignedIn) return@withContext false
+        val cleanId = videoId.removePrefix("yt:").trim()
+        if (cleanId.isBlank()) return@withContext false
         val endpoint = if (like) "like/like" else "like/removelike"
         runCatching {
             callWebRemix(
                 endpoint,
                 buildJsonObject {
-                    put("target", buildJsonObject { put("videoId", videoId) })
+                    put("target", buildJsonObject { put("videoId", cleanId) })
                 }
             )
             true

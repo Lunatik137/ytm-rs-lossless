@@ -79,19 +79,19 @@ jobs:
         run: |
           mkdir -p build/ipa/Payload ../dist
           cp -R build/Build/Products/Release-iphoneos/YtmRsLossless.app build/ipa/Payload/
-          (cd build/ipa && zip -qry ../../../dist/ytm-rs-lossless-0.4.4-ios.ipa Payload)
-          ls -lh ../dist/ytm-rs-lossless-0.4.4-ios.ipa
+          (cd build/ipa && zip -qry ../../../dist/Spotube-0.4.4-ios.ipa Payload)
+          ls -lh ../dist/Spotube-0.4.4-ios.ipa
 
       - uses: actions/upload-artifact@v4
         continue-on-error: true
         with:
-          name: ytm-rs-lossless-ios-ipa
-          path: dist/ytm-rs-lossless-0.4.4-ios.ipa
+          name: Spotube-ios-ipa
+          path: dist/Spotube-0.4.4-ios.ipa
 
       - name: Attach IPA to GitHub Release v0.4.4
         uses: softprops/action-gh-release@v2
         with:
           tag_name: v0.4.4
-          files: dist/ytm-rs-lossless-0.4.4-ios.ipa
+          files: dist/Spotube-0.4.4-ios.ipa
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

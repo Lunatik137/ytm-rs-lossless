@@ -889,8 +889,32 @@ final class SpotifyEngine {
 
     func setLiked(spotifyTrackId: String, like: Bool) async -> Bool {
         guard isSignedIn else { return false }
+        let cleanId = (spotifyTrackId.hasPrefix("sp:") ? String(spotifyTrackId.dropFirst(3)) : spotifyTrackId)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanId.isEmpty else { return false }
         let op = like ? "addToLibrary" : "removeFromLibrary"
-        return (try? await pathfinder(op, variables: ["libraryItemUris": ["spotify:track:\(spotifyTrackId)"]])) != nil
+        if (try? await pathfinder(op, variables: ["libraryItemUris": ["spotify:track:\(cleanId)"]])) != nil {
+            return true
+        }
+        guard let sess = try? await ensureSession(force: false),
+              let url = URL(string: "https://api.spotify.com/v1/me/tracks?ids=\(cleanId)") else {
+            return false
+        }
+        var req = URLRequest(url: url)
+        req.httpMethod = like ? "PUT" : "DELETE"
+        req.setValue("Bearer \(sess.accessToken)", forHTTPHeaderField: "Authorization")
+        req.setValue(sess.clientToken, forHTTPHeaderField: "Client-Token")
+        req.setValue(sess.clientVersion, forHTTPHeaderField: "Spotify-App-Version")
+        req.setValue(Self.ua, forHTTPHeaderField: "User-Agent")
+        if like {
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.httpBody = Data("{\"ids\":[\"\(cleanId)\"]}".utf8)
+        }
+        guard let (_, resp) = try? await http.data(for: req),
+              let code = (resp as? HTTPURLResponse)?.statusCode else {
+            return false
+        }
+        return (200...299).contains(code)
     }
 
     // MARK: - Parsers

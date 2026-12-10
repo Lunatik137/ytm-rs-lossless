@@ -1,5 +1,6 @@
 package com.ytmrs.lossless.player
 
+import android.content.Intent
 import android.media.audiofx.BassBoost
 import android.media.audiofx.Equalizer
 import android.media.audiofx.LoudnessEnhancer
@@ -135,13 +136,30 @@ class PlaybackService : MediaSessionService() {
         return mediaSession
     }
 
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        mediaSession?.player?.let { p ->
+            p.playWhenReady = false
+            p.pause()
+            p.stop()
+            p.clearMediaItems()
+        }
+        AudioFxBridge.releaseFx()
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        stopSelf()
+        super.onTaskRemoved(rootIntent)
+    }
+
     override fun onDestroy() {
         AudioFxBridge.releaseFx()
         mediaSession?.run {
+            player.playWhenReady = false
+            player.stop()
+            player.clearMediaItems()
             player.release()
             release()
             mediaSession = null
         }
+        stopForeground(STOP_FOREGROUND_REMOVE)
         super.onDestroy()
     }
 }

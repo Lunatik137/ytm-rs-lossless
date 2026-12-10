@@ -430,6 +430,42 @@ struct LibraryScreen: View {
                 let playlists = store.platform == .SPOTIFY ? store.spotifyLibrary.playlists : store.ytmLibrary.playlists
 
                 if !liked.isEmpty {
+                    Button {
+                        store.playQueue(liked, startIndex: 0)
+                    } label: {
+                        HStack(spacing: 14) {
+                            Image(systemName: "heart.fill")
+                                .font(.system(size: 26))
+                                .foregroundColor(.white)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Bài hát đã thích")
+                                    .font(.system(size: 17, weight: .bold))
+                                    .foregroundColor(.white)
+                                let count = (store.platform == .SPOTIFY && store.spotifyLibrary.likedTotal > 0)
+                                    ? store.spotifyLibrary.likedTotal
+                                    : liked.count
+                                Text("\(count) bài hát")
+                                    .font(.system(size: 12.5))
+                                    .foregroundColor(.white.opacity(0.86))
+                            }
+                            Spacer()
+                            Image(systemName: "play.fill")
+                                .font(.system(size: 15))
+                                .foregroundColor(.white.opacity(0.9))
+                        }
+                        .padding(16)
+                        .background(
+                            RoundedRectangle(cornerRadius: 14)
+                                .fill(LinearGradient(
+                                    colors: [Color(hex: 0x4A32B8), Color(hex: 0x6B4FE0)],
+                                    startPoint: .leading,
+                                    endPoint: .trailing
+                                ))
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .padding(.horizontal, 16)
+
                     SectionHeaderView(title: "Bài hát đã thích")
                     ForEach(Array(liked.enumerated()), id: \.offset) { idx, t in
                         TrackRowView(

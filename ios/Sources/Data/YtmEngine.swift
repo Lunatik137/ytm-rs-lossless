@@ -203,8 +203,11 @@ final class YtmEngine {
 
     func setLiked(videoId: String, like: Bool) async -> Bool {
         guard isSignedIn else { return false }
+        let cleanId = (videoId.hasPrefix("yt:") ? String(videoId.dropFirst(3)) : videoId)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanId.isEmpty else { return false }
         let endpoint = like ? "like/like" : "like/removelike"
-        return (try? await callWebRemix(endpoint, body: ["target": ["videoId": videoId]])) != nil
+        return (try? await callWebRemix(endpoint, body: ["target": ["videoId": cleanId]])) != nil
     }
 
     func resolveAudioStream(videoId: String) async throws -> ResolvedAudio {
