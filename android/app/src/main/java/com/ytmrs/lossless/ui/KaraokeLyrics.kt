@@ -253,22 +253,9 @@ fun KaraokeLyricsView(
                                     label = "lBlur"
                                 )
 
-                                val isDuetRight = !settings.lyricsCentered && line.agent == "v2"
-                                val textAlign = when {
-                                    settings.lyricsCentered -> TextAlign.Center
-                                    isDuetRight -> TextAlign.End
-                                    else -> TextAlign.Start
-                                }
-                                val colAlign = when {
-                                    settings.lyricsCentered -> Alignment.CenterHorizontally
-                                    isDuetRight -> Alignment.End
-                                    else -> Alignment.Start
-                                }
-                                val flowArrangement = when {
-                                    settings.lyricsCentered -> Arrangement.Center
-                                    isDuetRight -> Arrangement.End
-                                    else -> Arrangement.Start
-                                }
+                                val textAlign = if (settings.lyricsCentered) TextAlign.Center else TextAlign.Start
+                                val colAlign = if (settings.lyricsCentered) Alignment.CenterHorizontally else Alignment.Start
+                                val flowArrangement = if (settings.lyricsCentered) Arrangement.Center else Arrangement.Start
 
                                 val lineModifier = Modifier
                                     .fillMaxWidth()
