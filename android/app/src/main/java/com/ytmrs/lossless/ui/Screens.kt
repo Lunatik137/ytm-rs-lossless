@@ -568,12 +568,29 @@ fun SearchScreen(state: AppUiState, vm: PlayerViewModel) {
             }
 
             if (state.searchResults == null) {
-                if (state.searchQuery.isBlank() && state.recentSearches.isNotEmpty()) {
+                if (state.searchQuery.isBlank() && state.recentSearchEntries.isNotEmpty()) {
                     item { SectionHeader("Tìm kiếm gần đây") }
-                    items(state.recentSearches) { recent ->
-                        SuggestionTermRow(recent, isHistory = true) {
-                            dismissKeyboard()
-                            vm.submitSearch(recent)
+                    items(state.recentSearchEntries) { entry ->
+                        val track = entry.track
+                        if (track != null) {
+                            RecentSearchTrackRow(
+                                track = track,
+                                highlight = state.currentTrack?.id == track.id,
+                                accent = accent,
+                                onDelete = { vm.removeRecentSearchEntry(entry) }
+                            ) {
+                                dismissKeyboard()
+                                vm.playFromSearch(listOf(track), 0)
+                            }
+                        } else if (entry.query.isNotBlank()) {
+                            SuggestionTermRow(
+                                text = entry.query,
+                                isHistory = true,
+                                onDelete = { vm.removeRecentSearchEntry(entry) }
+                            ) {
+                                dismissKeyboard()
+                                vm.submitSearch(entry.query)
+                            }
                         }
                     }
                 }
@@ -590,7 +607,7 @@ fun SearchScreen(state: AppUiState, vm: PlayerViewModel) {
                     items(state.suggest.hits) { hit ->
                         InstantHitRow(hit) {
                             dismissKeyboard()
-                            vm.openCard(hit)
+                            vm.openSearchHit(hit)
                         }
                     }
                 }
@@ -625,7 +642,7 @@ fun SearchScreen(state: AppUiState, vm: PlayerViewModel) {
                             }
                         ) {
                             dismissKeyboard()
-                            vm.playQueue(res.tracks, idx)
+                            vm.playFromSearch(res.tracks, idx)
                         }
                     }
                 }
@@ -1129,12 +1146,17 @@ fun TrackRow(
 }
 
 @Composable
-private fun SuggestionTermRow(text: String, isHistory: Boolean, onClick: () -> Unit) {
+private fun SuggestionTermRow(
+    text: String,
+    isHistory: Boolean,
+    onDelete: (() -> Unit)? = null,
+    onClick: () -> Unit
+) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .clickable(onClick = onClick)
-            .padding(horizontal = 18.dp, vertical = 12.dp),
+            .padding(start = 18.dp, end = if (onDelete != null) 8.dp else 18.dp, top = 10.dp, bottom = 10.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         Icon(
@@ -1144,7 +1166,83 @@ private fun SuggestionTermRow(text: String, isHistory: Boolean, onClick: () -> U
             modifier = Modifier.size(20.dp)
         )
         Spacer(Modifier.width(14.dp))
-        Text(text, color = Color.White, fontSize = 15.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        Text(
+            text = text,
+            color = Color.White,
+            fontSize = 15.sp,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f)
+        )
+        if (onDelete != null) {
+            IconButton(
+                onClick = onDelete,
+                modifier = Modifier.size(34.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Close,
+                    contentDescription = "Xoá khỏi lịch sử",
+                    tint = AppColors.TextSecondary,
+                    modifier = Modifier.size(18.dp)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun RecentSearchTrackRow(
+    track: TrackItem,
+    highlight: Boolean,
+    accent: Color,
+    onDelete: () -> Unit,
+    onClick: () -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick)
+            .padding(start = 16.dp, end = 8.dp, top = 8.dp, bottom = 8.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        AsyncImage(
+            model = YtmEngine.upscaleThumb(track.thumb, 544),
+            contentDescription = track.title,
+            contentScale = ContentScale.Crop,
+            modifier = Modifier
+                .size(46.dp)
+                .clip(RoundedCornerShape(8.dp))
+                .background(Color(0xFF20222A))
+        )
+        Spacer(Modifier.width(12.dp))
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = track.title,
+                color = if (highlight) accent else Color.White,
+                fontSize = 15.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Text(
+                text = "Bài hát · ${track.artist}",
+                color = AppColors.TextSecondary,
+                fontSize = 12.5.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+        IconButton(
+            onClick = onDelete,
+            modifier = Modifier.size(34.dp)
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.Close,
+                contentDescription = "Xoá khỏi lịch sử",
+                tint = AppColors.TextSecondary,
+                modifier = Modifier.size(18.dp)
+            )
+        }
     }
 }
 

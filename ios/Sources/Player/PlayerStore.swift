@@ -31,8 +31,8 @@ final class PlayerStore: ObservableObject {
     @Published var searchQuery: String = ""
     @Published var suggest: SuggestResponse = SuggestResponse()
     @Published var searchResults: SearchResponse? = nil
-    @Published var recentSearchesYt: [String] = []
-    @Published var recentSearchesSp: [String] = []
+    @Published var recentSearchEntriesYt: [RecentSearchEntry] = []
+    @Published var recentSearchEntriesSp: [RecentSearchEntry] = []
 
     @Published var collectionDetail: CollectionDetail? = nil
     @Published var downloadedTracks: [TrackItem] = []
@@ -75,8 +75,8 @@ final class PlayerStore: ObservableObject {
         (0..<queue.count).contains(queueIndex) ? queue[queueIndex] : nil
     }
 
-    var recentSearches: [String] {
-        platform == .SPOTIFY ? recentSearchesSp : recentSearchesYt
+    var recentSearchEntries: [RecentSearchEntry] {
+        platform == .SPOTIFY ? recentSearchEntriesSp : recentSearchEntriesYt
     }
 
     var accentColor: Color {
@@ -125,6 +125,42 @@ final class PlayerStore: ObservableObject {
         return out
     }
 
+    static func recordSearchQuery(
+        _ entries: [RecentSearchEntry],
+        query: String,
+        limit: Int = 20
+    ) -> [RecentSearchEntry] {
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else { return entries }
+        let filtered = entries.filter {
+            !($0.track == nil && $0.query.compare(q, options: .caseInsensitive) == .orderedSame)
+        }
+        return Array(([RecentSearchEntry(query: q)] + filtered).prefix(limit))
+    }
+
+    static func recordSearchTrack(
+        _ entries: [RecentSearchEntry],
+        track: TrackItem,
+        limit: Int = 20
+    ) -> [RecentSearchEntry] {
+        guard !track.id.isEmpty else { return entries }
+        let filtered = entries.filter { $0.track?.id != track.id }
+        return Array(([RecentSearchEntry(track: track)] + filtered).prefix(limit))
+    }
+
+    static func removeSearchEntry(
+        _ entries: [RecentSearchEntry],
+        entry: RecentSearchEntry
+    ) -> [RecentSearchEntry] {
+        if let tid = entry.track?.id, !tid.isEmpty {
+            return entries.filter { $0.track?.id != tid }
+        }
+        let q = entry.query.trimmingCharacters(in: .whitespacesAndNewlines)
+        return entries.filter {
+            !($0.track == nil && $0.query.trimmingCharacters(in: .whitespacesAndNewlines).compare(q, options: .caseInsensitive) == .orderedSame)
+        }
+    }
+
     init() {
         let cfg = URLSessionConfiguration.default
         cfg.timeoutIntervalForRequest = 14
@@ -156,10 +192,26 @@ final class PlayerStore: ObservableObject {
         ytmSignedIn = ytm.isSignedIn
         spotifySignedIn = spotify.isSignedIn
 
-        recentSearchesYt = (defaults.string(forKey: "recent_yt") ?? "")
-            .components(separatedBy: "\n").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
-        recentSearchesSp = (defaults.string(forKey: "recent_sp") ?? "")
-            .components(separatedBy: "\n").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        if let data = defaults.data(forKey: "recent_entries_yt"),
+           let list = try? JSONDecoder().decode([RecentSearchEntry].self, from: data) {
+            recentSearchEntriesYt = list
+        } else {
+            recentSearchEntriesYt = (defaults.string(forKey: "recent_yt") ?? "")
+                .components(separatedBy: "\n")
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+                .map { RecentSearchEntry(query: $0) }
+        }
+        if let data = defaults.data(forKey: "recent_entries_sp"),
+           let list = try? JSONDecoder().decode([RecentSearchEntry].self, from: data) {
+            recentSearchEntriesSp = list
+        } else {
+            recentSearchEntriesSp = (defaults.string(forKey: "recent_sp") ?? "")
+                .components(separatedBy: "\n")
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+                .map { RecentSearchEntry(query: $0) }
+        }
 
         if let data = defaults.data(forKey: "cache_ytm_home"),
            let home = try? JSONDecoder().decode(YtmHomeResponse.self, from: data) {
@@ -418,10 +470,31 @@ final class PlayerStore: ObservableObject {
     }
 
     func clearSearchHistory() {
+        defaults.removeObject(forKey: "recent_entries_yt")
+        defaults.removeObject(forKey: "recent_entries_sp")
         defaults.removeObject(forKey: "recent_yt")
         defaults.removeObject(forKey: "recent_sp")
-        recentSearchesYt = []
-        recentSearchesSp = []
+        recentSearchEntriesYt = []
+        recentSearchEntriesSp = []
+    }
+
+    func removeRecentSearchEntry(_ entry: RecentSearchEntry) {
+        let mode = platform
+        let current = mode == .SPOTIFY ? recentSearchEntriesSp : recentSearchEntriesYt
+        let updated = Self.removeSearchEntry(current, entry: entry)
+        persistRecentEntries(mode: mode, entries: updated)
+        if mode == .SPOTIFY {
+            recentSearchEntriesSp = updated
+        } else {
+            recentSearchEntriesYt = updated
+        }
+    }
+
+    private func persistRecentEntries(mode: PlatformMode, entries: [RecentSearchEntry]) {
+        let key = mode == .SPOTIFY ? "recent_entries_sp" : "recent_entries_yt"
+        if let data = try? JSONEncoder().encode(entries) {
+            defaults.set(data, forKey: key)
+        }
     }
 
     func clearAppCache() {
@@ -623,12 +696,10 @@ final class PlayerStore: ObservableObject {
                     : try await spotify.search(q)
                 guard !Task.isCancelled else { return }
                 if platform == mode && searchQuery.trimmingCharacters(in: .whitespacesAndNewlines) == q && searchSubmitted {
-                    let current = (mode == .SPOTIFY ? recentSearchesSp : recentSearchesYt)
-                        .filter { $0.compare(q, options: .caseInsensitive) != .orderedSame }
-                    let updated = Array(([q] + current).prefix(12))
-                    let key = mode == .SPOTIFY ? "recent_sp" : "recent_yt"
-                    defaults.set(updated.joined(separator: "\n"), forKey: key)
-                    if mode == .SPOTIFY { recentSearchesSp = updated } else { recentSearchesYt = updated }
+                    let current = mode == .SPOTIFY ? recentSearchEntriesSp : recentSearchEntriesYt
+                    let updated = Self.recordSearchQuery(current, query: q)
+                    persistRecentEntries(mode: mode, entries: updated)
+                    if mode == .SPOTIFY { recentSearchEntriesSp = updated } else { recentSearchEntriesYt = updated }
                     searchResults = res
                     loadingSearch = false
                     error = nil
@@ -641,6 +712,27 @@ final class PlayerStore: ObservableObject {
                 }
             }
         }
+    }
+
+    func playFromSearch(_ tracks: [TrackItem], startIndex: Int = 0) {
+        guard !tracks.isEmpty else { return }
+        let idx = min(max(startIndex, 0), tracks.count - 1)
+        let picked = tracks[idx]
+        let mode = platform
+        let current = mode == .SPOTIFY ? recentSearchEntriesSp : recentSearchEntriesYt
+        let updated = Self.recordSearchTrack(current, track: picked)
+        persistRecentEntries(mode: mode, entries: updated)
+        if mode == .SPOTIFY { recentSearchEntriesSp = updated } else { recentSearchEntriesYt = updated }
+        nowPlayingOpen = true
+        playQueue(tracks, startIndex: idx)
+    }
+
+    func openSearchHit(_ card: CardItem) {
+        if let tr = card.track {
+            playFromSearch([tr], startIndex: 0)
+            return
+        }
+        openCard(card)
     }
 
     // MARK: - Playback, Source Switching & Track Controls

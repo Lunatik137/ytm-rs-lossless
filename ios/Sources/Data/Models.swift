@@ -126,6 +126,16 @@ struct SuggestResponse: Codable, Hashable {
     var hits: [CardItem] = []
 }
 
+struct RecentSearchEntry: Codable, Hashable, Identifiable {
+    var query: String = ""
+    var track: TrackItem? = nil
+
+    var id: String {
+        if let t = track { return "t:\(t.id)" }
+        return "q:\(query.lowercased())"
+    }
+}
+
 struct SearchResponse: Codable, Hashable {
     var query: String = ""
     var tracks: [TrackItem] = []

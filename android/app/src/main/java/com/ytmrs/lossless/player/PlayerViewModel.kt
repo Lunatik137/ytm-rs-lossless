@@ -67,8 +67,8 @@ data class AppUiState(
 
     // Search & live suggestions (isolated per platform)
     val searchQuery: String = "",
-    val recentSearchesYt: List<String> = emptyList(),
-    val recentSearchesSp: List<String> = emptyList(),
+    val recentSearchEntriesYt: List<RecentSearchEntry> = emptyList(),
+    val recentSearchEntriesSp: List<RecentSearchEntry> = emptyList(),
     val suggest: SuggestResponse = SuggestResponse(),
     val searchResults: SearchResponse? = null,
 
@@ -113,8 +113,8 @@ data class AppUiState(
     val progressFraction: Float
         get() = if (durationMs > 0L) (positionMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f) else 0f
 
-    val recentSearches: List<String>
-        get() = if (platform == PlatformMode.SPOTIFY) recentSearchesSp else recentSearchesYt
+    val recentSearchEntries: List<RecentSearchEntry>
+        get() = if (platform == PlatformMode.SPOTIFY) recentSearchEntriesSp else recentSearchEntriesYt
 }
 
 class PlayerViewModel(app: Application) : AndroidViewModel(app) {
@@ -169,6 +169,40 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
             }
             return out
         }
+
+        internal fun recordSearchQuery(
+            entries: List<RecentSearchEntry>,
+            query: String,
+            limit: Int = 20
+        ): List<RecentSearchEntry> {
+            val q = query.trim()
+            if (q.isEmpty()) return entries
+            val filtered = entries.filterNot { it.track == null && it.query.equals(q, ignoreCase = true) }
+            return (listOf(RecentSearchEntry(query = q)) + filtered).take(limit)
+        }
+
+        internal fun recordSearchTrack(
+            entries: List<RecentSearchEntry>,
+            track: TrackItem,
+            limit: Int = 20
+        ): List<RecentSearchEntry> {
+            if (track.id.isBlank()) return entries
+            val filtered = entries.filterNot { it.track?.id == track.id }
+            return (listOf(RecentSearchEntry(track = track)) + filtered).take(limit)
+        }
+
+        internal fun removeSearchEntry(
+            entries: List<RecentSearchEntry>,
+            entry: RecentSearchEntry
+        ): List<RecentSearchEntry> {
+            val tid = entry.track?.id
+            return if (!tid.isNullOrBlank()) {
+                entries.filterNot { it.track?.id == tid }
+            } else {
+                val q = entry.query.trim()
+                entries.filterNot { it.track == null && it.query.trim().equals(q, ignoreCase = true) }
+            }
+        }
     }
 
     init {
@@ -188,10 +222,17 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         val loadedSettings = AppSettings.load(prefs)
         AudioFxBridge.apply(loadedSettings)
 
-        val recentYt = prefs.getString("recent_yt", "")
-            ?.split("\n")?.map { it.trim() }?.filter { it.isNotEmpty() }.orEmpty()
-        val recentSp = prefs.getString("recent_sp", "")
-            ?.split("\n")?.map { it.trim() }?.filter { it.isNotEmpty() }.orEmpty()
+        val recentYt = prefs.getString("recent_entries_yt", null)?.let {
+            runCatching { cacheJson.decodeFromString<List<RecentSearchEntry>>(it) }.getOrNull()
+        } ?: prefs.getString("recent_yt", "")
+            ?.split("\n")?.map { it.trim() }?.filter { it.isNotEmpty() }
+            ?.map { RecentSearchEntry(query = it) }.orEmpty()
+
+        val recentSp = prefs.getString("recent_entries_sp", null)?.let {
+            runCatching { cacheJson.decodeFromString<List<RecentSearchEntry>>(it) }.getOrNull()
+        } ?: prefs.getString("recent_sp", "")
+            ?.split("\n")?.map { it.trim() }?.filter { it.isNotEmpty() }
+            ?.map { RecentSearchEntry(query = it) }.orEmpty()
 
         val cachedYtmHome = prefs.getString("cache_ytm_home", null)?.let {
             runCatching { cacheJson.decodeFromString<YtmHomeResponse>(it) }.getOrNull()
@@ -230,8 +271,8 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
                 artworkPalette = basePaletteFor(PlatformMode.YOUTUBE, loadedSettings.themePreset),
                 ytmSignedIn = ytm.isSignedIn,
                 spotifySignedIn = spotify.isSignedIn,
-                recentSearchesYt = recentYt,
-                recentSearchesSp = recentSp,
+                recentSearchEntriesYt = recentYt,
+                recentSearchEntriesSp = recentSp,
                 ytmHome = cachedYtmHome,
                 spotifyHome = cachedSpHome,
                 ytmLibrary = mergedYtmLib,
@@ -536,8 +577,33 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun clearSearchHistory() {
-        prefs.edit().remove("recent_yt").remove("recent_sp").apply()
-        _ui.update { it.copy(recentSearchesYt = emptyList(), recentSearchesSp = emptyList()) }
+        prefs.edit()
+            .remove("recent_entries_yt")
+            .remove("recent_entries_sp")
+            .remove("recent_yt")
+            .remove("recent_sp")
+            .apply()
+        _ui.update { it.copy(recentSearchEntriesYt = emptyList(), recentSearchEntriesSp = emptyList()) }
+    }
+
+    fun removeRecentSearchEntry(entry: RecentSearchEntry) {
+        val mode = _ui.value.platform
+        _ui.update { st ->
+            val current = if (mode == PlatformMode.SPOTIFY) st.recentSearchEntriesSp else st.recentSearchEntriesYt
+            val updated = removeSearchEntry(current, entry)
+            persistRecentEntries(mode, updated)
+            st.copy(
+                recentSearchEntriesYt = if (mode == PlatformMode.YOUTUBE) updated else st.recentSearchEntriesYt,
+                recentSearchEntriesSp = if (mode == PlatformMode.SPOTIFY) updated else st.recentSearchEntriesSp
+            )
+        }
+    }
+
+    private fun persistRecentEntries(mode: PlatformMode, entries: List<RecentSearchEntry>) {
+        val key = if (mode == PlatformMode.SPOTIFY) "recent_entries_sp" else "recent_entries_yt"
+        runCatching {
+            prefs.edit().putString(key, cacheJson.encodeToString(entries)).apply()
+        }
     }
 
     fun clearAppCache() {
@@ -769,15 +835,15 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
             }.onSuccess { res ->
                 if (_ui.value.platform == mode && _ui.value.searchQuery.trim() == q && searchSubmitted) {
                     _ui.update { st ->
-                        val updatedRecent = (listOf(q) + st.recentSearches.filterNot { it.equals(q, true) }).take(12)
-                        val key = if (mode == PlatformMode.SPOTIFY) "recent_sp" else "recent_yt"
-                        prefs.edit().putString(key, updatedRecent.joinToString("\n")).apply()
+                        val current = if (mode == PlatformMode.SPOTIFY) st.recentSearchEntriesSp else st.recentSearchEntriesYt
+                        val updatedRecent = recordSearchQuery(current, q)
+                        persistRecentEntries(mode, updatedRecent)
                         st.copy(
                             searchResults = res,
                             loadingSearch = false,
                             error = null,
-                            recentSearchesYt = if (mode == PlatformMode.YOUTUBE) updatedRecent else st.recentSearchesYt,
-                            recentSearchesSp = if (mode == PlatformMode.SPOTIFY) updatedRecent else st.recentSearchesSp
+                            recentSearchEntriesYt = if (mode == PlatformMode.YOUTUBE) updatedRecent else st.recentSearchEntriesYt,
+                            recentSearchEntriesSp = if (mode == PlatformMode.SPOTIFY) updatedRecent else st.recentSearchEntriesSp
                         )
                     }
                 }
@@ -788,6 +854,32 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
                 }
             }
         }
+    }
+
+    fun playFromSearch(tracks: List<TrackItem>, startIndex: Int = 0) {
+        if (tracks.isEmpty()) return
+        val idx = startIndex.coerceIn(0, tracks.lastIndex)
+        val picked = tracks[idx]
+        val mode = _ui.value.platform
+        _ui.update { st ->
+            val current = if (mode == PlatformMode.SPOTIFY) st.recentSearchEntriesSp else st.recentSearchEntriesYt
+            val updated = recordSearchTrack(current, picked)
+            persistRecentEntries(mode, updated)
+            st.copy(
+                nowPlayingOpen = true,
+                recentSearchEntriesYt = if (mode == PlatformMode.YOUTUBE) updated else st.recentSearchEntriesYt,
+                recentSearchEntriesSp = if (mode == PlatformMode.SPOTIFY) updated else st.recentSearchEntriesSp
+            )
+        }
+        playQueue(tracks, idx)
+    }
+
+    fun openSearchHit(card: CardItem) {
+        card.track?.let {
+            playFromSearch(listOf(it), 0)
+            return
+        }
+        openCard(card)
     }
 
     fun playQueue(tracks: List<TrackItem>, startIndex: Int = 0) {

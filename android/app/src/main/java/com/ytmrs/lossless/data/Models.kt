@@ -87,6 +87,12 @@ data class SuggestResponse(
 )
 
 @Serializable
+data class RecentSearchEntry(
+    val query: String = "",
+    val track: TrackItem? = null
+)
+
+@Serializable
 data class SearchResponse(
     val query: String = "",
     val tracks: List<TrackItem> = emptyList(),

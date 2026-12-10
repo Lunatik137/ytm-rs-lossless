@@ -105,8 +105,38 @@ struct AppSettings: Codable, Hashable {
         case sourceQobuzHiRes, sourceMonochrome, sourceNetease, sourceQqMusic, sourceJiosaavn
     }
 
-    init() {}
+    func clamped() -> AppSettings {
+        var copy = self
+        copy.playbackSpeed = min(max(playbackSpeed, 0.75), 2.0)
+        copy.bassBoostStrength = min(max(bassBoostStrength, 0), 1000)
+        copy.lyricsTextScale = min(max(lyricsTextScale, 0.7), 1.6)
+        copy.lyricsOffsetMs = min(max(lyricsOffsetMs, -2000), 2000)
+        if eqBandsMb.count == 5 {
+            copy.eqBandsMb = eqBandsMb.map { min(max($0, -1200), 1200) }
+        } else {
+            copy.eqBandsMb = [0, 0, 0, 0, 0]
+        }
+        return copy
+    }
 
+    private static let key = "app_settings_v1"
+
+    static func load(defaults: UserDefaults = .standard) -> AppSettings {
+        guard let data = defaults.data(forKey: key),
+              let decoded = try? JSONDecoder().decode(AppSettings.self, from: data) else {
+            return AppSettings()
+        }
+        return decoded.clamped()
+    }
+
+    static func save(_ settings: AppSettings, defaults: UserDefaults = .standard) {
+        if let data = try? JSONEncoder().encode(settings.clamped()) {
+            defaults.set(data, forKey: key)
+        }
+    }
+}
+
+extension AppSettings {
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         qualityMode = try c.decodeIfPresent(AudioQualityMode.self, forKey: .qualityMode) ?? .AUTO_LOSSLESS
@@ -136,35 +166,5 @@ struct AppSettings: Codable, Hashable {
         sourceNetease = try c.decodeIfPresent(Bool.self, forKey: .sourceNetease) ?? true
         sourceQqMusic = try c.decodeIfPresent(Bool.self, forKey: .sourceQqMusic) ?? true
         sourceJiosaavn = try c.decodeIfPresent(Bool.self, forKey: .sourceJiosaavn) ?? true
-    }
-
-    func clamped() -> AppSettings {
-        var copy = self
-        copy.playbackSpeed = min(max(playbackSpeed, 0.75), 2.0)
-        copy.bassBoostStrength = min(max(bassBoostStrength, 0), 1000)
-        copy.lyricsTextScale = min(max(lyricsTextScale, 0.7), 1.6)
-        copy.lyricsOffsetMs = min(max(lyricsOffsetMs, -2000), 2000)
-        if eqBandsMb.count == 5 {
-            copy.eqBandsMb = eqBandsMb.map { min(max($0, -1200), 1200) }
-        } else {
-            copy.eqBandsMb = [0, 0, 0, 0, 0]
-        }
-        return copy
-    }
-
-    private static let key = "app_settings_v1"
-
-    static func load(defaults: UserDefaults = .standard) -> AppSettings {
-        guard let data = defaults.data(forKey: key),
-              let decoded = try? JSONDecoder().decode(AppSettings.self, from: data) else {
-            return AppSettings()
-        }
-        return decoded.clamped()
-    }
-
-    static func save(_ settings: AppSettings, defaults: UserDefaults = .standard) {
-        if let data = try? JSONEncoder().encode(settings.clamped()) {
-            defaults.set(data, forKey: key)
-        }
     }
 }

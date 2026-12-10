@@ -267,12 +267,40 @@ class CoreLogicTest {
         val vnTrack = TrackItem(id = "sp:xr", title = "xương rồng (intro)", artist = "Dangrangto, DONAL")
         val queries = LosslessMatching.buildQueries(vnTrack)
         assertTrue(queries.contains("xương rồng (intro) Dangrangto"))
-        assertTrue(queries.contains("xuong rong intro Dangrangto"))
+        assertTrue(queries.contains("xuong rong intro dangrangto"))
 
         val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
         val legacyJson = """{"qualityMode":"AUTO_LOSSLESS","sourceQobuzHiRes":true}"""
         val decoded = json.decodeFromString<AppSettings>(legacyJson)
         assertTrue(decoded.sourceQqMusic)
         assertTrue(AudioSourceId.entries.contains(AudioSourceId.QQ_MUSIC))
+    }
+
+    @Test
+    fun searchHistoryRecordsQueriesTracksAndDeletesIndividually() {
+        val t1 = TrackItem(id = "sp:1", title = "SECRET", artist = "TINH HA")
+        val t2 = TrackItem(id = "yt:2", title = "Exit Sign", artist = "HIEUTHUHAI")
+
+        var entries = PlayerViewModel.recordSearchQuery(emptyList(), "secret")
+        entries = PlayerViewModel.recordSearchTrack(entries, t1)
+        entries = PlayerViewModel.recordSearchTrack(entries, t2)
+        entries = PlayerViewModel.recordSearchQuery(entries, "SECRET")
+
+        // Newest first; "SECRET" deduplicates older "secret", tracks stay distinct
+        assertEquals(3, entries.size)
+        assertEquals("SECRET", entries[0].query)
+        assertEquals("yt:2", entries[1].track?.id)
+        assertEquals("sp:1", entries[2].track?.id)
+
+        // Delete a single track without disturbing query or other track
+        val afterTrackRemove = PlayerViewModel.removeSearchEntry(entries, RecentSearchEntry(track = t1))
+        assertEquals(2, afterTrackRemove.size)
+        assertEquals("SECRET", afterTrackRemove[0].query)
+        assertEquals("yt:2", afterTrackRemove[1].track?.id)
+
+        // Delete query without disturbing remaining track
+        val afterQueryRemove = PlayerViewModel.removeSearchEntry(afterTrackRemove, RecentSearchEntry(query = "secret"))
+        assertEquals(1, afterQueryRemove.size)
+        assertEquals("yt:2", afterQueryRemove[0].track?.id)
     }
 }

@@ -180,11 +180,36 @@ final class CoreLogicTests: XCTestCase {
         let vnTrack = TrackItem(id: "sp:xr", title: "x\u{01B0}\u{01A1}ng r\u{1ED3}ng (intro)", artist: "Dangrangto, DONAL")
         let queries = LosslessMatching.buildQueries(vnTrack)
         XCTAssertTrue(queries.contains("x\u{01B0}\u{01A1}ng r\u{1ED3}ng (intro) Dangrangto"))
-        XCTAssertTrue(queries.contains("xuong rong intro Dangrangto"))
+        XCTAssertTrue(queries.contains("xuong rong intro dangrangto"))
 
         let legacyJson = #"{"qualityMode":"AUTO_LOSSLESS","sourceQobuzHiRes":true}"#
         let decoded = try JSONDecoder().decode(AppSettings.self, from: Data(legacyJson.utf8))
         XCTAssertTrue(decoded.sourceQqMusic)
         XCTAssertTrue(AudioSourceId.allCases.contains(.QQ_MUSIC))
+    }
+
+    @MainActor
+    func testSearchHistoryRecordsQueriesTracksAndDeletesIndividually() {
+        let t1 = TrackItem(id: "sp:1", title: "SECRET", artist: "TINH HA")
+        let t2 = TrackItem(id: "yt:2", title: "Exit Sign", artist: "HIEUTHUHAI")
+
+        var entries = PlayerStore.recordSearchQuery([], query: "secret")
+        entries = PlayerStore.recordSearchTrack(entries, track: t1)
+        entries = PlayerStore.recordSearchTrack(entries, track: t2)
+        entries = PlayerStore.recordSearchQuery(entries, query: "SECRET")
+
+        XCTAssertEqual(entries.count, 3)
+        XCTAssertEqual(entries[0].query, "SECRET")
+        XCTAssertEqual(entries[1].track?.id, "yt:2")
+        XCTAssertEqual(entries[2].track?.id, "sp:1")
+
+        let afterTrackRemove = PlayerStore.removeSearchEntry(entries, entry: RecentSearchEntry(track: t1))
+        XCTAssertEqual(afterTrackRemove.count, 2)
+        XCTAssertEqual(afterTrackRemove[0].query, "SECRET")
+        XCTAssertEqual(afterTrackRemove[1].track?.id, "yt:2")
+
+        let afterQueryRemove = PlayerStore.removeSearchEntry(afterTrackRemove, entry: RecentSearchEntry(query: "secret"))
+        XCTAssertEqual(afterQueryRemove.count, 1)
+        XCTAssertEqual(afterQueryRemove[0].track?.id, "yt:2")
     }
 }

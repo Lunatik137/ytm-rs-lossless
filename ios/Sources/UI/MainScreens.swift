@@ -306,7 +306,7 @@ struct SearchScreen: View {
                                     }
                                 ) {
                                     dismissKeyboard()
-                                    store.playQueue(res.tracks, startIndex: idx)
+                                    store.playFromSearch(res.tracks, startIndex: idx)
                                 }
                             }
                         }
@@ -332,12 +332,28 @@ struct SearchScreen: View {
                             }
                         }
                     } else {
-                        if store.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !store.recentSearches.isEmpty {
+                        if store.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !store.recentSearchEntries.isEmpty {
                             SectionHeaderView(title: "Tìm kiếm gần đây")
-                            ForEach(store.recentSearches, id: \.self) { term in
-                                suggestionRow(text: term, isHistory: true) {
-                                    dismissKeyboard()
-                                    store.submitSearch(term)
+                            ForEach(store.recentSearchEntries) { entry in
+                                if let track = entry.track {
+                                    recentSearchTrackRow(
+                                        track: track,
+                                        highlight: store.currentTrack?.id == track.id,
+                                        accent: accent,
+                                        onDelete: { store.removeRecentSearchEntry(entry) }
+                                    ) {
+                                        dismissKeyboard()
+                                        store.playFromSearch([track], startIndex: 0)
+                                    }
+                                } else if !entry.query.isEmpty {
+                                    suggestionRow(
+                                        text: entry.query,
+                                        isHistory: true,
+                                        onDelete: { store.removeRecentSearchEntry(entry) }
+                                    ) {
+                                        dismissKeyboard()
+                                        store.submitSearch(entry.query)
+                                    }
                                 }
                             }
                         }
@@ -352,7 +368,7 @@ struct SearchScreen: View {
                             ForEach(store.suggest.hits) { hit in
                                 Button {
                                     dismissKeyboard()
-                                    store.openCard(hit)
+                                    store.openSearchHit(hit)
                                 } label: {
                                     HStack(spacing: 12) {
                                         AsyncArtworkView(urlString: hit.thumb, cornerRadius: hit.round ? 24 : 8)
@@ -385,27 +401,90 @@ struct SearchScreen: View {
         }
     }
 
-    private func suggestionRow(text: String, isHistory: Bool, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            HStack(spacing: 12) {
-                Image(systemName: isHistory ? "clock.arrow.circlepath" : "magnifyingglass")
-                    .font(.system(size: 15))
-                    .foregroundColor(AppColors.textSecondary)
-                    .frame(width: 22)
-                Text(text)
-                    .font(.system(size: 14.5))
-                    .foregroundColor(.white)
-                    .lineLimit(1)
-                Spacer()
-                Image(systemName: "arrow.up.left")
-                    .font(.system(size: 13))
-                    .foregroundColor(AppColors.textMuted)
+    private func suggestionRow(
+        text: String,
+        isHistory: Bool,
+        onDelete: (() -> Void)? = nil,
+        action: @escaping () -> Void
+    ) -> some View {
+        HStack(spacing: 8) {
+            Button(action: action) {
+                HStack(spacing: 12) {
+                    Image(systemName: isHistory ? "clock.arrow.circlepath" : "magnifyingglass")
+                        .font(.system(size: 15))
+                        .foregroundColor(AppColors.textSecondary)
+                        .frame(width: 22)
+                    Text(text)
+                        .font(.system(size: 14.5))
+                        .foregroundColor(.white)
+                        .lineLimit(1)
+                    Spacer()
+                    if onDelete == nil {
+                        Image(systemName: "arrow.up.left")
+                            .font(.system(size: 13))
+                            .foregroundColor(AppColors.textMuted)
+                    }
+                }
+                .padding(.vertical, 10)
+                .contentShape(Rectangle())
             }
-            .padding(.horizontal, 18)
-            .padding(.vertical, 10)
-            .contentShape(Rectangle())
+            .buttonStyle(.plain)
+
+            if let onDelete = onDelete {
+                Button(action: onDelete) {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundColor(AppColors.textSecondary)
+                        .frame(width: 32, height: 32)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
         }
-        .buttonStyle(.plain)
+        .padding(.leading, 18)
+        .padding(.trailing, onDelete != nil ? 10 : 18)
+    }
+
+    private func recentSearchTrackRow(
+        track: TrackItem,
+        highlight: Bool,
+        accent: Color,
+        onDelete: @escaping () -> Void,
+        onTap: @escaping () -> Void
+    ) -> some View {
+        HStack(spacing: 8) {
+            Button(action: onTap) {
+                HStack(spacing: 12) {
+                    AsyncArtworkView(urlString: YtmEngine.upscaleThumb(track.thumb, px: 544), cornerRadius: 8)
+                        .frame(width: 46, height: 46)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(track.title)
+                            .font(.system(size: 14.5, weight: .semibold))
+                            .foregroundColor(highlight ? accent : .white)
+                            .lineLimit(1)
+                        Text("Bài hát · \(track.artist)")
+                            .font(.system(size: 12.5))
+                            .foregroundColor(AppColors.textSecondary)
+                            .lineLimit(1)
+                    }
+                    Spacer()
+                }
+                .padding(.vertical, 6)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            Button(action: onDelete) {
+                Image(systemName: "xmark")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundColor(AppColors.textSecondary)
+                    .frame(width: 32, height: 32)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.leading, 16)
+        .padding(.trailing, 10)
     }
 }
 
