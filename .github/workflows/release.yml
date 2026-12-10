@@ -86,93 +86,6 @@ jobs:
           echo "version=${VER}" >> "$GITHUB_OUTPUT"
           echo "sha=${SHA}" >> "$GITHUB_OUTPUT"
 
-  build-linux-x64:
-    needs: meta
-    runs-on: ubuntu-22.04
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ needs.meta.outputs.sha }}
-      - uses: actions/checkout@v4
-        with:
-          repository: vtungo7/ytm-rs-extensions
-          path: _exts
-
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-
-      - name: Install Linux build dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libasound2-dev libgtk-3-dev libwebkit2gtk-4.1-dev libxdo-dev libayatana-appindicator3-dev libdbus-1-dev
-
-      - name: Run unit tests
-        run: cargo test --locked
-
-      - name: Build release binary
-        run: cargo build --release --locked
-
-      - name: Package Linux tar.gz and deb
-        run: |
-          sed -i 's/\r$//' scripts/package-linux.sh
-          chmod +x scripts/package-linux.sh
-          ./scripts/package-linux.sh --version "${{ needs.meta.outputs.version }}" --arch x86_64 --bin target/release/ytm-rs --ext-dir _exts/extensions
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: dist-linux-x64
-          path: |
-            dist/*.tar.gz
-            dist/*.deb
-
-  build-macos:
-    needs: meta
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: arm64
-            target: aarch64-apple-darwin
-            run_tests: true
-          - arch: x86_64
-            target: x86_64-apple-darwin
-            run_tests: false
-    runs-on: macos-latest
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ needs.meta.outputs.sha }}
-      - uses: actions/checkout@v4
-        with:
-          repository: vtungo7/ytm-rs-extensions
-          path: _exts
-
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
-
-      - uses: Swatinem/rust-cache@v2
-
-      - name: Run unit tests
-        if: matrix.run_tests
-        run: cargo test --locked
-
-      - name: Build release binary
-        run: cargo build --release --locked --target ${{ matrix.target }}
-
-      - name: Package macOS .dmg and .app.zip
-        run: |
-          sed -i '' 's/\r$//' scripts/package-macos.sh || true
-          chmod +x scripts/package-macos.sh
-          ./scripts/package-macos.sh --version "${{ needs.meta.outputs.version }}" --arch "${{ matrix.arch }}" --bin "target/${{ matrix.target }}/release/ytm-rs" --ext-dir _exts/extensions
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: dist-macos-${{ matrix.arch }}
-          path: |
-            dist/*.dmg
-            dist/*.app.zip
-
   build-windows-x64:
     needs: meta
     runs-on: windows-latest
@@ -391,7 +304,7 @@ jobs:
           path: dist/Spotube-*-ios-unsigned.ipa
 
   release:
-    needs: [meta, build-linux-x64, build-macos, build-windows-x64, build-android, build-ios]
+    needs: [meta, build-windows-x64, build-android, build-ios]
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/download-artifact@v4
@@ -406,12 +319,6 @@ jobs:
             "Spotube-setup-${V}-win64.exe"
             "Spotube-portable-${V}-win64.zip"
             "ytm-rs-lossless-${V}-source.zip"
-            "ytm-rs-exp-portable-${V}-linux-x86_64.tar.gz"
-            "ytm-rs-exp_${V}_amd64.deb"
-            "ytm-rs-exp-${V}-macos-arm64.dmg"
-            "ytm-rs-exp-${V}-macos-arm64.app.zip"
-            "ytm-rs-exp-${V}-macos-x86_64.dmg"
-            "ytm-rs-exp-${V}-macos-x86_64.app.zip"
             "Spotube-${V}-android.apk"
             "Spotube-${V}-ios-unsigned.ipa"
           )
@@ -457,7 +364,7 @@ jobs:
           echo "draft=${DRAFT}" >> "$GITHUB_OUTPUT"
 
           cat > /tmp/release_body.md <<EOF
-          ## Spotube ${TAG} (Windows / Linux / macOS / Android / iOS)
+          ## Spotube ${TAG} (Windows / Android / iOS)
 
           Commit: \`${SHA}\`
           Release Gate: **${STATUS_LINE}**
@@ -478,14 +385,13 @@ jobs:
             - Current APK cert SHA-256: \`${ANDROID_NEW_SHA}\`
             - Direct in-place upgrade over \`v0.4.4\` compatible: **${ANDROID_OK}** $( [[ "$ANDROID_OK" != "true" ]] && echo "(BLOCKED: \`v0.4.4\` was signed with an ephemeral GitHub runner debug keystore and no persistent keystore secret exists in repository secrets; installing over \`v0.4.4\` requires uninstalling the old APK or signing with the original key.)" )
           - **iOS (\`Spotube-${VER}-ios-unsigned.ipa\`):** Built and simulator unit-tested cleanly; **unsigned IPA** (\`CODE_SIGNING_ALLOWED=NO\`) — requires user re-signing/sideloading (no direct App Store/AltStore/Sideloadly key-verified in-place upgrade claim).
-          - **Linux / macOS:** Experimental desktop builds with SHA-256 verification included in \`SHA256SUMS.txt\`.
           EOF
 
       - name: Create or Update GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ needs.meta.outputs.tag }}
-          name: Spotube ${{ needs.meta.outputs.tag }} (Windows / Linux / macOS / Android / iOS)
+          name: Spotube ${{ needs.meta.outputs.tag }} (Windows / Android / iOS)
           draft: ${{ steps.gate.outputs.draft == 'true' }}
           generate_release_notes: false
           body_path: /tmp/release_body.md

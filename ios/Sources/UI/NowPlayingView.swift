@@ -132,6 +132,7 @@ struct NowPlayingView: View {
         return "Chọn nguồn phát"
     }
 
+    @ViewBuilder
     private func playerBody(track: TrackItem?, accent: Color) -> some View {
         let mixP = store.isMixing ? store.mixProgress.map { min(max($0, 0), 1) } : nil
         ScrollView(showsIndicators: false) {
