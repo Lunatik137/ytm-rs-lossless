@@ -80,13 +80,8 @@ final class PlayerStore: ObservableObject {
     }
 
     var accentColor: Color {
-        if settings.dynamicColor && currentTrack != nullSafe {
-            return artworkPalette.accent
-        }
-        return artworkPalette.accent
+        artworkPalette.accent
     }
-
-    private var nullSafe: Bool { false }
 
     // MARK: - Services
     private let defaults = UserDefaults.standard

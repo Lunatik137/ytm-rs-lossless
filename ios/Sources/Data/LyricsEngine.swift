@@ -276,7 +276,7 @@ final class LyricsEngine {
     }
 
     private func cleanTitleForSearch(_ title: String) -> String {
-        var s = LosslessMatching.cleanTitle(title)
+        let s = LosslessMatching.cleanTitle(title)
         return s.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
