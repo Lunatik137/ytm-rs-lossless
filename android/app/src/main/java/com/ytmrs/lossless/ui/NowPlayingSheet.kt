@@ -1,7 +1,10 @@
 package com.ytmrs.lossless.ui
 
 import android.app.Activity
+import android.provider.Settings
 import android.view.WindowManager
+import androidx.compose.animation.core.*
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -19,10 +22,14 @@ import androidx.compose.runtime.*
 import kotlinx.coroutines.launch
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -30,9 +37,14 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import com.ytmrs.lossless.data.ThemePreset
+import com.ytmrs.lossless.data.TransitionMode
 import com.ytmrs.lossless.data.YtmEngine
 import com.ytmrs.lossless.player.AppUiState
 import com.ytmrs.lossless.player.PlayerViewModel
+import kotlin.math.PI
+import kotlin.math.cos
+import kotlin.math.roundToInt
+import kotlin.math.sin
 
 private enum class NpTab { PLAYER, UP_NEXT, LYRICS }
 
@@ -43,9 +55,24 @@ fun NowPlayingSheet(
     onDismiss: () -> Unit
 ) {
     val track = state.currentTrack ?: return
-    val palette = rememberAnimatedPalette(state.artworkPalette)
+    val targetPalette = rememberAnimatedPalette(state.artworkPalette)
+    val mixP = if (state.isMixing) state.mixProgress?.coerceIn(0f, 1f) else null
+    val palette = if (mixP != null && state.previousTrackPalette != null) {
+        ArtworkPalette(
+            primary = lerp(state.previousTrackPalette.primary, targetPalette.primary, mixP),
+            secondary = lerp(state.previousTrackPalette.secondary, targetPalette.secondary, mixP),
+            deep = lerp(state.previousTrackPalette.deep, targetPalette.deep, mixP),
+            glow = lerp(state.previousTrackPalette.glow, targetPalette.glow, mixP)
+        )
+    } else targetPalette
     val accent = palette.primary
     val amoled = state.settings.themePreset == ThemePreset.AMOLED
+    val context = LocalContext.current
+    val reduceMotion = remember(context) {
+        runCatching {
+            Settings.Global.getFloat(context.contentResolver, Settings.Global.ANIMATOR_DURATION_SCALE, 1f) == 0f
+        }.getOrDefault(false)
+    }
     val tabs = remember { NpTab.entries }
     val pagerState = rememberPagerState(initialPage = 0, pageCount = { tabs.size })
     val pagerScope = rememberCoroutineScope()
@@ -82,7 +109,7 @@ fun NowPlayingSheet(
     ) {
         KawarpMeshBackground(
             palette = palette,
-            animated = state.settings.kawarpMesh,
+            animated = state.settings.kawarpMesh && !reduceMotion,
             amoled = amoled,
             modifier = Modifier.fillMaxSize()
         )
@@ -236,6 +263,19 @@ fun NowPlayingSheet(
                                     contentScale = ContentScale.Crop,
                                     modifier = Modifier.fillMaxSize()
                                 )
+                                if (mixP != null && !state.previousTrackThumb.isNullOrBlank()) {
+                                    val fadeOut = cos(mixP * (PI.toFloat() / 2f)).coerceIn(0f, 1f)
+                                    if (fadeOut > 0.01f) {
+                                        AsyncImage(
+                                            model = YtmEngine.upscaleThumb(state.previousTrackThumb, 720),
+                                            contentDescription = null,
+                                            contentScale = ContentScale.Crop,
+                                            modifier = Modifier
+                                                .fillMaxSize()
+                                                .alpha(fadeOut)
+                                        )
+                                    }
+                                }
                             }
 
                             Spacer(Modifier.height(18.dp))
@@ -272,6 +312,9 @@ fun NowPlayingSheet(
 
                             Spacer(Modifier.height(10.dp))
                             val sliderVal = draggingFraction ?: state.progressFraction
+                            val sliderTrackColor = if (mixP != null) {
+                                lerp(accent, palette.glow, (0.5f + 0.5f * sin(mixP * PI.toFloat())))
+                            } else accent
                             Slider(
                                 value = sliderVal,
                                 onValueChange = { draggingFraction = it },
@@ -281,17 +324,36 @@ fun NowPlayingSheet(
                                 },
                                 colors = SliderDefaults.colors(
                                     thumbColor = Color.White,
-                                    activeTrackColor = accent,
+                                    activeTrackColor = sliderTrackColor,
                                     inactiveTrackColor = Color.White.copy(alpha = 0.22f)
                                 ),
                                 modifier = Modifier.fillMaxWidth()
                             )
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
                             ) {
                                 val shownPos = draggingFraction?.let { (it * state.durationMs).toLong() } ?: state.positionMs
                                 Text(fmtMs(shownPos), color = Color.White.copy(alpha = 0.7f), fontSize = 12.sp)
+                                if (mixP != null) {
+                                    MixingGlassBadge(
+                                        progress = mixP,
+                                        bpm = state.mixBpm,
+                                        accent = accent,
+                                        prevAccent = state.previousTrackPalette?.primary ?: accent,
+                                        reduceMotion = reduceMotion
+                                    )
+                                } else if (state.qualityBadge.isNotBlank()) {
+                                    Text(
+                                        text = state.qualityBadge,
+                                        color = Color.White.copy(alpha = 0.55f),
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
                                 Text(fmtMs(state.durationMs), color = Color.White.copy(alpha = 0.7f), fontSize = 12.sp)
                             }
 
@@ -429,12 +491,47 @@ fun NowPlayingSheet(
                                 .padding(horizontal = 20.dp)
                         ) {
                             Spacer(Modifier.height(8.dp))
-                            Text(
-                                text = "Tiếp theo (${state.queue.size})",
-                                color = Color.White,
-                                fontSize = 18.sp,
-                                fontWeight = FontWeight.Bold
-                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "Tiếp theo (${state.queue.size})",
+                                    color = Color.White,
+                                    fontSize = 18.sp,
+                                    fontWeight = FontWeight.Bold
+                                )
+                                Row(
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    IconButton(onClick = { vm.toggleShuffle() }, modifier = Modifier.size(34.dp)) {
+                                        Icon(
+                                            Icons.Rounded.Shuffle,
+                                            contentDescription = "Trộn bài",
+                                            tint = if (state.shuffleEnabled) accent else Color.White.copy(alpha = 0.6f),
+                                            modifier = Modifier.size(19.dp)
+                                        )
+                                    }
+                                    IconButton(onClick = { vm.toggleRepeatOne() }, modifier = Modifier.size(34.dp)) {
+                                        Icon(
+                                            Icons.Rounded.RepeatOne,
+                                            contentDescription = "Lặp 1 bài",
+                                            tint = if (state.repeatOne) accent else Color.White.copy(alpha = 0.6f),
+                                            modifier = Modifier.size(19.dp)
+                                        )
+                                    }
+                                    val amOn = state.settings.transitionMode == TransitionMode.AUTOMIX
+                                    FeatureChip(
+                                        text = "AutoMix",
+                                        active = amOn,
+                                        accent = accent
+                                    ) {
+                                        vm.toggleAutoMixFromUpNext()
+                                    }
+                                }
+                            }
                             Spacer(Modifier.height(10.dp))
                             LazyColumn(modifier = Modifier.weight(1f)) {
                                 itemsIndexed(state.queue) { idx, item ->
@@ -511,6 +608,66 @@ fun NowPlayingSheet(
                 vm = vm,
                 onOpenTrackDetail = { vm.openTrackDetail(track) },
                 onDismiss = { vm.openSourceSwitcher(false) }
+            )
+        }
+    }
+}
+
+@Composable
+private fun MixingGlassBadge(
+    progress: Float,
+    bpm: Float?,
+    accent: Color,
+    prevAccent: Color,
+    reduceMotion: Boolean
+) {
+    val inf = rememberInfiniteTransition(label = "mixShimmer")
+    val shimmerPhase by inf.animateFloat(
+        initialValue = 0f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 1600, easing = LinearEasing),
+            repeatMode = RepeatMode.Restart
+        ),
+        label = "shimmerX"
+    )
+    val t = if (reduceMotion) 0.5f else shimmerPhase
+    val rimStart = lerp(prevAccent, accent, progress)
+    val rimEnd = lerp(Color.White.copy(alpha = 0.85f), accent, 0.45f)
+    val brush = Brush.horizontalGradient(
+        colors = listOf(
+            rimStart.copy(alpha = 0.55f),
+            rimEnd.copy(alpha = 0.92f),
+            rimStart.copy(alpha = 0.55f)
+        )
+    )
+    val label = if (bpm != null && bpm in 40f..220f) {
+        "Mixing · ${bpm.roundToInt()} BPM"
+    } else {
+        "Mixing"
+    }
+    Surface(
+        shape = RoundedCornerShape(50),
+        color = Color(0xCC12141E),
+        border = BorderStroke(1.dp, brush)
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp)
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(7.dp)
+                    .clip(CircleShape)
+                    .background(if (t > 0.5f) rimEnd else rimStart)
+            )
+            Text(
+                text = label,
+                color = Color.White,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1
             )
         }
     }

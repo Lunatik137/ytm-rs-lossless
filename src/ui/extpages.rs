@@ -937,10 +937,11 @@ fn source_chip_badge(app: &App) -> Option<(Vec<crate::ext::ExtSnapshot>, Option<
     let any_needs_auth = snaps.iter().any(|s| s.enabled && s.auth_state.needs_auth.is_some());
 
     let chip_text = match &info {
-        Some(i) if i.lossless => match i.bit_depth {
-            Some(b) => format!("FLAC {b}b"),
-            None => "FLAC".into(),
-        },
+        Some(i) if i.lossless => {
+            let depth = i.bit_depth.map_or(String::new(), |b| format!(" {b}b"));
+            let path_tag = if app.bit_perfect { "BP" } else if app.audio.status.is_mixing() { "MIX" } else { "DSP" };
+            format!("{}{depth} · {path_tag}", i.codec)
+        }
         Some(i) if i.ext_id.is_some() => match i.bitrate_kbps {
             Some(kbps) => format!("{} {kbps}k", i.codec),
             None => format!("EXT·{}", i.codec),
@@ -1008,8 +1009,15 @@ pub fn source_chip(app: &mut App, ui: &mut Ui, center_y: f32, right_x: f32) -> O
 
     let tip = match &info {
         Some(i) => {
+            let path_desc = if app.bit_perfect {
+                "Bit-Perfect output"
+            } else if app.audio.status.is_mixing() {
+                "AutoMix DSP active"
+            } else {
+                "DSP active"
+            };
             let base = format!(
-                "{}{}{} • {}",
+                "{}{}{} • {} ({path_desc})",
                 i.codec,
                 i.bitrate_kbps.map_or(String::new(), |k| format!(" {k} kbps")),
                 i.sample_rate.map_or(String::new(), |r| format!(" {:.1} kHz", r as f64 / 1000.0)),

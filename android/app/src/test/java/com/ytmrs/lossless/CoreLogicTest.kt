@@ -303,4 +303,129 @@ class CoreLogicTest {
         assertEquals(1, afterQueryRemove.size)
         assertEquals("yt:2", afterQueryRemove[0].track?.id)
     }
+
+    @Test
+    fun autoMixPlannerHandlesBpmMatchHalfTimeFallbackSequentialAlbumAndRepeatOne() {
+        val tail122 = com.ytmrs.lossless.player.BeatAnalysis(
+            bpm = 122f,
+            confidence = 0.75f,
+            beatPhaseMs = 0,
+            beatPeriodMs = 492,
+            leadingSilenceMs = 0,
+            trailingSilenceMs = 200,
+            naturalFadeMs = 1000
+        )
+        val head126 = com.ytmrs.lossless.player.BeatAnalysis(
+            bpm = 126f,
+            confidence = 0.72f,
+            beatPhaseMs = 140,
+            beatPeriodMs = 476,
+            leadingSilenceMs = 400,
+            trailingSilenceMs = 0,
+            naturalFadeMs = 0
+        )
+        val beatPlan = com.ytmrs.lossless.player.AutoMixPlanner.planAutoMix(
+            mode = TransitionMode.AUTOMIX,
+            crossfadeSecs = 6,
+            repeatOne = false,
+            sequentialAlbum = false,
+            tailA = tail122,
+            headB = head126,
+            remainingAMs = 16_000L
+        )
+        assertEquals(com.ytmrs.lossless.player.MixPlanKind.BEAT_MATCH, beatPlan.kind)
+        assertTrue(beatPlan.matched)
+        assertEquals(122f / 126f, beatPlan.initialTempoRatio, 0.002f)
+
+        // Half-time / double-time match: 140 -> 71 BPM => 70 / 71
+        val tail140 = tail122.copy(bpm = 140f)
+        val head71 = head126.copy(bpm = 71f, leadingSilenceMs = 250, beatPhaseMs = 80, beatPeriodMs = 845)
+        val halfPlan = com.ytmrs.lossless.player.AutoMixPlanner.planAutoMix(
+            mode = TransitionMode.AUTOMIX,
+            crossfadeSecs = 6,
+            repeatOne = false,
+            sequentialAlbum = false,
+            tailA = tail140,
+            headB = head71,
+            remainingAMs = 16_000L
+        )
+        assertEquals(com.ytmrs.lossless.player.MixPlanKind.BEAT_MATCH, halfPlan.kind)
+        assertEquals(70f / 71f, halfPlan.initialTempoRatio, 0.002f)
+
+        // Low confidence -> short equal-power fallback keeping musical intro intact
+        val fallbackPlan = com.ytmrs.lossless.player.AutoMixPlanner.planAutoMix(
+            mode = TransitionMode.AUTOMIX,
+            crossfadeSecs = 6,
+            repeatOne = false,
+            sequentialAlbum = false,
+            tailA = tail122,
+            headB = head126.copy(confidence = 0.05f),
+            remainingAMs = 16_000L
+        )
+        assertEquals(com.ytmrs.lossless.player.MixPlanKind.SHORT_EQUAL_POWER_FALLBACK, fallbackPlan.kind)
+        assertFalse(fallbackPlan.matched)
+        assertEquals(1.0f, fallbackPlan.initialTempoRatio, 0.001f)
+        assertEquals(400, fallbackPlan.entrySkipMs)
+
+        // Sequential album & Repeat One stay gapless
+        assertEquals(
+            com.ytmrs.lossless.player.MixPlanKind.GAPLESS_SEQUENTIAL_ALBUM,
+            com.ytmrs.lossless.player.AutoMixPlanner.planAutoMix(
+                TransitionMode.AUTOMIX, 6, repeatOne = false, sequentialAlbum = true, tail122, head126, 16_000L
+            ).kind
+        )
+        assertEquals(
+            com.ytmrs.lossless.player.MixPlanKind.GAPLESS_REPEAT_ONE,
+            com.ytmrs.lossless.player.AutoMixPlanner.planAutoMix(
+                TransitionMode.AUTOMIX, 6, repeatOne = true, sequentialAlbum = false, tail122, head126, 16_000L
+            ).kind
+        )
+
+        // Overlap headroom & tempo glide curve
+        val midGains = com.ytmrs.lossless.player.AutoMixPlanner.automixGains(0.5f)
+        assertTrue(midGains.first + midGains.second < 1.25f)
+        assertEquals(1.05f, com.ytmrs.lossless.player.AutoMixPlanner.automixTempoAt(0.3f, 1.05f), 0.001f)
+        assertEquals(1.0f, com.ytmrs.lossless.player.AutoMixPlanner.automixTempoAt(1.0f, 1.05f), 0.001f)
+    }
+
+    @Test
+    fun sequentialAlbumCheckAndTransitionModeMigration() {
+        val a1 = TrackItem(id = "t1", title = "One", artist = "Artist", album = "Album X")
+        val a2 = TrackItem(id = "t2", title = "Two", artist = "Artist", album = "Album X")
+        assertTrue(com.ytmrs.lossless.player.AutoMixPlanner.isSequentialAlbumPair(a1, a2, shuffled = false))
+        assertFalse(com.ytmrs.lossless.player.AutoMixPlanner.isSequentialAlbumPair(a1, a2, shuffled = true))
+
+        val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
+        val decoded = json.decodeFromString<AppSettings>("""{"qualityMode":"AUTO_LOSSLESS"}""")
+        assertEquals(TransitionMode.AUTOMIX, decoded.transitionMode)
+        assertEquals(5, decoded.crossfadeDurationSec)
+    }
+
+    @Test
+    fun autoMixTokenGuardsWideTempoGapFallbackAndRemainingCap() {
+        val tok = com.ytmrs.lossless.player.MixPrepareToken("songA", "songB", 7L)
+        assertEquals(tok, com.ytmrs.lossless.player.MixPrepareToken("songA", "songB", 7L))
+        assertNotEquals(tok, com.ytmrs.lossless.player.MixPrepareToken("songA", "songB", 8L))
+        assertNotEquals(tok, com.ytmrs.lossless.player.MixPrepareToken("songA", "songC", 7L))
+
+        val tail128 = com.ytmrs.lossless.player.BeatAnalysis(bpm = 128f, confidence = 0.8f, beatPeriodMs = 469)
+        val head90 = com.ytmrs.lossless.player.BeatAnalysis(bpm = 90f, confidence = 0.8f, beatPeriodMs = 667, leadingSilenceMs = 200)
+        // Tempo delta > 8% falls back cleanly to short equal-power blend without stretching pitch/tempo.
+        val wide = com.ytmrs.lossless.player.AutoMixPlanner.planAutoMix(
+            mode = TransitionMode.AUTOMIX,
+            crossfadeSecs = 9,
+            repeatOne = false,
+            sequentialAlbum = false,
+            tailA = tail128,
+            headB = head90,
+            remainingAMs = 2_400L
+        )
+        assertEquals(com.ytmrs.lossless.player.MixPlanKind.SHORT_EQUAL_POWER_FALLBACK, wide.kind)
+        assertEquals(1.0f, wide.initialTempoRatio, 0.001f)
+        assertTrue(wide.blendMs <= 2_400)
+
+        // Tempo glide stays inside +/- 8% bounds across [0, 1].
+        assertEquals(0.92f, com.ytmrs.lossless.player.AutoMixPlanner.automixTempoAt(0.2f, 0.80f), 0.001f)
+        assertEquals(1.08f, com.ytmrs.lossless.player.AutoMixPlanner.automixTempoAt(0.2f, 1.25f), 0.001f)
+    }
 }

@@ -8,6 +8,7 @@ mod account;
 mod actions;
 mod arrive;
 mod autoscroll;
+mod automix_fx;
 mod bar_swipe;
 mod collections;
 mod colorpick;
@@ -798,13 +799,21 @@ pub struct App {
     sponsorblock: bool,
     /// Play consecutive songs without a pause between them (Settings › Playback).
     gapless: bool,
+    /// Persisted playback transition mode (Off / Crossfade / AutoMix).
+    transition_mode: crate::mix::TransitionMode,
     /// Crossfade between songs, and over how many seconds.
     crossfade: bool,
     crossfade_secs: u32,
     /// Also crossfade when skipping or picking a song.
     crossfade_skips: bool,
-    /// Spotify-style AutoMix: beat/energy-aware blending + intro trim + bass-swap crossover.
+    /// Apple Music-style AutoMix enabled (mirrored with `transition_mode == TransitionMode::AutoMix`).
     automix: bool,
+    /// Stale-callback guard for 16s pre-prepare: `(from_track_id, to_track_id, queue_version)`.
+    pub(super) automix_prepare: Option<(String, String, u64)>,
+    /// Outgoing track snapshot used for dual-artwork morph & liquid-glass Mixing effects.
+    pub(super) automix_visual: Option<automix_fx::AutoMixVisual>,
+    /// Current UI clock in seconds (`ctx.input(|i| i.time)`), updated every frame.
+    pub(super) ui_time: f64,
     /// Audiophile Bit-Perfect mode: bypasses DSP/EQ/normalization/volume/resampling and matches output rate.
     bit_perfect: bool,
     /// Queue Mix selection (Similar, AI Mix, Artist, Album, Mood, Genre).
@@ -1367,12 +1376,26 @@ impl App {
             time_left: get("time_left").is_some_and(|v| v == "1"),
             sponsorblock: get("sponsorblock").is_some_and(|v| v == "1"),
             gapless: get("gapless").is_none_or(|v| v == "1"),
-            crossfade: get("crossfade").is_some_and(|v| v == "1"),
+            transition_mode: crate::mix::TransitionMode::migrate(
+                get("transition_mode").as_deref(),
+                get("crossfade").map(|v| v == "1"),
+                get("automix").map(|v| v == "1"),
+            ),
+            crossfade: matches!(
+                crate::mix::TransitionMode::migrate(get("transition_mode").as_deref(), get("crossfade").map(|v| v == "1"), get("automix").map(|v| v == "1")),
+                crate::mix::TransitionMode::Crossfade
+            ),
             handoff: false,
             sleep: None,
             crossfade_skips: get("crossfade_skips").is_some_and(|v| v == "1"),
             crossfade_secs: get("crossfade_secs").and_then(|v| v.parse().ok()).unwrap_or(5).clamp(1, CROSSFADE_MAX),
-            automix: get("automix").is_some_and(|v| v == "1"),
+            automix: matches!(
+                crate::mix::TransitionMode::migrate(get("transition_mode").as_deref(), get("crossfade").map(|v| v == "1"), get("automix").map(|v| v == "1")),
+                crate::mix::TransitionMode::AutoMix
+            ),
+            automix_prepare: None,
+            automix_visual: None,
+            ui_time: 0.0,
             bit_perfect: get("bit_perfect").is_some_and(|v| v == "1"),
             queue_mix_mode: get("queue_mix_mode").map(|v| crate::mix::QueueMixMode::from_key(&v)).unwrap_or_default(),
             eq_on: get("eq").is_some_and(|v| v == "1"),
@@ -2112,6 +2135,15 @@ impl eframe::App for App {
         theme::set_anim_speed(ctx, self.anim_speed);
         self.lyric_view.release_hidden(ctx.cumulative_pass_nr());
         let now = ctx.input(|i| i.time);
+        self.ui_time = now;
+        self.sync_transition_context();
+        if self.automix_visual.is_some()
+            && !self.audio.status.is_mixing()
+            && (now - self.automix_visual.as_ref().unwrap().started_at) > 0.35
+            && !self.buffering
+        {
+            self.automix_visual = None;
+        }
         let focused = ctx.input(|i| i.focused);
         let refocused = window_refocused(&mut self.was_focused, focused);
         if refocused && self.ratings.refresh_if_stale(now) {
@@ -2307,6 +2339,15 @@ impl eframe::App for App {
         self.rating_settings.share_unlike_settings(&ctx, self.backend.api().epoch());
         crate::shader::set_glass_on(self.glass_on);
         let now = ctx.input(|i| i.time);
+        self.ui_time = now;
+        self.sync_transition_context();
+        if self.automix_visual.is_some()
+            && !self.audio.status.is_mixing()
+            && (now - self.automix_visual.as_ref().unwrap().started_at) > 0.35
+            && !self.buffering
+        {
+            self.automix_visual = None;
+        }
         self.sync_ratings(&ctx, now);
         recognize::popout(self, &ctx);
         // In the tray, or minimized: nothing would be seen, so nothing is drawn. eframe skips
@@ -2813,6 +2854,7 @@ impl eframe::App for App {
         storage.set_string("download_liked", b(self.download_liked));
         storage.set_string("kept_downloaded", serde_json::to_string(&self.kept_downloaded).unwrap_or_default());
         storage.set_string("gapless", b(self.gapless));
+        storage.set_string("transition_mode", self.transition_mode.key().to_owned());
         storage.set_string("crossfade", b(self.crossfade));
         storage.set_string("crossfade_secs", self.crossfade_secs.to_string());
         storage.set_string("crossfade_skips", b(self.crossfade_skips));

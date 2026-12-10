@@ -42,6 +42,7 @@ final class PlayerStore: ObservableObject {
 
     @Published var queue: [TrackItem] = []
     @Published var queueIndex: Int = 0
+    @Published var queueVersion: UInt64 = 0
     @Published var isPlaying: Bool = false
     @Published var isBuffering: Bool = false
     @Published var isResolving: Bool = false
@@ -55,6 +56,14 @@ final class PlayerStore: ObservableObject {
     @Published var resolveTrace: [ResolveTraceEntry] = []
     @Published var resolveMs: Int64 = 0
     @Published var probingSources: Bool = false
+
+    @Published var mixState: MixLifecycleState = .idle
+    @Published var mixProgress: Float? = nil
+    @Published var mixBpm: Float? = nil
+    @Published var previousTrackThumb: String? = nil
+    @Published var previousTrackPalette: ArtworkPalette? = nil
+
+    var isMixing: Bool { mixState == .mixing && mixProgress != nil }
 
     @Published var shuffleEnabled: Bool = false
     @Published var repeatOne: Bool = false
@@ -98,12 +107,22 @@ final class PlayerStore: ObservableObject {
     private var searchSubmitted = false
     private var collectionTask: Task<Void, Never>?
     private var playTask: Task<Void, Never>?
+    private var prepareTask: Task<Void, Never>?
+    private var tailScanTask: Task<Void, Never>?
     private var probeTask: Task<Void, Never>?
     private var paletteTask: Task<Void, Never>?
     private var translateTask: Task<Void, Never>?
     private var downloadTasks: [String: Task<Void, Never>] = [:]
     private var sleepTimerTask: Task<Void, Never>?
     private var activePlaySeq: UInt64 = 0
+    private var activePrepareToken: MixPrepareToken? = nil
+    private var activePlan: AutoMixPlan? = nil
+    private var preparedNextIdx: Int = -1
+    private var preparedStream: ResolvedAudio? = nil
+    private var preparedLyrics: LyricsResponse? = nil
+    private var promotedToken: MixPrepareToken? = nil
+    private var tailScanKey: String? = nil
+    private var tailBeat: BeatAnalysis? = nil
     private var localLikedYt: [TrackItem] = []
     private var localLikedSp: [TrackItem] = []
     private var localUnlikedIds: Set<String> = []
@@ -270,12 +289,38 @@ final class PlayerStore: ObservableObject {
             if let a = self.abLoopStartMs, let b = self.abLoopEndMs, b > a + 500, posMs >= b, playing {
                 self.playerEngine.seek(toMs: a)
             }
+            self.evaluateAutoMixTick(posMs: posMs, durMs: effectiveDur)
+        }
+        playerEngine.onMixPrepared = { [weak self] tok in
+            guard let self, self.activePrepareToken == tok, self.queueVersion == tok.queueVersion else { return }
+            if self.mixState == .preparing {
+                self.mixState = .ready
+            }
+        }
+        playerEngine.onMixFailed = { [weak self] tok in
+            guard let self, self.activePrepareToken == tok else { return }
+            self.activePrepareToken = nil
+            if self.mixState == .preparing || self.mixState == .ready {
+                self.mixState = .idle
+            }
+        }
+        playerEngine.onMixProgress = { [weak self] p in
+            guard let self else { return }
+            self.mixState = .mixing
+            self.mixProgress = p
+        }
+        playerEngine.onMixCompleted = { [weak self] tok in
+            self?.promoteCompletedMix(token: tok)
+        }
+        playerEngine.onMixInterrupted = { [weak self] in
+            self?.cancelMixState()
         }
         playerEngine.onEnded = { [weak self] in
             self?.handleTrackEnded()
         }
         playerEngine.onError = { [weak self] msg in
             guard let self else { return }
+            self.cancelMixState()
             self.isBuffering = false
             self.isResolving = false
             self.error = "Lỗi phát nhạc: \(msg)"
@@ -283,6 +328,210 @@ final class PlayerStore: ObservableObject {
         playerEngine.onRemoteNext = { [weak self] in self?.nextTrack() }
         playerEngine.onRemotePrevious = { [weak self] in self?.prevTrack() }
         playerEngine.onRemoteToggle = { [weak self] in self?.togglePlayPause() }
+    }
+
+    private func evaluateAutoMixTick(posMs: Int64, durMs: Int64) {
+        if playerEngine.isMixingActive { return }
+        guard let curr = currentTrack else { return }
+        let mode = settings.transitionMode
+        guard mode != .OFF, !repeatOne, !sleepAfterCurrentTrack, isPlaying, durMs > 6000 else { return }
+
+        let remMs = max(durMs - posMs, 0)
+
+        // Tail PCM scan (~30s before end) off main actor
+        if let active = activeAudio, !active.isHls, remMs <= 30_000, tailScanKey != active.url, let url = URL(string: active.url) {
+            let key = active.url
+            tailScanKey = key
+            tailScanTask?.cancel()
+            tailScanTask = Task {
+                let scanned = await AudioPcmAnalyzerActor.shared.analyzeTail(key: key, url: url, durationMs: durMs, isHls: active.isHls)
+                if !Task.isCancelled && self.tailScanKey == key {
+                    self.tailBeat = scanned
+                }
+            }
+        }
+
+        let nextIdx = queueIndex + 1
+        guard !shuffleEnabled, nextIdx < queue.count else { return }
+        let nextTrack = queue[nextIdx]
+        if mode == .AUTOMIX && AutoMixPlanner.isSequentialAlbumPair(curr: curr, next: nextTrack, shuffled: shuffleEnabled) {
+            return
+        }
+
+        let tok = MixPrepareToken(fromId: curr.id, toId: nextTrack.id, queueVersion: queueVersion)
+        if remMs <= AutoMixPlanner.prepareLeadMs, activePrepareToken != tok, abLoopStartMs == nil {
+            prepareUpcomingTrackB(token: tok, nextIdx: nextIdx, nextTrack: nextTrack)
+        }
+
+        if activePrepareToken == tok, playerEngine.isStandbyReady(for: tok) {
+            let headKey = preparedStream?.url ?? nextTrack.id
+            let cachedHeadTask = preparedStream
+            let plan = AutoMixPlanner.planAutoMix(
+                mode: mode,
+                crossfadeSecs: settings.crossfadeDurationSec,
+                repeatOne: repeatOne,
+                sequentialAlbum: AutoMixPlanner.isSequentialAlbumPair(curr: curr, next: nextTrack, shuffled: shuffleEnabled),
+                tailA: tailBeat,
+                headB: cachedHeadSync[headKey],
+                remainingAMs: remMs
+            )
+            _ = cachedHeadTask
+            activePlan = plan
+            if plan.blendMs > 0 && remMs <= Int64(plan.blendMs) {
+                if playerEngine.beginAutoMix(token: tok, plan: plan, normalizeVolume: settings.normalizeVolume) {
+                    previousTrackThumb = curr.thumb
+                    previousTrackPalette = artworkPalette
+                    mixBpm = plan.effectiveBBpm ?? tailBeat?.bpm
+                    mixState = .mixing
+                    mixProgress = 0.001
+                }
+            }
+        }
+    }
+
+    private var cachedHeadSync: [String: BeatAnalysis] = [:]
+
+    private func prepareUpcomingTrackB(token: MixPrepareToken, nextIdx: Int, nextTrack: TrackItem) {
+        prepareTask?.cancel()
+        activePrepareToken = token
+        preparedNextIdx = nextIdx
+        preparedStream = nil
+        preparedLyrics = nil
+        promotedToken = nil
+        mixState = .preparing
+
+        prepareTask = Task {
+            async let lyrFetch = lyricsEngine.fetch(track: nextTrack)
+            do {
+                let res = try await resolver.resolve(track: nextTrack, settings: settings, preferredSource: .AUTO)
+                let fetchedLyr = await lyrFetch
+                guard !Task.isCancelled, self.activePrepareToken == token, self.queueVersion == token.queueVersion else {
+                    return
+                }
+                let stream = res.selected
+                self.preparedStream = stream
+                self.preparedLyrics = fetchedLyr
+
+                var headBeat: BeatAnalysis? = nil
+                if self.settings.transitionMode == .AUTOMIX, !stream.isHls, let url = URL(string: stream.url) {
+                    headBeat = await AudioPcmAnalyzerActor.shared.analyzeHead(key: stream.url, url: url, isHls: stream.isHls)
+                    if let headBeat {
+                        self.cachedHeadSync[stream.url] = headBeat
+                    }
+                }
+                guard !Task.isCancelled, self.activePrepareToken == token, self.queueVersion == token.queueVersion else {
+                    return
+                }
+                guard let streamUrl = URL(string: stream.url) else {
+                    self.activePrepareToken = nil
+                    self.mixState = .idle
+                    return
+                }
+                let hint = AutoMixPlanner.planAutoMix(
+                    mode: self.settings.transitionMode,
+                    crossfadeSecs: self.settings.crossfadeDurationSec,
+                    repeatOne: self.repeatOne,
+                    sequentialAlbum: false,
+                    tailA: self.tailBeat,
+                    headB: headBeat,
+                    remainingAMs: 16_000
+                )
+                self.playerEngine.prepareStandbyNext(
+                    token: token,
+                    url: streamUrl,
+                    seekToMs: Int64(hint.entrySkipMs),
+                    nextTrack: nextTrack
+                )
+            } catch {
+                if self.activePrepareToken == token {
+                    self.activePrepareToken = nil
+                    self.mixState = .idle
+                }
+            }
+        }
+    }
+
+    private func promoteCompletedMix(token: MixPrepareToken) {
+        guard promotedToken != token else { return }
+        guard queueVersion == token.queueVersion,
+              preparedNextIdx >= 0 && preparedNextIdx < queue.count,
+              queue[preparedNextIdx].id == token.toId,
+              let stream = preparedStream else {
+            cancelMixState()
+            return
+        }
+        promotedToken = token
+        let nextTrack = queue[preparedNextIdx]
+        let newDur = stream.durationMs > 0 ? stream.durationMs : Int64(nextTrack.effectiveDurationSec) * 1000
+        let lyr = preparedLyrics ?? LyricsResponse()
+
+        activePrepareToken = nil
+        activePlan = nil
+        preparedStream = nil
+        preparedLyrics = nil
+        tailScanKey = nil
+        tailBeat = nil
+
+        queueIndex = preparedNextIdx
+        queueVersion &+= 1
+        isPlaying = true
+        isResolving = false
+        isBuffering = false
+        durationMs = newDur
+        positionMs = playerEngine.currentPositionMs
+        activeAudio = stream
+        qualityBadge = stream.qualityBadge()
+        sourceLabel = stream.sourceLabel
+        lyrics = lyr
+        mixState = .completed
+        mixProgress = nil
+        mixBpm = nil
+        previousTrackThumb = nil
+        previousTrackPalette = nil
+
+        refreshArtworkPalette(nextTrack.thumb)
+        if lyr.lines.isEmpty {
+            Task {
+                let fetched = await lyricsEngine.fetch(track: nextTrack)
+                if self.currentTrack?.id == nextTrack.id {
+                    self.lyrics = fetched
+                    self.applyTranslationIfNeeded(trackId: nextTrack.id, base: fetched, lang: self.settings.lyricsTranslateLang)
+                }
+            }
+        } else {
+            applyTranslationIfNeeded(trackId: nextTrack.id, base: lyr, lang: settings.lyricsTranslateLang)
+        }
+        if mixState == .completed { mixState = .idle }
+    }
+
+    func cancelMixState() {
+        prepareTask?.cancel()
+        tailScanTask?.cancel()
+        activePrepareToken = nil
+        activePlan = nil
+        preparedNextIdx = -1
+        preparedStream = nil
+        preparedLyrics = nil
+        promotedToken = nil
+        playerEngine.cancelAutoMix()
+        let wasMixing = isMixing
+        mixProgress = nil
+        mixBpm = nil
+        previousTrackThumb = nil
+        previousTrackPalette = nil
+        mixState = wasMixing ? .cancelled : .idle
+        if mixState == .cancelled { mixState = .idle }
+    }
+
+    func setTransitionMode(_ mode: TransitionMode) {
+        updateSettings { $0.transitionMode = mode }
+        if mode == .OFF {
+            cancelMixState()
+        }
+    }
+
+    func toggleAutoMixFromUpNext() {
+        setTransitionMode(settings.transitionMode == .AUTOMIX ? .OFF : .AUTOMIX)
     }
 
     private func handleTrackEnded() {
@@ -739,8 +988,10 @@ final class PlayerStore: ObservableObject {
 
     func playQueue(_ tracks: [TrackItem], startIndex: Int = 0) {
         guard !tracks.isEmpty else { return }
+        cancelMixState()
         queue = tracks
         queueIndex = min(max(startIndex, 0), tracks.count - 1)
+        queueVersion &+= 1
         playCurrent()
     }
 
@@ -783,6 +1034,9 @@ final class PlayerStore: ObservableObject {
         playTask?.cancel()
         probeTask?.cancel()
         translateTask?.cancel()
+        cancelMixState()
+        tailScanKey = nil
+        tailBeat = nil
 
         playerEngine.stopImmediately()
 
@@ -896,6 +1150,7 @@ final class PlayerStore: ObservableObject {
     }
 
     func seekToFraction(_ frac: Float) {
+        cancelMixState()
         guard durationMs > 0 else { return }
         let clampedFrac = Double(min(max(frac, 0), 1))
         let target = Int64(clampedFrac * Double(durationMs))
@@ -904,14 +1159,17 @@ final class PlayerStore: ObservableObject {
     }
 
     func seekToMs(_ targetMs: Int64) {
+        cancelMixState()
         let clamped = durationMs > 0 ? min(max(targetMs, 0), durationMs) : max(targetMs, 0)
         playerEngine.seek(toMs: clamped)
         positionMs = clamped
     }
 
     func nextTrack() {
+        cancelMixState()
         guard queueIndex + 1 < queue.count else { return }
         queueIndex += 1
+        queueVersion &+= 1
         playCurrent()
     }
 
@@ -921,13 +1179,23 @@ final class PlayerStore: ObservableObject {
             positionMs = 0
             return
         }
+        cancelMixState()
         guard queueIndex > 0 else { return }
         queueIndex -= 1
+        queueVersion &+= 1
         playCurrent()
     }
 
-    func toggleShuffle() { shuffleEnabled.toggle() }
-    func toggleRepeatOne() { repeatOne.toggle() }
+    func toggleShuffle() {
+        cancelMixState()
+        shuffleEnabled.toggle()
+        queueVersion &+= 1
+    }
+    func toggleRepeatOne() {
+        cancelMixState()
+        repeatOne.toggle()
+        queueVersion &+= 1
+    }
 
     func setSleepTimerMinutes(_ minutes: Int) {
         sleepTimerTask?.cancel()

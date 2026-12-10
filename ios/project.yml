@@ -8,8 +8,8 @@ options:
 settings:
   base:
     SWIFT_VERSION: "5.9"
-    MARKETING_VERSION: "0.4.4"
-    CURRENT_PROJECT_VERSION: "44"
+    MARKETING_VERSION: "0.4.5"
+    CURRENT_PROJECT_VERSION: "45"
     TARGETED_DEVICE_FAMILY: "1,2"
     SUPPORTS_MACCATALYST: "NO"
     CODE_SIGNING_ALLOWED: "NO"
@@ -34,8 +34,8 @@ targets:
       path: Resources/Info.plist
       properties:
         CFBundleDisplayName: Spotube
-        CFBundleShortVersionString: "0.4.4"
-        CFBundleVersion: "44"
+        CFBundleShortVersionString: "0.4.5"
+        CFBundleVersion: "45"
         UILaunchScreen: {}
         UIBackgroundModes:
           - audio

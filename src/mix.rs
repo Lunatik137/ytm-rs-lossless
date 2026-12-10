@@ -197,45 +197,140 @@ pub fn diversity_interleave(
     out
 }
 
-/// Estimates tempo in `[65.0..=180.0]` BPM from per-window energy onset flux values
-/// (e.g. `window_ms = 50` ms = 20 Hz frame rate) via normalized autocorrelation.
-pub fn estimate_bpm_from_flux(flux: &[f32], window_ms: u32) -> Option<f32> {
+/// Persisted playback transition mode shared across UI and audio pipeline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TransitionMode {
+    Off,
+    Crossfade,
+    #[default]
+    AutoMix,
+}
+
+impl TransitionMode {
+    pub fn from_key(key: &str) -> Option<Self> {
+        match key.trim().to_ascii_lowercase().as_str() {
+            "off" => Some(Self::Off),
+            "crossfade" => Some(Self::Crossfade),
+            "automix" => Some(Self::AutoMix),
+            _ => None,
+        }
+    }
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Crossfade => "crossfade",
+            Self::AutoMix => "automix",
+        }
+    }
+
+    /// Migrates legacy boolean flags (`crossfade`, `automix`) into `TransitionMode`.
+    pub fn migrate(mode_key: Option<&str>, legacy_crossfade: Option<bool>, legacy_automix: Option<bool>) -> Self {
+        if let Some(m) = mode_key.and_then(Self::from_key) {
+            return m;
+        }
+        match (legacy_automix, legacy_crossfade) {
+            (Some(true), _) => Self::AutoMix,
+            (_, Some(true)) => Self::Crossfade,
+            (Some(false), Some(false)) | (Some(false), None) | (None, Some(false)) => Self::Off,
+            (None, None) => Self::AutoMix,
+        }
+    }
+}
+
+/// Bounded PCM analysis summary for a track tail (outgoing A) or head (incoming B).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct BeatAnalysis {
+    pub bpm: Option<f32>,
+    pub confidence: f32,
+    pub beat_phase_ms: u32,
+    pub beat_period_ms: u32,
+    pub leading_silence_ms: u32,
+    pub trailing_silence_ms: u32,
+    pub natural_fade_ms: u32,
+}
+
+/// Strategy resolved for transitioning from track A to track B.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MixPlanKind {
+    GaplessSequentialAlbum,
+    GaplessRepeatOne,
+    GaplessBitPerfect,
+    BeatMatch,
+    ShortEqualPowerFallback,
+    Crossfade,
+    StandardCut,
+}
+
+/// Concrete execution plan computed before launching/blending track B.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AutoMixPlan {
+    pub kind: MixPlanKind,
+    pub blend_ms: u32,
+    pub entry_skip_ms: u32,
+    pub initial_tempo_ratio: f32,
+    pub effective_b_bpm: Option<f32>,
+    pub matched: bool,
+}
+
+/// Estimates `(bpm, confidence [0..=1], beat_phase_ms)` from per-window onset energy flux.
+pub fn estimate_bpm_with_confidence(flux: &[f32], window_ms: u32) -> (Option<f32>, f32, u32) {
     if flux.len() < 32 || window_ms == 0 {
-        return None;
+        return (None, 0.0, 0);
     }
     let min_lag = (60_000.0 / (180.0 * window_ms as f32)).round() as usize;
     let max_lag = (60_000.0 / (65.0 * window_ms as f32)).round() as usize;
     let min_lag = min_lag.max(2);
     let max_lag = max_lag.min(flux.len() / 2);
     if max_lag <= min_lag {
-        return None;
+        return (None, 0.0, 0);
     }
 
     let mean = flux.iter().copied().sum::<f32>() / flux.len() as f32;
     let centered: Vec<f32> = flux.iter().map(|v| (*v - mean).max(0.0)).collect();
     let total_energy: f32 = centered.iter().map(|v| v * v).sum();
     if total_energy <= 1e-9 {
-        return None;
+        return (None, 0.0, 0);
     }
 
     let mut best_lag = 0usize;
     let mut best_score = 0.0f32;
+    let mut second_score = 0.0f32;
     for lag in min_lag..=max_lag {
         let mut dot = 0.0f32;
         let count = centered.len() - lag;
         for i in 0..count {
             dot += centered[i] * centered[i + lag];
         }
-        let norm = dot / total_energy;
+        // Normalize by overlapping energy count so longer lags remain comparable.
+        let scale = centered.len() as f32 / count.max(1) as f32;
+        let norm = (dot / total_energy) * scale.sqrt();
         if norm > best_score {
+            second_score = best_score;
             best_score = norm;
             best_lag = lag;
+        } else if norm > second_score && lag.abs_diff(best_lag) > 2 {
+            second_score = norm;
         }
     }
 
     if best_lag == 0 || best_score < 0.14 {
-        return None;
+        return (None, best_score.clamp(0.0, 1.0), 0);
     }
+
+    // Fold onset flux modulo best_lag to pick dominant beat phase inside one period.
+    let mut phase_bins = vec![0.0f32; best_lag];
+    for (idx, val) in centered.iter().enumerate() {
+        phase_bins[idx % best_lag] += *val;
+    }
+    let best_phase_bin = phase_bins
+        .iter()
+        .enumerate()
+        .max_by(|a, b| a.1.total_cmp(b.1))
+        .map(|(i, _)| i)
+        .unwrap_or(0);
+    let beat_phase_ms = best_phase_bin as u32 * window_ms;
+
     let mut bpm = 60_000.0 / (best_lag as f32 * window_ms as f32);
     while bpm < 75.0 {
         bpm *= 2.0;
@@ -243,7 +338,258 @@ pub fn estimate_bpm_from_flux(flux: &[f32], window_ms: u32) -> Option<f32> {
     while bpm > 175.0 {
         bpm *= 0.5;
     }
-    Some(bpm)
+    let margin = (best_score - second_score).max(0.0);
+    let confidence = (best_score * 0.75 + margin * 0.5).clamp(0.0, 1.0);
+    (Some(bpm), confidence, beat_phase_ms)
+}
+
+/// Estimates tempo in `[65.0..=180.0]` BPM from per-window energy onset flux values
+/// (e.g. `window_ms = 50` ms = 20 Hz frame rate) via normalized autocorrelation.
+#[cfg(test)]
+pub fn estimate_bpm_from_flux(flux: &[f32], window_ms: u32) -> Option<f32> {
+    estimate_bpm_with_confidence(flux, window_ms).0
+}
+
+/// Analyzes bounded per-window dBFS RMS levels from tail A or head B without allocations on audio path.
+/// Strips only true silence below `silence_db` (keeping musical intros intact).
+pub fn analyze_pcm_levels(levels_db: &[f32], window_ms: u32, silence_db: f32) -> BeatAnalysis {
+    if levels_db.is_empty() || window_ms == 0 {
+        return BeatAnalysis::default();
+    }
+    let leading_windows = levels_db.iter().take_while(|&&db| db <= silence_db).count();
+    let trailing_windows = levels_db.iter().rev().take_while(|&&db| db <= silence_db).count();
+    let leading_silence_ms = leading_windows as u32 * window_ms;
+    let trailing_silence_ms = trailing_windows as u32 * window_ms;
+
+    let active_end = levels_db.len().saturating_sub(trailing_windows);
+    let mut amps = Vec::with_capacity(levels_db.len());
+    for &db in levels_db {
+        amps.push(if db <= -90.0 { 0.0 } else { 10.0f32.powf(db / 20.0) });
+    }
+    let mut flux = Vec::with_capacity(amps.len());
+    let mut prev = 0.0f32;
+    for amp in amps {
+        flux.push((amp - prev).max(0.0));
+        prev = amp;
+    }
+
+    let (bpm, confidence, beat_phase_ms) = estimate_bpm_with_confidence(&flux, window_ms);
+    let beat_period_ms = bpm
+        .filter(|&b| b > 0.0)
+        .map(|b| (60_000.0 / b).round() as u32)
+        .unwrap_or(0);
+
+    // Measure natural outro fade length before trailing silence by comparing body energy.
+    let active_slice = &levels_db[leading_windows.min(active_end)..active_end];
+    let natural_fade_ms = if active_slice.len() >= 16 {
+        let mid_end = (active_slice.len() / 2).max(1);
+        let body_avg = active_slice[..mid_end].iter().copied().sum::<f32>() / mid_end as f32;
+        let fade_threshold = body_avg - 8.0;
+        let faded_tail = active_slice.iter().rev().take_while(|&&db| db <= fade_threshold).count();
+        faded_tail as u32 * window_ms
+    } else {
+        0
+    };
+
+    BeatAnalysis {
+        bpm,
+        confidence,
+        beat_phase_ms: if beat_period_ms > 0 { beat_phase_ms % beat_period_ms } else { 0 },
+        beat_period_ms,
+        leading_silence_ms,
+        trailing_silence_ms,
+        natural_fade_ms,
+    }
+}
+
+/// Resolves whether two adjacent queue tracks belong consecutively to the same album.
+pub fn is_sequential_album_pair(curr: &Track, next: &Track, shuffled: bool) -> bool {
+    if shuffled || curr.id == next.id {
+        return false;
+    }
+    let same_album = match (&curr.album, &next.album) {
+        (Some(a), Some(b)) => match (a.id.as_deref().map(str::trim), b.id.as_deref().map(str::trim)) {
+            (Some(ida), Some(idb)) if !ida.is_empty() && !idb.is_empty() => ida == idb,
+            _ => {
+                let na = a.name.trim().to_ascii_lowercase();
+                let nb = b.name.trim().to_ascii_lowercase();
+                !na.is_empty() && na == nb && !curr.artists.is_empty() && curr.artist_line().eq_ignore_ascii_case(&next.artist_line())
+            }
+        },
+        _ => false,
+    };
+    if !same_album {
+        return false;
+    }
+    match (curr.track_nr, next.track_nr) {
+        (Some(a), Some(b)) => b == a.saturating_add(1),
+        _ => true,
+    }
+}
+
+/// Chooses the best beat-matched tempo multiplier in `[0.92, 1.08]` supporting direct,
+/// half-time, and double-time matches. Returns `(ratio_for_deck_b, effective_b_bpm)`.
+pub fn match_bpm_ratio(bpm_a: f32, bpm_b: f32) -> Option<(f32, f32)> {
+    if !(60.0..=190.0).contains(&bpm_a) || !(60.0..=190.0).contains(&bpm_b) {
+        return None;
+    }
+    let candidates = [bpm_a, bpm_a * 0.5, bpm_a * 2.0];
+    let mut best: Option<(f32, f32, f32)> = None;
+    for target in candidates {
+        let ratio = target / bpm_b;
+        if (0.92..=1.08).contains(&ratio) {
+            let delta = (ratio - 1.0).abs();
+            if best.is_none_or(|(_, _, d)| delta < d) {
+                best = Some((ratio, target, delta));
+            }
+        }
+    }
+    best.map(|(ratio, effective_bpm, _)| (ratio, effective_bpm))
+}
+
+/// Computes the deterministic V1 AutoMix plan for a track pair under playback constraints.
+#[allow(clippy::too_many_arguments)]
+pub fn plan_automix(
+    mode: TransitionMode,
+    crossfade_secs: u32,
+    bit_perfect: bool,
+    repeat_one: bool,
+    sequential_album: bool,
+    tail_a: Option<&BeatAnalysis>,
+    head_b: Option<&BeatAnalysis>,
+    remaining_a_ms: u32,
+    head_b_max_seek_ms: u32,
+) -> AutoMixPlan {
+    if bit_perfect {
+        return AutoMixPlan {
+            kind: MixPlanKind::GaplessBitPerfect,
+            blend_ms: 0,
+            entry_skip_ms: 0,
+            initial_tempo_ratio: 1.0,
+            effective_b_bpm: None,
+            matched: false,
+        };
+    }
+    if repeat_one {
+        return AutoMixPlan {
+            kind: MixPlanKind::GaplessRepeatOne,
+            blend_ms: 0,
+            entry_skip_ms: 0,
+            initial_tempo_ratio: 1.0,
+            effective_b_bpm: None,
+            matched: false,
+        };
+    }
+    match mode {
+        TransitionMode::Off => AutoMixPlan {
+            kind: MixPlanKind::StandardCut,
+            blend_ms: 0,
+            entry_skip_ms: 0,
+            initial_tempo_ratio: 1.0,
+            effective_b_bpm: None,
+            matched: false,
+        },
+        TransitionMode::Crossfade => {
+            let requested = crossfade_secs.clamp(1, 12) * 1000;
+            let blend_ms = if remaining_a_ms == 0 {
+                requested
+            } else {
+                requested.min(remaining_a_ms.max(500))
+            };
+            let entry_skip_ms = head_b
+                .map(|b| b.leading_silence_ms.min(head_b_max_seek_ms))
+                .unwrap_or(0);
+            AutoMixPlan {
+                kind: MixPlanKind::Crossfade,
+                blend_ms,
+                entry_skip_ms,
+                initial_tempo_ratio: 1.0,
+                effective_b_bpm: None,
+                matched: false,
+            }
+        }
+        TransitionMode::AutoMix => {
+            if sequential_album {
+                return AutoMixPlan {
+                    kind: MixPlanKind::GaplessSequentialAlbum,
+                    blend_ms: 0,
+                    entry_skip_ms: 0,
+                    initial_tempo_ratio: 1.0,
+                    effective_b_bpm: None,
+                    matched: false,
+                };
+            }
+            let silence_skip = head_b
+                .map(|b| b.leading_silence_ms.min(head_b_max_seek_ms))
+                .unwrap_or(0);
+            let natural_fade = tail_a.map(|a| a.natural_fade_ms).unwrap_or(0);
+            let cap_blend = |ms: u32| -> u32 {
+                if remaining_a_ms == 0 {
+                    ms
+                } else if remaining_a_ms < 1500 {
+                    remaining_a_ms
+                } else {
+                    ms.min(remaining_a_ms).max(1500)
+                }
+            };
+
+            if let (Some(a), Some(b)) = (tail_a, head_b)
+                && a.confidence >= 0.25
+                && b.confidence >= 0.25
+                && let (Some(bpm_a), Some(bpm_b)) = (a.bpm, b.bpm)
+                && let Some((ratio, eff_bpm)) = match_bpm_ratio(bpm_a, bpm_b)
+            {
+                let base_ms = automix_transition_ms(8_000, natural_fade, Some(eff_bpm));
+                // Phase-align within at most 1 beat past leading true silence so musical intros stay intact.
+                let phase_nudge = b.beat_phase_ms.min(b.beat_period_ms.min(1000));
+                let entry_skip_ms = silence_skip.saturating_add(phase_nudge).min(head_b_max_seek_ms);
+                return AutoMixPlan {
+                    kind: MixPlanKind::BeatMatch,
+                    blend_ms: cap_blend(base_ms),
+                    entry_skip_ms,
+                    initial_tempo_ratio: ratio,
+                    effective_b_bpm: Some(eff_bpm),
+                    matched: true,
+                };
+            }
+
+            // Unreliable BPM or tempo delta > 8%: short equal-power blend, keep intro intact.
+            let fallback_ms = if natural_fade >= 3500 { 3500 } else { 4200 };
+            AutoMixPlan {
+                kind: MixPlanKind::ShortEqualPowerFallback,
+                blend_ms: cap_blend(fallback_ms),
+                entry_skip_ms: silence_skip,
+                initial_tempo_ratio: 1.0,
+                effective_b_bpm: tail_a.and_then(|a| a.bpm),
+                matched: false,
+            }
+        }
+    }
+}
+
+/// Equal-power AutoMix gains with overlap headroom dip (`1.0 - 0.14 * sin(p * PI)`)
+/// to prevent peak clipping when both tracks overlap cleanly in V1 (no bass-swap/filter).
+pub fn automix_gains(p: f32) -> (f32, f32) {
+    let t = p.clamp(0.0, 1.0);
+    let angle = t * std::f32::consts::FRAC_PI_2;
+    let headroom = 1.0 - 0.14 * (t * std::f32::consts::PI).sin();
+    (angle.cos() * headroom, angle.sin() * headroom)
+}
+
+/// Deck B playback speed multiplier over normalized transition progress `p` `[0..=1]`.
+/// Holds `initial_ratio` while deck A's beat dominates (`p <= 0.55`), then glides smoothly to `1.0`.
+pub fn automix_tempo_at(p: f32, initial_ratio: f32) -> f32 {
+    let r = initial_ratio.clamp(0.92, 1.08);
+    if (r - 1.0).abs() < 0.002 {
+        return 1.0;
+    }
+    let t = p.clamp(0.0, 1.0);
+    if t <= 0.55 {
+        return r;
+    }
+    let u = ((t - 0.55) / 0.45).clamp(0.0, 1.0);
+    let smooth = u * u * (3.0 - 2.0 * u);
+    r + (1.0 - r) * smooth
 }
 
 /// Chooses an intelligent AutoMix blend length in milliseconds `[3500..=9000]`
@@ -287,6 +633,17 @@ mod tests {
         }
     }
 
+    fn album_song(id: &str, album_id: &str, track_nr: u16) -> Track {
+        Track {
+            id: id.into(),
+            title: format!("Track {track_nr}"),
+            artists: vec![Link { name: "Artist".into(), id: Some("ar1".into()) }],
+            album: Some(Link { name: "Album".into(), id: Some(album_id.into()) }),
+            track_nr: Some(track_nr),
+            ..Default::default()
+        }
+    }
+
     #[test]
     fn queue_mix_mode_roundtrips_keys() {
         for mode in [
@@ -299,6 +656,17 @@ mod tests {
         ] {
             assert_eq!(QueueMixMode::from_key(&mode.key()), mode);
         }
+    }
+
+    #[test]
+    fn transition_mode_roundtrips_and_migrates() {
+        for m in [TransitionMode::Off, TransitionMode::Crossfade, TransitionMode::AutoMix] {
+            assert_eq!(TransitionMode::from_key(m.key()), Some(m));
+        }
+        assert_eq!(TransitionMode::migrate(None, Some(true), Some(false)), TransitionMode::Crossfade);
+        assert_eq!(TransitionMode::migrate(None, Some(false), Some(false)), TransitionMode::Off);
+        assert_eq!(TransitionMode::migrate(None, None, None), TransitionMode::AutoMix);
+        assert_eq!(TransitionMode::migrate(Some("crossfade"), Some(false), Some(true)), TransitionMode::Crossfade);
     }
 
     #[test]
@@ -315,7 +683,6 @@ mod tests {
         let out = diversity_interleave(&seed, vec![pool1, pool2], false, 10);
         assert_eq!(out.len(), 4);
         assert!(!out.iter().any(|t| t.title == "Midnight"));
-        // Verify Artist A does not appear twice consecutively when other artists exist.
         for pair in out.windows(2) {
             assert_ne!(pair[0].artist_line(), pair[1].artist_line());
         }
@@ -328,12 +695,99 @@ mod tests {
         for i in (0..flux.len()).step_by(10) {
             flux[i] = 1.0;
         }
-        let bpm = estimate_bpm_from_flux(&flux, 50).unwrap();
+        assert!(estimate_bpm_from_flux(&flux, 50).is_some());
+        let (bpm, conf, phase) = estimate_bpm_with_confidence(&flux, 50);
+        let bpm = bpm.unwrap();
         assert!((bpm - 120.0).abs() < 6.0, "got bpm {bpm}");
+        assert!(conf >= 0.35, "expected clear confidence, got {conf}");
+        assert_eq!(phase, 0);
         let ms = automix_transition_ms(6000, 1200, Some(120.0));
-        // 120 BPM beat = 500ms; 12 beats = 6000ms.
         assert_eq!(ms, 6000);
-        // Long natural fade triggers brisk ~4.5s overlap.
         assert_eq!(automix_transition_ms(6000, 4500, Some(120.0)), 4500);
+    }
+
+    #[test]
+    fn automix_plans_beatmatch_halftime_fallback_and_gapless() {
+        let tail_122 = BeatAnalysis {
+            bpm: Some(122.0),
+            confidence: 0.72,
+            beat_phase_ms: 0,
+            beat_period_ms: 492,
+            leading_silence_ms: 0,
+            trailing_silence_ms: 300,
+            natural_fade_ms: 1000,
+        };
+        let head_126 = BeatAnalysis {
+            bpm: Some(126.0),
+            confidence: 0.68,
+            beat_phase_ms: 150,
+            beat_period_ms: 476,
+            leading_silence_ms: 400,
+            trailing_silence_ms: 0,
+            natural_fade_ms: 0,
+        };
+        // Close BPM -> beat match + phase align + tempo stretch inside [0.92, 1.08].
+        let p = plan_automix(TransitionMode::AutoMix, 6, false, false, false, Some(&tail_122), Some(&head_126), 16_000, 12_000);
+        assert_eq!(p.kind, MixPlanKind::BeatMatch);
+        assert!(p.matched);
+        assert!((p.initial_tempo_ratio - (122.0 / 126.0)).abs() < 0.002);
+        assert_eq!(p.entry_skip_ms, 550);
+
+        // Half-time / double-time: 140 BPM tail -> 71 BPM head => 70 / 71 ≈ 0.986.
+        let tail_140 = BeatAnalysis { bpm: Some(140.0), confidence: 0.7, ..tail_122 };
+        let head_71 = BeatAnalysis { bpm: Some(71.0), confidence: 0.7, leading_silence_ms: 200, beat_phase_ms: 100, beat_period_ms: 845, ..head_126 };
+        let p_half = plan_automix(TransitionMode::AutoMix, 6, false, false, false, Some(&tail_140), Some(&head_71), 16_000, 12_000);
+        assert_eq!(p_half.kind, MixPlanKind::BeatMatch);
+        assert!((p_half.initial_tempo_ratio - (70.0 / 71.0)).abs() < 0.002);
+
+        // Too wide BPM gap or low confidence -> ShortEqualPowerFallback, keeps musical intro intact.
+        let head_low_conf = BeatAnalysis { bpm: Some(124.0), confidence: 0.10, leading_silence_ms: 350, ..head_126 };
+        let p_fallback = plan_automix(TransitionMode::AutoMix, 6, false, false, false, Some(&tail_122), Some(&head_low_conf), 16_000, 12_000);
+        assert_eq!(p_fallback.kind, MixPlanKind::ShortEqualPowerFallback);
+        assert!(!p_fallback.matched);
+        assert_eq!(p_fallback.initial_tempo_ratio, 1.0);
+        assert_eq!(p_fallback.entry_skip_ms, 350);
+
+        // Sequential album, Repeat One, and Bit-Perfect stay gapless.
+        assert_eq!(plan_automix(TransitionMode::AutoMix, 6, false, false, true, Some(&tail_122), Some(&head_126), 16_000, 12_000).kind, MixPlanKind::GaplessSequentialAlbum);
+        assert_eq!(plan_automix(TransitionMode::AutoMix, 6, false, true, false, Some(&tail_122), Some(&head_126), 16_000, 12_000).kind, MixPlanKind::GaplessRepeatOne);
+        assert_eq!(plan_automix(TransitionMode::AutoMix, 6, true, false, false, Some(&tail_122), Some(&head_126), 16_000, 12_000).kind, MixPlanKind::GaplessBitPerfect);
+    }
+
+    #[test]
+    fn automix_curves_have_headroom_and_tempo_glide() {
+        let (ga0, gb0) = automix_gains(0.0);
+        assert!((ga0 - 1.0).abs() < 1e-5 && gb0.abs() < 1e-5);
+        let (ga_mid, gb_mid) = automix_gains(0.5);
+        assert!((ga_mid - gb_mid).abs() < 1e-5);
+        // Overlap headroom reduces midpoint sum below unattenuated sqrt(2) ≈ 1.414.
+        assert!(ga_mid + gb_mid < 1.25);
+
+        assert!((automix_tempo_at(0.30, 1.05) - 1.05).abs() < 1e-5);
+        let mid_glide = automix_tempo_at(0.775, 1.05);
+        assert!(mid_glide < 1.05 && mid_glide > 1.0);
+        assert!((automix_tempo_at(1.0, 1.05) - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn sequential_album_detects_adjacent_album_tracks() {
+        let t1 = album_song("a", "alb1", 1);
+        let t2 = album_song("b", "alb1", 2);
+        let t4 = album_song("c", "alb1", 4);
+        assert!(is_sequential_album_pair(&t1, &t2, false));
+        assert!(!is_sequential_album_pair(&t1, &t2, true));
+        assert!(!is_sequential_album_pair(&t1, &t4, false));
+    }
+
+    #[test]
+    fn analyze_pcm_levels_preserves_intro_beyond_true_silence() {
+        // 500ms true silence (-70 dB), then musical intro (-22 dB with 120 BPM pulses)
+        let mut db = vec![-70.0f32; 10];
+        for i in 0..80 {
+            db.push(if i % 10 == 0 { -12.0 } else { -26.0 });
+        }
+        let res = analyze_pcm_levels(&db, 50, -60.0);
+        assert_eq!(res.leading_silence_ms, 500);
+        assert!(res.bpm.is_some());
     }
 }

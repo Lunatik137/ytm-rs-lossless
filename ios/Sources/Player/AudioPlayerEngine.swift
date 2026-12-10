@@ -5,12 +5,32 @@ import UIKit
 
 @MainActor
 final class AudioPlayerEngine {
-    private let player = AVPlayer()
+    private let deckA = AVPlayer()
+    private let deckB = AVPlayer()
+    private var activeIsA: Bool = true
+
+    private var activePlayer: AVPlayer { activeIsA ? deckA : deckB }
+    private var standbyPlayer: AVPlayer { activeIsA ? deckB : deckA }
+
     private var timeObserver: Any?
+    private weak var observedOwner: AVPlayer?
     private var statusObservation: NSKeyValueObservation?
     private var timeControlObservation: NSKeyValueObservation?
     private var endObserver: NSObjectProtocol?
     private var failObserver: NSObjectProtocol?
+    private var interruptionObserver: NSObjectProtocol?
+
+    private var standbyStatusObs: NSKeyValueObservation?
+    private var standbyEndObs: NSObjectProtocol?
+    private var standbyFailObs: NSObjectProtocol?
+    private var preparedToken: MixPrepareToken?
+    private var preparedReady: Bool = false
+    private var mixingToken: MixPrepareToken?
+    private var activePlan: AutoMixPlan?
+    private var anchorStandbySec: Double = 0
+    private var standbyNextTrack: TrackItem?
+    private var promoted: Bool = false
+
     private var artworkTask: Task<Void, Never>?
 
     var onTick: ((_ positionMs: Int64, _ durationMs: Int64, _ isPlaying: Bool, _ isBuffering: Bool) -> Void)?
@@ -19,45 +39,53 @@ final class AudioPlayerEngine {
     var onRemoteNext: (() -> Void)?
     var onRemotePrevious: (() -> Void)?
     var onRemoteToggle: (() -> Void)?
+    var onMixPrepared: ((MixPrepareToken) -> Void)?
+    var onMixFailed: ((MixPrepareToken) -> Void)?
+    var onMixProgress: ((Float) -> Void)?
+    var onMixCompleted: ((MixPrepareToken) -> Void)?
+    var onMixInterrupted: (() -> Void)?
 
     private var desiredRate: Float = 1.0
+    private var baseVolume: Float = 1.0
     private var lastLoadedArtworkUrl: String?
     private var lastLoadedArtwork: MPMediaItemArtwork?
 
     init() {
         configureAudioSession()
+        observeAudioInterruptions()
         configureRemoteCommands()
-        observePlayerState()
+        observeActivePlayerState()
     }
 
     deinit {
-        if let obs = timeObserver {
-            player.removeTimeObserver(obs)
+        if let obs = timeObserver, let owner = observedOwner {
+            owner.removeTimeObserver(obs)
         }
         statusObservation?.invalidate()
         timeControlObservation?.invalidate()
+        standbyStatusObs?.invalidate()
         if let e = endObserver { NotificationCenter.default.removeObserver(e) }
         if let f = failObserver { NotificationCenter.default.removeObserver(f) }
+        if let e2 = standbyEndObs { NotificationCenter.default.removeObserver(e2) }
+        if let f2 = standbyFailObs { NotificationCenter.default.removeObserver(f2) }
+        if let i = interruptionObserver { NotificationCenter.default.removeObserver(i) }
         artworkTask?.cancel()
     }
 
-    var isPlaying: Bool {
-        player.timeControlStatus == .playing
-    }
-
-    var hasCurrentItem: Bool {
-        player.currentItem != nil
-    }
+    var isPlaying: Bool { activePlayer.timeControlStatus == .playing }
+    var hasCurrentItem: Bool { activePlayer.currentItem != nil }
+    var isMixingActive: Bool { mixingToken != nil }
 
     var currentPositionMs: Int64 {
-        let sec = CMTimeGetSeconds(player.currentTime())
+        let sec = CMTimeGetSeconds(activePlayer.currentTime())
         guard sec.isFinite, sec >= 0 else { return 0 }
         return Int64(sec * 1000.0)
     }
 
     func stopImmediately() {
-        player.pause()
-        player.replaceCurrentItem(with: nil)
+        cancelAutoMix()
+        activePlayer.pause()
+        activePlayer.replaceCurrentItem(with: nil)
     }
 
     func loadAndPlay(
@@ -68,19 +96,271 @@ final class AudioPlayerEngine {
         track: TrackItem
     ) {
         configureAudioSession()
+        cancelAutoMix()
         desiredRate = min(max(speed, 0.75), 2.0)
-        player.volume = normalizeVolume ? 0.92 : 1.0
+        baseVolume = normalizeVolume ? 0.92 : 1.0
+        activePlayer.volume = baseVolume
 
-        if let e = endObserver { NotificationCenter.default.removeObserver(e); endObserver = nil }
-        if let f = failObserver { NotificationCenter.default.removeObserver(f); failObserver = nil }
-        statusObservation?.invalidate()
+        clearActiveObservers()
 
         let asset = AVURLAsset(url: url, options: [
             "AVURLAssetHTTPHeaderFieldsKey": ["User-Agent": YtmEngine.visionOsUA]
         ])
         let item = AVPlayerItem(asset: asset)
         item.preferredForwardBufferDuration = 12.0
+        item.audioTimePitchAlgorithm = .spectral
 
+        attachActiveItemObservers(item: item, track: track)
+
+        activePlayer.replaceCurrentItem(with: item)
+        if seekToMs > 0 {
+            let cm = CMTime(value: seekToMs, timescale: 1000)
+            activePlayer.seek(to: cm, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
+                Task { @MainActor in
+                    guard let self else { return }
+                    self.activePlayer.playImmediately(atRate: self.desiredRate)
+                }
+            }
+        } else {
+            activePlayer.playImmediately(atRate: desiredRate)
+        }
+        updateNowPlayingMetadata(track: track)
+    }
+
+    // MARK: - Dual-Deck AutoMix
+
+    func prepareStandbyNext(
+        token: MixPrepareToken,
+        url: URL,
+        seekToMs: Int64,
+        nextTrack: TrackItem
+    ) {
+        if mixingToken != nil { return }
+        clearStandby()
+        preparedToken = token
+        preparedReady = false
+        standbyNextTrack = nextTrack
+
+        let asset = AVURLAsset(url: url, options: [
+            "AVURLAssetHTTPHeaderFieldsKey": ["User-Agent": YtmEngine.visionOsUA]
+        ])
+        let item = AVPlayerItem(asset: asset)
+        item.preferredForwardBufferDuration = 14.0
+        item.audioTimePitchAlgorithm = .spectral
+
+        standbyFailObs = NotificationCenter.default.addObserver(
+            forName: .AVPlayerItemFailedToPlayToEndTime,
+            object: item,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                if self.mixingToken == token {
+                    self.cancelAutoMix()
+                    self.onMixInterrupted?()
+                } else if self.preparedToken == token {
+                    self.clearStandby()
+                    self.onMixFailed?(token)
+                }
+            }
+        }
+
+        standbyStatusObs = item.observe(\.status, options: [.new]) { [weak self] observed, _ in
+            Task { @MainActor in
+                guard let self, self.preparedToken == token else { return }
+                if observed.status == .readyToPlay {
+                    if seekToMs > 0 {
+                        let cm = CMTime(value: seekToMs, timescale: 1000)
+                        self.standbyPlayer.seek(to: cm, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
+                            Task { @MainActor in
+                                guard let self, self.preparedToken == token else { return }
+                                self.preparedReady = true
+                                self.onMixPrepared?(token)
+                            }
+                        }
+                    } else {
+                        self.preparedReady = true
+                        self.onMixPrepared?(token)
+                    }
+                } else if observed.status == .failed {
+                    self.clearStandby()
+                    self.onMixFailed?(token)
+                }
+            }
+        }
+
+        standbyPlayer.volume = 0
+        standbyPlayer.replaceCurrentItem(with: item)
+    }
+
+    func isStandbyReady(for token: MixPrepareToken) -> Bool {
+        preparedToken == token && preparedReady && standbyPlayer.currentItem?.status == .readyToPlay
+    }
+
+    func beginAutoMix(token: MixPrepareToken, plan: AutoMixPlan, normalizeVolume: Bool) -> Bool {
+        guard isStandbyReady(for: token), plan.blendMs > 0 else { return false }
+        guard activePlayer.currentItem?.status == .readyToPlay else { return false }
+
+        mixingToken = token
+        activePlan = plan
+        promoted = false
+        baseVolume = normalizeVolume ? 0.92 : 1.0
+        let sec = CMTimeGetSeconds(standbyPlayer.currentTime())
+        anchorStandbySec = (sec.isFinite && sec >= 0) ? sec : 0
+
+        standbyPlayer.volume = 0.001
+        standbyPlayer.playImmediately(atRate: desiredRate * plan.initialTempoRatio)
+        return true
+    }
+
+    func cancelAutoMix() {
+        let wasActive = mixingToken != nil || preparedToken != nil
+        clearStandby()
+        mixingToken = nil
+        activePlan = nil
+        promoted = false
+        if wasActive {
+            activePlayer.volume = baseVolume
+            if isPlaying {
+                activePlayer.rate = desiredRate
+            }
+        }
+    }
+
+    func play() {
+        configureAudioSession()
+        activePlayer.playImmediately(atRate: desiredRate)
+        if mixingToken != nil, let plan = activePlan {
+            let p = currentMixProgress()
+            let mult = AutoMixPlanner.automixTempoAt(p, initialRatio: plan.initialTempoRatio)
+            standbyPlayer.playImmediately(atRate: desiredRate * mult)
+        }
+    }
+
+    func pause() {
+        activePlayer.pause()
+        if mixingToken != nil {
+            standbyPlayer.pause()
+        }
+    }
+
+    func setPlaybackSpeed(_ speed: Float) {
+        desiredRate = min(max(speed, 0.75), 2.0)
+        if isPlaying {
+            activePlayer.rate = desiredRate
+            if mixingToken != nil, let plan = activePlan {
+                let p = currentMixProgress()
+                let mult = AutoMixPlanner.automixTempoAt(p, initialRatio: plan.initialTempoRatio)
+                standbyPlayer.rate = desiredRate * mult
+            }
+        }
+    }
+
+    func applyVolume(normalize: Bool) {
+        baseVolume = normalize ? 0.92 : 1.0
+        if mixingToken == nil {
+            activePlayer.volume = baseVolume
+        }
+    }
+
+    func seek(toMs targetMs: Int64) {
+        if mixingToken != nil || preparedToken != nil {
+            cancelAutoMix()
+            onMixInterrupted?()
+        }
+        let clamped = max(targetMs, 0)
+        let cm = CMTime(value: clamped, timescale: 1000)
+        activePlayer.seek(to: cm, toleranceBefore: .zero, toleranceAfter: .zero)
+    }
+
+    // MARK: - Mix Progression & Atomic Swap
+
+    private func currentMixProgress() -> Float {
+        guard let plan = activePlan else { return 0 }
+        let sec = CMTimeGetSeconds(standbyPlayer.currentTime())
+        let elapsedMs = max((sec.isFinite ? sec - anchorStandbySec : 0) * 1000.0, 0)
+        return min(max(Float(elapsedMs) / Float(max(plan.blendMs, 1)), 0), 1)
+    }
+
+    private func tickMixIfActive() {
+        guard let tok = mixingToken, let plan = activePlan else { return }
+        let p = currentMixProgress()
+        let (gainA, gainB) = AutoMixPlanner.automixGains(p)
+        activePlayer.volume = baseVolume * gainA
+        standbyPlayer.volume = baseVolume * gainB
+
+        let mult = AutoMixPlanner.automixTempoAt(p, initialRatio: plan.initialTempoRatio)
+        if standbyPlayer.timeControlStatus == .playing {
+            let targetRate = desiredRate * mult
+            if abs(standbyPlayer.rate - targetRate) > 0.002 {
+                standbyPlayer.rate = targetRate
+            }
+        }
+        onMixProgress?(p)
+
+        if p >= 1.0 && !promoted {
+            completeAtomicSwap(token: tok)
+        }
+    }
+
+    private func completeAtomicSwap(token: MixPrepareToken) {
+        guard !promoted else { return }
+        promoted = true
+
+        let retiring = activePlayer
+        let promotedPlayer = standbyPlayer
+        let promotedItem = promotedPlayer.currentItem
+        let promotedTrack = standbyNextTrack
+
+        retiring.pause()
+        retiring.replaceCurrentItem(with: nil)
+        retiring.volume = baseVolume
+
+        clearActiveObservers()
+        standbyStatusObs?.invalidate()
+        standbyStatusObs = nil
+
+        activeIsA.toggle()
+        promotedPlayer.volume = baseVolume
+        if promotedPlayer.timeControlStatus == .playing || isPlaying {
+            promotedPlayer.rate = desiredRate
+        }
+        if let item = promotedItem, let track = promotedTrack {
+            attachActiveItemObservers(item: item, track: track)
+            updateNowPlayingMetadata(track: track)
+        }
+        observeActivePlayerState()
+
+        mixingToken = nil
+        activePlan = nil
+        preparedToken = nil
+        preparedReady = false
+        standbyNextTrack = nil
+
+        onMixCompleted?(token)
+    }
+
+    private func clearActiveObservers() {
+        if let e = endObserver { NotificationCenter.default.removeObserver(e); endObserver = nil }
+        if let f = failObserver { NotificationCenter.default.removeObserver(f); failObserver = nil }
+        statusObservation?.invalidate()
+        statusObservation = nil
+    }
+
+    private func clearStandby() {
+        standbyStatusObs?.invalidate()
+        standbyStatusObs = nil
+        if let e = standbyEndObs { NotificationCenter.default.removeObserver(e); standbyEndObs = nil }
+        if let f = standbyFailObs { NotificationCenter.default.removeObserver(f); standbyFailObs = nil }
+        standbyPlayer.pause()
+        standbyPlayer.replaceCurrentItem(with: nil)
+        standbyPlayer.volume = baseVolume
+        preparedToken = nil
+        preparedReady = false
+        standbyNextTrack = nil
+    }
+
+    private func attachActiveItemObservers(item: AVPlayerItem, track: TrackItem) {
         statusObservation = item.observe(\.status, options: [.new]) { [weak self] observed, _ in
             Task { @MainActor in
                 guard let self else { return }
@@ -99,7 +379,12 @@ final class AudioPlayerEngine {
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor in
-                self?.onEnded?()
+                guard let self else { return }
+                if let tok = self.mixingToken, !self.promoted {
+                    self.completeAtomicSwap(token: tok)
+                } else {
+                    self.onEnded?()
+                }
             }
         }
 
@@ -109,58 +394,47 @@ final class AudioPlayerEngine {
             queue: .main
         ) { [weak self] note in
             Task { @MainActor in
-                let err = (note.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? NSError)?.localizedDescription
-                self?.onError?(err ?? "Lỗi kết nối khi đang phát nhạc")
-            }
-        }
-
-        player.replaceCurrentItem(with: item)
-        if seekToMs > 0 {
-            let cm = CMTime(value: seekToMs, timescale: 1000)
-            player.seek(to: cm, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
-                Task { @MainActor in
-                    guard let self else { return }
-                    self.player.playImmediately(atRate: self.desiredRate)
+                guard let self else { return }
+                if self.mixingToken != nil {
+                    self.cancelAutoMix()
+                    self.onMixInterrupted?()
                 }
+                let err = (note.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? NSError)?.localizedDescription
+                self.onError?(err ?? "Lỗi kết nối khi đang phát nhạc")
             }
-        } else {
-            player.playImmediately(atRate: desiredRate)
-        }
-        updateNowPlayingMetadata(track: track)
-    }
-
-    func play() {
-        configureAudioSession()
-        player.playImmediately(atRate: desiredRate)
-    }
-
-    func pause() {
-        player.pause()
-    }
-
-    func setPlaybackSpeed(_ speed: Float) {
-        desiredRate = min(max(speed, 0.75), 2.0)
-        if isPlaying {
-            player.rate = desiredRate
         }
     }
 
-    func applyVolume(normalize: Bool) {
-        player.volume = normalize ? 0.92 : 1.0
-    }
-
-    func seek(toMs targetMs: Int64) {
-        let clamped = max(targetMs, 0)
-        let cm = CMTime(value: clamped, timescale: 1000)
-        player.seek(to: cm, toleranceBefore: .zero, toleranceAfter: .zero)
-    }
-
-    // MARK: - Session & Remote Control
+    // MARK: - Session, Interruptions & Remote Control
 
     private func configureAudioSession() {
         let session = AVAudioSession.sharedInstance()
         try? session.setCategory(.playback, mode: .default, options: [])
         try? session.setActive(true)
+    }
+
+    private func observeAudioInterruptions() {
+        interruptionObserver = NotificationCenter.default.addObserver(
+            forName: AVAudioSession.interruptionNotification,
+            object: AVAudioSession.sharedInstance(),
+            queue: .main
+        ) { [weak self] note in
+            let typeVal = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
+            let optsVal = note.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt
+            Task { @MainActor in
+                guard let self else { return }
+                if typeVal == AVAudioSession.InterruptionType.began.rawValue {
+                    self.pause()
+                    if self.mixingToken != nil {
+                        self.cancelAutoMix()
+                        self.onMixInterrupted?()
+                    }
+                } else if typeVal == AVAudioSession.InterruptionType.ended.rawValue,
+                          let optsVal, AVAudioSession.InterruptionOptions(rawValue: optsVal).contains(.shouldResume) {
+                    self.play()
+                }
+            }
+        }
     }
 
     private func configureRemoteCommands() {
@@ -199,25 +473,36 @@ final class AudioPlayerEngine {
         }
     }
 
-    private func observePlayerState() {
-        let interval = CMTime(seconds: 0.1, preferredTimescale: CMTimeScale(NSEC_PER_SEC))
-        timeObserver = player.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self] time in
+    private func observeActivePlayerState() {
+        if let obs = timeObserver, let owner = observedOwner {
+            owner.removeTimeObserver(obs)
+            timeObserver = nil
+            observedOwner = nil
+        }
+        timeControlObservation?.invalidate()
+        timeControlObservation = nil
+
+        let owner = activePlayer
+        observedOwner = owner
+        let interval = CMTime(seconds: 0.05, preferredTimescale: CMTimeScale(NSEC_PER_SEC))
+        timeObserver = owner.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self] time in
             Task { @MainActor in
-                guard let self else { return }
+                guard let self, self.observedOwner === owner else { return }
                 let posSec = CMTimeGetSeconds(time)
                 let posMs = (posSec.isFinite && posSec >= 0) ? Int64(posSec * 1000.0) : 0
-                let durSec = self.player.currentItem.map { CMTimeGetSeconds($0.duration) } ?? 0
+                let durSec = owner.currentItem.map { CMTimeGetSeconds($0.duration) } ?? 0
                 let durMs = (durSec.isFinite && durSec > 0) ? Int64(durSec * 1000.0) : 0
-                let playing = self.player.timeControlStatus == .playing
-                let buffering = self.player.timeControlStatus == .waitingToPlayAtSpecifiedRate
+                let playing = owner.timeControlStatus == .playing
+                let buffering = owner.timeControlStatus == .waitingToPlayAtSpecifiedRate
                 self.onTick?(posMs, durMs, playing, buffering)
                 self.updateNowPlayingPlaybackProgress(posSec: posSec, durSec: durSec, rate: playing ? self.desiredRate : 0)
+                self.tickMixIfActive()
             }
         }
 
-        timeControlObservation = player.observe(\.timeControlStatus, options: [.new]) { [weak self] p, _ in
+        timeControlObservation = owner.observe(\.timeControlStatus, options: [.new]) { [weak self] p, _ in
             Task { @MainActor in
-                guard let self else { return }
+                guard let self, self.observedOwner === p else { return }
                 let posSec = CMTimeGetSeconds(p.currentTime())
                 let posMs = (posSec.isFinite && posSec >= 0) ? Int64(posSec * 1000.0) : 0
                 let durSec = p.currentItem.map { CMTimeGetSeconds($0.duration) } ?? 0
@@ -261,7 +546,7 @@ final class AudioPlayerEngine {
     }
 
     private func updateNowPlayingPlaybackProgress(posSec: Double, durSec: Double, rate: Float) {
-        guard player.currentItem != nil else { return }
+        guard activePlayer.currentItem != nil else { return }
         var info = MPNowPlayingInfoCenter.default().nowPlayingInfo ?? [:]
         if posSec.isFinite && posSec >= 0 { info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = posSec }
         if durSec.isFinite && durSec > 0 { info[MPMediaItemPropertyPlaybackDuration] = durSec }

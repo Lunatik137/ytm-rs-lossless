@@ -1,6 +1,11 @@
 name: iOS IPA
 
 on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'ios/**'
+      - '.github/workflows/ios.yml'
   push:
     branches: [main]
     paths:
@@ -9,7 +14,11 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: ios-ci-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   build-ios-ipa:
@@ -74,24 +83,16 @@ jobs:
             CODE_SIGN_IDENTITY="" \
             clean build
 
-      - name: Package IPA
+      - name: Package Unsigned IPA
         working-directory: ios
         run: |
+          VER="$(sed -nE 's/.*MARKETING_VERSION:\s*"([^"]+)".*/\1/p' project.yml | head -n1)"
           mkdir -p build/ipa/Payload ../dist
           cp -R build/Build/Products/Release-iphoneos/YtmRsLossless.app build/ipa/Payload/
-          (cd build/ipa && zip -qry ../../../dist/Spotube-0.4.4-ios.ipa Payload)
-          ls -lh ../dist/Spotube-0.4.4-ios.ipa
+          (cd build/ipa && zip -qry "../../../dist/Spotube-${VER}-ios-unsigned.ipa" Payload)
+          ls -lh "../dist/Spotube-${VER}-ios-unsigned.ipa"
 
       - uses: actions/upload-artifact@v4
-        continue-on-error: true
         with:
           name: Spotube-ios-ipa
-          path: dist/Spotube-0.4.4-ios.ipa
-
-      - name: Attach IPA to GitHub Release v0.4.4
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: v0.4.4
-          files: dist/Spotube-0.4.4-ios.ipa
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          path: dist/Spotube-*-ios-unsigned.ipa

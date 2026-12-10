@@ -1,5 +1,21 @@
 import Foundation
 
+enum TransitionMode: String, Codable, CaseIterable, Hashable, Identifiable {
+    case OFF
+    case CROSSFADE
+    case AUTOMIX
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .OFF: return "Tắt"
+        case .CROSSFADE: return "Crossfade"
+        case .AUTOMIX: return "AutoMix"
+        }
+    }
+}
+
 enum ThemePreset: String, Codable, CaseIterable, Hashable, Identifiable {
     case DEFAULT
     case KAWARP
@@ -63,6 +79,8 @@ struct AppSettings: Codable, Hashable {
     var qualityMode: AudioQualityMode = .AUTO_LOSSLESS
     var autoplay: Bool = true
     var playbackSpeed: Float = 1.0
+    var transitionMode: TransitionMode = .AUTOMIX
+    var crossfadeDurationSec: Int = 5
 
     // 2. Listening - Sound & EQ
     var normalizeVolume: Bool = true
@@ -97,7 +115,7 @@ struct AppSettings: Codable, Hashable {
     var sourceJiosaavn: Bool = true
 
     enum CodingKeys: String, CodingKey {
-        case qualityMode, autoplay, playbackSpeed
+        case qualityMode, autoplay, playbackSpeed, transitionMode, crossfadeDurationSec
         case normalizeVolume, eqEnabled, eqPreset, eqBandsMb, bassBoostStrength
         case lyricsTextScale, lyricsBold, lyricsCentered, lyricsGlow, lyricsDimDistant
         case lyricsBlurDistant, lyricsWordWave, lyricsOffsetMs, lyricsTranslateLang
@@ -108,6 +126,7 @@ struct AppSettings: Codable, Hashable {
     func clamped() -> AppSettings {
         var copy = self
         copy.playbackSpeed = min(max(playbackSpeed, 0.75), 2.0)
+        copy.crossfadeDurationSec = min(max(crossfadeDurationSec, 1), 12)
         copy.bassBoostStrength = min(max(bassBoostStrength, 0), 1000)
         copy.lyricsTextScale = min(max(lyricsTextScale, 0.7), 1.6)
         copy.lyricsOffsetMs = min(max(lyricsOffsetMs, -2000), 2000)
@@ -142,6 +161,8 @@ extension AppSettings {
         qualityMode = try c.decodeIfPresent(AudioQualityMode.self, forKey: .qualityMode) ?? .AUTO_LOSSLESS
         autoplay = try c.decodeIfPresent(Bool.self, forKey: .autoplay) ?? true
         playbackSpeed = try c.decodeIfPresent(Float.self, forKey: .playbackSpeed) ?? 1.0
+        transitionMode = try c.decodeIfPresent(TransitionMode.self, forKey: .transitionMode) ?? .AUTOMIX
+        crossfadeDurationSec = try c.decodeIfPresent(Int.self, forKey: .crossfadeDurationSec) ?? 5
         normalizeVolume = try c.decodeIfPresent(Bool.self, forKey: .normalizeVolume) ?? true
         eqEnabled = try c.decodeIfPresent(Bool.self, forKey: .eqEnabled) ?? false
         eqPreset = try c.decodeIfPresent(EqPreset.self, forKey: .eqPreset) ?? .FLAT

@@ -183,7 +183,9 @@ fn backdrop(app: &mut App, ui: &mut Ui, rect: Rect, clip: Rect, now: f64, behind
     } else if themed && b.mode == BgMode::Solid {
         painter.rect_filled(rect, 0.0, crate::preset::hex(&look.app.np_solid).unwrap_or(look.solid()));
     } else if themed {
-        painter.rect_filled(rect, 0.0, theme::lerp_color(theme::bg(), app.accent_color(), 0.25));
+        let mix_p = super::automix_fx::active_progress(app, now);
+        let accent = super::automix_fx::mixed_accent(app, mix_p);
+        painter.rect_filled(rect, 0.0, theme::lerp_color(theme::bg(), accent, 0.25));
     }
     let shows = behind.map_or(1.0, |p| p.vis);
     if themed && b.fullbleed(app.fullscreen) {
@@ -831,14 +833,24 @@ fn fullscreen_progress(app: &mut App, ui: &mut Ui, screen: Rect, px: f32) {
     app.seek_wheel.hover(&resp);
     let bar_r = app.look().now_playing.fullscreen_progress_radius;
     ui.painter().rect_filled(r, bar_r, theme::with_alpha(Color32::WHITE, 0.12));
+    let now = ui.ctx().input(|i| i.time);
+    let mix_p = super::automix_fx::active_progress(app, now);
     if total > 0.0 {
         let filled = Rect::from_min_size(r.min, vec2(r.width() * pos / total, r.height()));
         ui.painter().rect_filled(filled, bar_r, theme::with_alpha(Color32::WHITE, 0.32));
+        if let Some(p) = mix_p {
+            let prev_c = app.automix_visual.as_ref().map_or(app.accent_color(), |v| v.prev_accent);
+            super::automix_fx::paint_progress_shimmer(ui.painter(), filled, bar_r, p, prev_c, app.accent_color(), now);
+            if !theme::anim_off() {
+                super::pace::repaint_after(ui.ctx(), std::time::Duration::from_millis(16));
+            }
+        }
         super::ab_loop::paint_loop(app, ui, r, total, pos, bar_r, Color32::WHITE);
         super::ab_loop::loop_menu(app, ui, &resp, r, total, pos);
         let font = theme::semibold((px * 0.55).clamp(10.0, 14.0));
         widgets::time_at(ui, pos2(r.left() + 12.0, r.center().y), egui::Align2::LEFT_CENTER, &super::fmt_time(pos as u32), font.clone(), Color32::WHITE);
         widgets::time_at(ui, pos2(r.right() - 12.0, r.center().y), egui::Align2::RIGHT_CENTER, &super::fmt_end(pos, total, app.time_left), font, Color32::WHITE);
+        super::automix_fx::paint_scrubber_center_slot(app, ui, r.center().x, (r.top() - 16.0).max(16.0), now);
         if resp.clicked()
             && let Some(p) = resp.interact_pointer_pos()
         {
@@ -1037,10 +1049,10 @@ fn cover_player(app: &mut App, ui: &mut Ui, track: &crate::model::Track, art: Re
     let (c, r) = (art.center(), side / 2.0);
     // How far either side of the middle a line at `y` may reach: inside the disc on a round cover.
     let half_w = |y: f32, inset: f32| if round { (r * r - (y - c.y).powi(2)).max(0.0).sqrt() - inset } else { r - inset };
-    let row_y = if round { c.y + r * 0.6 } else { art.bottom() - 44.0 * s };
-    let seek_y = row_y - 50.0 * s;
-    let label_y = seek_y - 16.0 * s;
-    let seek_w = half_w(label_y, 30.0 * s);
+    let row_y = if round { c.y + r * 0.6 } else { art.bottom() - 36.0 * s };
+    let seek_y = row_y - 54.0 * s;
+    let label_y = seek_y + 17.0 * s;
+    let seek_w = half_w(seek_y, 30.0 * s);
     let seek_hit = Rect::from_center_size(pos2(c.x, seek_y), vec2(seek_w * 2.0, 24.0));
     // The volume, mute under it, kept clear of the song's length over the seek bar's end.
     let (vol_x, vol_top, vol_h) = if round { (c.x + r * 0.76, c.y - r * 0.4, r * 0.6) } else { (art.right() - 32.0 * s, c.y - side * 0.26, side * 0.38) };
@@ -1118,12 +1130,13 @@ fn cover_player(app: &mut App, ui: &mut Ui, track: &crate::model::Track, art: Re
         super::Repeat::All => (icon::REPEAT, true),
         super::Repeat::One => (icon::REPEAT_1, true),
     };
-    // The seek bar over the row, the time so far and the song's length above its ends.
+    // The seek bar over the row, the time so far, song length and centered quality / Mixing badge right below it.
     if times.1 > 0.0 {
         let font = theme::semibold(12.0 * s);
         let dim = theme::with_alpha(Color32::WHITE, 0.75);
         widgets::time_at(ui, pos2(seek_hit.left(), label_y), egui::Align2::LEFT_CENTER, &super::fmt_time(times.0 as u32), font.clone(), dim);
         widgets::time_at(ui, pos2(seek_hit.right(), label_y), egui::Align2::RIGHT_CENTER, &super::fmt_end(times.0, times.1, app.time_left), font, dim);
+        super::automix_fx::paint_scrubber_center_slot(app, ui, seek_hit.center().x, label_y, now);
     }
     // Taking over from the rising hairline once it's arrived, in the same place and size.
     if !morphing {
@@ -1270,6 +1283,11 @@ fn cover_column(app: &mut App, ui: &mut Ui, col: Rect, track: &crate::model::Tra
     if cs.opacity < 1.0 {
         ui.multiply_opacity(cs.opacity);
     }
+    let mix_p = super::automix_fx::active_progress(app, now);
+    if let Some(p) = mix_p {
+        let prev_c = app.automix_visual.as_ref().map_or(app.accent_color(), |v| v.prev_accent);
+        super::automix_fx::paint_cover_halo(ui.painter(), art, radius, round, p, prev_c, app.accent_color(), now);
+    }
     let brightness = fs.brightness.unwrap_or(cs.brightness);
     let tint = Color32::from_gray((brightness.clamp(0.1, 1.0) * 255.0) as u8);
     if round {
@@ -1314,6 +1332,18 @@ fn cover_column(app: &mut App, ui: &mut Ui, col: Rect, track: &crate::model::Tra
             super::shell::picture_wash(ui.painter(), art, cr, radius, art.y_range(), from, to);
         }
     }
+    let near_cover = ui.input(|i| i.pointer.hover_pos()).is_some_and(|p| art.contains(p));
+    if let Some(p) = mix_p {
+        let (prev_thumbs, prev_c): (Vec<crate::model::Thumb>, Color32) = match app.automix_visual.as_ref() {
+            Some(v) => (v.prev_thumbs.clone(), v.prev_accent),
+            None => (Vec::new(), app.accent_color()),
+        };
+        let next_c = app.accent_color();
+        super::automix_fx::paint_cover_morph_overlay(ui, art, radius, cr, round, px, p, &prev_thumbs, prev_c, next_c, now);
+        if !theme::anim_off() {
+            super::pace::repaint_after(ui.ctx(), std::time::Duration::from_millis(16));
+        }
+    }
     if cs.opacity < 1.0 {
         ui.multiply_opacity(1.0 / cs.opacity.max(0.01));
     }
@@ -1350,7 +1380,6 @@ fn cover_column(app: &mut App, ui: &mut Ui, col: Rect, track: &crate::model::Tra
         cover_player(app, ui, track, art, hit, (cr, radius), round, on_art, now);
     }
     // Previous and next on the cover too, for themes that put the transport there. The bar still has them.
-    let near_cover = ui.input(|i| i.pointer.hover_pos()).is_some_and(|p| art.contains(p));
     if !player && np.cover_progress && near_cover {
         let status = app.audio.status.clone();
         let total = status
@@ -1682,6 +1711,11 @@ fn seek_line(app: &mut App, ui: &mut Ui, hit: Rect, id: egui::Id, (pos, total): 
     let filled_w = if frac > 0.0 { (track_r.width() * frac).max(1.0) } else { 0.0 };
     let filled = Rect::from_min_size(track_r.min, vec2(filled_w, thick));
     ui.painter().rect_filled(filled, thick / 2.0, fill);
+    let now = ui.ctx().input(|i| i.time);
+    if let Some(p) = super::automix_fx::active_progress(app, now) {
+        let prev_c = app.automix_visual.as_ref().map_or(fill, |v| v.prev_accent);
+        super::automix_fx::paint_progress_shimmer(ui.painter(), filled, thick / 2.0, p, prev_c, app.accent_color(), now);
+    }
     super::ab_loop::paint_loop(app, ui, track_r, total, pos, thick / 2.0, Color32::WHITE);
     super::ab_loop::loop_menu(app, ui, &seek, track_r, total, pos);
     if lit > 0.0 && total > 0.0 {

@@ -88,6 +88,14 @@ impl Speed {
         f32::from_bits(self.pitch.load(Ordering::Relaxed))
     }
 
+    /// Synchronizes speed/pitch from the shared player settings multiplied by a temporary
+    /// AutoMix beat-matching tempo ratio (`mult`), forcing pitch preservation while active.
+    pub fn sync_from(&self, base: &Speed, mult: f32, force_keep_pitch: bool) {
+        self.set(base.get() * mult);
+        self.set_keep_pitch(if force_keep_pitch { true } else { base.keeps_pitch() });
+        self.pitch.store(base.pitch.load(Ordering::Relaxed), Ordering::Relaxed);
+    }
+
     /// What the song goes through: a stretch by the first (its tempo alone), then a
     /// resample by the second (tempo and pitch, like a record). Together they make the
     /// speed's tempo at the pitch asked for. Each is exactly 1 when it has nothing to do.

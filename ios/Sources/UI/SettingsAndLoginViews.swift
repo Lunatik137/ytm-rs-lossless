@@ -17,7 +17,7 @@ private let SETTINGS_CATEGORIES: [SettingsCategory] = [
     SettingsCategory(id: "themes", group: "Giao diện", title: "Chủ đề & Đổi màu động", subtitle: "Đổi màu theo ảnh bìa, nền Mesh Kawarp, 6 preset", keywords: "theme color dynamic kawarp amoled mesh", systemIcon: "paintpalette.fill"),
     SettingsCategory(id: "appearance", group: "Giao diện", title: "Hiển thị & Biểu tượng", subtitle: "Badge chất lượng, giữ sáng màn hình, icon Warp", keywords: "appearance keep screen icon warp badge", systemIcon: "slider.horizontal.3"),
     SettingsCategory(id: "accounts", group: "Tài khoản & Nguồn", title: "Tài khoản & Nguồn nhạc", subtitle: "Google YT Music, Spotify, Qobuz 24-bit, Monochrome, NetEase", keywords: "account login google spotify qobuz monochrome netease jiosaavn", systemIcon: "person.crop.circle.fill"),
-    SettingsCategory(id: "app", group: "Ứng dụng", title: "Tải xuống, Bộ nhớ & Thông tin", subtitle: "Nhạc offline, xoá cache, lịch sử, phiên bản 0.4.4", keywords: "downloads storage cache history clear about version", systemIcon: "internaldrive.fill")
+    SettingsCategory(id: "app", group: "Ứng dụng", title: "Tải xuống, Bộ nhớ & Thông tin", subtitle: "Nhạc offline, xoá cache, lịch sử, phiên bản 0.4.5", keywords: "downloads storage cache history clear about version", systemIcon: "internaldrive.fill")
 ]
 
 struct SettingsScreen: View {
@@ -160,6 +160,52 @@ private struct SettingsDetailView: View {
                         toggleTile("Tự động phát bài tiếp theo", "Tự chuyển sang bài tiếp theo trong hàng chờ", isOn: s.autoplay, accent: accent) { v in
                             store.updateSettings { $0.autoplay = v }
                         }
+
+                        sectionLabel("Chuyển bài (AutoMix / Crossfade)")
+                        VStack(alignment: .leading, spacing: 10) {
+                            HStack(spacing: 8) {
+                                ForEach(TransitionMode.allCases) { mode in
+                                    let selected = s.transitionMode == mode
+                                    Button {
+                                        store.setTransitionMode(mode)
+                                    } label: {
+                                        Text(mode.label)
+                                            .font(.system(size: 13, weight: .semibold))
+                                            .foregroundColor(selected ? .black : .white)
+                                            .frame(maxWidth: .infinity)
+                                            .padding(.vertical, 8)
+                                            .background(Capsule().fill(selected ? accent : Color.white.opacity(0.09)))
+                                    }
+                                }
+                            }
+                            Text(
+                                s.transitionMode == .OFF
+                                    ? "Phát nối tiếp tiêu chuẩn, ưu tiên gapless."
+                                    : s.transitionMode == .CROSSFADE
+                                        ? "Mờ dần giữa bài trước và bài sau theo thời lượng bên dưới."
+                                        : "Đồng bộ nhịp beat, giữ intro nhạc & chuyển mượt theo phong cách Apple Music."
+                            )
+                            .font(.system(size: 12))
+                            .foregroundColor(AppColors.textSecondary)
+
+                            if s.transitionMode == .CROSSFADE {
+                                HStack {
+                                    Text("Thời lượng Crossfade").font(.system(size: 13, weight: .medium)).foregroundColor(.white)
+                                    Spacer()
+                                    Text("\(s.crossfadeDurationSec)s").font(.system(size: 13, weight: .bold)).foregroundColor(accent)
+                                }
+                                Slider(
+                                    value: Binding(
+                                        get: { Double(s.crossfadeDurationSec) },
+                                        set: { v in store.updateSettings { $0.crossfadeDurationSec = Int(v.rounded()) } }
+                                    ),
+                                    in: 1...12,
+                                    step: 1
+                                ).tint(accent)
+                            }
+                        }
+                        .padding(14)
+                        .background(RoundedRectangle(cornerRadius: 14).fill(Color.white.opacity(0.06)))
 
                         VStack(alignment: .leading, spacing: 8) {
                             HStack {
@@ -390,7 +436,7 @@ private struct SettingsDetailView: View {
                         }
 
                         VStack(alignment: .leading, spacing: 4) {
-                            Text("Spotube iOS v0.4.4").fontWeight(.bold).foregroundColor(.white)
+                            Text("Spotube iOS v0.4.5").fontWeight(.bold).foregroundColor(.white)
                             Text("Bản độc lập trên iOS · Không cần kết nối PC.").font(.system(size: 12.5)).foregroundColor(AppColors.textSecondary)
                             Text("InnerTube + Spotify Pathfinder + Qobuz/Monochrome/NetEase/JioSaavn FLAC + Unison/NetEase/LRCLIB Karaoke")
                                 .font(.system(size: 11.5)).foregroundColor(AppColors.textSecondary)

@@ -47,7 +47,7 @@ static PAYLOAD_ZIP: &[u8] = include_bytes!("../payload.zip");
 static PAYLOAD_ZIP: &[u8] = &[];
 
 const APP_DISPLAY_NAME: &str = "Spotube";
-const APP_VERSION: &str = "0.4.4";
+const APP_VERSION: &str = "0.4.5";
 const UNINSTALL_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\ytm-rs-exp";
 const PROTOCOL_KEY: &str = r"Software\Classes\ytm-rs";
 const SHORTCUT_NAME: &str = "Spotube.lnk";
@@ -128,14 +128,14 @@ impl Strings {
 
     fn title(&self) -> &'static str {
         if self.vi {
-            "Cài đặt Spotube 0.4.4"
+            "Cài đặt Spotube 0.4.5"
         } else {
-            "Spotube 0.4.4 Setup"
+            "Spotube 0.4.5 Setup"
         }
     }
 
     fn heading(&self) -> &'static str {
-        "Spotube (v0.4.4)"
+        "Spotube (v0.4.5)"
     }
 
     fn subtitle(&self) -> &'static str {
@@ -1047,5 +1047,17 @@ mod tests {
         assert!(is_uninstall_binary_path(Path::new(r"C:\Apps\ytm-rs-exp\uninstall.exe")));
         assert!(is_uninstall_binary_path(Path::new("Uninstall.EXE")));
         assert!(!is_uninstall_binary_path(Path::new("ytm-rs-exp-setup-0.4.2-win64.exe")));
+    }
+
+    #[test]
+    fn upgrade_identity_and_version_stay_consistent() {
+        assert_eq!(APP_VERSION, "0.4.5");
+        assert_eq!(UNINSTALL_KEY, r"Software\Microsoft\Windows\CurrentVersion\Uninstall\ytm-rs-exp");
+        assert_eq!(PROTOCOL_KEY, r"Software\Classes\ytm-rs");
+        assert!(default_install_dir().ends_with("ytm-rs-exp"));
+        if let Some(ext_dir) = app_extensions_dir() {
+            assert!(ext_dir.ends_with("extensions"));
+            assert!(ext_dir.to_string_lossy().contains("ytm-rs"));
+        }
     }
 }

@@ -6,6 +6,13 @@ import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 
 @Serializable
+enum class TransitionMode(val label: String) {
+    OFF("Tắt"),
+    CROSSFADE("Crossfade"),
+    AUTOMIX("AutoMix")
+}
+
+@Serializable
 enum class ThemePreset(val label: String) {
     DEFAULT("Mặc định"),
     KAWARP("Kawarp Glow"),
@@ -32,6 +39,8 @@ data class AppSettings(
     val qualityMode: AudioQualityMode = AudioQualityMode.AUTO_LOSSLESS,
     val autoplay: Boolean = true,
     val playbackSpeed: Float = 1.0f,
+    val transitionMode: TransitionMode = TransitionMode.AUTOMIX,
+    val crossfadeDurationSec: Int = 5,
 
     // 2. Listening - Sound & EQ
     val normalizeVolume: Boolean = true,
@@ -67,6 +76,7 @@ data class AppSettings(
 ) {
     fun clamped(): AppSettings = copy(
         playbackSpeed = playbackSpeed.coerceIn(0.75f, 2.0f),
+        crossfadeDurationSec = crossfadeDurationSec.coerceIn(1, 12),
         bassBoostStrength = bassBoostStrength.coerceIn(0, 1000),
         lyricsTextScale = lyricsTextScale.coerceIn(0.7f, 1.6f),
         lyricsOffsetMs = lyricsOffsetMs.coerceIn(-2000, 2000),

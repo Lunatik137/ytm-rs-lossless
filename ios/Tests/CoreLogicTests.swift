@@ -212,4 +212,123 @@ final class CoreLogicTests: XCTestCase {
         XCTAssertEqual(afterQueryRemove.count, 1)
         XCTAssertEqual(afterQueryRemove[0].track?.id, "yt:2")
     }
+
+    func testAutoMixPlannerAndCurves() throws {
+        let tail122 = BeatAnalysis(
+            bpm: 122,
+            confidence: 0.76,
+            beatPhaseMs: 0,
+            beatPeriodMs: 492,
+            leadingSilenceMs: 0,
+            trailingSilenceMs: 250,
+            naturalFadeMs: 1000
+        )
+        let head126 = BeatAnalysis(
+            bpm: 126,
+            confidence: 0.72,
+            beatPhaseMs: 120,
+            beatPeriodMs: 476,
+            leadingSilenceMs: 350,
+            trailingSilenceMs: 0,
+            naturalFadeMs: 0
+        )
+        let plan = AutoMixPlanner.planAutoMix(
+            mode: .AUTOMIX,
+            crossfadeSecs: 6,
+            repeatOne: false,
+            sequentialAlbum: false,
+            tailA: tail122,
+            headB: head126,
+            remainingAMs: 16_000
+        )
+        XCTAssertEqual(plan.kind, .beatMatch)
+        XCTAssertTrue(plan.matched)
+        XCTAssertEqual(Double(plan.initialTempoRatio), Double(122.0 / 126.0), accuracy: 0.002)
+
+        // Half-time / double-time: 140 -> 71 BPM => 70 / 71
+        let tail140 = BeatAnalysis(bpm: 140, confidence: 0.75, beatPhaseMs: 0, beatPeriodMs: 428, leadingSilenceMs: 0, trailingSilenceMs: 0, naturalFadeMs: 1000)
+        let head71 = BeatAnalysis(bpm: 71, confidence: 0.72, beatPhaseMs: 90, beatPeriodMs: 845, leadingSilenceMs: 200, trailingSilenceMs: 0, naturalFadeMs: 0)
+        let halfPlan = AutoMixPlanner.planAutoMix(
+            mode: .AUTOMIX,
+            crossfadeSecs: 6,
+            repeatOne: false,
+            sequentialAlbum: false,
+            tailA: tail140,
+            headB: head71,
+            remainingAMs: 16_000
+        )
+        XCTAssertEqual(halfPlan.kind, .beatMatch)
+        XCTAssertEqual(Double(halfPlan.initialTempoRatio), Double(70.0 / 71.0), accuracy: 0.002)
+
+        // Low confidence fallback keeps musical intro intact
+        let lowConf = BeatAnalysis(bpm: 126, confidence: 0.05, beatPhaseMs: 120, beatPeriodMs: 476, leadingSilenceMs: 350, trailingSilenceMs: 0, naturalFadeMs: 0)
+        let fb = AutoMixPlanner.planAutoMix(
+            mode: .AUTOMIX,
+            crossfadeSecs: 6,
+            repeatOne: false,
+            sequentialAlbum: false,
+            tailA: tail122,
+            headB: lowConf,
+            remainingAMs: 16_000
+        )
+        XCTAssertEqual(fb.kind, .shortEqualPowerFallback)
+        XCTAssertFalse(fb.matched)
+        XCTAssertEqual(fb.entrySkipMs, 350)
+
+        // Sequential album & Repeat One stay gapless
+        XCTAssertEqual(
+            AutoMixPlanner.planAutoMix(mode: .AUTOMIX, crossfadeSecs: 6, repeatOne: false, sequentialAlbum: true, tailA: tail122, headB: head126, remainingAMs: 16_000).kind,
+            .gaplessSequentialAlbum
+        )
+        XCTAssertEqual(
+            AutoMixPlanner.planAutoMix(mode: .AUTOMIX, crossfadeSecs: 6, repeatOne: true, sequentialAlbum: false, tailA: tail122, headB: head126, remainingAMs: 16_000).kind,
+            .gaplessRepeatOne
+        )
+
+        // Overlap headroom + tempo glide
+        let (ga, gb) = AutoMixPlanner.automixGains(0.5)
+        XCTAssertTrue(ga + gb < 1.25)
+        XCTAssertEqual(Double(AutoMixPlanner.automixTempoAt(0.3, initialRatio: 1.05)), 1.05, accuracy: 0.001)
+        XCTAssertEqual(Double(AutoMixPlanner.automixTempoAt(1.0, initialRatio: 1.05)), 1.0, accuracy: 0.001)
+
+        // Backward-compatible legacy settings migration
+        let decoded = try JSONDecoder().decode(AppSettings.self, from: Data(#"{"qualityMode":"AUTO_LOSSLESS"}"#.utf8))
+        XCTAssertEqual(decoded.transitionMode, .AUTOMIX)
+        XCTAssertEqual(decoded.crossfadeDurationSec, 5)
+    }
+
+    func testAutoMixTokenGuardsWideDeltaSequentialAlbumAndTransitionModes() throws {
+        let tok = MixPrepareToken(fromId: "a", toId: "b", queueVersion: 11)
+        XCTAssertEqual(tok, MixPrepareToken(fromId: "a", toId: "b", queueVersion: 11))
+        XCTAssertNotEqual(tok, MixPrepareToken(fromId: "a", toId: "b", queueVersion: 12))
+        XCTAssertNotEqual(tok, MixPrepareToken(fromId: "a", toId: "c", queueVersion: 11))
+
+        let tail128 = BeatAnalysis(bpm: 128, confidence: 0.8, beatPeriodMs: 469)
+        let head90 = BeatAnalysis(bpm: 90, confidence: 0.8, beatPeriodMs: 667, leadingSilenceMs: 250)
+        let wide = AutoMixPlanner.planAutoMix(
+            mode: .AUTOMIX,
+            crossfadeSecs: 9,
+            repeatOne: false,
+            sequentialAlbum: false,
+            tailA: tail128,
+            headB: head90,
+            remainingAMs: 2_300
+        )
+        XCTAssertEqual(wide.kind, .shortEqualPowerFallback)
+        XCTAssertEqual(wide.initialTempoRatio, 1.0, accuracy: 0.001)
+        XCTAssertLessThanOrEqual(wide.blendMs, 2_300)
+
+        let t1 = TrackItem(id: "1", title: "Track 1", artist: "Artist A", album: "LP 1")
+        let t2 = TrackItem(id: "2", title: "Track 2", artist: "Artist A", album: "LP 1")
+        XCTAssertTrue(AutoMixPlanner.isSequentialAlbumPair(curr: t1, next: t2, shuffled: false))
+        XCTAssertFalse(AutoMixPlanner.isSequentialAlbumPair(curr: t1, next: t2, shuffled: true))
+
+        for mode in TransitionMode.allCases {
+            let s = AppSettings(transitionMode: mode, crossfadeDurationSec: 8)
+            let raw = try JSONEncoder().encode(s)
+            let round = try JSONDecoder().decode(AppSettings.self, from: raw)
+            XCTAssertEqual(round.transitionMode, mode)
+            XCTAssertEqual(round.crossfadeDurationSec, 8)
+        }
+    }
 }

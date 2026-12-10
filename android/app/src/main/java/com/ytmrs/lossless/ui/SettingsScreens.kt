@@ -49,7 +49,7 @@ private val CATEGORIES = listOf(
     SettingsCategory("themes", "Giao diện", "Chủ đề & Đổi màu động", "Đổi màu theo ảnh bìa, nền Mesh Kawarp, 6 preset", "theme color dynamic kawarp amoled mesh", Icons.Rounded.Palette),
     SettingsCategory("appearance", "Giao diện", "Hiển thị & Biểu tượng", "Badge chất lượng, giữ sáng màn hình, icon Warp", "appearance keep screen icon warp badge", Icons.Rounded.Tune),
     SettingsCategory("accounts", "Tài khoản & Nguồn", "Tài khoản & Nguồn nhạc", "Google YT Music, Spotify, Qobuz 24-bit, Monochrome, NetEase", "account login google spotify qobuz monochrome netease jiosaavn", Icons.Rounded.AccountCircle),
-    SettingsCategory("app", "Ứng dụng", "Tải xuống, Bộ nhớ & Thông tin", "Nhạc offline, xoá cache, lịch sử, phiên bản 0.4.4", "downloads storage cache history clear about version", Icons.Rounded.Storage)
+    SettingsCategory("app", "Ứng dụng", "Tải xuống, Bộ nhớ & Thông tin", "Nhạc offline, xoá cache, lịch sử, phiên bản 0.4.5", "downloads storage cache history clear about version", Icons.Rounded.Storage)
 )
 
 @Composable
@@ -191,6 +191,63 @@ private fun SettingsDetailView(
                     item {
                         ToggleTile("Tự động phát bài tiếp theo", "Tự chuyển sang bài tiếp theo trong hàng chờ", s.autoplay, accent) { v ->
                             vm.updateSettings { it.copy(autoplay = v) }
+                        }
+                    }
+                    item {
+                        SettingsLabel("Chuyển bài (AutoMix / Crossfade)")
+                        Surface(shape = RoundedCornerShape(14.dp), color = Color.White.copy(alpha = 0.06f)) {
+                            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    TransitionMode.entries.forEach { mode ->
+                                        val selected = s.transitionMode == mode
+                                        Surface(
+                                            shape = RoundedCornerShape(50),
+                                            color = if (selected) accent else Color.White.copy(alpha = 0.09f),
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .clickable { vm.setTransitionMode(mode) }
+                                        ) {
+                                            Box(
+                                                modifier = Modifier.padding(vertical = 8.dp),
+                                                contentAlignment = Alignment.Center
+                                            ) {
+                                                Text(
+                                                    text = mode.label,
+                                                    color = if (selected) Color.Black else Color.White,
+                                                    fontSize = 12.5.sp,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    maxLines = 1
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                                Text(
+                                    text = when (s.transitionMode) {
+                                        TransitionMode.OFF -> "Phát nối tiếp tiêu chuẩn, ưu tiên gapless."
+                                        TransitionMode.CROSSFADE -> "Mờ dần giữa bài trước và bài sau theo thời lượng bên dưới."
+                                        TransitionMode.AUTOMIX -> "Đồng bộ nhịp beat, giữ intro nhạc & chuyển mượt theo phong cách Apple Music."
+                                    },
+                                    color = AppColors.TextSecondary,
+                                    fontSize = 12.sp
+                                )
+                                if (s.transitionMode == TransitionMode.CROSSFADE) {
+                                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                        Text("Thời lượng Crossfade", color = Color.White, fontWeight = FontWeight.Medium, fontSize = 13.sp)
+                                        Text("${s.crossfadeDurationSec}s", color = accent, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                                    }
+                                    Slider(
+                                        value = s.crossfadeDurationSec.toFloat(),
+                                        onValueChange = { v -> vm.updateSettings { it.copy(crossfadeDurationSec = v.toInt().coerceIn(1, 12)) } },
+                                        valueRange = 1f..12f,
+                                        steps = 10,
+                                        colors = SliderDefaults.colors(thumbColor = accent, activeTrackColor = accent)
+                                    )
+                                }
+                            }
                         }
                     }
                     item {
@@ -519,7 +576,7 @@ private fun SettingsDetailView(
                     item {
                         Surface(shape = RoundedCornerShape(14.dp), color = Color.White.copy(alpha = 0.05f)) {
                             Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                Text("Spotube Android v0.4.4", color = Color.White, fontWeight = FontWeight.Bold)
+                                Text("Spotube Android v0.4.5", color = Color.White, fontWeight = FontWeight.Bold)
                                 Text("Bản độc lập trên Android · Không cần kết nối PC.", color = AppColors.TextSecondary, fontSize = 12.5.sp)
                                 Text("InnerTube + Spotify Pathfinder + Monochrome/NetEase/JioSaavn FLAC + LRCLIB Karaoke", color = AppColors.TextSecondary, fontSize = 11.5.sp)
                             }

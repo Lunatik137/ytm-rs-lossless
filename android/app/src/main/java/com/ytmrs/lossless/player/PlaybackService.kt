@@ -7,6 +7,9 @@ import android.media.audiofx.LoudnessEnhancer
 import androidx.annotation.OptIn
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
+import androidx.media3.common.MediaItem
+import androidx.media3.common.PlaybackException
+import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DefaultDataSource
@@ -93,6 +96,257 @@ object AudioFxBridge {
     }
 }
 
+@UnstableApi
+object AutoMixDeckBridge {
+    private var primary: ExoPlayer? = null
+    private var standby: ExoPlayer? = null
+    private var session: MediaSession? = null
+    private var audioAttrs: AudioAttributes? = null
+
+    private var preparedToken: MixPrepareToken? = null
+    private var preparedReady = false
+    private var mixingToken: MixPrepareToken? = null
+    private var activePlan: AutoMixPlan? = null
+    private var anchorStandbyPosMs: Long = 0L
+    private var promoted = false
+    private var onPreparedCallback: (() -> Unit)? = null
+    private var onFailedCallback: (() -> Unit)? = null
+    private var onActiveChanged: ((Player) -> Unit)? = null
+    private var onMixInterruptedCallback: (() -> Unit)? = null
+
+    private val standbyListener = object : Player.Listener {
+        override fun onPlaybackStateChanged(playbackState: Int) {
+            if (playbackState == Player.STATE_READY && preparedToken != null && !preparedReady) {
+                preparedReady = true
+                onPreparedCallback?.invoke()
+                onPreparedCallback = null
+            }
+        }
+
+        override fun onPlayerError(error: PlaybackException) {
+            if (mixingToken != null) {
+                val speed = primary?.playbackParameters?.speed ?: 1.0f
+                cancelMix(speed)
+                onMixInterruptedCallback?.invoke()
+            } else {
+                preparedReady = false
+                preparedToken = null
+                onFailedCallback?.invoke()
+                onFailedCallback = null
+            }
+        }
+    }
+
+    private val primaryListener = object : Player.Listener {
+        override fun onAudioSessionIdChanged(audioSessionId: Int) {
+            val current = session?.player as? ExoPlayer ?: return
+            if (current.audioSessionId == audioSessionId) {
+                AudioFxBridge.attachSession(audioSessionId)
+            }
+        }
+
+        override fun onIsPlayingChanged(isPlaying: Boolean) {
+            val active = primary ?: return
+            val secondary = standby ?: return
+            if (mixingToken != null) {
+                if (!isPlaying && secondary.isPlaying) {
+                    secondary.pause()
+                } else if (isPlaying && !secondary.isPlaying && active.playbackState == Player.STATE_READY) {
+                    secondary.play()
+                }
+            }
+        }
+    }
+
+    fun bind(
+        deckA: ExoPlayer,
+        deckB: ExoPlayer,
+        mediaSession: MediaSession,
+        attrs: AudioAttributes
+    ) {
+        primary = deckA
+        standby = deckB
+        session = mediaSession
+        audioAttrs = attrs
+        deckA.addListener(primaryListener)
+        deckB.addListener(standbyListener)
+    }
+
+    fun setOnActiveDeckChanged(cb: ((Player) -> Unit)?) {
+        onActiveChanged = cb
+    }
+
+    fun setOnMixInterrupted(cb: (() -> Unit)?) {
+        onMixInterruptedCallback = cb
+    }
+
+    fun prepareStandby(
+        token: MixPrepareToken,
+        item: MediaItem,
+        seekMs: Long,
+        onReady: () -> Unit,
+        onFailed: () -> Unit
+    ) {
+        val sb = standby ?: return
+        if (mixingToken != null) return
+        preparedToken = token
+        preparedReady = false
+        onPreparedCallback = onReady
+        onFailedCallback = onFailed
+        attrsFalse(sb)
+        sb.playWhenReady = false
+        sb.volume = 0f
+        sb.setMediaItem(item)
+        sb.prepare()
+        if (seekMs > 0L) {
+            sb.seekTo(seekMs)
+        }
+    }
+
+    fun isStandbyReadyFor(token: MixPrepareToken): Boolean {
+        val sb = standby ?: return false
+        return preparedToken == token && (preparedReady || sb.playbackState == Player.STATE_READY)
+    }
+
+    fun beginMix(token: MixPrepareToken, plan: AutoMixPlan, baseSpeed: Float): Boolean {
+        val p = primary ?: return false
+        val sb = standby ?: return false
+        if (!isStandbyReadyFor(token) || plan.blendMs <= 0) return false
+        if (p.playbackState != Player.STATE_READY && !p.isPlaying) return false
+
+        mixingToken = token
+        activePlan = plan
+        promoted = false
+        anchorStandbyPosMs = sb.currentPosition.coerceAtLeast(0L)
+
+        attrsFalse(sb)
+        sb.playbackParameters = PlaybackParameters((baseSpeed * plan.initialTempoRatio).coerceIn(0.5f, 2.0f), 1.0f)
+        sb.volume = 0.001f
+        sb.play()
+        return true
+    }
+
+    /** Advances active AutoMix strictly from deck B's playback clock. */
+    fun tickMix(
+        baseSpeed: Float,
+        onProgress: (Float) -> Unit,
+        onPromoteCompleted: (MixPrepareToken) -> Unit
+    ) {
+        val tok = mixingToken ?: return
+        val plan = activePlan ?: return
+        val p = primary ?: return
+        val sb = standby ?: return
+
+        val elapsed = (sb.currentPosition - anchorStandbyPosMs).coerceAtLeast(0L)
+        val rawProg = (elapsed.toFloat() / plan.blendMs.coerceAtLeast(1)).coerceIn(0f, 1f)
+        val (gainA, gainB) = AutoMixPlanner.automixGains(rawProg)
+        p.volume = gainA
+        sb.volume = gainB
+
+        val tempoMult = AutoMixPlanner.automixTempoAt(rawProg, plan.initialTempoRatio)
+        sb.playbackParameters = PlaybackParameters((baseSpeed * tempoMult).coerceIn(0.5f, 2.0f), 1.0f)
+        onProgress(rawProg)
+
+        val aEnded = p.playbackState == Player.STATE_ENDED
+        if ((rawProg >= 1.0f || aEnded) && !promoted) {
+            promoted = true
+            completeSwap(baseSpeed)
+            onPromoteCompleted(tok)
+        }
+    }
+
+    private fun completeSwap(baseSpeed: Float) {
+        val oldActive = primary ?: return
+        val newActive = standby ?: return
+        val s = session ?: return
+        val attrs = audioAttrs
+
+        oldActive.removeListener(primaryListener)
+        newActive.removeListener(standbyListener)
+        oldActive.playWhenReady = false
+        oldActive.pause()
+        oldActive.stop()
+        oldActive.clearMediaItems()
+        oldActive.volume = 1f
+        oldActive.playbackParameters = PlaybackParameters(baseSpeed, 1f)
+        attrsFalse(oldActive)
+
+        if (attrs != null) {
+            newActive.setAudioAttributes(attrs, true)
+        }
+        newActive.volume = 1f
+        newActive.playbackParameters = PlaybackParameters(baseSpeed, 1f)
+        newActive.addListener(primaryListener)
+        oldActive.addListener(standbyListener)
+
+        primary = newActive
+        standby = oldActive
+        s.player = newActive
+        AudioFxBridge.attachSession(newActive.audioSessionId)
+        onActiveChanged?.invoke(newActive)
+
+        mixingToken = null
+        activePlan = null
+        preparedToken = null
+        preparedReady = false
+    }
+
+    fun cancelMix(baseSpeed: Float) {
+        val hadActiveMix = mixingToken != null || preparedToken != null
+        mixingToken = null
+        activePlan = null
+        preparedToken = null
+        preparedReady = false
+        onPreparedCallback = null
+        onFailedCallback = null
+        promoted = false
+
+        standby?.let { sb ->
+            sb.playWhenReady = false
+            sb.pause()
+            sb.stop()
+            sb.clearMediaItems()
+            sb.volume = 1f
+            sb.playbackParameters = PlaybackParameters(baseSpeed, 1f)
+            attrsFalse(sb)
+        }
+        if (hadActiveMix) {
+            primary?.let { p ->
+                p.volume = 1f
+                p.playbackParameters = PlaybackParameters(baseSpeed, 1f)
+            }
+        }
+    }
+
+    private fun attrsFalse(player: ExoPlayer) {
+        audioAttrs?.let { attrs ->
+            player.setAudioAttributes(attrs, false)
+        }
+    }
+
+    fun isMixing(): Boolean = mixingToken != null
+
+    fun currentPrimary(): Player? = primary
+
+    fun unbind() {
+        primary?.removeListener(primaryListener)
+        primary?.removeListener(standbyListener)
+        standby?.removeListener(primaryListener)
+        standby?.removeListener(standbyListener)
+        primary?.release()
+        standby?.release()
+        primary = null
+        standby = null
+        session = null
+        mixingToken = null
+        activePlan = null
+        preparedToken = null
+        preparedReady = false
+        onActiveChanged = null
+        onMixInterruptedCallback = null
+    }
+}
+
 class PlaybackService : MediaSessionService() {
     private var mediaSession: MediaSession? = null
 
@@ -116,27 +370,31 @@ class PlaybackService : MediaSessionService() {
             .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC)
             .build()
 
-        val player = ExoPlayer.Builder(this)
+        val deckA = ExoPlayer.Builder(this)
             .setMediaSourceFactory(mediaSourceFactory)
             .setAudioAttributes(attrs, true)
             .setHandleAudioBecomingNoisy(true)
             .build()
 
-        player.addListener(object : Player.Listener {
-            override fun onAudioSessionIdChanged(audioSessionId: Int) {
-                AudioFxBridge.attachSession(audioSessionId)
-            }
-        })
-        AudioFxBridge.attachSession(player.audioSessionId)
+        val deckB = ExoPlayer.Builder(this)
+            .setMediaSourceFactory(mediaSourceFactory)
+            .setAudioAttributes(attrs, false)
+            .setHandleAudioBecomingNoisy(false)
+            .build()
 
-        mediaSession = MediaSession.Builder(this, player).build()
+        AudioFxBridge.attachSession(deckA.audioSessionId)
+        val session = MediaSession.Builder(this, deckA).build()
+        mediaSession = session
+        AutoMixDeckBridge.bind(deckA, deckB, session, attrs)
     }
 
     override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaSession? {
         return mediaSession
     }
 
+    @OptIn(UnstableApi::class)
     override fun onTaskRemoved(rootIntent: Intent?) {
+        AutoMixDeckBridge.cancelMix(1.0f)
         mediaSession?.player?.let { p ->
             p.playWhenReady = false
             p.pause()
@@ -149,16 +407,14 @@ class PlaybackService : MediaSessionService() {
         super.onTaskRemoved(rootIntent)
     }
 
+    @OptIn(UnstableApi::class)
     override fun onDestroy() {
         AudioFxBridge.releaseFx()
         mediaSession?.run {
-            player.playWhenReady = false
-            player.stop()
-            player.clearMediaItems()
-            player.release()
             release()
             mediaSession = null
         }
+        AutoMixDeckBridge.unbind()
         stopForeground(STOP_FOREGROUND_REMOVE)
         super.onDestroy()
     }

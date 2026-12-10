@@ -27,6 +27,8 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import androidx.annotation.OptIn
+import androidx.media3.common.util.UnstableApi
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import okhttp3.OkHttpClient
@@ -87,6 +89,7 @@ data class AppUiState(
     // Playback state
     val queue: List<TrackItem> = emptyList(),
     val queueIndex: Int = -1,
+    val queueVersion: Long = 0L,
     val isPlaying: Boolean = false,
     val isResolving: Boolean = false,
     val isBuffering: Boolean = false,
@@ -101,6 +104,13 @@ data class AppUiState(
     val repeatOne: Boolean = false,
     val likedIds: Set<String> = emptySet(),
 
+    // AutoMix live engine state
+    val mixState: MixLifecycleState = MixLifecycleState.IDLE,
+    val mixProgress: Float? = null,
+    val mixBpm: Float? = null,
+    val previousTrackThumb: String? = null,
+    val previousTrackPalette: ArtworkPalette? = null,
+
     // Timers & A-B Loop
     val sleepTimerRemainingMs: Long = 0L,
     val sleepAfterCurrentTrack: Boolean = false,
@@ -109,6 +119,9 @@ data class AppUiState(
 ) {
     val currentTrack: TrackItem?
         get() = queue.getOrNull(queueIndex)
+
+    val isMixing: Boolean
+        get() = mixState == MixLifecycleState.MIXING && mixProgress != null
 
     val progressFraction: Float
         get() = if (durationMs > 0L) (positionMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f) else 0f
@@ -143,12 +156,22 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     private var collectionJob: Job? = null
     private var searchSubmitted = false
     private var playJob: Job? = null
+    private var prepareJob: Job? = null
+    private var tailScanJob: Job? = null
     private var probeJob: Job? = null
     private var paletteJob: Job? = null
     private var translateJob: Job? = null
     private val downloadJobs = HashMap<String, Job>()
     private val playSeq = AtomicLong(0L)
     private var activePlaySeq = 0L
+    private var activePrepareToken: MixPrepareToken? = null
+    private var activePlan: AutoMixPlan? = null
+    private var preparedNextIdx: Int = -1
+    private var preparedStream: ResolvedAudio? = null
+    private var preparedLyrics: LyricsResponse? = null
+    private var tailScanTrackKey: String? = null
+    private var tailBeatAnalysis: BeatAnalysis? = null
+    private var promotedToken: MixPrepareToken? = null
     private var localLikedYt: List<TrackItem> = emptyList()
     private var localLikedSp: List<TrackItem> = emptyList()
     private var localUnlikedIds: Set<String> = emptySet()
@@ -284,6 +307,9 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
 
     private fun connectController() {
         val ctx = getApplication<Application>()
+        AutoMixDeckBridge.setOnMixInterrupted {
+            viewModelScope.launch { cancelMixState() }
+        }
         val token = SessionToken(ctx, ComponentName(ctx, PlaybackService::class.java))
         val future = MediaController.Builder(ctx, token).buildAsync()
         future.addListener(
@@ -306,6 +332,10 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
 
                         override fun onPlaybackStateChanged(playbackState: Int) {
                             if (_ui.value.isResolving) return
+                            if (playbackState == Player.STATE_ENDED && AutoMixDeckBridge.isMixing()) {
+                                tickAutoMixCoordinator(_ui.value, controller?.currentPosition ?: 0L, _ui.value.durationMs)
+                                return
+                            }
                             val buffering = playbackState == Player.STATE_BUFFERING
                             val dur = mc.duration.takeIf { it > 0L }
                             _ui.update { st ->
@@ -319,7 +349,18 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
                             }
                         }
 
+                        override fun onPositionDiscontinuity(
+                            oldPosition: Player.PositionInfo,
+                            newPosition: Player.PositionInfo,
+                            reason: Int
+                        ) {
+                            if (reason == Player.DISCONTINUITY_REASON_SEEK && AutoMixDeckBridge.isMixing()) {
+                                cancelMixState()
+                            }
+                        }
+
                         override fun onPlayerError(error: PlaybackException) {
+                            cancelMixState()
                             _ui.update {
                                 it.copy(
                                     isBuffering = false,
@@ -335,11 +376,13 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         )
     }
 
+    @OptIn(UnstableApi::class)
     private fun startTicker() {
         viewModelScope.launch {
             while (isActive) {
                 val st = _ui.value
                 val mc = controller
+                val tickMs = if (AutoMixDeckBridge.isMixing()) 50L else 250L
                 if (mc != null && !st.isResolving) {
                     val pos = mc.currentPosition.coerceAtLeast(0L)
                     val playerDur = mc.duration.takeIf { it > 0L }
@@ -351,29 +394,290 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
                         mc.seekTo(abA)
                     }
 
+                    val fallbackDur = st.currentTrack?.effectiveDurationSec?.toLong()?.times(1000L) ?: 0L
+                    val dur = playerDur ?: st.durationMs.takeIf { it > 0L } ?: fallbackDur
                     _ui.update { cur ->
-                        val fallbackDur = cur.currentTrack?.effectiveDurationSec?.toLong()?.times(1000L) ?: 0L
-                        val dur = playerDur ?: cur.durationMs.takeIf { it > 0L } ?: fallbackDur
                         cur.copy(
                             positionMs = if (dur > 0L) pos.coerceIn(0L, dur) else pos,
                             durationMs = dur
                         )
                     }
+
+                    tickAutoMixCoordinator(_ui.value, pos, dur)
                 }
 
                 // Sleep timer countdown
                 if (st.sleepTimerRemainingMs > 0L) {
-                    val nextRem = (st.sleepTimerRemainingMs - 250L).coerceAtLeast(0L)
+                    val nextRem = (st.sleepTimerRemainingMs - tickMs).coerceAtLeast(0L)
                     if (nextRem == 0L) {
+                        cancelMixState()
                         controller?.pause()
                         _ui.update { it.copy(sleepTimerRemainingMs = 0L, isPlaying = false) }
                     } else {
                         _ui.update { it.copy(sleepTimerRemainingMs = nextRem) }
                     }
                 }
-                delay(250)
+                delay(tickMs)
             }
         }
+    }
+
+    @OptIn(UnstableApi::class)
+    private fun tickAutoMixCoordinator(st: AppUiState, posMs: Long, durMs: Long) {
+        if (AutoMixDeckBridge.isMixing()) {
+            AutoMixDeckBridge.tickMix(
+                baseSpeed = st.settings.playbackSpeed,
+                onProgress = { p ->
+                    _ui.update { it.copy(mixState = MixLifecycleState.MIXING, mixProgress = p) }
+                },
+                onPromoteCompleted = { tok ->
+                    promoteCompletedMix(tok)
+                }
+            )
+            return
+        }
+
+        val curr = st.currentTrack ?: return
+        val mode = st.settings.transitionMode
+        if (mode == TransitionMode.OFF || st.repeatOne || st.sleepAfterCurrentTrack || !st.isPlaying || durMs <= 6_000L) {
+            return
+        }
+        val remMs = (durMs - posMs).coerceAtLeast(0L)
+
+        // Tail PCM scan (~30s before end) off main & UI threads.
+        val tailKey = st.activeAudio?.url?.takeIf { it.isNotBlank() } ?: curr.id
+        if (remMs <= 30_000L && tailScanTrackKey != tailKey) {
+            tailScanTrackKey = tailKey
+            val stream = st.activeAudio
+            if (stream != null && !stream.isHls) {
+                tailScanJob?.cancel()
+                tailScanJob = viewModelScope.launch {
+                    val scanned = AudioPcmAnalyzer.analyzeTail(tailKey, stream.url, durMs, stream.isHls)
+                    if (tailScanTrackKey == tailKey) {
+                        tailBeatAnalysis = scanned
+                    }
+                }
+            }
+        }
+
+        val nextIdx = st.queueIndex + 1
+        if (st.shuffleEnabled || nextIdx !in st.queue.indices) return
+        val nextTrack = st.queue[nextIdx]
+        if (mode == TransitionMode.AUTOMIX && AutoMixPlanner.isSequentialAlbumPair(curr, nextTrack, st.shuffleEnabled)) {
+            return
+        }
+
+        val tok = MixPrepareToken(curr.id, nextTrack.id, st.queueVersion)
+
+        // Start preparing track B ~16s before expected transition.
+        if (remMs <= AutoMixPlanner.PREPARE_LEAD_MS && activePrepareToken != tok && st.abLoopStartMs == null) {
+            prepareUpcomingTrackB(tok, nextIdx, nextTrack, st)
+        }
+
+        // Launch overlap blend ONLY when standby deck B is genuinely ready (if B is slow, keep A at 1.0 volume!).
+        if (activePrepareToken == tok && AutoMixDeckBridge.isStandbyReadyFor(tok)) {
+            val headKey = preparedStream?.url ?: nextTrack.id
+            val headBeat = AudioPcmAnalyzer.cachedHead(headKey)
+            val plan = AutoMixPlanner.planAutoMix(
+                mode = mode,
+                crossfadeSecs = st.settings.crossfadeDurationSec,
+                repeatOne = st.repeatOne,
+                sequentialAlbum = AutoMixPlanner.isSequentialAlbumPair(curr, nextTrack, st.shuffleEnabled),
+                tailA = tailBeatAnalysis,
+                headB = headBeat,
+                remainingAMs = remMs
+            )
+            activePlan = plan
+            if (plan.blendMs > 0 && remMs <= plan.blendMs.toLong()) {
+                val started = AutoMixDeckBridge.beginMix(tok, plan, st.settings.playbackSpeed)
+                if (started) {
+                    _ui.update { cur ->
+                        cur.copy(
+                            mixState = MixLifecycleState.MIXING,
+                            mixProgress = 0.001f,
+                            mixBpm = plan.effectiveBBpm ?: tailBeatAnalysis?.bpm,
+                            previousTrackThumb = curr.thumb,
+                            previousTrackPalette = cur.artworkPalette
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    @OptIn(UnstableApi::class)
+    private fun prepareUpcomingTrackB(
+        tok: MixPrepareToken,
+        nextIdx: Int,
+        nextTrack: TrackItem,
+        st: AppUiState
+    ) {
+        prepareJob?.cancel()
+        activePrepareToken = tok
+        preparedNextIdx = nextIdx
+        preparedStream = null
+        preparedLyrics = null
+        promotedToken = null
+        _ui.update { it.copy(mixState = MixLifecycleState.PREPARING) }
+
+        prepareJob = viewModelScope.launch {
+            val lyricsDeferred = launch {
+                runCatching { lyricsEngine.fetch(nextTrack) }.onSuccess { lyr ->
+                    if (activePrepareToken == tok && _ui.value.queueVersion == tok.queueVersion) {
+                        preparedLyrics = lyr
+                    }
+                }
+            }
+            val resolved = runCatching { losslessResolver.resolve(nextTrack, st.settings, AudioSourceId.AUTO) }.getOrNull()
+            if (resolved == null || activePrepareToken != tok || _ui.value.queueVersion != tok.queueVersion) {
+                lyricsDeferred.cancel()
+                if (activePrepareToken == tok) {
+                    activePrepareToken = null
+                    _ui.update { it.copy(mixState = MixLifecycleState.IDLE) }
+                }
+                return@launch
+            }
+            val stream = resolved.selected
+            preparedStream = stream
+            val headBeat = if (st.settings.transitionMode == TransitionMode.AUTOMIX && !stream.isHls) {
+                AudioPcmAnalyzer.analyzeHead(stream.url, stream.url, stream.isHls)
+            } else null
+            if (activePrepareToken != tok || _ui.value.queueVersion != tok.queueVersion) return@launch
+
+            val planHint = AutoMixPlanner.planAutoMix(
+                mode = st.settings.transitionMode,
+                crossfadeSecs = st.settings.crossfadeDurationSec,
+                repeatOne = _ui.value.repeatOne,
+                sequentialAlbum = false,
+                tailA = tailBeatAnalysis,
+                headB = headBeat,
+                remainingAMs = 16_000L
+            )
+            val meta = MediaMetadata.Builder()
+                .setTitle(nextTrack.title)
+                .setArtist(nextTrack.artist)
+                .setAlbumTitle(nextTrack.album)
+                .setArtworkUri(YtmEngine.upscaleThumb(nextTrack.thumb, 720)?.let(Uri::parse))
+                .build()
+            val itemBuilder = MediaItem.Builder()
+                .setUri(stream.url)
+                .setMediaId(nextTrack.id)
+                .setMediaMetadata(meta)
+            if (stream.isHls) itemBuilder.setMimeType(MimeTypes.APPLICATION_M3U8)
+
+            AutoMixDeckBridge.prepareStandby(
+                token = tok,
+                item = itemBuilder.build(),
+                seekMs = planHint.entrySkipMs.toLong(),
+                onReady = {
+                    if (activePrepareToken == tok && _ui.value.queueVersion == tok.queueVersion &&
+                        _ui.value.mixState == MixLifecycleState.PREPARING
+                    ) {
+                        _ui.update { it.copy(mixState = MixLifecycleState.READY) }
+                    }
+                },
+                onFailed = {
+                    if (activePrepareToken == tok) {
+                        activePrepareToken = null
+                        _ui.update { it.copy(mixState = MixLifecycleState.IDLE) }
+                    }
+                }
+            )
+        }
+    }
+
+    private fun promoteCompletedMix(tok: MixPrepareToken) {
+        if (promotedToken == tok) return
+        val st = _ui.value
+        val nextTrack = st.queue.getOrNull(preparedNextIdx)
+        val stream = preparedStream
+        if (st.queueVersion != tok.queueVersion || nextTrack == null || nextTrack.id != tok.toId || stream == null) {
+            cancelMixState()
+            return
+        }
+        promotedToken = tok
+        val newDur = stream.durationMs.takeIf { it > 0L } ?: (nextTrack.effectiveDurationSec.toLong() * 1000L)
+        val lyr = preparedLyrics ?: LyricsResponse()
+        activePrepareToken = null
+        activePlan = null
+        preparedStream = null
+        preparedLyrics = null
+        tailScanTrackKey = null
+        tailBeatAnalysis = null
+
+        _ui.update { cur ->
+            cur.copy(
+                queueIndex = preparedNextIdx,
+                queueVersion = cur.queueVersion + 1L,
+                isPlaying = true,
+                isResolving = false,
+                isBuffering = false,
+                durationMs = newDur,
+                positionMs = controller?.currentPosition?.coerceAtLeast(0L) ?: 0L,
+                activeAudio = stream,
+                qualityBadge = stream.qualityBadge(),
+                sourceLabel = stream.sourceLabel,
+                lyrics = lyr,
+                mixState = MixLifecycleState.COMPLETED,
+                mixProgress = null,
+                mixBpm = null,
+                previousTrackThumb = null,
+                previousTrackPalette = null
+            )
+        }
+        refreshArtworkPalette(nextTrack.thumb)
+        if (lyr.lines.isEmpty()) {
+            viewModelScope.launch {
+                runCatching { lyricsEngine.fetch(nextTrack) }.onSuccess { fetched ->
+                    if (_ui.value.currentTrack?.id == nextTrack.id) {
+                        _ui.update { it.copy(lyrics = fetched) }
+                        applyTranslationIfNeeded(nextTrack.id, fetched, _ui.value.settings.lyricsTranslateLang)
+                    }
+                }
+            }
+        } else {
+            applyTranslationIfNeeded(nextTrack.id, lyr, _ui.value.settings.lyricsTranslateLang)
+        }
+        _ui.update { if (it.mixState == MixLifecycleState.COMPLETED) it.copy(mixState = MixLifecycleState.IDLE) else it }
+    }
+
+    @OptIn(UnstableApi::class)
+    fun cancelMixState() {
+        prepareJob?.cancel()
+        tailScanJob?.cancel()
+        activePrepareToken = null
+        activePlan = null
+        preparedNextIdx = -1
+        preparedStream = null
+        preparedLyrics = null
+        promotedToken = null
+        AutoMixDeckBridge.cancelMix(_ui.value.settings.playbackSpeed)
+        _ui.update {
+            it.copy(
+                mixState = if (it.isMixing) MixLifecycleState.CANCELLED else MixLifecycleState.IDLE,
+                mixProgress = null,
+                mixBpm = null,
+                previousTrackThumb = null,
+                previousTrackPalette = null
+            )
+        }
+        _ui.update { if (it.mixState == MixLifecycleState.CANCELLED) it.copy(mixState = MixLifecycleState.IDLE) else it }
+    }
+
+    fun setTransitionMode(mode: TransitionMode) {
+        updateSettings { it.copy(transitionMode = mode) }
+        if (mode == TransitionMode.OFF) {
+            cancelMixState()
+        }
+    }
+
+    fun toggleAutoMixFromUpNext() {
+        val nextMode = if (_ui.value.settings.transitionMode == TransitionMode.AUTOMIX) {
+            TransitionMode.OFF
+        } else {
+            TransitionMode.AUTOMIX
+        }
+        setTransitionMode(nextMode)
     }
 
     private fun handleTrackEnded() {
@@ -884,8 +1188,9 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
 
     fun playQueue(tracks: List<TrackItem>, startIndex: Int = 0) {
         if (tracks.isEmpty()) return
+        cancelMixState()
         val idx = startIndex.coerceIn(0, tracks.lastIndex)
-        _ui.update { it.copy(queue = tracks, queueIndex = idx) }
+        _ui.update { it.copy(queue = tracks, queueIndex = idx, queueVersion = it.queueVersion + 1L) }
         playCurrent()
     }
 
@@ -950,6 +1255,9 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         playJob?.cancel()
         probeJob?.cancel()
         translateJob?.cancel()
+        cancelMixState()
+        tailScanTrackKey = null
+        tailBeatAnalysis = null
 
         // STOP the previous track IMMEDIATELY so pressing Play while switching
         // never resumes old audio!
@@ -1091,6 +1399,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun seekToFraction(frac: Float) {
+        cancelMixState()
         val dur = _ui.value.durationMs
         if (dur <= 0L) return
         val target = (frac.coerceIn(0f, 1f) * dur).toLong()
@@ -1099,6 +1408,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun seekToMs(targetMs: Long) {
+        cancelMixState()
         val dur = _ui.value.durationMs
         val clamped = if (dur > 0L) targetMs.coerceIn(0L, dur) else targetMs.coerceAtLeast(0L)
         controller?.seekTo(clamped)
@@ -1106,14 +1416,16 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun nextTrack() {
+        cancelMixState()
         val st = _ui.value
         if (st.queueIndex + 1 < st.queue.size) {
-            _ui.update { it.copy(queueIndex = st.queueIndex + 1) }
+            _ui.update { it.copy(queueIndex = st.queueIndex + 1, queueVersion = it.queueVersion + 1L) }
             playCurrent()
         }
     }
 
     fun prevTrack() {
+        cancelMixState()
         val st = _ui.value
         if (st.positionMs > 3_000L) {
             controller?.seekTo(0L)
@@ -1121,17 +1433,19 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
             return
         }
         if (st.queueIndex > 0) {
-            _ui.update { it.copy(queueIndex = st.queueIndex - 1) }
+            _ui.update { it.copy(queueIndex = st.queueIndex - 1, queueVersion = it.queueVersion + 1L) }
             playCurrent()
         }
     }
 
     fun toggleShuffle() {
-        _ui.update { it.copy(shuffleEnabled = !it.shuffleEnabled) }
+        cancelMixState()
+        _ui.update { it.copy(shuffleEnabled = !it.shuffleEnabled, queueVersion = it.queueVersion + 1L) }
     }
 
     fun toggleRepeatOne() {
-        _ui.update { it.copy(repeatOne = !it.repeatOne) }
+        cancelMixState()
+        _ui.update { it.copy(repeatOne = !it.repeatOne, queueVersion = it.queueVersion + 1L) }
     }
 
     fun setSleepTimerMinutes(minutes: Int) {

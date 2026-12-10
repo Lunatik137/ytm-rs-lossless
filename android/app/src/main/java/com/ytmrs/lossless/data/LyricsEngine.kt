@@ -249,7 +249,7 @@ class LyricsEngine(private val http: OkHttpClient) {
     private fun requestJsonObject(url: String): JsonObject? = runCatching {
         val req = Request.Builder()
             .url(url)
-            .header("User-Agent", "ytm-rs-lossless-android/0.4.4")
+            .header("User-Agent", "ytm-rs-lossless-android/0.4.5")
             .build()
         http.newCall(req).execute().use { resp ->
             if (!resp.isSuccessful) return null
@@ -261,7 +261,7 @@ class LyricsEngine(private val http: OkHttpClient) {
     private fun requestJsonArray(url: String): JsonArray? = runCatching {
         val req = Request.Builder()
             .url(url)
-            .header("User-Agent", "ytm-rs-lossless-android/0.4.4")
+            .header("User-Agent", "ytm-rs-lossless-android/0.4.5")
             .build()
         http.newCall(req).execute().use { resp ->
             if (!resp.isSuccessful) return null

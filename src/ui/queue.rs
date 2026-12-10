@@ -68,6 +68,8 @@ pub struct Filled {
 
 pub struct Queue {
     pub entries: Vec<Entry>,
+    /// Monotonic counter bumped on every queue structural/order mutation for stale-callback guards.
+    pub version: u64,
     /// Songs that joined after it started (autoplay's, Play next, Add to queue): while one
     /// plays, it isn't the album or playlist it was started from that's playing.
     elsewhere: std::collections::HashSet<String>,
@@ -114,7 +116,7 @@ const SAVED_AFTER: usize = 150;
 
 impl Queue {
     pub fn new(repeat: Repeat) -> Self {
-        Self { entries: Vec::new(), elsewhere: Default::default(), index: None, repeat, unshuffled: None, fill: None, hide_explicit: false, mixed: Default::default() }
+        Self { entries: Vec::new(), version: 0, elsewhere: Default::default(), index: None, repeat, unshuffled: None, fill: None, hide_explicit: false, mixed: Default::default() }
     }
 
     pub fn shuffled(&self) -> bool {
@@ -169,6 +171,7 @@ impl Queue {
         self.elsewhere.clear();
         self.unshuffled = None;
         self.mixed.clear();
+        self.version = self.version.wrapping_add(1);
         true
     }
 
@@ -194,6 +197,7 @@ impl Queue {
         self.unshuffled = None;
         self.mixed.clear();
         self.fill = None;
+        self.version = self.version.wrapping_add(1);
         Some(track)
     }
 
@@ -220,6 +224,7 @@ impl Queue {
         self.unshuffled = unshuffled;
         self.mixed.clear();
         self.drop_explicit();
+        self.version = self.version.wrapping_add(1);
     }
 
     /// With explicit songs hidden, take them out, all but the one playing.
@@ -326,6 +331,7 @@ impl Queue {
         }
         let (done, rest) = self.entries.split_at_mut(usize::from(cur.is_some()));
         super::shuffle(rest, done, |e| &e.track);
+        self.version = self.version.wrapping_add(1);
     }
 
     /// Put the songs in `order` (ids, of the songs shuffle started with and those that came
@@ -369,6 +375,7 @@ impl Queue {
         let entry = entry.into();
         self.note_added(&entry.track.id);
         self.entries.insert(at, entry);
+        self.version = self.version.wrapping_add(1);
         if self.index.is_some() {
             return false;
         }
@@ -406,6 +413,7 @@ impl Queue {
         let entry = entry.into();
         self.note_added(&entry.track.id);
         self.entries.push(entry);
+        self.version = self.version.wrapping_add(1);
         if self.index.is_some() {
             return false;
         }
@@ -423,6 +431,7 @@ impl Queue {
         if let Some(cur) = self.index.filter(|&c| c > i) {
             self.index = Some(cur - 1);
         }
+        self.version = self.version.wrapping_add(1);
         Some(self.left(before))
     }
 
@@ -438,6 +447,7 @@ impl Queue {
         self.entries = keep.into_iter().collect();
         self.index = self.index.map(|_| 0);
         self.fill = None;
+        self.version = self.version.wrapping_add(1);
         Some(self.left(before))
     }
 
@@ -512,6 +522,7 @@ impl Queue {
             _ if from > i && to <= i => i + 1,
             _ => i,
         });
+        self.version = self.version.wrapping_add(1);
         true
     }
 
@@ -527,6 +538,7 @@ impl Queue {
         {
             *i += 1;
         }
+        self.version = self.version.wrapping_add(1);
     }
 
     /// Smart shuffle: `tracks` (a radio's) mixed into what's still to come while shuffled,
@@ -572,6 +584,7 @@ impl Queue {
         let added: Vec<Track> = tracks.into_iter().filter(|t| t.id != seed && !have.contains(&t.id) && !(self.hide_explicit && t.explicit)).collect();
         self.elsewhere.extend(added.iter().map(|t| t.id.clone()));
         self.entries.extend(added.into_iter().map(Entry::from));
+        self.version = self.version.wrapping_add(1);
         was_at_end
     }
 

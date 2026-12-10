@@ -630,11 +630,16 @@ impl App {
             *g = self.generation;
         }
         self.audio.status.wanted_gen.store(self.generation, Ordering::Relaxed);
+        self.audio.status.register_source_key(self.generation, track.id.clone());
         let shown = carried.clone().unwrap_or_else(|| track.clone());
         self.audio.status.duration_ms.store(shown.duration.map_or(0, |d| d as u64 * 1000), Ordering::Relaxed);
         // A song running into the next crossfades (so does Next, when that's switched
         // on); going back or picking a song cuts over.
-        self.audio.send(if self.handoff && from.is_zero() { AudioCmd::Handoff } else { AudioCmd::Stop });
+        let is_handoff = self.handoff && from.is_zero();
+        if !is_handoff {
+            self.automix_visual = None;
+        }
+        self.audio.send(if is_handoff { AudioCmd::Handoff } else { AudioCmd::Stop });
         self.audio.send(AudioCmd::Warm);
         self.buffering = true;
         self.seek_drag = None;
@@ -743,12 +748,12 @@ impl App {
     pub(crate) fn effective_crossfade_secs(&self) -> u32 {
         if self.bit_perfect {
             0
-        } else if self.crossfade {
-            self.crossfade_secs
-        } else if self.automix {
-            6
         } else {
-            0
+            match self.transition_mode {
+                crate::mix::TransitionMode::Off => 0,
+                crate::mix::TransitionMode::Crossfade => self.crossfade_secs.clamp(1, super::CROSSFADE_MAX),
+                crate::mix::TransitionMode::AutoMix => 8,
+            }
         }
     }
 
@@ -756,14 +761,73 @@ impl App {
         self.effective_crossfade_secs() > 0
     }
 
+    fn sync_transition_flags(&mut self) {
+        self.crossfade = self.transition_mode == crate::mix::TransitionMode::Crossfade;
+        self.automix = self.transition_mode == crate::mix::TransitionMode::AutoMix;
+    }
+
+    pub(crate) fn sync_transition_context(&mut self) {
+        let repeat_one = self.repeats_one();
+        let next = self.queue.upcoming();
+        let seq_album = !repeat_one
+            && self
+                .current()
+                .zip(next)
+                .is_some_and(|(curr, nxt)| crate::mix::is_sequential_album_pair(curr, nxt, self.queue.shuffled()));
+        self.audio.status.set_transition_context(seq_album, repeat_one);
+        if let Some((from_id, to_id, qv)) = self.automix_prepare.as_ref() {
+            let valid = self.transition_mode == crate::mix::TransitionMode::AutoMix
+                && !self.bit_perfect
+                && !repeat_one
+                && !seq_album
+                && *qv == self.queue.version
+                && self.current_id() == Some(from_id.as_str())
+                && next.is_some_and(|t| t.id == *to_id);
+            if !valid {
+                self.automix_prepare = None;
+                if matches!(self.audio.status.mix_state(), crate::audio::MixLifecycle::Preparing | crate::audio::MixLifecycle::Ready) {
+                    self.audio.status.set_mix_state(crate::audio::MixLifecycle::Idle);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn set_transition_mode(&mut self, mode: crate::mix::TransitionMode) {
+        self.transition_mode = mode;
+        self.sync_transition_flags();
+        if mode == crate::mix::TransitionMode::Off {
+            self.automix_prepare = None;
+            self.automix_visual = None;
+        }
+        self.sync_audio_modes();
+    }
+
+    /// Triggered ~16s before expected AutoMix transition to prefetch & analyze track B off-thread.
+    pub(super) fn prepare_automix_next(&mut self, generation: u64) {
+        use crate::mix::{TransitionMode, is_sequential_album_pair};
+        if generation != self.generation || self.bit_perfect || self.transition_mode != TransitionMode::AutoMix || self.jam.guest() || self.repeats_one() {
+            return;
+        }
+        let (Some(curr), Some(next)) = (self.current().cloned(), self.queue.upcoming().cloned()) else {
+            return;
+        };
+        if (self.hide_explicit && next.explicit) || is_sequential_album_pair(&curr, &next, self.queue.shuffled()) {
+            return;
+        }
+        self.automix_prepare = Some((curr.id, next.id, self.queue.version));
+        self.audio.status.set_mix_state(crate::audio::MixLifecycle::Preparing);
+        self.prefetch_next();
+    }
+
     pub(crate) fn sync_audio_modes(&mut self) {
+        self.sync_transition_flags();
         self.audio.set_bit_perfect(self.bit_perfect);
-        self.audio.set_automix(!self.bit_perfect && self.automix);
-        let fade_secs = self.effective_crossfade_secs();
-        if fade_secs > 0 {
+        if self.effective_crossfade_secs() > 0 {
             self.clear_staged();
         }
-        self.audio.set_crossfade(fade_secs);
+        let eff_mode = if self.bit_perfect { crate::mix::TransitionMode::Off } else { self.transition_mode };
+        self.audio.set_transition_mode(eff_mode, self.crossfade_secs);
+        self.sync_transition_context();
         self.audio.set_skip_silence(!self.bit_perfect && self.skip_silence);
         self.audio.set_normalize(if self.bit_perfect { crate::audio::Normalize::Off } else { self.normalize });
         self.audio.set_stereo(if self.bit_perfect { crate::audio::stereo::Settings::default() } else { self.stereo });
@@ -772,10 +836,23 @@ impl App {
     }
 
     pub(crate) fn set_crossfade(&mut self) {
+        self.transition_mode = if self.crossfade {
+            crate::mix::TransitionMode::Crossfade
+        } else if self.automix {
+            crate::mix::TransitionMode::AutoMix
+        } else {
+            crate::mix::TransitionMode::Off
+        };
         self.sync_audio_modes();
     }
 
+    #[allow(dead_code)]
     pub(crate) fn set_automix(&mut self) {
+        self.transition_mode = if self.automix {
+            crate::mix::TransitionMode::AutoMix
+        } else {
+            crate::mix::TransitionMode::Off
+        };
         self.sync_audio_modes();
     }
 
@@ -1072,11 +1149,23 @@ impl App {
         if self.jam.guest() {
             return jam::request(self, crate::jam::Cmd::Skip);
         }
+        let ending = self.handoff;
+        let will_handoff = ending || (!self.bit_perfect && self.crossfade_skips);
+        let prev_snap = (will_handoff && !self.bit_perfect && self.automix && self.effective_crossfade_secs() > 0)
+            .then(|| self.playing_track().or(self.current()).map(|t| t.thumbs.clone()))
+            .flatten();
         if !self.queue.advance() {
             return;
         }
-        let ending = self.handoff;
-        self.handoff = ending || (!self.bit_perfect && self.crossfade_skips);
+        self.handoff = will_handoff;
+        if let Some(prev_thumbs) = prev_snap {
+            let prev_accent = self.accent_color();
+            self.automix_visual = Some(super::automix_fx::AutoMixVisual {
+                prev_thumbs,
+                prev_accent,
+                started_at: self.ui_time,
+            });
+        }
         self.play_current();
         self.handoff = ending;
     }
@@ -1122,6 +1211,8 @@ impl App {
     }
 
     pub(super) fn seek_to(&mut self, at: Duration) {
+        self.automix_visual = None;
+        self.automix_prepare = None;
         self.seek_wheel_seeked(at.as_secs_f32());
         if self.resume_at.is_some() {
             // Restored but not loaded yet (nothing for the player to seek): move the start point instead.

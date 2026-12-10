@@ -1,6 +1,11 @@
 name: Android APK
 
 on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'android/**'
+      - '.github/workflows/android.yml'
   push:
     branches: [main]
     paths:
@@ -9,7 +14,11 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: android-ci-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   build-android-apk:
@@ -30,21 +39,13 @@ jobs:
         working-directory: android
         run: gradle testDebugUnitTest assembleDebug --no-daemon
 
-      - name: Rename APK
+      - name: Stage CI Artifact
         run: |
+          VER="$(sed -nE 's/.*versionName\s*=\s*"([^"]+)".*/\1/p' android/app/build.gradle.kts | head -n1)"
           mkdir -p dist
-          cp android/app/build/outputs/apk/debug/app-debug.apk dist/Spotube-0.4.4-android.apk
+          cp android/app/build/outputs/apk/debug/app-debug.apk "dist/Spotube-${VER}-android-debug.apk"
 
       - uses: actions/upload-artifact@v4
-        continue-on-error: true
         with:
           name: Spotube-android-apk
-          path: dist/Spotube-0.4.4-android.apk
-
-      - name: Attach APK to GitHub Release v0.4.4
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: v0.4.4
-          files: dist/Spotube-0.4.4-android.apk
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          path: dist/Spotube-*-android-debug.apk

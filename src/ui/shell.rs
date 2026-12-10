@@ -2249,6 +2249,13 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64) {
     } else {
         ui.painter().rect_filled(filled, progress_r, progress_color);
     }
+    if let Some(mix_p) = super::automix_fx::active_progress(app, now)
+        && filled.width() > 2.0
+    {
+        let prev_c = app.automix_visual.as_ref().map_or(app.accent_color(), |v| v.prev_accent);
+        super::automix_fx::paint_progress_shimmer(ui.painter(), filled, progress_r, mix_p, prev_c, app.accent_color(), now);
+        super::pace::repaint_after(ui.ctx(), std::time::Duration::from_millis(16));
+    }
     super::ab_loop::paint_loop(app, ui, line, total, pos, progress_r, theme::text());
     if (h > 0.0 || always) && total > 0.0 {
         if progress_thumb {
@@ -2362,7 +2369,7 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64) {
     });
     let right_button_step = 40.0;
     let speed_w = if app.tempo_on { right_button_step } else { 0.0 };
-    let chip_w = super::extpages::source_chip_reserve(app, ui);
+    let chip_w = super::extpages::source_chip_reserve(app, ui) + super::automix_fx::automix_bar_reserve(app, ui, now);
     let right_fixed = 200.0 + speed_w + chip_w;
     // Where the song goes with its text `song_text` wide: (art's middle, text's left, room for
     // it with the song in the middle, where its buttons end).
@@ -2802,6 +2809,7 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64) {
     if let Some(next_rx) = super::extpages::source_chip(app, ui, cy, rx) {
         rx = next_rx;
     }
+    rx = super::automix_fx::automix_bar_button(app, ui, cy, rx, now);
     // Volume: a slider beside its icon, or in a narrow window the icon alone with the
     // slider in a small popup above it while the pointer is over either. A theme that
     // hides the volume hides only the slider in the bar: the icon and its popup stay.
@@ -3001,6 +3009,34 @@ pub fn queue_drawer(app: &mut App, ui: &mut Ui) {
                 text_at(ui, r.min, &label, font, if white_on_card { Color32::WHITE } else { theme::text() }, r.width());
             });
         });
+    });
+    ui.add_space(6.0);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        let accent = app.accent_color();
+        if queue_mix_chip(ui, crate::tr!("ui-shuffle"), app.queue.shuffled(), accent).clicked() {
+            app.toggle_shuffle();
+        }
+        let (rep_label, rep_on) = match app.queue.repeat {
+            Repeat::Off => (crate::tr!("ui-repeat"), false),
+            Repeat::All => (crate::tr!("ui-repeat"), true),
+            Repeat::One => ("1", true),
+        };
+        if queue_mix_chip(ui, rep_label, rep_on, accent).clicked() {
+            app.queue.repeat = app.queue.repeat.next();
+            app.sync_transition_context();
+        }
+        let automix_on = !app.bit_perfect && app.transition_mode == crate::mix::TransitionMode::AutoMix;
+        let am_resp = queue_mix_chip(ui, "AutoMix", automix_on, accent)
+            .on_hover_text(if automix_on { "AutoMix: Bật (nhấn để tắt)" } else { "AutoMix: Tắt (nhấn để bật)" });
+        if am_resp.clicked() && !app.bit_perfect {
+            let next_mode = if automix_on {
+                crate::mix::TransitionMode::Off
+            } else {
+                crate::mix::TransitionMode::AutoMix
+            };
+            app.set_transition_mode(next_mode);
+        }
     });
     ui.add_space(8.0);
     queue_list(app, ui, "drawer");

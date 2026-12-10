@@ -2485,7 +2485,7 @@ fn settings_playback(app: &mut App, ui: &mut Ui) {
             }
         });
         divider(ui);
-        let transitions_on = app.crossfade || app.automix;
+        let transitions_on = app.transition_mode != crate::mix::TransitionMode::Off;
         // Off (and shown off) while crossfade or automix is on: songs overlap rather than chaining end to end.
         ui.add_enabled_ui(!transitions_on, |ui| {
             setting_row(ui, tr!("settings-gapless-playback"), Some(tr!("settings-gapless-playback-desc")), |ui| {
@@ -2498,30 +2498,56 @@ fn settings_playback(app: &mut App, ui: &mut Ui) {
         });
         divider(ui);
         ui.add_enabled_ui(!app.bit_perfect, |ui| {
-            let cf_desc = if app.bit_perfect { tr!("settings-bit-perfect-note") } else { tr!("settings-crossfade-songs-desc") };
-            setting_row(ui, tr!("settings-crossfade-songs"), Some(cf_desc), |ui| {
-                let mut on = !app.bit_perfect && app.crossfade;
-                if toggle(ui, &mut on, tr!("settings-crossfade-songs")).changed() {
-                    app.crossfade = on;
-                    app.set_crossfade();
+            use crate::mix::TransitionMode;
+            let mode_desc = if app.bit_perfect {
+                tr!("settings-bit-perfect-note")
+            } else {
+                match app.transition_mode {
+                    TransitionMode::Off => tr!("settings-crossfade-songs-desc"),
+                    TransitionMode::Crossfade => tr!("settings-crossfade-songs-desc"),
+                    TransitionMode::AutoMix => tr!("settings-automix-desc"),
+                }
+            };
+            setting_row_wide(ui, tr!("settings-automix"), Some(mode_desc), 280.0, |ui| {
+                let accent = app.accent_color();
+                let mut next_mode = app.transition_mode;
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    for (mode, label) in [
+                        (TransitionMode::Off, tr!("ui-off")),
+                        (TransitionMode::Crossfade, tr!("settings-crossfade-songs")),
+                        (TransitionMode::AutoMix, tr!("settings-automix")),
+                    ] {
+                        let active = !app.bit_perfect && app.transition_mode == mode;
+                        let resp = ui
+                            .add(
+                                egui::Button::new(
+                                    egui::RichText::new(label)
+                                        .font(theme::semibold(12.0))
+                                        .color(if active { theme::on_fill(accent) } else { theme::text() }),
+                                )
+                                .fill(if active { accent } else { theme::glass(0.08) })
+                                .corner_radius(999.0),
+                            )
+                            .on_hover_cursor(egui::CursorIcon::PointingHand);
+                        if resp.clicked() {
+                            next_mode = mode;
+                        }
+                    }
+                });
+                if next_mode != app.transition_mode {
+                    app.set_transition_mode(next_mode);
                 }
             });
-            divider(ui);
-            let auto_desc = if app.bit_perfect { tr!("settings-bit-perfect-note") } else { tr!("settings-automix-desc") };
-            setting_row(ui, tr!("settings-automix"), Some(auto_desc), |ui| {
-                let mut on = !app.bit_perfect && app.automix;
-                if toggle(ui, &mut on, tr!("settings-automix")).changed() {
-                    app.automix = on;
-                    app.set_automix();
-                }
-            });
-            if app.crossfade || app.automix {
+            if app.transition_mode == TransitionMode::Crossfade {
                 divider(ui);
                 setting_row_wide(ui, tr!("settings-crossfade-length"), None, SLIDER_W, |ui| {
                     if seconds_slider(ui, &mut app.crossfade_secs, 1..=super::CROSSFADE_MAX, tr!("settings-crossfade-length")).changed() {
                         app.set_crossfade();
                     }
                 });
+            }
+            if app.transition_mode != TransitionMode::Off {
                 divider(ui);
                 setting_row(ui, tr!("settings-crossfade-when-skipping"), Some(tr!("settings-crossfade-when-skipping-desc")), |ui| {
                     toggle(ui, &mut app.crossfade_skips, tr!("settings-crossfade-when-skipping"));

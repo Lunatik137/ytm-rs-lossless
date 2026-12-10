@@ -3,6 +3,7 @@ import UIKit
 
 struct NowPlayingView: View {
     @ObservedObject var store: PlayerStore
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var innerTab: NowPlayingInnerTab = .PLAYER
     @State private var draggingFraction: Double? = nil
     @State private var showSleepSheet: Bool = false
@@ -10,13 +11,15 @@ struct NowPlayingView: View {
     var body: some View {
         let track = store.currentTrack
         let s = store.settings
-        let accent = store.accentColor
+        let mixP = store.isMixing ? store.mixProgress.map { min(max($0, 0), 1) } : nil
+        let activePalette = blendedPalette(from: store.previousTrackPalette, to: store.artworkPalette, progress: mixP)
+        let accent = activePalette.accent
 
         ZStack {
             if s.themePreset == .AMOLED && !s.kawarpMesh {
                 Color.black.ignoresSafeArea()
             } else {
-                KawarpMeshBackground(palette: store.artworkPalette, animate: s.kawarpMesh)
+                KawarpMeshBackground(palette: activePalette, animate: s.kawarpMesh && !reduceMotion)
             }
 
             VStack(spacing: 0) {
@@ -130,14 +133,24 @@ struct NowPlayingView: View {
     }
 
     private func playerBody(track: TrackItem?, accent: Color) -> some View {
+        let mixP = store.isMixing ? store.mixProgress.map { min(max($0, 0), 1) } : nil
         ScrollView(showsIndicators: false) {
             VStack(spacing: 18) {
-                AsyncArtworkView(urlString: track?.thumb, cornerRadius: 20, fallbackIcon: "music.note")
-                    .frame(maxWidth: 330)
-                    .aspectRatio(1, contentMode: .fit)
-                    .shadow(color: .black.opacity(0.55), radius: 24, y: 12)
-                    .padding(.top, 14)
-                    .padding(.horizontal, 28)
+                ZStack {
+                    AsyncArtworkView(urlString: track?.thumb, cornerRadius: 20, fallbackIcon: "music.note")
+                    if let p = mixP, let prevThumb = store.previousTrackThumb, !prevThumb.isEmpty {
+                        let fadeOut = Double(max(min(cos(p * Float.pi / 2.0), 1.0), 0.0))
+                        if fadeOut > 0.01 {
+                            AsyncArtworkView(urlString: prevThumb, cornerRadius: 20, fallbackIcon: "music.note")
+                                .opacity(fadeOut)
+                        }
+                    }
+                }
+                .frame(maxWidth: 330)
+                .aspectRatio(1, contentMode: .fit)
+                .shadow(color: .black.opacity(0.55), radius: 24, y: 12)
+                .padding(.top, 14)
+                .padding(.horizontal, 28)
 
                 if let t = track {
                     HStack(alignment: .center, spacing: 12) {
@@ -183,11 +196,25 @@ struct NowPlayingView: View {
                             }
                         }
                     )
-                    .tint(.white)
+                    .tint(mixP != nil ? accent : .white)
 
                     HStack {
                         let shownMs = draggingFraction.map { Int64($0 * Double(store.durationMs)) } ?? store.positionMs
                         Text(formatTimeMs(shownMs))
+                        Spacer()
+                        if let p = mixP {
+                            MixingLiquidBadge(
+                                progress: p,
+                                bpm: store.mixBpm,
+                                accent: accent,
+                                reduceMotion: reduceMotion
+                            )
+                        } else if !store.qualityBadge.isEmpty {
+                            Text(store.qualityBadge)
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundColor(.white.opacity(0.55))
+                                .lineLimit(1)
+                        }
                         Spacer()
                         Text(formatTimeMs(store.durationMs))
                     }
@@ -309,27 +336,63 @@ struct NowPlayingView: View {
         }
     }
 
+    private func blendedPalette(from prev: ArtworkPalette?, to next: ArtworkPalette, progress: Float?) -> ArtworkPalette {
+        guard let prev, let p = progress else { return next }
+        let t = Double(min(max(p, 0), 1))
+        return t >= 0.5 ? next : prev
+    }
+
     private func upNextBody(accent: Color) -> some View {
-        ScrollView {
-            LazyVStack(spacing: 4) {
-                ForEach(Array(store.queue.enumerated()), id: \.offset) { idx, t in
-                    TrackRowView(
-                        track: t,
-                        highlight: idx == store.queueIndex,
-                        accent: accent,
-                        isDownloaded: store.downloadedTracks.contains { $0.id == t.id },
-                        downloadProgress: store.downloadProgress[t.id],
-                        onDownload: { store.downloadTrack(t) },
-                        onInfo: {
-                            store.probeCurrentTrackSources(force: false)
-                            store.detailTrack = t
-                        }
-                    ) {
-                        store.playQueue(store.queue, startIndex: idx)
-                    }
+        VStack(spacing: 0) {
+            HStack(spacing: 12) {
+                Text("Tiếp theo (\(store.queue.count))")
+                    .font(.system(size: 17, weight: .bold))
+                    .foregroundColor(.white)
+                Spacer()
+                Button { store.toggleShuffle() } label: {
+                    Image(systemName: "shuffle")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundColor(store.shuffleEnabled ? accent : .white.opacity(0.65))
+                }
+                Button { store.toggleRepeatOne() } label: {
+                    Image(systemName: "repeat.1")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundColor(store.repeatOne ? accent : .white.opacity(0.65))
+                }
+                Button { store.toggleAutoMixFromUpNext() } label: {
+                    let amOn = store.settings.transitionMode == .AUTOMIX
+                    Text("AutoMix")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 5)
+                        .background(Capsule().fill(amOn ? accent.opacity(0.32) : Color.white.opacity(0.12)))
                 }
             }
-            .padding(.vertical, 8)
+            .padding(.horizontal, 20)
+            .padding(.vertical, 10)
+
+            ScrollView {
+                LazyVStack(spacing: 4) {
+                    ForEach(Array(store.queue.enumerated()), id: \.offset) { idx, t in
+                        TrackRowView(
+                            track: t,
+                            highlight: idx == store.queueIndex,
+                            accent: accent,
+                            isDownloaded: store.downloadedTracks.contains { $0.id == t.id },
+                            downloadProgress: store.downloadProgress[t.id],
+                            onDownload: { store.downloadTrack(t) },
+                            onInfo: {
+                                store.probeCurrentTrackSources(force: false)
+                                store.detailTrack = t
+                            }
+                        ) {
+                            store.playQueue(store.queue, startIndex: idx)
+                        }
+                    }
+                }
+                .padding(.vertical, 8)
+            }
         }
     }
 
@@ -396,6 +459,49 @@ struct NowPlayingView: View {
         .padding(20)
         .background(Color(hex: 0x101218).ignoresSafeArea())
         .preferredColorScheme(.dark)
+    }
+}
+
+private struct MixingLiquidBadge: View {
+    let progress: Float
+    let bpm: Float?
+    let accent: Color
+    let reduceMotion: Bool
+    @State private var shimmerOn: Bool = false
+
+    var body: some View {
+        let label = (bpm != nil && bpm! >= 40 && bpm! <= 220)
+            ? "Mixing · \(Int(bpm!.rounded())) BPM"
+            : "Mixing"
+        HStack(spacing: 5) {
+            Circle()
+                .fill(accent)
+                .frame(width: 6, height: 6)
+                .opacity(reduceMotion ? 1.0 : (shimmerOn ? 1.0 : 0.45))
+            Text(label)
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundColor(.white)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 4)
+        .background(.ultraThinMaterial, in: Capsule())
+        .overlay(
+            Capsule()
+                .strokeBorder(
+                    LinearGradient(
+                        colors: [accent.opacity(0.65), .white.opacity(0.85), accent.opacity(0.65)],
+                        startPoint: shimmerOn ? .trailing : .leading,
+                        endPoint: shimmerOn ? .leading : .trailing
+                    ),
+                    lineWidth: 1
+                )
+        )
+        .onAppear {
+            guard !reduceMotion else { return }
+            withAnimation(.linear(duration: 1.4).repeatForever(autoreverses: true)) {
+                shimmerOn = true
+            }
+        }
     }
 }
 

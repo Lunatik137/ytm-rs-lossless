@@ -2571,6 +2571,9 @@ impl Backend {
         }
         log::debug!("prefetch {video_id}");
         let shared = self.start_stream(&video_id, found?, true);
+        if self.audio.status.mix_progress().is_none() {
+            crate::audio::scan_head_async(self.audio.status.clone(), video_id.clone(), shared.clone());
+        }
         if let Some((_, old)) = prefetched.replace((video_id, shared)) {
             old.cancel();
         }
@@ -2845,9 +2848,11 @@ impl Backend {
             }
             Ok(d)
         };
+        let reg_id = video_id.to_owned();
         tokio::task::spawn_blocking(move || match open() {
             Ok(decoder) => {
                 log::debug!("play gen {generation}: decoder ready at {at:?} in {:?}", t0.elapsed());
+                audio.status.register_source_key(generation, reg_id);
                 audio.send(AudioCmd::Start { generation, decoder, shared: shared2, at });
                 // Skipped past before it started: that one doesn't count.
                 if let Some((this, id)) = report.filter(|_| audio.status.wanted_gen.load(Ordering::Relaxed) == generation) {
