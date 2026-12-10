@@ -4,9 +4,12 @@ import com.ytmrs.lossless.data.*
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.junit.Assert.*
 import org.junit.Test
+import java.io.File
+import java.nio.file.Files
 
 class CoreLogicTest {
 
@@ -117,6 +120,25 @@ class CoreLogicTest {
         assertFalse(line.words[0].isBg)
         assertTrue(line.words.last().isBg)
         assertEquals("em", line.words.last().text)
+    }
+
+    @Test
+    fun downloadManagerCancelRemovesPartFilesAndLeavesNoFinalFile() {
+        val tempDir = Files.createTempDirectory("dl-cancel-test").toFile()
+        try {
+            val dm = DownloadManager(tempDir, OkHttpClient())
+            val trackId = "sp:secret123"
+            val partFile = File(tempDir, "sp_secret123.flac.part")
+            partFile.writeBytes(ByteArray(8192) { 1 })
+            assertTrue(partFile.exists())
+
+            dm.cancel(trackId)
+
+            assertFalse(partFile.exists())
+            assertNull(dm.getLocalFile(trackId))
+        } finally {
+            tempDir.deleteRecursively()
+        }
     }
 
     @Test

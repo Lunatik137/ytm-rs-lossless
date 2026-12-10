@@ -18,6 +18,7 @@ import com.ytmrs.lossless.data.*
 import com.ytmrs.lossless.ui.ArtworkPalette
 import com.ytmrs.lossless.ui.basePaletteFor
 import com.ytmrs.lossless.ui.extractArtworkPalette
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -80,6 +81,7 @@ data class AppUiState(
     val probingSources: Boolean = false,
     val sourceSheetOpen: Boolean = false,
     val detailTrack: TrackItem? = null,
+    val cancelDownloadCandidate: TrackItem? = null,
     val statusMessage: String? = null,
 
     // Playback state
@@ -141,6 +143,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     private var probeJob: Job? = null
     private var paletteJob: Job? = null
     private var translateJob: Job? = null
+    private val downloadJobs = HashMap<String, Job>()
     private val playSeq = AtomicLong(0L)
     private var activePlaySeq = 0L
 
@@ -962,9 +965,13 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun downloadTrack(track: TrackItem) {
-        if (track.id in _ui.value.downloadProgress || downloadManager.isDownloaded(track.id)) return
+        if (track.id in _ui.value.downloadProgress) {
+            requestCancelDownload(track)
+            return
+        }
+        if (downloadManager.isDownloaded(track.id)) return
         _ui.update { it.copy(downloadProgress = it.downloadProgress + (track.id to -1f), error = null) }
-        viewModelScope.launch {
+        val job = viewModelScope.launch {
             runCatching {
                 val active = _ui.value.activeAudio?.takeIf {
                     _ui.value.currentTrack?.id == track.id && !it.isLocal && it.url.isNotBlank()
@@ -972,14 +979,18 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
                 val resolved = active ?: losslessResolver.resolve(track, _ui.value.settings).selected
                 downloadManager.download(track, resolved) { frac ->
                     _ui.update { st ->
-                        st.copy(downloadProgress = st.downloadProgress + (track.id to frac))
+                        if (track.id in st.downloadProgress) {
+                            st.copy(downloadProgress = st.downloadProgress + (track.id to frac))
+                        } else st
                     }
                 }
             }.onSuccess {
+                downloadJobs.remove(track.id)
                 refreshDownloads()
                 _ui.update { st ->
                     st.copy(
                         downloadProgress = st.downloadProgress - track.id,
+                        cancelDownloadCandidate = if (st.cancelDownloadCandidate?.id == track.id) null else st.cancelDownloadCandidate,
                         statusMessage = "Đã tải xong: ${track.title}"
                     )
                 }
@@ -990,12 +1001,44 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
                     }
                 }
             }.onFailure { e ->
+                downloadJobs.remove(track.id)
                 _ui.update { st ->
                     st.copy(
                         downloadProgress = st.downloadProgress - track.id,
-                        error = "Tải xuống thất bại: ${e.message ?: "lỗi kết nối"}"
+                        cancelDownloadCandidate = if (st.cancelDownloadCandidate?.id == track.id) null else st.cancelDownloadCandidate,
+                        error = if (e is CancellationException) st.error else "Tải xuống thất bại: ${e.message ?: "lỗi kết nối"}"
                     )
                 }
+            }
+        }
+        downloadJobs[track.id] = job
+    }
+
+    fun requestCancelDownload(track: TrackItem) {
+        if (track.id in _ui.value.downloadProgress) {
+            _ui.update { it.copy(cancelDownloadCandidate = track) }
+        }
+    }
+
+    fun dismissCancelDownload() {
+        _ui.update { it.copy(cancelDownloadCandidate = null) }
+    }
+
+    fun confirmCancelDownload() {
+        val track = _ui.value.cancelDownloadCandidate ?: return
+        downloadManager.cancel(track.id)
+        downloadJobs.remove(track.id)?.cancel()
+        _ui.update { st ->
+            st.copy(
+                downloadProgress = st.downloadProgress - track.id,
+                cancelDownloadCandidate = null,
+                statusMessage = "Đã huỷ tải xuống: ${track.title}"
+            )
+        }
+        viewModelScope.launch {
+            delay(2500)
+            _ui.update { st ->
+                if (st.statusMessage == "Đã huỷ tải xuống: ${track.title}") st.copy(statusMessage = null) else st
             }
         }
     }

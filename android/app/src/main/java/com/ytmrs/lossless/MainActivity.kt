@@ -1,10 +1,13 @@
 package com.ytmrs.lossless
 
+import android.app.Activity
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
@@ -12,18 +15,27 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.ytmrs.lossless.data.MainTab
+import com.ytmrs.lossless.data.PlatformMode
 import com.ytmrs.lossless.data.ThemePreset
 import com.ytmrs.lossless.player.PlayerViewModel
 import com.ytmrs.lossless.ui.*
@@ -35,8 +47,34 @@ class MainActivity : ComponentActivity() {
         setContent {
             val vm: PlayerViewModel = viewModel()
             val state by vm.ui.collectAsState()
+            val context = LocalContext.current
             val animPalette = rememberAnimatedPalette(state.artworkPalette)
             val isAmoled = state.settings.themePreset == ThemePreset.AMOLED
+
+            val loginLauncher = rememberLauncherForActivityResult(
+                contract = ActivityResultContracts.StartActivityForResult()
+            ) { result ->
+                if (result.resultCode == Activity.RESULT_OK && result.data != null) {
+                    val token = result.data?.getStringExtra(LoginActivity.EXTRA_TOKEN).orEmpty()
+                    val platName = result.data?.getStringExtra(LoginActivity.EXTRA_PLATFORM)
+                    val plat = platName?.let { runCatching { PlatformMode.valueOf(it) }.getOrNull() }
+                    if (token.isNotBlank()) {
+                        when (plat) {
+                            PlatformMode.SPOTIFY -> vm.onSpotifySignedIn(token)
+                            else -> vm.onGoogleSignedIn(token)
+                        }
+                    } else {
+                        vm.dismissLogin()
+                    }
+                } else {
+                    vm.dismissLogin()
+                }
+            }
+
+            LaunchedEffect(state.activeLogin) {
+                val target = state.activeLogin ?: return@LaunchedEffect
+                loginLauncher.launch(LoginActivity.createIntent(context, target))
+            }
 
             BackHandler(
                 enabled = state.activeLogin != null ||
@@ -156,17 +194,35 @@ class MainActivity : ComponentActivity() {
                         }
                     }
 
-                    AnimatedVisibility(
-                        visible = state.activeLogin != null,
-                        enter = slideInVertically(tween(240)) { it / 2 } + fadeIn(tween(180)),
-                        exit = slideOutVertically(tween(220)) { it / 2 } + fadeOut(tween(160))
-                    ) {
-                        state.activeLogin?.let { loginPlatform ->
-                            LoginSheet(
-                                platform = loginPlatform,
-                                onGoogleCookie = { vm.onGoogleSignedIn(it) },
-                                onSpotifySpDc = { vm.onSpotifySignedIn(it) },
-                                onDismiss = { vm.dismissLogin() }
+                    state.cancelDownloadCandidate?.let { candidate ->
+                        CancelDownloadDialog(
+                            track = candidate,
+                            progress = state.downloadProgress[candidate.id],
+                            accent = accent,
+                            onKeepDownloading = { vm.dismissCancelDownload() },
+                            onConfirmCancel = { vm.confirmCancelDownload() }
+                        )
+                    }
+
+                    if (!state.nowPlayingOpen && state.statusMessage != null) {
+                        Surface(
+                            shape = RoundedCornerShape(50),
+                            color = Color(0xFF1A2220),
+                            tonalElevation = 6.dp,
+                            modifier = Modifier
+                                .align(Alignment.TopCenter)
+                                .statusBarsPadding()
+                                .padding(top = 56.dp, start = 20.dp, end = 20.dp)
+                                .clickable { vm.dismissStatusMessage() }
+                        ) {
+                            Text(
+                                text = state.statusMessage.orEmpty(),
+                                color = Color.White,
+                                fontSize = 12.5.sp,
+                                fontWeight = FontWeight.Medium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.padding(horizontal = 16.dp, vertical = 9.dp)
                             )
                         }
                     }
