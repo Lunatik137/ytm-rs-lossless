@@ -466,6 +466,43 @@ fun KaraokeLyricsView(
     }
 }
 
+private fun buildInlineDisplayWords(line: LyricLine): List<Pair<LyricWord, String>> {
+    val allWords = line.words.ifEmpty {
+        listOf(LyricWord(startMs = line.startMs, durMs = (line.endMs - line.startMs).coerceAtLeast(1500L), text = line.text))
+    }
+    val mainWords = allWords.filter { !it.isBg }.ifEmpty { allWords }
+    val bgWords = if (mainWords.size < allWords.size) allWords.filter { it.isBg } else emptyList()
+
+    val out = ArrayList<Pair<LyricWord, String>>(mainWords.size + bgWords.size)
+    val mainHasSpaces = mainWords.any { it.text.endsWith(" ") || it.text.startsWith(" ") }
+    mainWords.forEachIndexed { idx, w ->
+        val needsSpace = (!mainHasSpaces && idx < mainWords.lastIndex) ||
+            (idx == mainWords.lastIndex && bgWords.isNotEmpty() && !w.text.endsWith(" "))
+        val shown = if (needsSpace) "${w.text} " else w.text
+        out.add(w to shown)
+    }
+
+    if (bgWords.isNotEmpty()) {
+        val bgHasSpaces = bgWords.any { it.text.endsWith(" ") || it.text.startsWith(" ") }
+        val alreadyOpen = bgWords.first().text.trimStart().startsWith("(")
+        val alreadyClose = bgWords.last().text.trimEnd().endsWith(")")
+        bgWords.forEachIndexed { idx, w ->
+            var tok = w.text
+            if (idx == 0 && !alreadyOpen) tok = "($tok"
+            if (idx == bgWords.lastIndex && !alreadyClose) {
+                val trimmed = tok.trimEnd()
+                val trailing = tok.substring(trimmed.length)
+                tok = "$trimmed)$trailing"
+            }
+            if (!bgHasSpaces && idx < bgWords.lastIndex) {
+                tok += " "
+            }
+            out.add(w to tok)
+        }
+    }
+    return out
+}
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun ActiveKaraokeWordsRow(
@@ -477,13 +514,7 @@ private fun ActiveKaraokeWordsRow(
     arrangement: Arrangement.Horizontal
 ) {
     val effectivePosMs = posProvider()
-    val allWords: List<LyricWord> = line.words.ifEmpty {
-        listOf(LyricWord(startMs = line.startMs, durMs = (line.endMs - line.startMs).coerceAtLeast(1500L), text = line.text))
-    }
-    val mainWords = remember(allWords) { allWords.filter { !it.isBg }.ifEmpty { allWords } }
-    val bgWords = remember(allWords, mainWords) {
-        if (mainWords.size < allWords.size) allWords.filter { it.isBg } else emptyList()
-    }
+    val displayWords = remember(line) { buildInlineDisplayWords(line) }
     val activeFontSize = (21.5f * settings.lyricsTextScale).sp
     val activeLineHeight = (30f * settings.lyricsTextScale).sp
 
@@ -492,93 +523,85 @@ private fun ActiveKaraokeWordsRow(
         (1f - ((effectivePosMs - line.endMs).toFloat() / 500f)).coerceIn(0f, 1f)
     } else 1f
 
-    @Composable
-    fun RenderWordFlow(wordsToRender: List<LyricWord>, isBgRow: Boolean) {
-        val hasExplicitSpaces = wordsToRender.any { it.text.endsWith(" ") || it.text.startsWith(" ") }
-        FlowRow(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = arrangement
-        ) {
-            wordsToRender.forEachIndexed { wIdx, word ->
-                val rawDur = word.durMs.coerceAtLeast(180L).toFloat()
-                val lead = rawDur * 0.10f
-                val sweepDur = (rawDur * 1.60f).coerceAtLeast(240f)
-                val rawP = (effectivePosMs - (word.startMs - lead)) / sweepDur
-                val p = rawP.coerceIn(0f, 1f)
+    FlowRow(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = arrangement
+    ) {
+        displayWords.forEach { (word, shown) ->
+            val isBg = word.isBg
+            val rawDur = word.durMs.coerceAtLeast(180L).toFloat()
+            val lead = rawDur * 0.10f
+            val sweepDur = (rawDur * 1.60f).coerceAtLeast(240f)
+            val rawP = (effectivePosMs - (word.startMs - lead)) / sweepDur
+            val p = rawP.coerceIn(0f, 1f)
 
-                val activeSinging = settings.lyricsWordWave && isActive && p in 0.02f..0.98f
-                val liftWave = if (activeSinging) sin(p * PI.toFloat()) else 0f
-                val floatYDp = -3.5f * liftWave
-                val popScale = 1.0f + 0.045f * liftWave
+            val activeSinging = settings.lyricsWordWave && isActive && p in 0.02f..0.98f
+            val liftWave = if (activeSinging) sin(p * PI.toFloat()) else 0f
+            val floatYDp = -3.5f * liftWave
+            val popScale = 1.0f + 0.045f * liftWave
 
-                val glowDur = (rawDur * 1.2f).coerceAtLeast(1200f)
-                val glowProgress = if (effectivePosMs >= word.startMs) {
-                    (1f - ((effectivePosMs - word.startMs) / glowDur)).coerceIn(0f, 1f)
-                } else 0f
-                val heldBoost = if (rawDur >= 1500f && p > 0f && p < 1f) 0.92f else 0.72f
-                val glowAlpha = if (settings.lyricsGlow) glowProgress * heldBoost * postFade else 0f
+            val glowDur = (rawDur * 1.2f).coerceAtLeast(1200f)
+            val glowProgress = if (effectivePosMs >= word.startMs) {
+                (1f - ((effectivePosMs - word.startMs) / glowDur)).coerceIn(0f, 1f)
+            } else 0f
+            val heldBoost = if (rawDur >= 1500f && p > 0f && p < 1f) 0.92f else 0.72f
+            val glowAlpha = if (settings.lyricsGlow) glowProgress * heldBoost * postFade else 0f
 
-                val litColor = if (isBgRow) Color.White.copy(alpha = 0.85f) else Color.White
-                val midColor = palette.glow.copy(alpha = 0.98f)
-                val dimColor = Color.White.copy(alpha = 0.34f)
-                val litAfterFade = litColor.copy(alpha = (0.36f + 0.64f * postFade).coerceIn(0.34f, 1f))
+            val litColor = if (isBg) Color.White.copy(alpha = 0.78f) else Color.White
+            val midColor = palette.glow.copy(alpha = if (isBg) 0.84f else 0.98f)
+            val dimColor = Color.White.copy(alpha = if (isBg) 0.28f else 0.34f)
+            val litAfterFade = litColor.copy(alpha = ((if (isBg) 0.28f else 0.36f) + 0.64f * postFade).coerceIn(0.28f, 1f))
 
-                // Use pure Color for unsung / fully-sung states, gradient only during active mid-word wipe
-                val isSweeping = isActive && p > 0.01f && p < 0.95f
-                val brush = if (isSweeping) {
-                    val s0 = (p - 0.10f).coerceIn(0.01f, 0.96f)
-                    val s1 = (p + 0.06f).coerceIn(s0 + 0.01f, 0.99f)
-                    Brush.horizontalGradient(
-                        0f to litColor,
-                        s0 to midColor,
-                        s1 to dimColor,
-                        1f to dimColor
-                    )
-                } else {
-                    null
-                }
-                val solidColor = when {
-                    p <= 0.01f -> dimColor
-                    else -> litAfterFade
-                }
-
-                val baseStyle = TextStyle(
-                    color = solidColor,
-                    fontSize = if (isBgRow) (16.5f * settings.lyricsTextScale).sp else activeFontSize,
-                    lineHeight = if (isBgRow) (23f * settings.lyricsTextScale).sp else activeLineHeight,
-                    fontWeight = when {
-                        isBgRow -> FontWeight.Medium
-                        settings.lyricsBold -> FontWeight.ExtraBold
-                        else -> FontWeight.Bold
-                    },
-                    shadow = if (glowAlpha > 0.02f) {
-                        Shadow(
-                            color = palette.glow.copy(alpha = glowAlpha),
-                            offset = Offset.Zero,
-                            blurRadius = 26f
-                        )
-                    } else null
+            // Use pure Color for unsung / fully-sung states, gradient only during active mid-word wipe
+            val isSweeping = isActive && p > 0.01f && p < 0.95f
+            val brush = if (isSweeping) {
+                val s0 = (p - 0.10f).coerceIn(0.01f, 0.96f)
+                val s1 = (p + 0.06f).coerceIn(s0 + 0.01f, 0.99f)
+                Brush.horizontalGradient(
+                    0f to litColor,
+                    s0 to midColor,
+                    s1 to dimColor,
+                    1f to dimColor
                 )
-                val wordStyle = if (brush != null) baseStyle.copy(brush = brush) else baseStyle
-                val shown = if (!hasExplicitSpaces && wIdx < wordsToRender.lastIndex) "${word.text} " else word.text
+            } else {
+                null
+            }
+            val solidColor = when {
+                p <= 0.01f -> dimColor
+                else -> litAfterFade
+            }
 
-                Text(
-                    text = shown,
-                    style = wordStyle,
-                    modifier = Modifier.graphicsLayer {
+            val baseStyle = TextStyle(
+                color = solidColor,
+                fontSize = if (isBg) (18f * settings.lyricsTextScale).sp else activeFontSize,
+                lineHeight = activeLineHeight,
+                fontWeight = when {
+                    isBg -> FontWeight.Medium
+                    settings.lyricsBold -> FontWeight.ExtraBold
+                    else -> FontWeight.Bold
+                },
+                shadow = if (glowAlpha > 0.02f) {
+                    Shadow(
+                        color = palette.glow.copy(alpha = glowAlpha),
+                        offset = Offset.Zero,
+                        blurRadius = 26f
+                    )
+                } else null
+            )
+            val wordStyle = if (brush != null) baseStyle.copy(brush = brush) else baseStyle
+
+            Text(
+                text = shown,
+                style = wordStyle,
+                modifier = Modifier
+                    .align(Alignment.CenterVertically)
+                    .graphicsLayer {
                         translationY = floatYDp.dp.toPx()
                         scaleX = popScale
                         scaleY = popScale
                     }
-                )
-            }
+            )
         }
-    }
-
-    RenderWordFlow(mainWords, isBgRow = false)
-    if (bgWords.isNotEmpty()) {
-        Spacer(Modifier.height(2.dp))
-        RenderWordFlow(bgWords, isBgRow = true)
     }
 }
 
@@ -590,46 +613,32 @@ private fun InactiveKaraokeWordsRow(
     settings: AppSettings,
     arrangement: Arrangement.Horizontal
 ) {
-    val allWords: List<LyricWord> = remember(line) {
-        line.words.ifEmpty {
-            listOf(LyricWord(startMs = line.startMs, durMs = (line.endMs - line.startMs).coerceAtLeast(1500L), text = line.text))
-        }
-    }
-    val mainWords = remember(allWords) { allWords.filter { !it.isBg }.ifEmpty { allWords } }
-    val bgWords = remember(allWords, mainWords) {
-        if (mainWords.size < allWords.size) allWords.filter { it.isBg } else emptyList()
-    }
+    val displayWords = remember(line) { buildInlineDisplayWords(line) }
+    val activeLineHeight = (30f * settings.lyricsTextScale).sp
     val mainStyle = TextStyle(
         color = Color.White.copy(alpha = mainAlpha),
         fontSize = (21.5f * settings.lyricsTextScale).sp,
-        lineHeight = (30f * settings.lyricsTextScale).sp,
+        lineHeight = activeLineHeight,
         fontWeight = if (settings.lyricsBold) FontWeight.ExtraBold else FontWeight.Bold
     )
     val bgStyle = TextStyle(
         color = Color.White.copy(alpha = mainAlpha * 0.72f),
-        fontSize = (16.5f * settings.lyricsTextScale).sp,
-        lineHeight = (23f * settings.lyricsTextScale).sp,
+        fontSize = (18f * settings.lyricsTextScale).sp,
+        lineHeight = activeLineHeight,
         fontWeight = FontWeight.Medium
     )
 
-    @Composable
-    fun RenderStaticFlow(wordsToRender: List<LyricWord>, style: TextStyle) {
-        val hasExplicitSpaces = wordsToRender.any { it.text.endsWith(" ") || it.text.startsWith(" ") }
-        FlowRow(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = arrangement
-        ) {
-            wordsToRender.forEachIndexed { wIdx, word ->
-                val shown = if (!hasExplicitSpaces && wIdx < wordsToRender.lastIndex) "${word.text} " else word.text
-                Text(text = shown, style = style)
-            }
+    FlowRow(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = arrangement
+    ) {
+        displayWords.forEach { (word, shown) ->
+            Text(
+                text = shown,
+                style = if (word.isBg) bgStyle else mainStyle,
+                modifier = Modifier.align(Alignment.CenterVertically)
+            )
         }
-    }
-
-    RenderStaticFlow(mainWords, mainStyle)
-    if (bgWords.isNotEmpty()) {
-        Spacer(Modifier.height(2.dp))
-        RenderStaticFlow(bgWords, bgStyle)
     }
 }
 

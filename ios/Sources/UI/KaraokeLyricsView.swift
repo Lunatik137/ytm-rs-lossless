@@ -362,6 +362,46 @@ struct KaraokeLyricsView: View {
     }
 }
 
+private func buildInlineDisplayWords(_ line: LyricLine) -> [(word: LyricWord, shown: String)] {
+    let allWords = line.words.isEmpty
+        ? [LyricWord(startMs: line.startMs, durMs: max(line.endMs - line.startMs, 1500), text: line.text)]
+        : line.words
+    let rawMain = allWords.filter { !$0.isBg }
+    let mainWords = rawMain.isEmpty ? allWords : rawMain
+    let bgWords = rawMain.count < allWords.count ? allWords.filter { $0.isBg } : []
+
+    var out: [(word: LyricWord, shown: String)] = []
+    out.reserveCapacity(mainWords.count + bgWords.count)
+
+    let mainHasSpaces = mainWords.contains { $0.text.hasPrefix(" ") || $0.text.hasSuffix(" ") }
+    for (idx, w) in mainWords.enumerated() {
+        let needsSpace = (!mainHasSpaces && idx < mainWords.count - 1) ||
+            (idx == mainWords.count - 1 && !bgWords.isEmpty && !w.text.hasSuffix(" "))
+        let shown = needsSpace ? "\(w.text) " : w.text
+        out.append((w, shown))
+    }
+
+    if !bgWords.isEmpty {
+        let bgHasSpaces = bgWords.contains { $0.text.hasPrefix(" ") || $0.text.hasSuffix(" ") }
+        let alreadyOpen = bgWords.first!.text.trimmingCharacters(in: .whitespaces).hasPrefix("(")
+        let alreadyClose = bgWords.last!.text.trimmingCharacters(in: .whitespaces).hasSuffix(")")
+        for (idx, w) in bgWords.enumerated() {
+            var tok = w.text
+            if idx == 0 && !alreadyOpen { tok = "(\(tok)" }
+            if idx == bgWords.count - 1 && !alreadyClose {
+                let noTrail = tok.replacingOccurrences(of: #"\s+$"#, with: "", options: .regularExpression)
+                let trail = String(tok.dropFirst(noTrail.count))
+                tok = "\(noTrail))\(trail)"
+            }
+            if !bgHasSpaces && idx < bgWords.count - 1 {
+                tok += " "
+            }
+            out.append((w, tok))
+        }
+    }
+    return out
+}
+
 private struct ActiveKaraokeWordsView: View {
     let line: LyricLine
     let effectivePosMs: Int64
@@ -371,29 +411,16 @@ private struct ActiveKaraokeWordsView: View {
     let settings: AppSettings
 
     var body: some View {
-        let allWords = line.words
-        let rawMain = allWords.filter { !$0.isBg }
-        let mainWords = rawMain.isEmpty
-            ? [LyricWord(startMs: line.startMs, durMs: max(line.endMs - line.startMs, 1500), text: line.text)]
-            : rawMain
-        let bgWords = rawMain.count < allWords.count ? allWords.filter { $0.isBg } : []
-
-        VStack(alignment: settings.lyricsCentered ? .center : .leading, spacing: 2) {
-            renderFlow(wordsToShow: mainWords, isBgRow: false)
-            if !bgWords.isEmpty {
-                renderFlow(wordsToShow: bgWords, isBgRow: true)
-            }
-        }
-    }
-
-    @ViewBuilder
-    private func renderFlow(wordsToShow: [LyricWord], isBgRow: Bool) -> some View {
-        let hasSpaces = wordsToShow.contains { $0.text.hasPrefix(" ") || $0.text.hasSuffix(" ") }
-        let baseFontSize = (isBgRow ? 15.5 : 21.0) * CGFloat(settings.lyricsTextScale)
-        let weight: Font.Weight = isBgRow ? .medium : (settings.lyricsBold ? .bold : .semibold)
+        let displayWords = buildInlineDisplayWords(line)
 
         WordFlowLayout(horizontalSpacing: 0, verticalSpacing: 2, centered: settings.lyricsCentered) {
-            ForEach(Array(wordsToShow.enumerated()), id: \.offset) { wIdx, w in
+            ForEach(Array(displayWords.enumerated()), id: \.offset) { _, entry in
+                let w = entry.word
+                let shownText = entry.shown
+                let isBg = w.isBg
+                let baseFontSize = (isBg ? 17.5 : 21.0) * CGFloat(settings.lyricsTextScale)
+                let weight: Font.Weight = isBg ? .medium : (settings.lyricsBold ? .bold : .semibold)
+
                 let rawDur = max(w.durMs, (isWordSynced ? 90 : 180))
                 let progress: Double = {
                     if effectivePosMs < w.startMs { return 0 }
@@ -408,17 +435,16 @@ private struct ActiveKaraokeWordsView: View {
                 let postFade: Double = (!isActive && effectivePosMs > line.endMs)
                     ? max(1.0 - Double(effectivePosMs - line.endMs) / 500.0, 0.0)
                     : 1.0
-                let shownText = (!hasSpaces && wIdx < wordsToShow.count - 1) ? "\(w.text) " : w.text
                 let isLit = progress > 0.05
 
                 ZStack(alignment: .leading) {
                     Text(shownText)
                         .font(.system(size: baseFontSize, weight: weight))
-                        .foregroundColor(.white.opacity(isBgRow ? 0.30 : 0.40))
+                        .foregroundColor(.white.opacity(isBg ? 0.28 : 0.40))
 
                     Text(shownText)
                         .font(.system(size: baseFontSize, weight: weight))
-                        .foregroundColor(.white.opacity(isBgRow ? 0.85 : 1.0))
+                        .foregroundColor(.white.opacity(isBg ? 0.78 : 1.0))
                         .mask(
                             GeometryReader { g in
                                 Rectangle()
@@ -442,32 +468,15 @@ private struct InactiveKaraokeWordsView: View {
     let settings: AppSettings
 
     var body: some View {
-        let allWords = line.words
-        let rawMain = allWords.filter { !$0.isBg }
-        let mainWords = rawMain.isEmpty
-            ? [LyricWord(startMs: line.startMs, durMs: max(line.endMs - line.startMs, 1500), text: line.text)]
-            : rawMain
-        let bgWords = rawMain.count < allWords.count ? allWords.filter { $0.isBg } : []
-
-        VStack(alignment: settings.lyricsCentered ? .center : .leading, spacing: 2) {
-            renderStaticFlow(wordsToShow: mainWords, isBgRow: false)
-            if !bgWords.isEmpty {
-                renderStaticFlow(wordsToShow: bgWords, isBgRow: true)
-            }
-        }
-    }
-
-    @ViewBuilder
-    private func renderStaticFlow(wordsToShow: [LyricWord], isBgRow: Bool) -> some View {
-        let hasSpaces = wordsToShow.contains { $0.text.hasPrefix(" ") || $0.text.hasSuffix(" ") }
-        let baseFontSize = (isBgRow ? 15.5 : 21.0) * CGFloat(settings.lyricsTextScale)
-        let weight: Font.Weight = isBgRow ? .medium : (settings.lyricsBold ? .bold : .semibold)
-        let opacity = isBgRow ? mainAlpha * 0.72 : mainAlpha
+        let displayWords = buildInlineDisplayWords(line)
 
         WordFlowLayout(horizontalSpacing: 0, verticalSpacing: 2, centered: settings.lyricsCentered) {
-            ForEach(Array(wordsToShow.enumerated()), id: \.offset) { wIdx, w in
-                let shownText = (!hasSpaces && wIdx < wordsToShow.count - 1) ? "\(w.text) " : w.text
-                Text(shownText)
+            ForEach(Array(displayWords.enumerated()), id: \.offset) { _, entry in
+                let isBg = entry.word.isBg
+                let baseFontSize = (isBg ? 17.5 : 21.0) * CGFloat(settings.lyricsTextScale)
+                let weight: Font.Weight = isBg ? .medium : (settings.lyricsBold ? .bold : .semibold)
+                let opacity = isBg ? mainAlpha * 0.72 : mainAlpha
+                Text(entry.shown)
                     .font(.system(size: baseFontSize, weight: weight))
                     .foregroundColor(.white.opacity(opacity))
             }
