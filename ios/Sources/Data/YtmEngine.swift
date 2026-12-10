@@ -38,7 +38,7 @@ final class YtmEngine {
     }
 
     var isSignedIn: Bool {
-        extractSapisid(cookie) != null
+        extractSapisid(cookie) != nil
     }
 
     private func extractSapisid(_ ck: String?) -> String? {

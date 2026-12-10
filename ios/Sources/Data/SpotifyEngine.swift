@@ -628,7 +628,11 @@ final class SpotifyEngine {
 
         var seenHit = Set<String>()
         let trackCards = sr.tracks.prefix(3).map { CardItem(title: $0.title, subtitle: $0.artist, thumb: $0.thumb, kind: "song", id: $0.id, track: $0) }
-        let combined = (topHits + sr.artists.prefix(2) + sr.albums.prefix(2) + trackCards).filter {
+        var rawHits: [CardItem] = topHits
+        rawHits.append(contentsOf: sr.artists.prefix(2))
+        rawHits.append(contentsOf: sr.albums.prefix(2))
+        rawHits.append(contentsOf: trackCards)
+        let combined = rawHits.filter {
             seenHit.insert("\($0.kind):\($0.id)").inserted
         }
         return SuggestResponse(
