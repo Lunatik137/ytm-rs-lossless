@@ -171,4 +171,13 @@ class CoreLogicTest {
             .toRequestBody("application/json".toMediaType())
         assertEquals("application/json", body.contentType()?.toString())
     }
+
+    @Test
+    fun googleImeFixTargetsOnlyAccountsGoogleUrls() {
+        assertTrue(LoginActivity.shouldInstallGoogleImeFix("https://accounts.google.com/v3/signin/challenge/pwd"))
+        assertTrue(LoginActivity.shouldInstallGoogleImeFix("https://accounts.google.com/ServiceLogin?service=youtube"))
+        assertFalse(LoginActivity.shouldInstallGoogleImeFix("https://accounts.spotify.com/login"))
+        assertFalse(LoginActivity.shouldInstallGoogleImeFix("https://music.youtube.com/"))
+        assertFalse(LoginActivity.shouldInstallGoogleImeFix(null))
+    }
 }

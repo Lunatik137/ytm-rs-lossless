@@ -12,10 +12,12 @@ import android.os.Looper
 import android.text.TextUtils
 import android.util.TypedValue
 import android.view.Gravity
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.inputmethod.InputMethodManager
 import android.webkit.CookieManager
+import android.webkit.JavascriptInterface
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
@@ -38,14 +40,176 @@ class LoginActivity : ComponentActivity() {
     companion object {
         const val EXTRA_PLATFORM = "extra_platform"
         const val EXTRA_TOKEN = "extra_token"
+        private const val IME_BRIDGE_NAME = "YtmRsImeBridge"
         private const val MOBILE_CHROME_UA =
             "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Mobile Safari/537.36"
+
+        internal fun shouldInstallGoogleImeFix(url: String?): Boolean =
+            url != null && url.contains("://accounts.google.com", ignoreCase = true)
+
+        private const val GOOGLE_IME_FIX_JS = """
+            (function() {
+              if (window.__ytmrsImeFixInstalled) return;
+              window.__ytmrsImeFixInstalled = true;
+
+              var lastTouchedInput = null;
+              var lastTouchTime = 0;
+              var lastTabTime = 0;
+
+              function isEditableInput(el) {
+                if (!el || !el.tagName) return false;
+                var tag = el.tagName.toUpperCase();
+                if (tag === 'TEXTAREA') return !el.disabled && !el.readOnly;
+                if (tag !== 'INPUT') return false;
+                var t = (el.type || 'text').toLowerCase();
+                if (t === 'hidden' || t === 'checkbox' || t === 'radio' ||
+                    t === 'button' || t === 'submit' || t === 'reset' ||
+                    t === 'image' || t === 'file') {
+                  return false;
+                }
+                return !el.disabled && !el.readOnly;
+              }
+
+              function isVisible(el) {
+                if (!el || !el.getBoundingClientRect) return false;
+                var r = el.getBoundingClientRect();
+                return r.width > 0 && r.height > 0;
+              }
+
+              function findTouchedInput(e) {
+                var target = e.target;
+                if (target && target.closest) {
+                  var blocker = target.closest('button, [role="button"], a, [type="submit"], [type="checkbox"]');
+                  if (blocker && !isEditableInput(target)) return null;
+                }
+                if (isEditableInput(target) && isVisible(target)) return target;
+                if (target && target.closest) {
+                  var box = target.closest('label, .rFrNMe, .Xb9hP, .aCsJod');
+                  if (box) {
+                    var inner = box.querySelector('input:not([type="hidden"]):not([type="checkbox"]):not([type="radio"]):not([type="button"]):not([type="submit"]), textarea');
+                    if (isEditableInput(inner) && isVisible(inner)) return inner;
+                  }
+                }
+                var touch = (e.touches && e.touches[0]) || (e.changedTouches && e.changedTouches[0]);
+                if (!touch) return null;
+                var x = touch.clientX;
+                var y = touch.clientY;
+                var pad = 28;
+                var candidates = document.querySelectorAll('input, textarea');
+                for (var i = 0; i < candidates.length; i++) {
+                  var cand = candidates[i];
+                  if (!isEditableInput(cand) || !isVisible(cand)) continue;
+                  var r = cand.getBoundingClientRect();
+                  if (x >= r.left - pad && x <= r.right + pad && y >= r.top - pad && y <= r.bottom + pad) {
+                    return cand;
+                  }
+                }
+                return null;
+              }
+
+              function notifyBlur() {
+                if (window.YtmRsImeBridge && window.YtmRsImeBridge.onProgrammaticBlur) {
+                  window.YtmRsImeBridge.onProgrammaticBlur();
+                }
+              }
+
+              window.__ytmrsOnRouteChange = function() {
+                lastTouchedInput = null;
+                lastTouchTime = 0;
+                var cur = document.activeElement;
+                if (isEditableInput(cur) && !cur.value) {
+                  try { cur.blur(); } catch (err) {}
+                }
+              };
+
+              document.addEventListener('touchstart', function(e) {
+                var touched = findTouchedInput(e);
+                if (touched) {
+                  lastTouchedInput = touched;
+                  lastTouchTime = Date.now();
+                  var active = document.activeElement;
+                  if (active === touched && isEditableInput(active) && !active.value && !active.dataset.ytmrsTyped) {
+                    try { active.blur(); } catch (err) {}
+                  }
+                } else {
+                  lastTouchedInput = null;
+                  lastTouchTime = 0;
+                }
+              }, true);
+
+              document.addEventListener('keydown', function(e) {
+                if (e.key === 'Tab') {
+                  lastTabTime = Date.now();
+                } else if (e.key === 'Enter') {
+                  lastTouchedInput = null;
+                  lastTouchTime = 0;
+                }
+              }, true);
+
+              document.addEventListener('input', function(e) {
+                if (isEditableInput(e.target)) {
+                  e.target.dataset.ytmrsTyped = '1';
+                }
+              }, true);
+
+              document.addEventListener('focusout', function(e) {
+                if (e.target && e.target.dataset) {
+                  delete e.target.dataset.ytmrsUserFocused;
+                }
+              }, true);
+
+              document.addEventListener('focusin', function(e) {
+                var el = e.target;
+                if (!isEditableInput(el)) return;
+                var now = Date.now();
+                var isUserTriggered =
+                  (el === lastTouchedInput && (now - lastTouchTime) < 1200) ||
+                  ((now - lastTabTime) < 400) ||
+                  (el.dataset && el.dataset.ytmrsUserFocused === '1');
+                if (isUserTriggered) {
+                  if (el.dataset) el.dataset.ytmrsUserFocused = '1';
+                  return;
+                }
+                if (!el.value) {
+                  setTimeout(function() {
+                    if (document.activeElement === el && !el.value && (!el.dataset || el.dataset.ytmrsUserFocused !== '1')) {
+                      if (el === lastTouchedInput && (Date.now() - lastTouchTime) < 1200) {
+                        if (el.dataset) el.dataset.ytmrsUserFocused = '1';
+                        return;
+                      }
+                      try { el.blur(); } catch (err) {}
+                      notifyBlur();
+                    }
+                  }, 0);
+                }
+              }, true);
+
+              var initial = document.activeElement;
+              if (isEditableInput(initial) && !initial.value && initial !== lastTouchedInput && (!initial.dataset || initial.dataset.ytmrsUserFocused !== '1')) {
+                try { initial.blur(); } catch (err) {}
+                notifyBlur();
+              }
+            })();
+        """.trimIndent()
 
         fun createIntent(context: Context, platform: PlatformMode): Intent =
             Intent(context, LoginActivity::class.java).putExtra(EXTRA_PLATFORM, platform.name)
     }
 
+    private inner class ImeJsBridge {
+        @JavascriptInterface
+        fun onProgrammaticBlur() {
+            handler.post {
+                if (!isFinishing && !isDestroyed) {
+                    hideWebViewKeyboard()
+                }
+            }
+        }
+    }
+
     private lateinit var platform: PlatformMode
+    private val isSp: Boolean
+        get() = ::platform.isInitialized && platform == PlatformMode.SPOTIFY
     private lateinit var webView: WebView
     private lateinit var progressBar: ProgressBar
     private lateinit var manualBar: LinearLayout
@@ -64,7 +228,7 @@ class LoginActivity : ComponentActivity() {
         }
     }
 
-    @SuppressLint("SetJavaScriptEnabled")
+    @SuppressLint("SetJavaScriptEnabled", "ClickableViewAccessibility")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
@@ -72,7 +236,6 @@ class LoginActivity : ComponentActivity() {
         platform = intent.getStringExtra(EXTRA_PLATFORM)
             ?.let { runCatching { PlatformMode.valueOf(it) }.getOrNull() }
             ?: PlatformMode.YOUTUBE
-        val isSp = platform == PlatformMode.SPOTIFY
         val accentColor = if (isSp) Color.parseColor("#1DB954") else Color.parseColor("#FF0033")
         val startUrl = if (isSp) {
             "https://accounts.spotify.com/login?continue=https%3A%2F%2Fopen.spotify.com%2F"
@@ -144,7 +307,13 @@ class LoginActivity : ComponentActivity() {
             minWidth = dp(48)
             minimumWidth = dp(48)
             setOnClickListener {
-                manualBar.visibility = if (manualBar.visibility == View.VISIBLE) View.GONE else View.VISIBLE
+                val showing = manualBar.visibility != View.VISIBLE
+                manualBar.visibility = if (showing) View.VISIBLE else View.GONE
+                if (!showing) {
+                    manualInput.clearFocus()
+                    hideWebViewKeyboard()
+                    webView.requestFocus()
+                }
             }
         }
 
@@ -242,6 +411,17 @@ class LoginActivity : ComponentActivity() {
             settings.setSupportMultipleWindows(false)
             settings.userAgentString = MOBILE_CHROME_UA
 
+            if (!isSp) {
+                addJavascriptInterface(ImeJsBridge(), IME_BRIDGE_NAME)
+            }
+
+            setOnTouchListener { v, event ->
+                if (event.actionMasked == MotionEvent.ACTION_DOWN && !v.hasFocus()) {
+                    v.requestFocus()
+                }
+                false
+            }
+
             webChromeClient = object : WebChromeClient() {
                 override fun onProgressChanged(view: WebView?, newProgress: Int) {
                     progressBar.progress = newProgress
@@ -255,23 +435,22 @@ class LoginActivity : ComponentActivity() {
                     return false
                 }
 
+                override fun onPageCommitVisible(view: WebView?, url: String?) {
+                    super.onPageCommitVisible(view, url)
+                    injectGoogleImeFix(view, url, routeChanged = false)
+                }
+
                 override fun doUpdateVisitedHistory(view: WebView?, url: String?, isReload: Boolean) {
                     super.doUpdateVisitedHistory(view, url, isReload)
                     if (url != null && url != lastVisitedUrl) {
                         lastVisitedUrl = url
-                        // One-shot native focus/IME rebind when Google moves from email -> password challenge
-                        view?.postDelayed({
-                            if (!isFinishing && !isDestroyed) {
-                                view.requestFocus()
-                                val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
-                                imm?.restartInput(view)
-                            }
-                        }, 250L)
+                        injectGoogleImeFix(view, url, routeChanged = true)
                     }
                 }
 
                 override fun onPageFinished(view: WebView?, url: String?) {
                     super.onPageFinished(view, url)
+                    injectGoogleImeFix(view, url, routeChanged = false)
                     checkCookies()
                 }
             }
@@ -338,12 +517,47 @@ class LoginActivity : ComponentActivity() {
         finish()
     }
 
+    private fun injectGoogleImeFix(view: WebView?, url: String?, routeChanged: Boolean) {
+        if (isSp || view == null || !shouldInstallGoogleImeFix(url)) return
+        view.evaluateJavascript(GOOGLE_IME_FIX_JS, null)
+        if (routeChanged) {
+            view.evaluateJavascript("window.__ytmrsOnRouteChange && window.__ytmrsOnRouteChange();", null)
+            if (url != null && url.contains("/challenge/", ignoreCase = true)) {
+                hideWebViewKeyboard()
+            }
+        }
+    }
+
+    private fun hideWebViewKeyboard() {
+        val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+        if (::webView.isInitialized) {
+            imm?.hideSoftInputFromWindow(webView.windowToken, 0)
+        }
+    }
+
     private fun dp(value: Int): Int =
         TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, value.toFloat(), resources.displayMetrics).toInt()
+
+    override fun onResume() {
+        super.onResume()
+        if (::webView.isInitialized) {
+            webView.onResume()
+        }
+    }
+
+    override fun onPause() {
+        if (::webView.isInitialized) {
+            webView.onPause()
+        }
+        super.onPause()
+    }
 
     override fun onDestroy() {
         handler.removeCallbacksAndMessages(null)
         if (::webView.isInitialized) {
+            if (!isSp) {
+                webView.removeJavascriptInterface(IME_BRIDGE_NAME)
+            }
             (webView.parent as? ViewGroup)?.removeView(webView)
             webView.destroy()
         }
