@@ -236,12 +236,14 @@ final class AudioPlayerEngine {
         if let album = track.album, !album.isEmpty {
             info[MPMediaItemPropertyAlbumTitle] = album
         }
-        if track.thumb == lastLoadedArtworkUrl, let cached = lastLoadedArtwork {
+        if let thumbStr = YtmEngine.upscaleThumb(track.thumb, px: 720),
+           thumbStr == lastLoadedArtworkUrl, let cached = lastLoadedArtwork {
             info[MPMediaItemPropertyArtwork] = cached
         }
         MPNowPlayingInfoCenter.default().nowPlayingInfo = info
 
-        if let thumbStr = track.thumb, thumbStr != lastLoadedArtworkUrl, let url = URL(string: thumbStr) {
+        if let thumbStr = YtmEngine.upscaleThumb(track.thumb, px: 720),
+           thumbStr != lastLoadedArtworkUrl, let url = URL(string: thumbStr) {
             artworkTask?.cancel()
             artworkTask = Task {
                 guard let (data, _) = try? await URLSession.shared.data(from: url),

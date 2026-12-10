@@ -285,7 +285,10 @@ final class PlayerStore: ObservableObject {
     }
 
     private func refreshArtworkPalette(_ thumbUrl: String?) {
-        guard settings.dynamicColor, let thumbUrl, !thumbUrl.isEmpty, let url = URL(string: thumbUrl) else {
+        guard settings.dynamicColor,
+              let resolved = YtmEngine.upscaleThumb(thumbUrl, px: 720),
+              !resolved.isEmpty,
+              let url = URL(string: resolved) else {
             artworkPalette = ArtworkPalette.base(platform: platform, preset: settings.themePreset)
             return
         }

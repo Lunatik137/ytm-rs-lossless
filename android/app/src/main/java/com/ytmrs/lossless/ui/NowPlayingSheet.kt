@@ -30,6 +30,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import com.ytmrs.lossless.data.ThemePreset
+import com.ytmrs.lossless.data.YtmEngine
 import com.ytmrs.lossless.player.AppUiState
 import com.ytmrs.lossless.player.PlayerViewModel
 
@@ -230,7 +231,7 @@ fun NowPlayingSheet(
                                     .background(Color(0xFF1A1B22))
                             ) {
                                 AsyncImage(
-                                    model = track.thumb,
+                                    model = YtmEngine.upscaleThumb(track.thumb, 720),
                                     contentDescription = track.title,
                                     contentScale = ContentScale.Crop,
                                     modifier = Modifier.fillMaxSize()

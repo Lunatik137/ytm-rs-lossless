@@ -394,7 +394,7 @@ fun HomeScreen(state: AppUiState, vm: PlayerViewModel) {
                                             verticalAlignment = Alignment.CenterVertically
                                         ) {
                                             AsyncImage(
-                                                model = t.thumb,
+                                                model = YtmEngine.upscaleThumb(t.thumb, 544),
                                                 contentDescription = t.title,
                                                 contentScale = ContentScale.Crop,
                                                 modifier = Modifier
@@ -823,7 +823,7 @@ fun CollectionDetailScreen(
                     horizontalAlignment = Alignment.CenterHorizontally
                 ) {
                     AsyncImage(
-                        model = detail.thumb,
+                        model = YtmEngine.upscaleThumb(detail.thumb, 720),
                         contentDescription = detail.title,
                         contentScale = ContentScale.Crop,
                         modifier = Modifier
@@ -933,7 +933,7 @@ fun MiniPlayerBar(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 AsyncImage(
-                    model = track.thumb,
+                    model = YtmEngine.upscaleThumb(track.thumb, 544),
                     contentDescription = track.title,
                     contentScale = ContentScale.Crop,
                     modifier = Modifier
@@ -1026,7 +1026,7 @@ fun TrackRow(
         verticalAlignment = Alignment.CenterVertically
     ) {
         AsyncImage(
-            model = track.thumb,
+            model = YtmEngine.upscaleThumb(track.thumb, 544),
             contentDescription = track.title,
             contentScale = ContentScale.Crop,
             modifier = Modifier
@@ -1094,7 +1094,7 @@ private fun InstantHitRow(card: CardItem, onClick: () -> Unit) {
         verticalAlignment = Alignment.CenterVertically
     ) {
         AsyncImage(
-            model = card.thumb,
+            model = YtmEngine.upscaleThumb(card.thumb, 544),
             contentDescription = card.title,
             contentScale = ContentScale.Crop,
             modifier = Modifier
@@ -1123,7 +1123,7 @@ private fun SpotifyShortcutTile(card: CardItem, modifier: Modifier = Modifier, o
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             AsyncImage(
-                model = card.thumb,
+                model = YtmEngine.upscaleThumb(card.thumb, 544),
                 contentDescription = card.title,
                 contentScale = ContentScale.Crop,
                 modifier = Modifier
@@ -1157,7 +1157,7 @@ private fun CardShelfRow(cards: List<CardItem>, cardSizeDp: Int = 140, onClick: 
                     .clickable { onClick(c) }
             ) {
                 AsyncImage(
-                    model = c.thumb,
+                    model = YtmEngine.upscaleThumb(c.thumb, 544),
                     contentDescription = c.title,
                     contentScale = ContentScale.Crop,
                     modifier = Modifier

@@ -230,4 +230,28 @@ class CoreLogicTest {
         assertEquals(listOf("yt:new1", "yt:dup", "yt:keep"), merged.map { it.id })
         assertEquals("Dup Local", merged[1].title)
     }
+
+    @Test
+    fun ytmThumbUpscalerUpgradesGoogleAndYtimgUrls() {
+        assertEquals(
+            "https://lh3.googleusercontent.com/abc=w720-h720-l90-rj",
+            YtmEngine.upscaleThumb("https://lh3.googleusercontent.com/abc=w60-h60-l90-rj", 720)
+        )
+        assertEquals(
+            "https://yt3.ggpht.com/abc=w720-h720-p-l90-rj",
+            YtmEngine.upscaleThumb("https://yt3.ggpht.com/abc=s88-c-k-c0x00ffffff-no-rj", 720)
+        )
+        assertEquals(
+            "https://lh3.googleusercontent.com/x=w720-h720-l90-rj",
+            YtmEngine.upscaleThumb("https://lh3.googleusercontent.com/x=w1440-h600-p-l90-rj", 720)
+        )
+        assertEquals(
+            "https://i.ytimg.com/vi/abc123/hqdefault.jpg",
+            YtmEngine.upscaleThumb("https://i.ytimg.com/vi/abc123/mqdefault.jpg?sqp=-oaymwEW", 720)
+        )
+        assertEquals(
+            "https://i.scdn.co/image/ab67616d0000b2731234",
+            YtmEngine.upscaleThumb("https://i.scdn.co/image/ab67616d0000b2731234", 720)
+        )
+    }
 }

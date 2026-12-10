@@ -145,4 +145,27 @@ final class CoreLogicTests: XCTestCase {
         XCTAssertEqual(merged.map { $0.id }, ["yt:new1", "yt:dup", "yt:keep"])
         XCTAssertEqual(merged[1].title, "Dup Local")
     }
+
+    func testYtmThumbUpscalerUpgradesGoogleAndYtimgUrls() {
+        XCTAssertEqual(
+            YtmEngine.upscaleThumb("https://lh3.googleusercontent.com/abc=w60-h60-l90-rj", px: 720),
+            "https://lh3.googleusercontent.com/abc=w720-h720-l90-rj"
+        )
+        XCTAssertEqual(
+            YtmEngine.upscaleThumb("https://yt3.ggpht.com/abc=s88-c-k-c0x00ffffff-no-rj", px: 720),
+            "https://yt3.ggpht.com/abc=w720-h720-p-l90-rj"
+        )
+        XCTAssertEqual(
+            YtmEngine.upscaleThumb("https://lh3.googleusercontent.com/x=w1440-h600-p-l90-rj", px: 720),
+            "https://lh3.googleusercontent.com/x=w720-h720-l90-rj"
+        )
+        XCTAssertEqual(
+            YtmEngine.upscaleThumb("https://i.ytimg.com/vi/abc123/mqdefault.jpg?sqp=-oaymwEW", px: 720),
+            "https://i.ytimg.com/vi/abc123/hqdefault.jpg"
+        )
+        XCTAssertEqual(
+            YtmEngine.upscaleThumb("https://i.scdn.co/image/ab67616d0000b2731234", px: 720),
+            "https://i.scdn.co/image/ab67616d0000b2731234"
+        )
+    }
 }

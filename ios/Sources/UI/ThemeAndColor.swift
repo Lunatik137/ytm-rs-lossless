@@ -258,7 +258,7 @@ struct AsyncArtworkView: View {
 
     var body: some View {
         Group {
-            if let str = urlString, let url = URL(string: str) {
+            if let str = YtmEngine.upscaleThumb(urlString, px: 720), let url = URL(string: str) {
                 AsyncImage(url: url) { phase in
                     switch phase {
                     case .success(let img):

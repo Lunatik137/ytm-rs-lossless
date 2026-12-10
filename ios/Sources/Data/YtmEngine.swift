@@ -20,6 +20,45 @@ final class YtmEngine {
         "Commute": "commute drive playlist hits"
     ]
 
+    private static func squareCrop(_ opts: String) -> Bool {
+        let parts = opts.split(separator: "-").map(String.init)
+        guard parts.contains("p") || parts.contains("c") else { return false }
+        if parts.contains(where: { $0.hasPrefix("s") && Int($0.dropFirst()) != nil }) {
+            return true
+        }
+        let w = parts.compactMap { $0.hasPrefix("w") ? Int($0.dropFirst()) : nil }.first
+        let h = parts.compactMap { $0.hasPrefix("h") ? Int($0.dropFirst()) : nil }.first
+        return w != nil && w == h
+    }
+
+    static func upscaleThumb(_ url: String?, px: Int = 720) -> String? {
+        guard let url, !url.isEmpty else { return url }
+        if url.contains("googleusercontent.com") || url.contains("ggpht.com"),
+           let eq = url.lastIndex(of: "=") {
+            let tail = String(url[url.index(after: eq)...])
+            if !tail.contains("/") {
+                let crop = squareCrop(tail) ? "-p" : ""
+                return "\(url[..<eq])=w\(px)-h\(px)\(crop)-l90-rj"
+            }
+        }
+        if url.contains("i.ytimg.com/vi/") || url.contains("i.ytimg.com/vi_webp/") {
+            let base = url.split(separator: "?", maxSplits: 1).first.map(String.init) ?? url
+            if base.hasSuffix("/default.jpg") {
+                return String(base.dropLast("/default.jpg".count)) + "/hqdefault.jpg"
+            }
+            if base.hasSuffix("/mqdefault.jpg") {
+                return String(base.dropLast("/mqdefault.jpg".count)) + "/hqdefault.jpg"
+            }
+            if base.hasSuffix("/default.webp") {
+                return String(base.dropLast("/default.webp".count)) + "/hqdefault.webp"
+            }
+            if base.hasSuffix("/mqdefault.webp") {
+                return String(base.dropLast("/mqdefault.webp".count)) + "/hqdefault.webp"
+            }
+        }
+        return url
+    }
+
     private let session: URLSession
     private let lock = NSLock()
     private var _cookie: String?
@@ -710,7 +749,7 @@ final class YtmEngine {
                 ?? JsonSafe.dict(obj["thumbnail"])?["thumbnails"]
                 ?? obj["thumbnails"]
         )
-        return thumbs.last.flatMap { JsonSafe.string($0["url"]) }
+        return Self.upscaleThumb(thumbs.last.flatMap { JsonSafe.string($0["url"]) }, px: 720)
     }
 
     private func cleanArtistSub(_ sub: String) -> String {

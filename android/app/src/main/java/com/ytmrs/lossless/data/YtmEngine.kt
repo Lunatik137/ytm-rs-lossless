@@ -49,6 +49,41 @@ class YtmEngine(private val http: OkHttpClient) {
             "Focus" to "deep focus study instrumental music",
             "Commute" to "commute drive playlist hits"
         )
+
+        private fun squareCrop(opts: String): Boolean {
+            val parts = opts.split('-')
+            if (parts.none { it == "p" || it == "c" }) return false
+            if (parts.any { it.startsWith("s") && it.drop(1).toIntOrNull() != null }) return true
+            val w = parts.firstNotNullOfOrNull { p -> if (p.startsWith("w")) p.drop(1).toIntOrNull() else null }
+            val h = parts.firstNotNullOfOrNull { p -> if (p.startsWith("h")) p.drop(1).toIntOrNull() else null }
+            return w != null && w == h
+        }
+
+        fun upscaleThumb(url: String?, px: Int = 720): String? {
+            if (url.isNullOrBlank()) return url
+            if (url.contains("googleusercontent.com") || url.contains("ggpht.com")) {
+                val eq = url.lastIndexOf('=')
+                if (eq > 0) {
+                    val tail = url.substring(eq + 1)
+                    if (!tail.contains('/')) {
+                        val crop = if (squareCrop(tail)) "-p" else ""
+                        return "${url.substring(0, eq)}=w$px-h$px$crop-l90-rj"
+                    }
+                }
+            }
+            if (url.contains("i.ytimg.com/vi/") || url.contains("i.ytimg.com/vi_webp/")) {
+                val qIdx = url.indexOf('?')
+                val base = if (qIdx >= 0) url.substring(0, qIdx) else url
+                return when {
+                    base.endsWith("/default.jpg") -> base.removeSuffix("/default.jpg") + "/hqdefault.jpg"
+                    base.endsWith("/mqdefault.jpg") -> base.removeSuffix("/mqdefault.jpg") + "/hqdefault.jpg"
+                    base.endsWith("/default.webp") -> base.removeSuffix("/default.webp") + "/hqdefault.webp"
+                    base.endsWith("/mqdefault.webp") -> base.removeSuffix("/mqdefault.webp") + "/hqdefault.webp"
+                    else -> url
+                }
+            }
+            return url
+        }
     }
 
     val isSignedIn: Boolean
@@ -791,7 +826,7 @@ class YtmEngine(private val http: OkHttpClient) {
             ?: obj["thumbnail"]?.objOrNull?.get("thumbnails") as? JsonArray
             ?: obj["thumbnails"] as? JsonArray
             ?: return null
-        return thumbs.lastOrNull()?.objOrNull?.get("url")?.primOrNull?.contentOrNull
+        return upscaleThumb(thumbs.lastOrNull()?.objOrNull?.get("url")?.primOrNull?.contentOrNull, 720)
     }
 
     private fun cleanArtistSub(sub: String): String {

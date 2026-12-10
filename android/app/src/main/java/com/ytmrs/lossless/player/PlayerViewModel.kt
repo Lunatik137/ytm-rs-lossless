@@ -387,13 +387,14 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
 
     private fun refreshArtworkPalette(thumbUrl: String?) {
         val st = _ui.value
-        if (!st.settings.dynamicColor || thumbUrl.isNullOrBlank()) {
+        val resolvedUrl = YtmEngine.upscaleThumb(thumbUrl, 720)
+        if (!st.settings.dynamicColor || resolvedUrl.isNullOrBlank()) {
             _ui.update { it.copy(artworkPalette = basePaletteFor(it.platform, it.settings.themePreset)) }
             return
         }
         paletteJob?.cancel()
         paletteJob = viewModelScope.launch {
-            val extracted = extractArtworkPalette(getApplication(), thumbUrl)
+            val extracted = extractArtworkPalette(getApplication(), resolvedUrl)
             if (extracted != null && _ui.value.settings.dynamicColor) {
                 _ui.update { it.copy(artworkPalette = extracted) }
             }
@@ -927,7 +928,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
                         .setTitle(track.title)
                         .setArtist(track.artist)
                         .setAlbumTitle(track.album)
-                        .setArtworkUri(track.thumb?.let(Uri::parse))
+                        .setArtworkUri(YtmEngine.upscaleThumb(track.thumb, 720)?.let(Uri::parse))
                         .build()
                     val itemBuilder = MediaItem.Builder()
                         .setUri(stream.url)

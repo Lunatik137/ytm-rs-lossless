@@ -284,7 +284,7 @@ fun TrackDetailSheet(
                 ) {
                     Row(modifier = Modifier.padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
                         AsyncImage(
-                            model = track.thumb,
+                            model = YtmEngine.upscaleThumb(track.thumb, 544),
                             contentDescription = track.title,
                             contentScale = ContentScale.Crop,
                             modifier = Modifier
@@ -551,7 +551,7 @@ fun CancelDownloadDialog(
                     horizontalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
                     AsyncImage(
-                        model = track.thumb,
+                        model = YtmEngine.upscaleThumb(track.thumb, 544),
                         contentDescription = track.title,
                         contentScale = ContentScale.Crop,
                         modifier = Modifier
