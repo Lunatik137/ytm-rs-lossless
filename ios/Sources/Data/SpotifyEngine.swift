@@ -1,0 +1,995 @@
+import Foundation
+import CryptoKit
+
+final class SpotifyEngine {
+    private static let openURL = "https://open.spotify.com/"
+    private static let secretsURL =
+        "https://code.thetadev.de/ThetaDev/spotify-secrets/raw/branch/main/secrets/secretDict.json"
+    private static let cdnBase = "https://open.spotifycdn.com/cdn/build/web-player/"
+    private static let sessionTTL: TimeInterval = 30 * 60
+    private static let ua =
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36"
+
+    private static let fallbackVer = 61
+    private static let fallbackBytes: [UInt8] = [
+        44, 55, 47, 42, 70, 40, 34, 114, 76, 74, 50, 111, 120,
+        97, 75, 76, 94, 102, 43, 69, 49, 120, 118, 80, 64, 78
+    ]
+
+    private static let requiredOps: Set<String> = [
+        "home",
+        "searchDesktop",
+        "fetchPlaylist",
+        "getAlbum",
+        "queryArtistOverview",
+        "fetchLibraryTracks",
+        "libraryV3",
+        "profileAttributes",
+        "addToLibrary",
+        "removeFromLibrary"
+    ]
+
+    private static let fallbackHashes: [String: String] = [
+        "searchDesktop": "dd4baf2c2759133c5422531bda654eadd8363589991778e0496abb8b9d9a40bc",
+        "home": "b15801631eddd11480e2ffff75f2e7e68678c3f2fa4e9893829ee6b7dff1ff0b",
+        "getAlbum": "0b6ce3511e1b02e4a40fa95440f992acbe85080eb308af9194322d708fc1914f",
+        "queryArtistOverview": "eafb1620d783ece118e72fbfede2b0064483e029d3c1aafafa1c2de0e25a89e7",
+        "addToLibrary": "896ebcb47815681340860d121cb5d494e157e2a78d3950385cd54e0393c67148",
+        "removeFromLibrary": "896ebcb47815681340860d121cb5d494e157e2a78d3950385cd54e0393c67148"
+    ]
+
+    private struct Session {
+        let spDcUsed: String?
+        let accessToken: String
+        let clientToken: String
+        let clientVersion: String
+        let deviceId: String
+        let hashes: [String: String]
+        let createdAt: Date
+    }
+
+    private let http: URLSession
+    private let defaults: UserDefaults
+    private let lock = NSLock()
+    private let authActor = SpotifySessionCoordinator()
+
+    private var _spDc: String?
+    var spDc: String? {
+        get {
+            lock.lock(); defer { lock.unlock() }
+            return _spDc
+        }
+        set {
+            lock.lock(); _spDc = newValue; lock.unlock()
+        }
+    }
+
+    var isSignedIn: Bool {
+        !(spDc?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+    }
+
+    init(session: URLSession, defaults: UserDefaults = .standard) {
+        self.http = session
+        self.defaults = defaults
+    }
+
+    func invalidateSession() {
+        Task { await authActor.invalidate() }
+    }
+
+    // MARK: - Strict Chunk Scanner (identical to desktop/Android)
+
+    static func parseStrictChunkUrls(_ js: String) -> [String] {
+        var nameMaps: [[(String, String)]] = []
+        var hashMaps: [[String: String]] = []
+
+        let utf8 = Array(js.utf8)
+        let n = utf8.count
+        var idx = 0
+        while idx < n {
+            guard utf8[idx] == 0x7B else { idx += 1; continue } // '{'
+            var end = idx + 1
+            while end < n && utf8[end] != 0x7D && (end - idx - 1) <= 25000 { // '}'
+                end += 1
+            }
+            let len = end - idx - 1
+            if end < n && utf8[end] == 0x7D && len >= 8 && len <= 25000 {
+                if let body = String(bytes: utf8[(idx + 1)..<end], encoding: .utf8),
+                   body.contains("\""),
+                   let pairs = parseIdMapBody(body) {
+                    if pairs.allSatisfy({ isHex8($0.1) }) {
+                        var map: [String: String] = [:]
+                        for (k, v) in pairs { map[k] = v }
+                        hashMaps.append(map)
+                    } else {
+                        nameMaps.append(pairs)
+                    }
+                }
+            }
+            idx += 1
+        }
+
+        var seen = Set<String>()
+        var urls: [String] = []
+        for nm in nameMaps {
+            for hm in hashMaps {
+                for (id, name) in nm {
+                    guard let h = hm[id], h != name else { continue }
+                    let u = "\(cdnBase)\(name).\(h).js"
+                    if seen.insert(u).inserted {
+                        urls.append(u)
+                    }
+                }
+            }
+        }
+        let hints = ["search", "home", "playlist", "album", "artist", "library"]
+        return urls.sorted { a, b in
+            let la = a.lowercased()
+            let lb = b.lowercased()
+            let pa = hints.firstIndex { la.contains($0) } ?? 100
+            let pb = hints.firstIndex { lb.contains($0) } ?? 100
+            return pa < pb
+        }
+    }
+
+    private static func parseIdMapBody(_ body: String) -> [(String, String)]? {
+        let bytes = Array(body.utf8)
+        var out: [(String, String)] = []
+        var pos = 0
+        let n = bytes.count
+        while pos < n {
+            var comma = pos
+            while comma < n && bytes[comma] != 0x2C { comma += 1 } // ','
+            var colon = pos
+            while colon < comma && bytes[colon] != 0x3A { colon += 1 } // ':'
+            if colon <= pos || colon >= comma { return nil }
+            for i in pos..<colon {
+                if bytes[i] < 0x30 || bytes[i] > 0x39 { return nil }
+            }
+            if colon + 2 >= comma || bytes[colon + 1] != 0x22 || bytes[comma - 1] != 0x22 { return nil }
+            for i in (colon + 2)..<(comma - 1) {
+                if bytes[i] == 0x22 { return nil }
+            }
+            guard let id = String(bytes: bytes[pos..<colon], encoding: .utf8),
+                  let valStr = String(bytes: bytes[(colon + 2)..<(comma - 1)], encoding: .utf8),
+                  !id.isEmpty, !valStr.isEmpty else {
+                return nil
+            }
+            out.append((id, valStr))
+            pos = comma + 1
+        }
+        return out.count >= 2 ? out : nil
+    }
+
+    private static func isHex8(_ s: String) -> Bool {
+        guard s.utf8.count == 8 else { return false }
+        return s.utf8.allSatisfy { b in
+            (b >= 0x30 && b <= 0x39) || (b >= 0x61 && b <= 0x66) || (b >= 0x41 && b <= 0x46)
+        }
+    }
+
+    // MARK: - Session & Pathfinder
+
+    private actor SpotifySessionCoordinator {
+        var cachedSession: Session?
+        var cachedTotp: (Int, [UInt8])?
+
+        func invalidate() {
+            cachedSession = nil
+        }
+
+        func getSession(force: Bool, spDc: String?, loader: () async throws -> (Session, (Int, [UInt8]))) async throws -> Session {
+            if !force, let cur = cachedSession, cur.spDcUsed == spDc,
+               Date().timeIntervalSince(cur.createdAt) < SpotifyEngine.sessionTTL {
+                return cur
+            }
+            let (sess, totp) = try await loader()
+            cachedSession = sess
+            cachedTotp = totp
+            return sess
+        }
+
+        func currentTotp() -> (Int, [UInt8])? { cachedTotp }
+    }
+
+    private func ensureSession(force: Bool = false) async throws -> Session {
+        let dc = spDc?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let dcUsed = (dc?.isEmpty == false) ? dc : nil
+        return try await authActor.getSession(force: force, spDc: dcUsed) {
+            let (html, spT) = try await fetchOpenSpotifyHtml()
+            let deviceId = spT ?? UUID().uuidString
+
+            let clientVersion: String = {
+                guard let b64 = between(html, start: #"<script id="appServerConfig" type="text/plain">"#, end: "</script>")?
+                    .trimmingCharacters(in: .whitespacesAndNewlines),
+                      !b64.isEmpty,
+                      let data = Data(base64Encoded: b64),
+                      let obj = JsonSafe.parseObject(data),
+                      let ver = JsonSafe.string(obj["clientVersion"]) else {
+                    return "1.2.58.0"
+                }
+                return ver
+            }()
+
+            guard let bundlePath = firstRegexCapture(html, pattern: #"src="([^"]*web-player/web-player[^"]*\.js)""#) else {
+                throw NSError(domain: "SpotifyEngine", code: -1, userInfo: [NSLocalizedDescriptionKey: "Không tìm thấy web-player JS của Spotify"])
+            }
+            let bundleUrl = bundlePath.hasPrefix("http") ? bundlePath : "https://open.spotify.com\(bundlePath)"
+            let hashes = try await loadOrScanHashes(bundleUrl: bundleUrl, force: force)
+
+            let totpPair = await getTotpSecret()
+            let nowSec = Int64(Date().timeIntervalSince1970)
+            let totp = generateTotp(secretBytes: totpPair.1, unixSec: nowSec)
+            var cookieHeader = "sp_t=\(deviceId)"
+            if let dcUsed = dcUsed { cookieHeader += "; sp_dc=\(dcUsed)" }
+
+            let tokenUrlStr = "https://open.spotify.com/api/token?reason=init&productType=web-player&totp=\(totp)&totpServer=\(totp)&totpVer=\(totpPair.0)"
+            guard let tokenUrl = URL(string: tokenUrlStr) else {
+                throw NSError(domain: "SpotifyEngine", code: -1, userInfo: [NSLocalizedDescriptionKey: "URL token không hợp lệ"])
+            }
+            var tokenReq = URLRequest(url: tokenUrl)
+            tokenReq.setValue(cookieHeader, forHTTPHeaderField: "Cookie")
+            tokenReq.setValue(Self.ua, forHTTPHeaderField: "User-Agent")
+            tokenReq.setValue(Self.openURL, forHTTPHeaderField: "Referer")
+
+            let (tData, tResp) = try await http.data(for: tokenReq)
+            let tCode = (tResp as? HTTPURLResponse)?.statusCode ?? 0
+            guard (200...299).contains(tCode), let tObj = JsonSafe.parseObject(tData) else {
+                throw NSError(domain: "SpotifyEngine", code: tCode, userInfo: [NSLocalizedDescriptionKey: "Spotify /api/token HTTP \(tCode)"])
+            }
+            if dcUsed != nil && JsonSafe.bool(tObj["isAnonymous"]) != false {
+                throw NSError(domain: "SpotifyEngine", code: 401, userInfo: [NSLocalizedDescriptionKey: "Phiên Spotify hết hạn — vui lòng đăng nhập lại"])
+            }
+            guard let accessToken = JsonSafe.string(tObj["accessToken"]),
+                  let clientId = JsonSafe.string(tObj["clientId"]) else {
+                throw NSError(domain: "SpotifyEngine", code: -2, userInfo: [NSLocalizedDescriptionKey: "Thiếu accessToken/clientId Spotify"])
+            }
+
+            let ctPayload: [String: Any] = [
+                "client_data": [
+                    "client_version": clientVersion,
+                    "client_id": clientId,
+                    "js_sdk_data": [
+                        "device_brand": "unknown",
+                        "device_model": "unknown",
+                        "os": "windows",
+                        "os_version": "NT 10.0",
+                        "device_id": deviceId,
+                        "device_type": "computer"
+                    ]
+                ]
+            ]
+            var ctReq = URLRequest(url: URL(string: "https://clienttoken.spotify.com/v1/clienttoken")!)
+            ctReq.httpMethod = "POST"
+            ctReq.httpBody = try JSONSerialization.data(withJSONObject: ctPayload)
+            ctReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            ctReq.setValue("application/json", forHTTPHeaderField: "Accept")
+            ctReq.setValue(Self.ua, forHTTPHeaderField: "User-Agent")
+
+            let (ctData, ctResp) = try await http.data(for: ctReq)
+            let ctCode = (ctResp as? HTTPURLResponse)?.statusCode ?? 0
+            guard (200...299).contains(ctCode),
+                  let ctObj = JsonSafe.parseObject(ctData),
+                  let clientToken = JsonSafe.string(JsonSafe.dict(ctObj["granted_token"])?["token"]) else {
+                throw NSError(domain: "SpotifyEngine", code: ctCode, userInfo: [NSLocalizedDescriptionKey: "Spotify clienttoken HTTP \(ctCode)"])
+            }
+
+            let session = Session(
+                spDcUsed: dcUsed,
+                accessToken: accessToken,
+                clientToken: clientToken,
+                clientVersion: clientVersion,
+                deviceId: deviceId,
+                hashes: hashes,
+                createdAt: Date()
+            )
+            return (session, totpPair)
+        }
+    }
+
+    private func fetchOpenSpotifyHtml() async throws -> (String, String?) {
+        var req = URLRequest(url: URL(string: Self.openURL)!)
+        req.setValue(Self.ua, forHTTPHeaderField: "User-Agent")
+        req.setValue("en-US,en;q=0.9", forHTTPHeaderField: "Accept-Language")
+        let (data, resp) = try await http.data(for: req)
+        var spT: String? = nil
+        if let httpResp = resp as? HTTPURLResponse,
+           let url = httpResp.url,
+           let fields = httpResp.allHeaderFields as? [String: String] {
+            let cookies = HTTPCookie.cookies(withResponseHeaderFields: fields, for: url)
+            spT = cookies.first(where: { $0.name == "sp_t" })?.value
+        }
+        return (String(data: data, encoding: .utf8) ?? "", spT)
+    }
+
+    private func getTotpSecret() async -> (Int, [UInt8]) {
+        if let existing = await authActor.currentTotp() {
+            return existing
+        }
+        if let url = URL(string: Self.secretsURL) {
+            var req = URLRequest(url: url)
+            req.setValue(Self.ua, forHTTPHeaderField: "User-Agent")
+            if let (data, resp) = try? await http.data(for: req),
+               let code = (resp as? HTTPURLResponse)?.statusCode, (200...299).contains(code),
+               let obj = JsonSafe.parseObject(data) {
+                var bestVer = -1
+                var bestBytes: [UInt8] = []
+                for (k, v) in obj {
+                    guard let ver = Int(k), let arr = JsonSafe.array(v), ver > bestVer else { continue }
+                    let bytes = arr.compactMap { JsonSafe.int($0) }.map { UInt8(truncatingIfNeeded: $0) }
+                    if !bytes.isEmpty {
+                        bestVer = ver
+                        bestBytes = bytes
+                    }
+                }
+                if bestVer > 0 && !bestBytes.isEmpty {
+                    return (bestVer, bestBytes)
+                }
+            }
+        }
+        return (Self.fallbackVer, Self.fallbackBytes)
+    }
+
+    private func generateTotp(secretBytes: [UInt8], unixSec: Int64) -> String {
+        var transformed = ""
+        for (i, b) in secretBytes.enumerated() {
+            transformed += String(Int(b) ^ ((i % 33) + 9))
+        }
+        let key = SymmetricKey(data: Data(transformed.utf8))
+        var counter = UInt64(unixSec / 30).bigEndian
+        let msg = withUnsafeBytes(of: &counter) { Data($0) }
+        let mac = HMAC<Insecure.SHA1>.authenticationCode(for: msg, using: key)
+        let digest = Array(mac)
+        let offset = Int(digest.last! & 0x0F)
+        let bin = ((Int(digest[offset]) & 0x7F) << 24)
+            | ((Int(digest[offset + 1]) & 0xFF) << 16)
+            | ((Int(digest[offset + 2]) & 0xFF) << 8)
+            | (Int(digest[offset + 3]) & 0xFF)
+        return String(format: "%06d", bin % 1_000_000)
+    }
+
+    private func loadOrScanHashes(bundleUrl: String, force: Bool) async throws -> [String: String] {
+        let cachedBundle = defaults.string(forKey: "sp_hashes_bundle_v2")
+        if !force, cachedBundle == bundleUrl,
+           let cachedData = defaults.data(forKey: "sp_hashes_map_v2"),
+           let map = try? JSONDecoder().decode([String: String].self, from: cachedData),
+           map["searchDesktop"] != nil, map["fetchPlaylist"] != nil {
+            return Self.fallbackHashes.merging(map) { _, new in new }
+        }
+
+        var bReq = URLRequest(url: URL(string: bundleUrl)!)
+        bReq.setValue(Self.ua, forHTTPHeaderField: "User-Agent")
+        let (bData, bResp) = try await http.data(for: bReq)
+        let bCode = (bResp as? HTTPURLResponse)?.statusCode ?? 0
+        guard (200...299).contains(bCode) else {
+            return Self.fallbackHashes
+        }
+        let bundleJs = String(data: bData, encoding: .utf8) ?? ""
+        var found: [String: String] = [:]
+        scanOps(bundleJs, into: &found)
+
+        if Self.requiredOps.contains(where: { found[$0] == nil }) {
+            let chunks = Self.parseStrictChunkUrls(bundleJs)
+            for sliceStart in stride(from: 0, to: min(chunks.count, 80), by: 8) {
+                if Self.requiredOps.allSatisfy({ found[$0] != nil }) { break }
+                let slice = Array(chunks[sliceStart..<min(sliceStart + 8, chunks.count)])
+                let batchResults: [[String: String]] = await withTaskGroup(of: [String: String].self) { group in
+                    for uStr in slice {
+                        group.addTask {
+                            guard let u = URL(string: uStr) else { return [:] }
+                            var r = URLRequest(url: u)
+                            r.setValue(Self.ua, forHTTPHeaderField: "User-Agent")
+                            guard let (d, resp) = try? await self.http.data(for: r),
+                                  let c = (resp as? HTTPURLResponse)?.statusCode, (200...299).contains(c),
+                                  let js = String(data: d, encoding: .utf8) else {
+                                return [:]
+                            }
+                            var local: [String: String] = [:]
+                            self.scanOps(js, into: &local)
+                            return local
+                        }
+                    }
+                    var collected: [[String: String]] = []
+                    for await item in group { collected.append(item) }
+                    return collected
+                }
+                for item in batchResults {
+                    for (k, v) in item where found[k] == nil { found[k] = v }
+                }
+            }
+        }
+
+        let merged = Self.fallbackHashes.merging(found) { _, new in new }
+        if !found.isEmpty, let encoded = try? JSONEncoder().encode(merged) {
+            defaults.set(bundleUrl, forKey: "sp_hashes_bundle_v2")
+            defaults.set(encoded, forKey: "sp_hashes_map_v2")
+        }
+        return merged
+    }
+
+    private func scanOps(_ js: String, into out: inout [String: String]) {
+        guard let regex = try? NSRegularExpression(pattern: #""([A-Za-z0-9_]+)","(?:query|mutation)","([0-9a-f]{64})""#) else { return }
+        let ns = js as NSString
+        for m in regex.matches(in: js, range: NSRange(location: 0, length: ns.length)) {
+            let op = ns.substring(with: m.range(at: 1))
+            let h = ns.substring(with: m.range(at: 2))
+            if Self.requiredOps.contains(op) && out[op] == nil {
+                out[op] = h
+            }
+        }
+    }
+
+    private func pathfinder(_ operation: String, variables: [String: Any]) async throws -> [String: Any] {
+        var sess = try await ensureSession(force: false)
+        for attempt in 0...1 {
+            if attempt == 1 {
+                sess = try await ensureSession(force: true)
+            }
+            guard let hash = sess.hashes[operation] else {
+                throw NSError(domain: "SpotifyEngine", code: -1, userInfo: [NSLocalizedDescriptionKey: "Thiếu Spotify hash cho \(operation)"])
+            }
+            let payload: [String: Any] = [
+                "variables": variables,
+                "operationName": operation,
+                "extensions": [
+                    "persistedQuery": [
+                        "version": 1,
+                        "sha256Hash": hash
+                    ]
+                ]
+            ]
+            var req = URLRequest(url: URL(string: "https://api-partner.spotify.com/pathfinder/v2/query")!)
+            req.httpMethod = "POST"
+            req.httpBody = try JSONSerialization.data(withJSONObject: payload)
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.setValue("Bearer \(sess.accessToken)", forHTTPHeaderField: "Authorization")
+            req.setValue(sess.clientToken, forHTTPHeaderField: "Client-Token")
+            req.setValue(sess.clientVersion, forHTTPHeaderField: "Spotify-App-Version")
+            req.setValue("en", forHTTPHeaderField: "Accept-Language")
+            req.setValue(Self.ua, forHTTPHeaderField: "User-Agent")
+
+            let (data, resp) = try await http.data(for: req)
+            let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            if code == 401 && attempt == 0 { continue }
+            let rawStr = String(data: data, encoding: .utf8) ?? ""
+            if attempt == 0 && rawStr.localizedCaseInsensitiveContains("PersistedQueryNotFound") { continue }
+            guard (200...299).contains(code), let parsed = JsonSafe.parseObject(data) else {
+                throw NSError(domain: "SpotifyEngine", code: code, userInfo: [NSLocalizedDescriptionKey: "Spotify \(operation) HTTP \(code)"])
+            }
+            if attempt == 0 && parsed["errors"] != nil && JsonSafe.dict(parsed["data"]) == nil {
+                continue
+            }
+            return parsed
+        }
+        throw NSError(domain: "SpotifyEngine", code: 401, userInfo: [NSLocalizedDescriptionKey: "Spotify \(operation) unauthorized"])
+    }
+
+    private func webApiGet(_ urlStr: String) async throws -> [String: Any] {
+        let sess = try await ensureSession(force: false)
+        guard let url = URL(string: urlStr) else {
+            throw NSError(domain: "SpotifyEngine", code: -1, userInfo: [NSLocalizedDescriptionKey: "Invalid Spotify Web API URL"])
+        }
+        var req = URLRequest(url: url)
+        req.setValue("Bearer \(sess.accessToken)", forHTTPHeaderField: "Authorization")
+        req.setValue(sess.clientToken, forHTTPHeaderField: "Client-Token")
+        req.setValue(sess.clientVersion, forHTTPHeaderField: "Spotify-App-Version")
+        req.setValue(Self.ua, forHTTPHeaderField: "User-Agent")
+
+        let (data, resp) = try await http.data(for: req)
+        let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+        guard (200...299).contains(code), let obj = JsonSafe.parseObject(data) else {
+            throw NSError(domain: "SpotifyEngine", code: code, userInfo: [NSLocalizedDescriptionKey: "Spotify Web API HTTP \(code)"])
+        }
+        return obj
+    }
+
+    // MARK: - Public Operations
+
+    func home() async throws -> SpotifyHomeResponse {
+        let sess = try await ensureSession()
+        let tz = TimeZone.current.identifier
+        let homeJson = try? await pathfinder(
+            "home",
+            variables: [
+                "timeZone": tz,
+                "sp_t": sess.deviceId,
+                "facet": "",
+                "sectionItemsLimit": 12,
+                "homeEndUserIntegration": "INTEGRATION_WEB_PLAYER",
+                "includeHomeChapterVideoCards": false,
+                "includeEpisodeContentRatingsV2": false
+            ]
+        )
+
+        var greeting = ""
+        var shelves: [ShelfItem] = []
+        var recTracks: [TrackItem] = []
+
+        if let homeData = JsonSafe.dict(JsonSafe.dict(homeJson?["data"])?["home"]) {
+            let grObj = JsonSafe.dict(homeData["greeting"])
+            greeting = JsonSafe.string(grObj?["transformedLabel"])
+                ?? JsonSafe.string(grObj?["translatedBaseText"])
+                ?? ""
+
+            let sections = JsonSafe.dictArray(
+                JsonSafe.dict(JsonSafe.dict(homeData["sectionContainer"])?["sections"])?["items"]
+            )
+            for sec in sections {
+                let tObj = JsonSafe.dict(JsonSafe.dict(sec["data"])?["title"])
+                let title = JsonSafe.string(tObj?["transformedLabel"])
+                    ?? JsonSafe.string(tObj?["translatedBaseText"])
+                    ?? ""
+                let items = JsonSafe.dictArray(JsonSafe.dict(sec["sectionItems"])?["items"])
+                var cards: [CardItem] = []
+                for it in items {
+                    guard let content = JsonSafe.dict(it["content"]),
+                          let data = JsonSafe.dict(content["data"]) else { continue }
+                    let tn = JsonSafe.string(data["__typename"]) ?? ""
+                    if tn.localizedCaseInsensitiveContains("Track") {
+                        if let tr = parsePfTrack(data, uriHint: JsonSafe.string(content["uri"])) {
+                            recTracks.append(tr)
+                            cards.append(CardItem(title: tr.title, subtitle: tr.artist, thumb: tr.thumb, kind: "song", id: tr.id, track: tr))
+                        }
+                    } else if tn.localizedCaseInsensitiveContains("Playlist") {
+                        let uri = JsonSafe.string(content["uri"]) ?? JsonSafe.string(data["uri"]) ?? ""
+                        let pid = uri.split(separator: ":").last.map(String.init) ?? ""
+                        let name = JsonSafe.string(data["name"]) ?? ""
+                        let owner = JsonSafe.string(JsonSafe.dict(JsonSafe.dict(data["ownerV2"])?["data"])?["name"]) ?? "Playlist"
+                        let thumb = pickPfImages(JsonSafe.dict(data["images"])?["items"])
+                        if !pid.isEmpty && !name.isEmpty {
+                            cards.append(CardItem(title: name, subtitle: owner, thumb: thumb, kind: "playlist", id: pid))
+                        }
+                    } else if tn.localizedCaseInsensitiveContains("Album") {
+                        let uri = JsonSafe.string(content["uri"]) ?? JsonSafe.string(data["uri"]) ?? ""
+                        let aid = uri.split(separator: ":").last.map(String.init) ?? ""
+                        let name = JsonSafe.string(data["name"]) ?? ""
+                        let artist = JsonSafe.dictArray(JsonSafe.dict(data["artists"])?["items"])
+                            .compactMap { JsonSafe.string(JsonSafe.dict($0["profile"])?["name"]) }
+                            .joined(separator: ", ")
+                        let thumb = pickPfCoverSources(JsonSafe.dict(data["coverArt"])?["sources"])
+                        if !aid.isEmpty && !name.isEmpty {
+                            cards.append(CardItem(title: name, subtitle: artist.isEmpty ? "Album" : artist, thumb: thumb, kind: "album", id: aid))
+                        }
+                    } else if tn.localizedCaseInsensitiveContains("Artist") {
+                        let uri = JsonSafe.string(content["uri"]) ?? JsonSafe.string(data["uri"]) ?? ""
+                        let arid = uri.split(separator: ":").last.map(String.init) ?? ""
+                        let name = JsonSafe.string(JsonSafe.dict(data["profile"])?["name"]) ?? ""
+                        let thumb = pickPfCoverSources(
+                            JsonSafe.dict(JsonSafe.dict(data["visuals"])?["avatarImage"])?["sources"]
+                        )
+                        if !arid.isEmpty && !name.isEmpty {
+                            cards.append(CardItem(title: name, subtitle: "Artist", thumb: thumb, kind: "artist", id: arid, round: true))
+                        }
+                    }
+                }
+                if !cards.isEmpty {
+                    shelves.append(ShelfItem(title: title.isEmpty ? "Jump back in" : title, cards: cards))
+                }
+            }
+        }
+
+        if shelves.isEmpty && recTracks.isEmpty {
+            let top = try? await search("Today's Top Hits")
+            let chill = try? await search("Chill Pop Hits")
+            let vpop = try? await search("V-Pop Trending")
+            if let top = top {
+                recTracks.append(contentsOf: top.tracks.prefix(10))
+                if !top.playlists.isEmpty { shelves.append(ShelfItem(title: "Top Hits Playlists", cards: Array(top.playlists.prefix(8)))) }
+                if !top.albums.isEmpty { shelves.append(ShelfItem(title: "Popular Albums", cards: Array(top.albums.prefix(8)))) }
+            }
+            if let chill = chill, !chill.playlists.isEmpty {
+                shelves.append(ShelfItem(title: "Chill & Late Night", cards: Array(chill.playlists.prefix(8))))
+            }
+            if let vpop = vpop, !vpop.playlists.isEmpty {
+                shelves.append(ShelfItem(title: "Trending Picks", cards: Array(vpop.playlists.prefix(8))))
+            }
+        }
+
+        let hour = Calendar.current.component(.hour, from: Date())
+        let fallbackGreeting: String
+        if (5...11).contains(hour) { fallbackGreeting = "Good morning" }
+        else if (12...17).contains(hour) { fallbackGreeting = "Good afternoon" }
+        else { fallbackGreeting = "Good evening" }
+
+        var seen = Set<String>()
+        let uniqRec = recTracks.filter { seen.insert($0.id).inserted }.prefix(12)
+        return SpotifyHomeResponse(
+            greeting: greeting.isEmpty ? fallbackGreeting : greeting,
+            recommendedTracks: Array(uniqRec),
+            shelves: shelves
+        )
+    }
+
+    func suggestions(_ query: String) async throws -> SuggestResponse {
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else { return SuggestResponse() }
+        let (sr, topHits) = try await searchDesktopRaw(q, limit: 6, topResults: 4)
+
+        var seenTerms = Set<String>()
+        var terms: [SuggestTerm] = []
+        func addTerm(_ raw: String) {
+            let clean = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard (2...64).contains(clean.count), clean.compare(q, options: .caseInsensitive) != .orderedSame else { return }
+            if seenTerms.insert(clean.lowercased()).inserted {
+                terms.append(SuggestTerm(text: clean))
+            }
+        }
+
+        topHits.forEach { addTerm($0.title) }
+        sr.artists.prefix(3).forEach { addTerm($0.title) }
+        sr.tracks.prefix(4).forEach {
+            addTerm($0.title)
+            if !$0.artist.isEmpty {
+                let firstArtist = $0.artist.split(separator: ",").first.map(String.init) ?? ""
+                if !firstArtist.isEmpty { addTerm("\($0.title) \(firstArtist)") }
+            }
+        }
+        sr.albums.prefix(2).forEach { addTerm($0.title) }
+
+        var seenHit = Set<String>()
+        let trackCards = sr.tracks.prefix(3).map { CardItem(title: $0.title, subtitle: $0.artist, thumb: $0.thumb, kind: "song", id: $0.id, track: $0) }
+        let combined = (topHits + sr.artists.prefix(2) + sr.albums.prefix(2) + trackCards).filter {
+            seenHit.insert("\($0.kind):\($0.id)").inserted
+        }
+        return SuggestResponse(
+            suggestions: Array(terms.prefix(6)),
+            hits: Array(combined.prefix(6))
+        )
+    }
+
+    func search(_ query: String) async throws -> SearchResponse {
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else { return SearchResponse() }
+        return try await searchDesktopRaw(q, limit: 15, topResults: 5).0
+    }
+
+    private func searchDesktopRaw(_ q: String, limit: Int, topResults: Int) async throws -> (SearchResponse, [CardItem]) {
+        let pf = try? await pathfinder(
+            "searchDesktop",
+            variables: [
+                "searchTerm": q,
+                "offset": 0,
+                "limit": limit,
+                "numberOfTopResults": topResults,
+                "includeAudiobooks": false,
+                "includeArtistHasConcertsField": false,
+                "includePreReleases": true,
+                "includeLocalConcertsField": false,
+                "includeAuthors": false
+            ]
+        )
+
+        if let s = JsonSafe.dict(JsonSafe.dict(pf?["data"])?["searchV2"]) {
+            let tracks = JsonSafe.dictArray(JsonSafe.dict(s["tracksV2"])?["items"]).compactMap { row -> TrackItem? in
+                guard let item = JsonSafe.dict(row["item"]) else { return nil }
+                let rawData = JsonSafe.dict(item["data"])
+                let data = JsonSafe.dict(rawData?["track"]) ?? rawData
+                let uri = JsonSafe.string(item["uri"]) ?? JsonSafe.string(item["_uri"]) ?? JsonSafe.string(data?["uri"])
+                return parsePfTrack(data, uriHint: uri)
+            }
+            let artists = JsonSafe.dictArray(JsonSafe.dict(s["artists"])?["items"]).compactMap {
+                parsePfArtistCard(JsonSafe.dict($0["data"]))
+            }
+            let albums = JsonSafe.dictArray(JsonSafe.dict(s["albumsV2"])?["items"]).compactMap {
+                parsePfAlbumCard(JsonSafe.dict($0["data"]))
+            }
+            let playlists = JsonSafe.dictArray(JsonSafe.dict(s["playlists"])?["items"]).compactMap {
+                parsePfPlaylistCard(JsonSafe.dict($0["data"]))
+            }
+            let topHits = JsonSafe.dictArray(JsonSafe.dict(s["topResultsV2"])?["itemsV2"]).compactMap { row -> CardItem? in
+                guard let wrap = JsonSafe.dict(row["item"]),
+                      let rawData = JsonSafe.dict(wrap["data"]) else { return nil }
+                let data = JsonSafe.dict(rawData["track"]) ?? rawData
+                let tn = JsonSafe.string(data["__typename"]) ?? ""
+                let uri = JsonSafe.string(wrap["uri"]) ?? JsonSafe.string(wrap["_uri"]) ?? JsonSafe.string(data["uri"])
+                if tn.localizedCaseInsensitiveContains("Track") || uri?.contains(":track:") == true {
+                    return parsePfTrack(data, uriHint: uri).map {
+                        CardItem(title: $0.title, subtitle: "Song · \($0.artist)", thumb: $0.thumb, kind: "song", id: $0.id, track: $0)
+                    }
+                }
+                if tn.localizedCaseInsensitiveContains("Artist") { return parsePfArtistCard(data) }
+                if tn.localizedCaseInsensitiveContains("Album") { return parsePfAlbumCard(data) }
+                if tn.localizedCaseInsensitiveContains("Playlist") { return parsePfPlaylistCard(data) }
+                return nil
+            }
+            return (SearchResponse(query: q, tracks: tracks, albums: albums, artists: artists, playlists: playlists), topHits)
+        }
+
+        let encQ = q.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? q
+        let v = try await webApiGet("https://api.spotify.com/v1/search?q=\(encQ)&type=track,artist,album,playlist&limit=\(limit)")
+        let tracks = JsonSafe.dictArray(JsonSafe.dict(v["tracks"])?["items"]).compactMap { parseRestTrack($0) }
+        let artists = JsonSafe.dictArray(JsonSafe.dict(v["artists"])?["items"]).compactMap { o -> CardItem? in
+            guard let id = JsonSafe.string(o["id"]), let name = JsonSafe.string(o["name"]) else { return nil }
+            let thumb = JsonSafe.dictArray(o["images"]).first.flatMap { JsonSafe.string($0["url"]) }
+            return CardItem(title: name, subtitle: "Artist", thumb: thumb, kind: "artist", id: id, round: true)
+        }
+        let albums = JsonSafe.dictArray(JsonSafe.dict(v["albums"])?["items"]).compactMap { o -> CardItem? in
+            guard let id = JsonSafe.string(o["id"]), let name = JsonSafe.string(o["name"]) else { return nil }
+            let art = JsonSafe.dictArray(o["artists"]).compactMap { JsonSafe.string($0["name"]) }.joined(separator: ", ")
+            let thumb = JsonSafe.dictArray(o["images"]).first.flatMap { JsonSafe.string($0["url"]) }
+            return CardItem(title: name, subtitle: art.isEmpty ? "Album" : art, thumb: thumb, kind: "album", id: id)
+        }
+        let playlists = JsonSafe.dictArray(JsonSafe.dict(v["playlists"])?["items"]).compactMap { o -> CardItem? in
+            guard let id = JsonSafe.string(o["id"]), let name = JsonSafe.string(o["name"]) else { return nil }
+            let owner = JsonSafe.string(JsonSafe.dict(o["owner"])?["display_name"]) ?? "Spotify"
+            let thumb = JsonSafe.dictArray(o["images"]).first.flatMap { JsonSafe.string($0["url"]) }
+            return CardItem(title: name, subtitle: owner, thumb: thumb, kind: "playlist", id: id)
+        }
+        return (SearchResponse(query: q, tracks: tracks, albums: albums, artists: artists, playlists: playlists), [])
+    }
+
+    func library() async -> SpotifyLibraryResponse {
+        guard isSignedIn else { return SpotifyLibraryResponse() }
+        var likedTotal = 0
+        var likedTracks: [TrackItem] = []
+
+        if let likedPf = try? await pathfinder("fetchLibraryTracks", variables: ["offset": 0, "limit": 50]),
+           let tracksNode = JsonSafe.dict(
+            JsonSafe.dict(
+                JsonSafe.dict(JsonSafe.dict(likedPf["data"])?["me"])?["library"]
+            )?["tracks"]
+           ) {
+            likedTotal = JsonSafe.int(tracksNode["totalCount"]) ?? 0
+            for item in JsonSafe.dictArray(tracksNode["items"]) {
+                guard let tWrap = JsonSafe.dict(item["track"]) else { continue }
+                let uri = JsonSafe.string(tWrap["_uri"]) ?? JsonSafe.string(tWrap["uri"])
+                if let tr = parsePfTrack(JsonSafe.dict(tWrap["data"]), uriHint: uri) {
+                    likedTracks.append(tr)
+                }
+            }
+        }
+        if likedTracks.isEmpty,
+           let page = try? await webApiGet("https://api.spotify.com/v1/me/tracks?limit=50") {
+            likedTotal = JsonSafe.int(page["total"]) ?? 0
+            for item in JsonSafe.dictArray(page["items"]) {
+                if let tr = parseRestTrack(JsonSafe.dict(item["track"])) {
+                    likedTracks.append(tr)
+                }
+            }
+        }
+
+        var playlists: [CardItem] = []
+        let libV3Vars: [String: Any] = [
+            "filters": ["Playlists"],
+            "order": NSNull(),
+            "textFilter": "",
+            "features": ["LIKED_SONGS", "YOUR_EPISODES"],
+            "limit": 50,
+            "offset": 0,
+            "flatten": false,
+            "expandedFolders": [],
+            "folderUri": NSNull(),
+            "includeFoldersWhenFlattening": true
+        ]
+        if let libV3 = try? await pathfinder("libraryV3", variables: libV3Vars) {
+            let items = JsonSafe.dictArray(
+                JsonSafe.dict(
+                    JsonSafe.dict(JsonSafe.dict(libV3["data"])?["me"])?["libraryV3"]
+                )?["items"]
+            )
+            for row in items {
+                guard let itemObj = JsonSafe.dict(row["item"]),
+                      let data = JsonSafe.dict(itemObj["data"]) else { continue }
+                let uri = JsonSafe.string(itemObj["_uri"]) ?? JsonSafe.string(itemObj["uri"]) ?? ""
+                guard uri.contains(":playlist:") else { continue }
+                let pid = uri.split(separator: ":").last.map(String.init) ?? ""
+                let name = JsonSafe.string(data["name"]) ?? ""
+                let owner = JsonSafe.string(JsonSafe.dict(JsonSafe.dict(data["ownerV2"])?["data"])?["name"]) ?? "Spotify"
+                let thumb = pickPfImages(JsonSafe.dict(data["images"])?["items"])
+                if !pid.isEmpty && !name.isEmpty {
+                    playlists.append(CardItem(title: name, subtitle: owner, thumb: thumb, kind: "playlist", id: pid))
+                }
+            }
+        }
+
+        if playlists.isEmpty,
+           let page = try? await webApiGet("https://api.spotify.com/v1/me/playlists?limit=50") {
+            for o in JsonSafe.dictArray(page["items"]) {
+                guard let id = JsonSafe.string(o["id"]), let name = JsonSafe.string(o["name"]) else { continue }
+                let owner = JsonSafe.string(JsonSafe.dict(o["owner"])?["display_name"]) ?? "Spotify"
+                let thumb = JsonSafe.dictArray(o["images"]).first.flatMap { JsonSafe.string($0["url"]) }
+                playlists.append(CardItem(title: name, subtitle: owner, thumb: thumb, kind: "playlist", id: id))
+            }
+        }
+
+        var seen = Set<String>()
+        return SpotifyLibraryResponse(
+            likedTotal: max(likedTotal, likedTracks.count),
+            likedTracks: likedTracks,
+            playlists: playlists.filter { seen.insert($0.id).inserted }
+        )
+    }
+
+    func collection(id: String, kind: String, fallbackTitle: String, fallbackThumb: String?) async throws -> CollectionDetail {
+        let cleanId = id.split(separator: ":").last.map(String.init) ?? id
+        switch kind.lowercased() {
+        case "album":
+            if let pf = try? await pathfinder("getAlbum", variables: ["uri": "spotify:album:\(cleanId)", "locale": "", "offset": 0, "limit": 100]),
+               let album = JsonSafe.dict(JsonSafe.dict(pf["data"])?["albumUnion"]) {
+                let title = JsonSafe.string(album["name"]) ?? fallbackTitle
+                let thumb = pickPfCoverSources(JsonSafe.dict(album["coverArt"])?["sources"]) ?? fallbackThumb
+                let artLine = JsonSafe.dictArray(JsonSafe.dict(album["artists"])?["items"])
+                    .compactMap { JsonSafe.string(JsonSafe.dict($0["profile"])?["name"]) }
+                    .joined(separator: ", ")
+                let tracks = JsonSafe.dictArray(JsonSafe.dict(album["tracksV2"])?["items"]).compactMap { row -> TrackItem? in
+                    guard let tObj = JsonSafe.dict(row["track"]),
+                          var tr = parsePfTrack(tObj, uriHint: JsonSafe.string(tObj["uri"])) else { return nil }
+                    tr.album = title
+                    tr.thumb = thumb ?? fallbackThumb
+                    return tr
+                }
+                if !tracks.isEmpty {
+                    return CollectionDetail(id: cleanId, kind: "album", title: title, subtitle: artLine.isEmpty ? "Album" : artLine, thumb: thumb, tracks: tracks, platform: .SPOTIFY)
+                }
+            }
+            let v = try await webApiGet("https://api.spotify.com/v1/albums/\(cleanId)")
+            let title = JsonSafe.string(v["name"]) ?? fallbackTitle
+            let thumb = JsonSafe.dictArray(v["images"]).first.flatMap { JsonSafe.string($0["url"]) } ?? fallbackThumb
+            let artLine = JsonSafe.dictArray(v["artists"]).compactMap { JsonSafe.string($0["name"]) }.joined(separator: ", ")
+            let tracks = JsonSafe.dictArray(JsonSafe.dict(v["tracks"])?["items"]).compactMap { o -> TrackItem? in
+                guard let tid = JsonSafe.string(o["id"]), let tname = JsonSafe.string(o["name"]) else { return nil }
+                let tArt = JsonSafe.dictArray(o["artists"]).compactMap { JsonSafe.string($0["name"]) }.joined(separator: ", ")
+                let dur = JsonSafe.int64(o["duration_ms"]).map { Int(($0 + 500) / 1000) }
+                return TrackItem(id: "sp:\(tid)", title: tname, artist: tArt.isEmpty ? artLine : tArt, album: title, thumb: thumb, durationSec: dur, spotify: true)
+            }
+            return CollectionDetail(id: cleanId, kind: "album", title: title, subtitle: artLine.isEmpty ? "Album" : artLine, thumb: thumb, tracks: tracks, platform: .SPOTIFY)
+
+        case "artist":
+            if let pf = try? await pathfinder("queryArtistOverview", variables: ["uri": "spotify:artist:\(cleanId)", "locale": "", "includePrerelease": true]),
+               let artist = JsonSafe.dict(JsonSafe.dict(pf["data"])?["artistUnion"]) {
+                let name = JsonSafe.string(JsonSafe.dict(artist["profile"])?["name"]) ?? fallbackTitle
+                let thumb = pickPfCoverSources(JsonSafe.dict(JsonSafe.dict(artist["visuals"])?["avatarImage"])?["sources"]) ?? fallbackThumb
+                let tracks = JsonSafe.dictArray(JsonSafe.dict(JsonSafe.dict(artist["discography"])?["topTracks"])?["items"]).compactMap { row -> TrackItem? in
+                    guard let tObj = JsonSafe.dict(row["track"]) else { return nil }
+                    return parsePfTrack(tObj, uriHint: JsonSafe.string(tObj["uri"]))
+                }
+                if !tracks.isEmpty {
+                    return CollectionDetail(id: cleanId, kind: "artist", title: name, subtitle: "Top Tracks", thumb: thumb, tracks: tracks, platform: .SPOTIFY)
+                }
+            }
+            let top = try await webApiGet("https://api.spotify.com/v1/artists/\(cleanId)/top-tracks?market=US")
+            let tracks = JsonSafe.dictArray(top["tracks"]).compactMap { parseRestTrack($0) }
+            return CollectionDetail(id: cleanId, kind: "artist", title: fallbackTitle, subtitle: "Top Tracks", thumb: fallbackThumb, tracks: tracks, platform: .SPOTIFY)
+
+        default:
+            if let pf = try? await pathfinder("fetchPlaylist", variables: ["uri": "spotify:playlist:\(cleanId)", "offset": 0, "limit": 100, "enableWatchFeedEntrypoint": false]),
+               let p = JsonSafe.dict(JsonSafe.dict(pf["data"])?["playlistV2"]) {
+                let title = JsonSafe.string(p["name"]) ?? fallbackTitle
+                let owner = JsonSafe.string(JsonSafe.dict(JsonSafe.dict(p["ownerV2"])?["data"])?["name"]) ?? "Spotify"
+                let thumb = pickPfImages(JsonSafe.dict(p["images"])?["items"]) ?? fallbackThumb
+                let tracks = JsonSafe.dictArray(JsonSafe.dict(p["content"])?["items"]).compactMap { row -> TrackItem? in
+                    let wrap = JsonSafe.dict(row["itemV2"]) ?? JsonSafe.dict(row["item"]) ?? row
+                    let data = JsonSafe.dict(wrap["data"]) ?? wrap
+                    let uri = JsonSafe.string(wrap["_uri"]) ?? JsonSafe.string(wrap["uri"]) ?? JsonSafe.string(data["uri"])
+                    return parsePfTrack(data, uriHint: uri)
+                }
+                if !tracks.isEmpty {
+                    return CollectionDetail(id: cleanId, kind: "playlist", title: title, subtitle: owner, thumb: thumb ?? tracks.first?.thumb, tracks: tracks, platform: .SPOTIFY)
+                }
+            }
+            let v = try await webApiGet("https://api.spotify.com/v1/playlists/\(cleanId)")
+            let title = JsonSafe.string(v["name"]) ?? fallbackTitle
+            let owner = JsonSafe.string(JsonSafe.dict(v["owner"])?["display_name"]) ?? "Spotify"
+            let thumb = JsonSafe.dictArray(v["images"]).first.flatMap { JsonSafe.string($0["url"]) } ?? fallbackThumb
+            let tracks = JsonSafe.dictArray(JsonSafe.dict(v["tracks"])?["items"]).compactMap { parseRestTrack(JsonSafe.dict($0["track"])) }
+            return CollectionDetail(id: cleanId, kind: "playlist", title: title, subtitle: owner, thumb: thumb ?? tracks.first?.thumb, tracks: tracks, platform: .SPOTIFY)
+        }
+    }
+
+    func setLiked(spotifyTrackId: String, like: Bool) async -> Bool {
+        guard isSignedIn else { return false }
+        let op = like ? "addToLibrary" : "removeFromLibrary"
+        return (try? await pathfinder(op, variables: ["libraryItemUris": ["spotify:track:\(spotifyTrackId)"]])) != nil
+    }
+
+    // MARK: - Parsers
+
+    private func parsePfTrack(_ data: [String: Any]?, uriHint: String?) -> TrackItem? {
+        guard let data = data, let uri = uriHint ?? JsonSafe.string(data["uri"]), uri.contains(":track:") else {
+            return nil
+        }
+        let id = uri.split(separator: ":").last.map(String.init) ?? ""
+        let title = (JsonSafe.string(data["name"]) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !id.isEmpty, !title.isEmpty else { return nil }
+
+        let artists = JsonSafe.dictArray(JsonSafe.dict(data["artists"])?["items"]).compactMap { item in
+            JsonSafe.string(JsonSafe.dict(item["profile"])?["name"]) ?? JsonSafe.string(item["name"])
+        }.joined(separator: ", ")
+
+        let albumObj = JsonSafe.dict(data["albumOfTrack"])
+        let albumName = JsonSafe.string(albumObj?["name"])
+        let thumb = pickPfCoverSources(JsonSafe.dict(albumObj?["coverArt"])?["sources"])
+        let durMs = JsonSafe.int64(JsonSafe.dict(data["trackDuration"])?["totalMilliseconds"])
+            ?? JsonSafe.int64(JsonSafe.dict(data["duration"])?["totalMilliseconds"])
+            ?? JsonSafe.int64(data["duration_ms"])
+        let durSec = durMs.map { Int(($0 + 500) / 1000) }
+        let explicit = JsonSafe.string(JsonSafe.dict(data["contentRating"])?["label"]) == "EXPLICIT"
+
+        return TrackItem(
+            id: "sp:\(id)",
+            title: title,
+            artist: artists,
+            album: albumName,
+            thumb: thumb,
+            durationSec: durSec,
+            explicit: explicit,
+            spotify: true
+        )
+    }
+
+    private func parsePfArtistCard(_ data: [String: Any]?) -> CardItem? {
+        guard let data = data, let uri = JsonSafe.string(data["uri"]),
+              let name = JsonSafe.string(JsonSafe.dict(data["profile"])?["name"]) else { return nil }
+        let id = uri.split(separator: ":").last.map(String.init) ?? ""
+        let thumb = pickPfCoverSources(JsonSafe.dict(JsonSafe.dict(data["visuals"])?["avatarImage"])?["sources"])
+        return CardItem(title: name, subtitle: "Artist", thumb: thumb, kind: "artist", id: id, round: true)
+    }
+
+    private func parsePfAlbumCard(_ data: [String: Any]?) -> CardItem? {
+        guard let data = data, let uri = JsonSafe.string(data["uri"]),
+              let name = JsonSafe.string(data["name"]) else { return nil }
+        let id = uri.split(separator: ":").last.map(String.init) ?? ""
+        let artist = JsonSafe.dictArray(JsonSafe.dict(data["artists"])?["items"])
+            .compactMap { JsonSafe.string(JsonSafe.dict($0["profile"])?["name"]) }
+            .joined(separator: ", ")
+        let thumb = pickPfCoverSources(JsonSafe.dict(data["coverArt"])?["sources"])
+        return CardItem(title: name, subtitle: artist.isEmpty ? "Album" : artist, thumb: thumb, kind: "album", id: id)
+    }
+
+    private func parsePfPlaylistCard(_ data: [String: Any]?) -> CardItem? {
+        guard let data = data, let uri = JsonSafe.string(data["uri"]),
+              let name = JsonSafe.string(data["name"]) else { return nil }
+        let id = uri.split(separator: ":").last.map(String.init) ?? ""
+        let owner = JsonSafe.string(JsonSafe.dict(JsonSafe.dict(data["ownerV2"])?["data"])?["name"]) ?? "Spotify"
+        let thumb = pickPfImages(JsonSafe.dict(data["images"])?["items"])
+        return CardItem(title: name, subtitle: owner, thumb: thumb, kind: "playlist", id: id)
+    }
+
+    private func parseRestTrack(_ o: [String: Any]?) -> TrackItem? {
+        guard let o = o, let id = JsonSafe.string(o["id"]), let title = JsonSafe.string(o["name"]) else { return nil }
+        let artist = JsonSafe.dictArray(o["artists"]).compactMap { JsonSafe.string($0["name"]) }.joined(separator: ", ")
+        let albumObj = JsonSafe.dict(o["album"])
+        let albumName = JsonSafe.string(albumObj?["name"])
+        let thumb = JsonSafe.dictArray(albumObj?["images"]).first.flatMap { JsonSafe.string($0["url"]) }
+        let durSec = JsonSafe.int64(o["duration_ms"]).map { Int(($0 + 500) / 1000) }
+        let isrc = JsonSafe.string(JsonSafe.dict(o["external_ids"])?["isrc"])
+        return TrackItem(
+            id: "sp:\(id)",
+            title: title,
+            artist: artist,
+            album: albumName,
+            thumb: thumb,
+            durationSec: durSec,
+            explicit: JsonSafe.bool(o["explicit"]) == true,
+            spotify: true,
+            isrc: isrc
+        )
+    }
+
+    private func pickPfImages(_ itemsValue: Any?) -> String? {
+        let first = JsonSafe.dictArray(itemsValue).first
+        return pickPfCoverSources(first?["sources"])
+    }
+
+    private func pickPfCoverSources(_ sourcesValue: Any?) -> String? {
+        let list = JsonSafe.dictArray(sourcesValue)
+        guard !list.isEmpty else { return nil }
+        let best = list.max { (JsonSafe.int($0["width"]) ?? 0) < (JsonSafe.int($1["width"]) ?? 0) }
+        return best.flatMap { JsonSafe.string($0["url"]) } ?? list.last.flatMap { JsonSafe.string($0["url"]) }
+    }
+
+    private func between(_ text: String, start: String, end: String) -> String? {
+        guard let r1 = text.range(of: start) else { return nil }
+        let tail = text[r1.upperBound...]
+        guard let r2 = tail.range(of: end) else { return nil }
+        return String(tail[..<r2.lowerBound])
+    }
+
+    private func firstRegexCapture(_ text: String, pattern: String) -> String? {
+        guard let regex = try? NSRegularExpression(pattern: pattern) else { return nil }
+        let ns = text as NSString
+        guard let m = regex.firstMatch(in: text, range: NSRange(location: 0, length: ns.length)),
+              m.numberOfRanges > 1, m.range(at: 1).location != NSNotFound else { return nil }
+        return ns.substring(with: m.range(at: 1))
+    }
+}

@@ -1,0 +1,778 @@
+import Foundation
+import CryptoKit
+
+final class YtmEngine {
+    static let origin = "https://music.youtube.com"
+    static let webRemixVersion = "1.20260401.01.00"
+    static let consentCookie = "SOCS=CAISAiAD"
+    static let visionOsUA =
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15"
+    static let iosProducerUA =
+        "com.google.ios.youtubeproducer/0.147.945 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)"
+    static let androidVrUA =
+        "com.google.android.apps.youtube.vr.oculus/1.61.48 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip"
+
+    private static let moodQueries: [String: String] = [
+        "Relax": "relax chill music mix",
+        "Energize": "energetic upbeat hits mix",
+        "Workout": "workout gym motivation music",
+        "Focus": "deep focus study instrumental music",
+        "Commute": "commute drive playlist hits"
+    ]
+
+    private let session: URLSession
+    private let lock = NSLock()
+    private var _cookie: String?
+
+    var cookie: String? {
+        get {
+            lock.lock()
+            defer { lock.unlock() }
+            return _cookie
+        }
+        set {
+            lock.lock()
+            _cookie = newValue
+            lock.unlock()
+        }
+    }
+
+    var isSignedIn: Bool {
+        extractSapisid(cookie) != null
+    }
+
+    private func extractSapisid(_ ck: String?) -> String? {
+        Self.extractSapisidStatic(ck)
+    }
+
+    init(session: URLSession) {
+        self.session = session
+    }
+
+    func home(mood: String = "All") async throws -> YtmHomeResponse {
+        let root = try await callWebRemix("browse", body: ["browseId": "FEmusic_home"])
+        var shelves: [ShelfItem] = []
+        collectShelves(root, into: &shelves)
+
+        if mood != "All" {
+            if let moodParam = findMoodParam(root, mood: mood) {
+                let moodRoot = try await callWebRemix("browse", body: ["browseId": "FEmusic_home", "params": moodParam])
+                var moodShelves: [ShelfItem] = []
+                collectShelves(moodRoot, into: &moodShelves)
+                if !moodShelves.isEmpty {
+                    let qp = deduplicateTracks(moodShelves.flatMap { $0.tracks }, limit: 12)
+                    return YtmHomeResponse(quickPicks: qp, shelves: moodShelves.filter { !$0.cards.isEmpty })
+                }
+            }
+            if let q = Self.moodQueries[mood] {
+                let sr = try await search(q)
+                var outShelves: [ShelfItem] = []
+                if !sr.playlists.isEmpty { outShelves.append(ShelfItem(title: "\(mood) Playlists", cards: sr.playlists)) }
+                if !sr.albums.isEmpty { outShelves.append(ShelfItem(title: "\(mood) Albums", cards: sr.albums)) }
+                return YtmHomeResponse(quickPicks: Array(sr.tracks.prefix(12)), shelves: outShelves)
+            }
+        }
+
+        let quickPicks = deduplicateTracks(shelves.flatMap { $0.tracks }, limit: 14)
+        let cardShelves: [ShelfItem] = shelves
+            .filter { !$0.cards.isEmpty || !$0.tracks.isEmpty }
+            .map { s in
+                if !s.cards.isEmpty { return s }
+                return ShelfItem(
+                    title: s.title,
+                    cards: s.tracks.map { t in
+                        CardItem(title: t.title, subtitle: t.artist, thumb: t.thumb, kind: "song", id: t.id, track: t)
+                    },
+                    tracks: s.tracks
+                )
+            }
+
+        return YtmHomeResponse(quickPicks: quickPicks, shelves: cardShelves)
+    }
+
+    func suggestions(_ query: String) async throws -> SuggestResponse {
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else { return SuggestResponse() }
+        let root = try await callWebRemix("music/get_search_suggestions", body: ["input": q])
+        var terms: [SuggestTerm] = []
+        var hits: [CardItem] = []
+        collectSuggestions(root, terms: &terms, hits: &hits)
+
+        var seen = Set<String>()
+        var uniqTerms: [SuggestTerm] = []
+        for t in terms {
+            let k = t.text.lowercased()
+            if seen.insert(k).inserted {
+                uniqTerms.append(t)
+                if uniqTerms.count >= 8 { break }
+            }
+        }
+        return SuggestResponse(suggestions: uniqTerms, hits: Array(hits.prefix(6)))
+    }
+
+    func search(_ query: String) async throws -> SearchResponse {
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else { return SearchResponse() }
+        let root = try await callWebRemix("search", body: ["query": q])
+        var shelves: [ShelfItem] = []
+        collectShelves(root, into: &shelves)
+
+        var topHits: [TrackItem] = []
+        collectCardShelfTracks(root, into: &topHits)
+
+        var tracks: [TrackItem] = topHits
+        var albums: [CardItem] = []
+        var artists: [CardItem] = []
+        var playlists: [CardItem] = []
+
+        for shelf in shelves {
+            let tLower = shelf.title.lowercased()
+            for tr in shelf.tracks {
+                if tLower.contains("artist") {
+                    artists.append(CardItem(title: tr.title, subtitle: tr.artist.isEmpty ? "Artist" : tr.artist, thumb: tr.thumb, kind: "artist", id: tr.id, round: true))
+                } else if tLower.contains("album") {
+                    albums.append(CardItem(title: tr.title, subtitle: tr.artist, thumb: tr.thumb, kind: "album", id: tr.id))
+                } else if tLower.contains("playlist") {
+                    playlists.append(CardItem(title: tr.title, subtitle: tr.artist, thumb: tr.thumb, kind: "playlist", id: tr.id))
+                } else if !tr.id.isEmpty && !tr.id.hasPrefix("UC") && !tr.id.hasPrefix("MPRE") && !tr.id.hasPrefix("VL") {
+                    tracks.append(tr)
+                }
+            }
+            for c in shelf.cards {
+                switch c.kind.lowercased() {
+                case "artist":
+                    var copy = c; copy.round = true; artists.append(copy)
+                case "album":
+                    albums.append(c)
+                case "playlist":
+                    playlists.append(c)
+                case "song", "video":
+                    if let tr = c.track { tracks.append(tr) }
+                default:
+                    break
+                }
+            }
+        }
+
+        if tracks.isEmpty {
+            collectAllTracks(root, into: &tracks)
+        }
+
+        return SearchResponse(
+            query: q,
+            tracks: deduplicateTracks(tracks, limit: 25),
+            albums: deduplicateCards(albums, limit: 15),
+            artists: deduplicateCards(artists, limit: 12),
+            playlists: deduplicateCards(playlists, limit: 15)
+        )
+    }
+
+    func library() async -> YtmLibraryResponse {
+        guard isSignedIn else { return YtmLibraryResponse() }
+        var liked: [TrackItem] = []
+        if let likedRoot = try? await callWebRemix("browse", body: ["browseId": "FEmusic_liked_videos"]) {
+            collectAllTracks(likedRoot, into: &liked)
+        }
+        var playlists: [CardItem] = []
+        if let plRoot = try? await callWebRemix("browse", body: ["browseId": "FEmusic_liked_playlists"]) {
+            collectTwoRowCards(plRoot, into: &playlists, defaultKind: "playlist")
+        }
+        return YtmLibraryResponse(
+            liked: deduplicateTracks(liked, limit: 200),
+            playlists: deduplicateCards(playlists.filter { $0.id != "LM" }, limit: 100)
+        )
+    }
+
+    func collection(browseId: String, kind: String, fallbackTitle: String, fallbackThumb: String?) async throws -> CollectionDetail {
+        let root = try await callWebRemix("browse", body: ["browseId": browseId])
+        var tracks: [TrackItem] = []
+        collectAllTracks(root, into: &tracks)
+        let title = findHeaderText(root, key: "title") ?? fallbackTitle
+        let sub = findHeaderText(root, key: "subtitle") ?? kind.capitalized
+        let thumb = findFirstThumb(root) ?? fallbackThumb
+        return CollectionDetail(
+            id: browseId,
+            kind: kind,
+            title: title,
+            subtitle: sub,
+            thumb: thumb,
+            tracks: deduplicateTracks(tracks, limit: 300),
+            platform: .YOUTUBE
+        )
+    }
+
+    func setLiked(videoId: String, like: Bool) async -> Bool {
+        guard isSignedIn else { return false }
+        let endpoint = like ? "like/like" : "like/removelike"
+        return (try? await callWebRemix(endpoint, body: ["target": ["videoId": videoId]])) != nil
+    }
+
+    func resolveAudioStream(videoId: String) async throws -> ResolvedAudio {
+        let cleanId = (videoId.hasPrefix("yt:") ? String(videoId.dropFirst(3)) : videoId)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanId.isEmpty else {
+            throw NSError(domain: "YtmEngine", code: -1, userInfo: [NSLocalizedDescriptionKey: "Thiếu YouTube video ID"])
+        }
+
+        // 1. VISIONOS client (provides AAC audio/mp4 + HLS playable directly on iOS AVPlayer)
+        let visionBody: [String: Any] = [
+            "videoId": cleanId,
+            "context": [
+                "client": [
+                    "clientName": "VISIONOS",
+                    "clientVersion": "1.02",
+                    "deviceMake": "Apple",
+                    "deviceModel": "RealityDevice17,1",
+                    "osName": "visionOS",
+                    "osVersion": "26.5.23O471",
+                    "platform": "MOBILE",
+                    "hl": "en",
+                    "gl": "US"
+                ]
+            ]
+        ]
+        let visionRes = try? await callPlayer(body: visionBody, clientName: "101", clientVersion: "1.02", userAgent: Self.visionOsUA)
+        if let res = visionRes, let audio = extractStreamFromPlayer(res) {
+            return audio
+        }
+
+        // 2. IOS_PRODUCER client (Apple-native AAC m4a/HLS)
+        let iosBody: [String: Any] = [
+            "videoId": cleanId,
+            "context": [
+                "client": [
+                    "clientName": "IOS_PRODUCER",
+                    "clientVersion": "0.147.945",
+                    "deviceMake": "Apple",
+                    "deviceModel": "iPhone16,2",
+                    "osName": "iOS",
+                    "osVersion": "18.3.2",
+                    "platform": "MOBILE",
+                    "hl": "en",
+                    "gl": "US"
+                ]
+            ]
+        ]
+        let iosRes = try? await callPlayer(body: iosBody, clientName: "92", clientVersion: "0.147.945", userAgent: Self.iosProducerUA)
+        if let res = iosRes, let audio = extractStreamFromPlayer(res) {
+            return audio
+        }
+
+        // 3. ANDROID_VR client (filtering to AAC/mp4 or HLS on iOS)
+        let vrBody: [String: Any] = [
+            "videoId": cleanId,
+            "context": [
+                "client": [
+                    "clientName": "ANDROID_VR",
+                    "clientVersion": "1.61.48",
+                    "deviceMake": "Oculus",
+                    "deviceModel": "Quest 3",
+                    "osName": "Android",
+                    "osVersion": "12L",
+                    "platform": "MOBILE",
+                    "hl": "en",
+                    "gl": "US"
+                ]
+            ]
+        ]
+        let vrRes = try await callPlayer(body: vrBody, clientName: "28", clientVersion: "1.61.48", userAgent: Self.androidVrUA)
+        if let audio = extractStreamFromPlayer(vrRes) {
+            return audio
+        }
+
+        let r1 = JsonSafe.string(JsonSafe.dict(visionRes?["playabilityStatus"])?["reason"])
+        let r2 = JsonSafe.string(JsonSafe.dict(iosRes?["playabilityStatus"])?["reason"])
+        let r3 = JsonSafe.string(JsonSafe.dict(vrRes["playabilityStatus"])?["reason"])
+        throw NSError(domain: "YtmEngine", code: -2, userInfo: [NSLocalizedDescriptionKey: r1 ?? r2 ?? r3 ?? "Không tìm thấy luồng phát cho \(cleanId)"])
+    }
+
+    /// Prioritize Apple-compatible `audio/mp4` (itag 140, 141, 139) and `hlsManifestUrl`; skip `audio/webm` which iOS AVPlayer cannot decode.
+    private func extractStreamFromPlayer(_ resp: [String: Any]) -> ResolvedAudio? {
+        guard let sd = JsonSafe.dict(resp["streamingData"]) else { return nil }
+        let formats = JsonSafe.dictArray(sd["adaptiveFormats"])
+        let priority = [141, 140, 139]
+
+        let mp4Formats = formats.filter { f in
+            let url = JsonSafe.string(f["url"]).orEmpty
+            let mime = JsonSafe.string(f["mimeType"]).orEmpty.lowercased()
+            return !url.isEmpty && mime.hasPrefix("audio/mp4")
+        }.sorted { a, b in
+            let itagA = JsonSafe.int(a["itag"]) ?? 0
+            let itagB = JsonSafe.int(b["itag"]) ?? 0
+            let idxA = priority.firstIndex(of: itagA) ?? 100
+            let idxB = priority.firstIndex(of: itagB) ?? 100
+            if idxA != idxB { return idxA < idxB }
+            return (JsonSafe.int(a["bitrate"]) ?? 0) > (JsonSafe.int(b["bitrate"]) ?? 0)
+        }
+
+        if let picked = mp4Formats.first, let url = JsonSafe.string(picked["url"]) {
+            let bitrateBps = JsonSafe.int(picked["averageBitrate"]) ?? JsonSafe.int(picked["bitrate"]) ?? 128_000
+            let durMs = JsonSafe.int64(picked["approxDurationMs"])
+                ?? (JsonSafe.int64(JsonSafe.dict(resp["videoDetails"])?["lengthSeconds"]).map { $0 * 1000 })
+                ?? 0
+            let contentLength = JsonSafe.int64(picked["contentLength"])
+            return ResolvedAudio(
+                url: url,
+                codec: "AAC",
+                lossless: false,
+                bitrateKbps: max(bitrateBps / 1000, 48),
+                sourceLabel: "YouTube Music",
+                sourceId: .YOUTUBE,
+                durationMs: durMs,
+                isHls: false,
+                sizeBytes: contentLength,
+                streamHost: URL(string: url)?.host?.lowercased()
+            )
+        }
+
+        if let hls = JsonSafe.string(sd["hlsManifestUrl"]), !hls.isEmpty {
+            let durMs = JsonSafe.int64(JsonSafe.dict(resp["videoDetails"])?["lengthSeconds"]).map { $0 * 1000 } ?? 0
+            return ResolvedAudio(
+                url: hls,
+                codec: "HLS AAC",
+                lossless: false,
+                bitrateKbps: 128,
+                sourceLabel: "YouTube Music HLS",
+                sourceId: .YOUTUBE,
+                durationMs: durMs,
+                isHls: true,
+                streamHost: URL(string: hls)?.host?.lowercased()
+            )
+        }
+
+        return nil
+    }
+
+    // MARK: - InnerTube HTTP
+
+    private func callWebRemix(_ endpoint: String, body: [String: Any]) async throws -> [String: Any] {
+        var fullBody = body
+        fullBody["context"] = [
+            "client": [
+                "clientName": "WEB_REMIX",
+                "clientVersion": Self.webRemixVersion,
+                "hl": "en",
+                "gl": "US"
+            ]
+        ]
+        guard let url = URL(string: "\(Self.origin)/youtubei/v1/\(endpoint)?prettyPrint=false") else {
+            throw NSError(domain: "YtmEngine", code: -1, userInfo: [NSLocalizedDescriptionKey: "Invalid YTM URL"])
+        }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.httpBody = try JSONSerialization.data(withJSONObject: fullBody)
+        req.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")
+        req.setValue("67", forHTTPHeaderField: "X-YouTube-Client-Name")
+        req.setValue(Self.webRemixVersion, forHTTPHeaderField: "X-YouTube-Client-Version")
+        req.setValue(Self.origin, forHTTPHeaderField: "Origin")
+        req.setValue("\(Self.origin)/", forHTTPHeaderField: "Referer")
+        req.setValue(Self.visionOsUA, forHTTPHeaderField: "User-Agent")
+
+        if let ck = cookie?.trimmingCharacters(in: .whitespacesAndNewlines), !ck.isEmpty,
+           let sapisid = extractSapisid(ck) {
+            req.setValue(ck, forHTTPHeaderField: "Cookie")
+            req.setValue(sapisidHash(sapisid), forHTTPHeaderField: "Authorization")
+            req.setValue(Self.origin, forHTTPHeaderField: "X-Origin")
+            req.setValue("0", forHTTPHeaderField: "X-Goog-AuthUser")
+        } else {
+            req.setValue(Self.consentCookie, forHTTPHeaderField: "Cookie")
+        }
+
+        let (data, resp) = try await session.data(for: req)
+        let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+        guard (200...299).contains(code) else {
+            throw NSError(domain: "YtmEngine", code: code, userInfo: [NSLocalizedDescriptionKey: "YTM \(endpoint) HTTP \(code)"])
+        }
+        guard let obj = JsonSafe.parseObject(data) else {
+            throw NSError(domain: "YtmEngine", code: -3, userInfo: [NSLocalizedDescriptionKey: "Invalid YTM \(endpoint) JSON"])
+        }
+        return obj
+    }
+
+    private func callPlayer(body: [String: Any], clientName: String, clientVersion: String, userAgent: String) async throws -> [String: Any] {
+        guard let url = URL(string: "https://www.youtube.com/youtubei/v1/player?prettyPrint=false") else {
+            throw NSError(domain: "YtmEngine", code: -1, userInfo: [NSLocalizedDescriptionKey: "Invalid Player URL"])
+        }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.httpBody = try JSONSerialization.data(withJSONObject: body)
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue(clientName, forHTTPHeaderField: "X-YouTube-Client-Name")
+        req.setValue(clientVersion, forHTTPHeaderField: "X-YouTube-Client-Version")
+        req.setValue("https://www.youtube.com", forHTTPHeaderField: "Origin")
+        req.setValue(userAgent, forHTTPHeaderField: "User-Agent")
+        req.setValue(Self.consentCookie, forHTTPHeaderField: "Cookie")
+
+        let (data, resp) = try await session.data(for: req)
+        let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+        guard (200...299).contains(code) else {
+            throw NSError(domain: "YtmEngine", code: code, userInfo: [NSLocalizedDescriptionKey: "Player HTTP \(code)"])
+        }
+        guard let obj = JsonSafe.parseObject(data) else {
+            throw NSError(domain: "YtmEngine", code: -3, userInfo: [NSLocalizedDescriptionKey: "Invalid YTM player JSON"])
+        }
+        return obj
+    }
+
+    static func extractSapisidStatic(_ cookieHeader: String?) -> String? {
+        guard let ck = cookieHeader, !ck.isEmpty else { return nil }
+        let parts = ck.split(separator: ";").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+        for name in ["__Secure-3PAPISID", "SAPISID", "__Secure-1PAPISID"] {
+            if let found = parts.first(where: { $0.hasPrefix("\(name)=") }) {
+                let val = String(found.dropFirst(name.count + 1)).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !val.isEmpty { return val }
+            }
+        }
+        return nil
+    }
+
+    private func sapisidHash(_ sapisid: String) -> String {
+        let ts = Int64(Date().timeIntervalSince1970)
+        let input = "\(ts) \(sapisid) \(Self.origin)"
+        let digest = Insecure.SHA1.hash(data: Data(input.utf8))
+        let hex = digest.map { String(format: "%02x", $0) }.joined()
+        return "SAPISIDHASH \(ts)_\(hex)"
+    }
+
+    // MARK: - JSON Recursive Parsers
+
+    private func findMoodParam(_ el: Any, mood: String) -> String? {
+        if let dict = JsonSafe.dict(el) {
+            if let chip = JsonSafe.dict(dict["chipCloudChipRenderer"]) {
+                let label = runsText(chip["text"])
+                if label.compare(mood, options: .caseInsensitive) == .orderedSame {
+                    return JsonSafe.string(
+                        JsonSafe.dict(JsonSafe.dict(chip["navigationEndpoint"])?["browseEndpoint"])?["params"]
+                    )
+                }
+            }
+            for v in dict.values {
+                if let hit = findMoodParam(v, mood: mood) { return hit }
+            }
+        } else if let arr = JsonSafe.array(el) {
+            for v in arr {
+                if let hit = findMoodParam(v, mood: mood) { return hit }
+            }
+        }
+        return nil
+    }
+
+    private func collectShelves(_ el: Any, into out: inout [ShelfItem]) {
+        if let dict = JsonSafe.dict(el) {
+            if let shelf = JsonSafe.dict(dict["musicCarouselShelfRenderer"]), let parsed = parseShelfObj(shelf) {
+                out.append(parsed)
+                return
+            }
+            if let shelf = JsonSafe.dict(dict["musicShelfRenderer"]), let parsed = parseShelfObj(shelf) {
+                out.append(parsed)
+                return
+            }
+            for v in dict.values { collectShelves(v, into: &out) }
+        } else if let arr = JsonSafe.array(el) {
+            for v in arr { collectShelves(v, into: &out) }
+        }
+    }
+
+    private func parseShelfObj(_ shelf: [String: Any]) -> ShelfItem? {
+        let headerTitle = runsText(
+            JsonSafe.dict(JsonSafe.dict(shelf["header"])?["musicCarouselShelfBasicHeaderRenderer"])?["title"]
+        )
+        let title = (!headerTitle.isEmpty ? headerTitle : runsText(shelf["title"])).ifEmpty("Recommended")
+        guard let contents = JsonSafe.array(shelf["contents"]) else { return nil }
+        var tracks: [TrackItem] = []
+        var cards: [CardItem] = []
+
+        for raw in contents {
+            guard let obj = JsonSafe.dict(raw) else { continue }
+            if let r = JsonSafe.dict(obj["musicResponsiveListItemRenderer"]),
+               let pair = parseResponsiveItem(r) {
+                if let tr = pair.0 { tracks.append(tr) }
+                if let card = pair.1 { cards.append(card) }
+            }
+            if let r = JsonSafe.dict(obj["musicTwoRowItemRenderer"]),
+               let card = parseTwoRowItem(r) {
+                cards.append(card)
+                if let tr = card.track { tracks.append(tr) }
+            }
+        }
+        if tracks.isEmpty && cards.isEmpty { return nil }
+        return ShelfItem(title: title, cards: cards, tracks: tracks)
+    }
+
+    private func collectCardShelfTracks(_ el: Any, into out: inout [TrackItem]) {
+        if let dict = JsonSafe.dict(el) {
+            if let cardShelf = JsonSafe.dict(dict["musicCardShelfRenderer"]) {
+                let videoId = JsonSafe.string(
+                    JsonSafe.dict(JsonSafe.dict(cardShelf["onTap"])?["watchEndpoint"])?["videoId"]
+                )
+                let title = runsText(cardShelf["title"])
+                let sub = runsText(cardShelf["subtitle"])
+                let thumb = lastThumb(cardShelf["thumbnail"])
+                if let vid = videoId, !vid.isEmpty, !title.isEmpty {
+                    out.append(TrackItem(id: vid, title: title, artist: cleanArtistSub(sub), thumb: thumb))
+                }
+            }
+            for v in dict.values { collectCardShelfTracks(v, into: &out) }
+        } else if let arr = JsonSafe.array(el) {
+            for v in arr { collectCardShelfTracks(v, into: &out) }
+        }
+    }
+
+    private func collectAllTracks(_ el: Any, into out: inout [TrackItem]) {
+        if let dict = JsonSafe.dict(el) {
+            if let r = JsonSafe.dict(dict["musicResponsiveListItemRenderer"]),
+               let tr = parseResponsiveItem(r)?.0 {
+                out.append(tr)
+            }
+            for v in dict.values { collectAllTracks(v, into: &out) }
+        } else if let arr = JsonSafe.array(el) {
+            for v in arr { collectAllTracks(v, into: &out) }
+        }
+    }
+
+    private func collectTwoRowCards(_ el: Any, into out: inout [CardItem], defaultKind: String = "playlist") {
+        if let dict = JsonSafe.dict(el) {
+            if let r = JsonSafe.dict(dict["musicTwoRowItemRenderer"]),
+               let card = parseTwoRowItem(r, defaultKind: defaultKind) {
+                out.append(card)
+            }
+            for v in dict.values { collectTwoRowCards(v, into: &out, defaultKind: defaultKind) }
+        } else if let arr = JsonSafe.array(el) {
+            for v in arr { collectTwoRowCards(v, into: &out, defaultKind: defaultKind) }
+        }
+    }
+
+    private func collectSuggestions(_ el: Any, terms: inout [SuggestTerm], hits: inout [CardItem]) {
+        if let dict = JsonSafe.dict(el) {
+            if let sr = JsonSafe.dict(dict["searchSuggestionRenderer"]) {
+                let text = runsText(sr["suggestion"]).ifEmpty(
+                    JsonSafe.string(JsonSafe.dict(JsonSafe.dict(sr["navigationEndpoint"])?["searchEndpoint"])?["query"]).orEmpty
+                )
+                if !text.isEmpty { terms.append(SuggestTerm(text: text)) }
+            }
+            if let hr = JsonSafe.dict(dict["historySuggestionRenderer"]) {
+                let text = runsText(hr["suggestion"])
+                if !text.isEmpty { terms.append(SuggestTerm(text: text, forget: "1")) }
+            }
+            if let r = JsonSafe.dict(dict["musicResponsiveListItemRenderer"]),
+               let pair = parseResponsiveItem(r) {
+                if let card = pair.1 {
+                    hits.append(card)
+                } else if let tr = pair.0 {
+                    hits.append(CardItem(title: tr.title, subtitle: tr.artist, thumb: tr.thumb, kind: "song", id: tr.id, track: tr))
+                }
+            }
+            for v in dict.values { collectSuggestions(v, terms: &terms, hits: &hits) }
+        } else if let arr = JsonSafe.array(el) {
+            for v in arr { collectSuggestions(v, terms: &terms, hits: &hits) }
+        }
+    }
+
+    private func parseResponsiveItem(_ r: [String: Any]) -> (TrackItem?, CardItem?)? {
+        let flex = JsonSafe.array(r["flexColumns"]) ?? []
+        let col0 = JsonSafe.dict(JsonSafe.dict(flex.first)?["musicResponsiveListItemFlexColumnRenderer"])?["text"]
+        let col1 = flex.count > 1
+            ? JsonSafe.dict(JsonSafe.dict(flex[1])?["musicResponsiveListItemFlexColumnRenderer"])?["text"]
+            : nil
+        let title = runsText(col0)
+        guard !title.isEmpty else { return nil }
+        let subRaw = runsText(col1)
+        let thumb = lastThumb(r["thumbnail"])
+
+        let videoId = JsonSafe.string(JsonSafe.dict(r["playlistItemData"])?["videoId"])
+            ?? JsonSafe.string(
+                JsonSafe.dict(
+                    JsonSafe.dict(
+                        JsonSafe.dict(
+                            JsonSafe.dict(
+                                JsonSafe.dict(
+                                    JsonSafe.dict(r["overlay"])?["musicItemThumbnailOverlayRenderer"]
+                                )?["content"]
+                            )?["musicPlayButtonRenderer"]
+                        )?["playNavigationEndpoint"]
+                    )?["watchEndpoint"]
+                )?["videoId"]
+            )
+            ?? JsonSafe.string(
+                JsonSafe.dict(JsonSafe.dict(r["navigationEndpoint"])?["watchEndpoint"])?["videoId"]
+            )
+
+        if let vid = videoId, !vid.isEmpty {
+            let durSec = parseDurationFromSub(subRaw) ?? parseDurationFromFixed(JsonSafe.array(r["fixedColumns"]))
+            let artist = cleanArtistSub(subRaw)
+            return (TrackItem(id: vid, title: title, artist: artist, thumb: thumb, durationSec: durSec), nil)
+        }
+
+        let browse = JsonSafe.dict(JsonSafe.dict(r["navigationEndpoint"])?["browseEndpoint"])
+        if let browseId = JsonSafe.string(browse?["browseId"]), !browseId.isEmpty {
+            let pageType = JsonSafe.string(
+                JsonSafe.dict(
+                    JsonSafe.dict(browse?["browseEndpointContextSupportedConfigs"])?["browseEndpointContextMusicConfig"]
+                )?["pageType"]
+            ).orEmpty.uppercased()
+            let kind: String
+            if pageType.contains("ARTIST") || browseId.hasPrefix("UC") {
+                kind = "artist"
+            } else if pageType.contains("ALBUM") || browseId.hasPrefix("MPRE") {
+                kind = "album"
+            } else {
+                kind = "playlist"
+            }
+            return (nil, CardItem(title: title, subtitle: subRaw, thumb: thumb, kind: kind, id: browseId, round: kind == "artist"))
+        }
+        return nil
+    }
+
+    private func parseTwoRowItem(_ r: [String: Any], defaultKind: String = "playlist") -> CardItem? {
+        let title = runsText(r["title"])
+        guard !title.isEmpty else { return nil }
+        let sub = runsText(r["subtitle"])
+        let thumb = lastThumb(r["thumbnailRenderer"])
+
+        let nav = JsonSafe.dict(r["navigationEndpoint"])
+        if let videoId = JsonSafe.string(JsonSafe.dict(nav?["watchEndpoint"])?["videoId"]), !videoId.isEmpty {
+            let tr = TrackItem(id: videoId, title: title, artist: cleanArtistSub(sub), thumb: thumb)
+            return CardItem(title: title, subtitle: sub, thumb: thumb, kind: "song", id: videoId, track: tr)
+        }
+        guard let browse = JsonSafe.dict(nav?["browseEndpoint"]),
+              let browseId = JsonSafe.string(browse["browseId"]), !browseId.isEmpty else {
+            return nil
+        }
+        let pageType = JsonSafe.string(
+            JsonSafe.dict(
+                JsonSafe.dict(browse["browseEndpointContextSupportedConfigs"])?["browseEndpointContextMusicConfig"]
+            )?["pageType"]
+        ).orEmpty.uppercased()
+        let kind: String
+        if pageType.contains("ARTIST") || browseId.hasPrefix("UC") {
+            kind = "artist"
+        } else if pageType.contains("ALBUM") || browseId.hasPrefix("MPRE") {
+            kind = "album"
+        } else {
+            kind = defaultKind
+        }
+        return CardItem(title: title, subtitle: sub, thumb: thumb, kind: kind, id: browseId, round: kind == "artist")
+    }
+
+    private func findHeaderText(_ el: Any, key: String) -> String? {
+        if let dict = JsonSafe.dict(el) {
+            if let hdr = JsonSafe.dict(dict["musicResponsiveHeaderRenderer"])
+                ?? JsonSafe.dict(dict["musicDetailHeaderRenderer"])
+                ?? JsonSafe.dict(dict["musicImmersiveHeaderRenderer"]) {
+                let t = runsText(hdr[key])
+                if !t.isEmpty { return t }
+            }
+            for v in dict.values {
+                if let hit = findHeaderText(v, key: key) { return hit }
+            }
+        } else if let arr = JsonSafe.array(el) {
+            for v in arr {
+                if let hit = findHeaderText(v, key: key) { return hit }
+            }
+        }
+        return nil
+    }
+
+    private func findFirstThumb(_ el: Any) -> String? {
+        if let dict = JsonSafe.dict(el) {
+            if let hdr = JsonSafe.dict(dict["musicResponsiveHeaderRenderer"])
+                ?? JsonSafe.dict(dict["musicDetailHeaderRenderer"])
+                ?? JsonSafe.dict(dict["musicImmersiveHeaderRenderer"]),
+               let t = lastThumb(hdr["thumbnail"]) {
+                return t
+            }
+            for v in dict.values {
+                if let hit = findFirstThumb(v) { return hit }
+            }
+        } else if let arr = JsonSafe.array(el) {
+            for v in arr {
+                if let hit = findFirstThumb(v) { return hit }
+            }
+        }
+        return nil
+    }
+
+    private func runsText(_ el: Any?) -> String {
+        guard let obj = JsonSafe.dict(el) else { return "" }
+        if let runs = JsonSafe.array(obj["runs"]) {
+            return runs.compactMap { JsonSafe.string(JsonSafe.dict($0)?["text"]) }.joined()
+        }
+        return JsonSafe.string(obj["simpleText"]).orEmpty
+    }
+
+    private func lastThumb(_ el: Any?) -> String? {
+        guard let obj = JsonSafe.dict(el) else { return nil }
+        let thumbs = JsonSafe.dictArray(
+            JsonSafe.dict(JsonSafe.dict(obj["musicThumbnailRenderer"])?["thumbnail"])?["thumbnails"]
+                ?? JsonSafe.dict(obj["thumbnail"])?["thumbnails"]
+                ?? obj["thumbnails"]
+        )
+        return thumbs.last.flatMap { JsonSafe.string($0["url"]) }
+    }
+
+    private func cleanArtistSub(_ sub: String) -> String {
+        let parts = sub.split(whereSeparator: { $0 == "•" || $0 == "·" })
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        let durRegex = try? NSRegularExpression(pattern: #"^\d{1,2}:\d{2}(:\d{2})?$"#)
+        let filtered = parts.filter { part in
+            let lower = part.lowercased()
+            if lower == "song" || lower == "video" || lower == "track" { return false }
+            if lower.hasSuffix("plays") || lower.hasSuffix("views") { return false }
+            if let r = durRegex, r.firstMatch(in: part, range: NSRange(location: 0, length: part.utf16.count)) != nil {
+                return false
+            }
+            return true
+        }
+        return filtered.first ?? parts.first ?? ""
+    }
+
+    private func parseDurationFromSub(_ sub: String) -> Int? {
+        guard let regex = try? NSRegularExpression(pattern: #"\b(\d{1,2}):(\d{2})(?::(\d{2}))?\b"#) else { return nil }
+        let ns = sub as NSString
+        guard let m = regex.firstMatch(in: sub, range: NSRange(location: 0, length: ns.length)) else { return nil }
+        let g1 = Int(ns.substring(with: m.range(at: 1))) ?? 0
+        let g2 = Int(ns.substring(with: m.range(at: 2))) ?? 0
+        if m.range(at: 3).location != NSNotFound, let g3 = Int(ns.substring(with: m.range(at: 3))) {
+            return g1 * 3600 + g2 * 60 + g3
+        }
+        return g1 * 60 + g2
+    }
+
+    private func parseDurationFromFixed(_ arr: [Any]?) -> Int? {
+        guard let first = JsonSafe.dict(arr?.first) else { return nil }
+        let text = JsonSafe.dict(first["musicResponsiveListItemFixedColumnRenderer"])?["text"]
+        return parseDurationFromSub(runsText(text))
+    }
+
+    private func deduplicateTracks(_ list: [TrackItem], limit: Int) -> [TrackItem] {
+        var seen = Set<String>()
+        var out: [TrackItem] = []
+        for t in list where seen.insert(t.id).inserted {
+            out.append(t)
+            if out.count >= limit { break }
+        }
+        return out
+    }
+
+    private func deduplicateCards(_ list: [CardItem], limit: Int) -> [CardItem] {
+        var seen = Set<String>()
+        var out: [CardItem] = []
+        for c in list {
+            let k = c.id.isEmpty ? c.title : c.id
+            if seen.insert(k).inserted {
+                out.append(c)
+                if out.count >= limit { break }
+            }
+        }
+        return out
+    }
+}
+
+private extension Optional where Wrapped == String {
+    var orEmpty: String { self ?? "" }
+}
+
+private extension String {
+    func ifEmpty(_ fallback: String) -> String { isEmpty ? fallback : self }
+}

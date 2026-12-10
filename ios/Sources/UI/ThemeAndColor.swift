@@ -1,0 +1,297 @@
+import SwiftUI
+import UIKit
+
+enum AppColors {
+    static let ytmBg = Color(hex: 0x070709)
+    static let ytmSurface = Color(hex: 0x151519)
+    static let ytmAccent = Color(hex: 0xFF0033)
+    static let spotifyBg = Color(hex: 0x0A0D0B)
+    static let spotifySurface = Color(hex: 0x161E19)
+    static let spotifyGreen = Color(hex: 0x1DB954)
+    static let textSecondary = Color(hex: 0xA8AEBC)
+    static let textMuted = Color(hex: 0x6F7685)
+    static let cardGlass = Color.white.opacity(0.06)
+    static let borderSubtle = Color.white.opacity(0.09)
+}
+
+struct ArtworkPalette: Hashable {
+    var primary: Color
+    var secondary: Color
+    var darkBase: Color
+    var accent: Color
+
+    static func base(platform: PlatformMode, preset: ThemePreset) -> ArtworkPalette {
+        switch preset {
+        case .AMOLED:
+            let acc = platform == .SPOTIFY ? AppColors.spotifyGreen : AppColors.ytmAccent
+            return ArtworkPalette(primary: Color(hex: 0x111116), secondary: Color(hex: 0x0B0B0F), darkBase: .black, accent: acc)
+        case .SPOTIFY_DARK:
+            return ArtworkPalette(primary: Color(hex: 0x143620), secondary: Color(hex: 0x0E1B13), darkBase: Color(hex: 0x080B09), accent: AppColors.spotifyGreen)
+        case .OCEAN:
+            return ArtworkPalette(primary: Color(hex: 0x0E3A5D), secondary: Color(hex: 0x0D1F3C), darkBase: Color(hex: 0x050912), accent: Color(hex: 0x38BDF8))
+        case .SUNSET:
+            return ArtworkPalette(primary: Color(hex: 0x611E2D), secondary: Color(hex: 0x4E2813), darkBase: Color(hex: 0x0B0709), accent: Color(hex: 0xFB923C))
+        case .KAWARP:
+            if platform == .SPOTIFY {
+                return ArtworkPalette(primary: Color(hex: 0x174B2C), secondary: Color(hex: 0x1B2B49), darkBase: Color(hex: 0x080A0D), accent: AppColors.spotifyGreen)
+            } else {
+                return ArtworkPalette(primary: Color(hex: 0x561224), secondary: Color(hex: 0x26153C), darkBase: Color(hex: 0x08070B), accent: Color(hex: 0xFF2E54))
+            }
+        case .DEFAULT:
+            if platform == .SPOTIFY {
+                return ArtworkPalette(primary: Color(hex: 0x164026), secondary: Color(hex: 0x101814), darkBase: AppColors.spotifyBg, accent: AppColors.spotifyGreen)
+            } else {
+                return ArtworkPalette(primary: Color(hex: 0x47101C), secondary: Color(hex: 0x1A1120), darkBase: AppColors.ytmBg, accent: AppColors.ytmAccent)
+            }
+        }
+    }
+
+    static func extract(from image: UIImage) -> ArtworkPalette? {
+        let size = CGSize(width: 24, height: 24)
+        let bytesPerPixel = 4
+        let bytesPerRow = bytesPerPixel * Int(size.width)
+        var raw = [UInt8](repeating: 0, count: Int(size.width * size.height) * bytesPerPixel)
+        guard let cgImage = image.cgImage,
+              let colorSpace = CGColorSpace(name: CGColorSpace.sRGB),
+              let ctx = CGContext(
+                data: &raw,
+                width: Int(size.width),
+                height: Int(size.height),
+                bitsPerComponent: 8,
+                bytesPerRow: bytesPerRow,
+                space: colorSpace,
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+              ) else {
+            return nil
+        }
+        ctx.draw(cgImage, in: CGRect(origin: .zero, size: size))
+
+        var rSum: Double = 0, gSum: Double = 0, bSum: Double = 0, count: Double = 0
+        var bestR: Double = 255, bestG: Double = 0, bestB: Double = 80, bestSat: Double = -1
+        var secR: Double = 90, secG: Double = 40, secB: Double = 140, secSat: Double = -1
+
+        for i in stride(from: 0, to: raw.count, by: 4) {
+            let a = Double(raw[i + 3])
+            if a < 120 { continue }
+            let r = Double(raw[i]) / 255.0
+            let g = Double(raw[i + 1]) / 255.0
+            let b = Double(raw[i + 2]) / 255.0
+            rSum += r; gSum += g; bSum += b; count += 1
+
+            let maxC = max(r, g, b)
+            let minC = min(r, g, b)
+            let delta = maxC - minC
+            let sat = maxC > 0 ? delta / maxC : 0
+            let lum = 0.299 * r + 0.587 * g + 0.114 * b
+            if lum > 0.14 && lum < 0.88 {
+                if sat > bestSat {
+                    secR = bestR; secG = bestG; secB = bestB; secSat = bestSat
+                    bestR = r; bestG = g; bestB = b; bestSat = sat
+                } else if sat > secSat && abs(r - bestR) + abs(g - bestG) + abs(b - bestB) > 0.35 {
+                    secR = r; secG = g; secB = b; secSat = sat
+                }
+            }
+        }
+        guard count > 0 else { return nil }
+        let avgR = rSum / count
+        let avgG = gSum / count
+        let avgB = bSum / count
+        let primary = Color(red: min(bestR * 0.65 + avgR * 0.2, 0.72), green: min(bestG * 0.65 + avgG * 0.2, 0.72), blue: min(bestB * 0.65 + avgB * 0.2, 0.72))
+        let secondary = Color(red: min(secR * 0.55 + 0.06, 0.55), green: min(secG * 0.55 + 0.06, 0.55), blue: min(secB * 0.55 + 0.08, 0.62))
+        let accent = Color(red: min(max(bestR, 0.28), 1.0), green: min(max(bestG, 0.24), 1.0), blue: min(max(bestB, 0.28), 1.0))
+        return ArtworkPalette(primary: primary, secondary: secondary, darkBase: Color(hex: 0x07070A), accent: accent)
+    }
+}
+
+struct KawarpMeshBackground: View {
+    let palette: ArtworkPalette
+    let animate: Bool
+    @State private var phase: Bool = false
+
+    var body: some View {
+        ZStack {
+            palette.darkBase.ignoresSafeArea()
+            GeometryReader { geo in
+                let w = geo.size.width
+                let h = geo.size.height
+                ZStack {
+                    Circle()
+                        .fill(palette.primary.opacity(animate ? 0.62 : 0.42))
+                        .frame(width: w * 0.95, height: w * 0.95)
+                        .offset(x: animate ? (phase ? -w * 0.22 : -w * 0.08) : -w * 0.16,
+                                y: animate ? (phase ? -h * 0.22 : -h * 0.14) : -h * 0.18)
+                        .blur(radius: 75)
+
+                    Circle()
+                        .fill(palette.secondary.opacity(animate ? 0.55 : 0.36))
+                        .frame(width: w * 0.90, height: w * 0.90)
+                        .offset(x: animate ? (phase ? w * 0.24 : w * 0.10) : w * 0.18,
+                                y: animate ? (phase ? h * 0.10 : -h * 0.02) : h * 0.05)
+                        .blur(radius: 85)
+
+                    Circle()
+                        .fill(palette.accent.opacity(animate ? 0.30 : 0.16))
+                        .frame(width: w * 0.72, height: w * 0.72)
+                        .offset(x: animate ? (phase ? -w * 0.05 : w * 0.14) : 0,
+                                y: animate ? (phase ? h * 0.32 : h * 0.22) : h * 0.28)
+                        .blur(radius: 90)
+                }
+                .frame(width: w, height: h)
+            }
+            .ignoresSafeArea()
+            LinearGradient(
+                colors: [Color.black.opacity(0.18), Color.black.opacity(0.45), palette.darkBase.opacity(0.92)],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+            .ignoresSafeArea()
+        }
+        .onAppear {
+            if animate {
+                withAnimation(.easeInOut(duration: 7.0).repeatForever(autoreverses: true)) {
+                    phase = true
+                }
+            }
+        }
+    }
+}
+
+/// Icon-only aligned YTMusic / Spotify circular mark matching desktop & Android
+struct PlatformLogoBadge: View {
+    let platform: PlatformMode
+    var size: CGFloat = 28
+
+    var body: some View {
+        Group {
+            if platform == .YOUTUBE {
+                ZStack {
+                    Circle()
+                        .fill(AppColors.ytmAccent)
+                    Circle()
+                        .stroke(Color.white.opacity(0.88), lineWidth: size * 0.055)
+                        .padding(size * 0.20)
+                    Image(systemName: "play.fill")
+                        .font(.system(size: size * 0.34, weight: .bold))
+                        .foregroundColor(.white)
+                        .offset(x: size * 0.02)
+                }
+            } else {
+                ZStack {
+                    Circle()
+                        .fill(AppColors.spotifyGreen)
+                    Canvas { ctx, sz in
+                        let w = sz.width
+                        let h = sz.height
+                        func drawArc(yFrac: CGFloat, span: CGFloat, curve: CGFloat, lineW: CGFloat) {
+                            var p = Path()
+                            let left = CGPoint(x: w * (0.5 - span), y: h * yFrac)
+                            let right = CGPoint(x: w * (0.5 + span), y: h * (yFrac + 0.03))
+                            let ctrl = CGPoint(x: w * 0.5, y: h * (yFrac - curve))
+                            p.move(to: left)
+                            p.addQuadCurve(to: right, control: ctrl)
+                            ctx.stroke(p, with: .color(.black), style: StrokeStyle(lineWidth: lineW, lineCap: .round))
+                        }
+                        drawArc(yFrac: 0.39, span: 0.25, curve: 0.09, lineW: w * 0.095)
+                        drawArc(yFrac: 0.54, span: 0.21, curve: 0.075, lineW: w * 0.082)
+                        drawArc(yFrac: 0.68, span: 0.16, curve: 0.06, lineW: w * 0.070)
+                    }
+                }
+            }
+        }
+        .frame(width: size, height: size)
+    }
+}
+
+struct CircularDownloadButton: View {
+    let isDownloaded: Bool
+    let progress: Float? // nil = idle, <0 = resolving, 0..1 = progress
+    let accent: Color
+    var size: CGFloat = 34
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            ZStack {
+                if isDownloaded {
+                    Circle()
+                        .fill(AppColors.spotifyGreen.opacity(0.18))
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.system(size: size * 0.56))
+                        .foregroundColor(AppColors.spotifyGreen)
+                } else if let p = progress {
+                    Circle()
+                        .fill(accent.opacity(0.14))
+                    Circle()
+                        .stroke(Color.white.opacity(0.18), lineWidth: 2.5)
+                        .padding(3)
+                    if p >= 0 {
+                        Circle()
+                            .trim(from: 0, to: CGFloat(min(max(p, 0.04), 1.0)))
+                            .stroke(accent, style: StrokeStyle(lineWidth: 2.5, lineCap: .round))
+                            .rotationEffect(.degrees(-90))
+                            .padding(3)
+                        Text("\(Int(p * 100))%")
+                            .font(.system(size: 8.5, weight: .bold))
+                            .foregroundColor(.white)
+                    } else {
+                        ProgressView()
+                            .tint(accent)
+                            .scaleEffect(0.65)
+                    }
+                } else {
+                    Image(systemName: "arrow.down.circle")
+                        .font(.system(size: size * 0.58))
+                        .foregroundColor(AppColors.textSecondary)
+                }
+            }
+            .frame(width: size, height: size)
+            .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+struct AsyncArtworkView: View {
+    let urlString: String?
+    var cornerRadius: CGFloat = 10
+    var fallbackIcon: String = "music.note"
+
+    var body: some View {
+        Group {
+            if let str = urlString, let url = URL(string: str) {
+                AsyncImage(url: url) { phase in
+                    switch phase {
+                    case .success(let img):
+                        img.resizable().scaledToFill()
+                    case .failure:
+                        placeholder
+                    case .empty:
+                        placeholder
+                    @unknown default:
+                        placeholder
+                    }
+                }
+            } else {
+                placeholder
+            }
+        }
+        .clipShape(RoundedRectangle(cornerRadius: cornerRadius))
+    }
+
+    private var placeholder: some View {
+        ZStack {
+            Color.white.opacity(0.08)
+            Image(systemName: fallbackIcon)
+                .foregroundColor(AppColors.textSecondary)
+        }
+    }
+}
+
+extension Color {
+    init(hex: UInt32, alpha: Double = 1.0) {
+        let r = Double((hex >> 16) & 0xFF) / 255.0
+        let g = Double((hex >> 8) & 0xFF) / 255.0
+        let b = Double(hex & 0xFF) / 255.0
+        self.init(.sRGB, red: r, green: g, blue: b, opacity: alpha)
+    }
+}

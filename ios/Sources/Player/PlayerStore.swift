@@ -1,0 +1,910 @@
+import Foundation
+import SwiftUI
+import UIKit
+
+@MainActor
+final class PlayerStore: ObservableObject {
+    @Published var platform: PlatformMode = .YOUTUBE
+    @Published var tab: MainTab = .HOME
+    @Published var loadingHome: Bool = false
+    @Published var loadingLibrary: Bool = false
+    @Published var loadingSearch: Bool = false
+    @Published var loadingCollection: Bool = false
+    @Published var error: String? = nil
+    @Published var statusMessage: String? = nil
+
+    @Published var settings: AppSettings = AppSettings()
+    @Published var artworkPalette: ArtworkPalette = ArtworkPalette.base(platform: .YOUTUBE, preset: .KAWARP)
+
+    @Published var ytmSignedIn: Bool = false
+    @Published var spotifySignedIn: Bool = false
+    @Published var activeLogin: PlatformMode? = nil
+
+    @Published var selectedYtmMood: String = "Tất cả"
+    @Published var selectedSpotifyFilter: String = "Tất cả"
+
+    @Published var ytmHome: YtmHomeResponse = YtmHomeResponse()
+    @Published var spotifyHome: SpotifyHomeResponse = SpotifyHomeResponse()
+    @Published var ytmLibrary: YtmLibraryResponse = YtmLibraryResponse()
+    @Published var spotifyLibrary: SpotifyLibraryResponse = SpotifyLibraryResponse()
+
+    @Published var searchQuery: String = ""
+    @Published var suggest: SuggestResponse = SuggestResponse()
+    @Published var searchResults: SearchResponse? = nil
+    @Published var recentSearchesYt: [String] = []
+    @Published var recentSearchesSp: [String] = []
+
+    @Published var collectionDetail: CollectionDetail? = nil
+    @Published var downloadedTracks: [TrackItem] = []
+    @Published var likedIds: Set<String> = []
+    @Published var downloadProgress: [String: Float] = [:]
+    @Published var cancelDownloadCandidate: TrackItem? = nil
+
+    @Published var queue: [TrackItem] = []
+    @Published var queueIndex: Int = 0
+    @Published var isPlaying: Bool = false
+    @Published var isBuffering: Bool = false
+    @Published var isResolving: Bool = false
+    @Published var positionMs: Int64 = 0
+    @Published var durationMs: Int64 = 0
+    @Published var qualityBadge: String = ""
+    @Published var sourceLabel: String = ""
+    @Published var activeAudio: ResolvedAudio? = nil
+    @Published var activeSourceOverride: AudioSourceId = .AUTO
+    @Published var availableSources: [ResolvedAudio] = []
+    @Published var resolveTrace: [ResolveTraceEntry] = []
+    @Published var resolveMs: Int64 = 0
+    @Published var probingSources: Bool = false
+
+    @Published var shuffleEnabled: Bool = false
+    @Published var repeatOne: Bool = false
+    @Published var sleepTimerRemainingMs: Int64 = 0
+    @Published var sleepAfterCurrentTrack: Bool = false
+    @Published var abLoopStartMs: Int64? = nil
+    @Published var abLoopEndMs: Int64? = nil
+
+    @Published var lyrics: LyricsResponse = LyricsResponse()
+    @Published var translatingLyrics: Bool = false
+    @Published var nowPlayingOpen: Bool = false
+    @Published var sourceSheetOpen: Bool = false
+    @Published var detailTrack: TrackItem? = nil
+    @Published var settingsSection: String? = nil
+    @Published var settingsQuery: String = ""
+
+    var currentTrack: TrackItem? {
+        (0..<queue.count).contains(queueIndex) ? queue[queueIndex] : nil
+    }
+
+    var recentSearches: [String] {
+        platform == .SPOTIFY ? recentSearchesSp : recentSearchesYt
+    }
+
+    var accentColor: Color {
+        if settings.dynamicColor && currentTrack != nullSafe {
+            return artworkPalette.accent
+        }
+        return artworkPalette.accent
+    }
+
+    private var nullSafe: Bool { false }
+
+    // MARK: - Services
+    private let defaults = UserDefaults.standard
+    private let session: URLSession
+    private let ytm: YtmEngine
+    private let spotify: SpotifyEngine
+    let downloadManager: DownloadManager
+    private let resolver: LosslessResolver
+    private let lyricsEngine: LyricsEngine
+    private let playerEngine = AudioPlayerEngine()
+
+    private var suggestTask: Task<Void, Never>?
+    private var searchTask: Task<Void, Never>?
+    private var searchSubmitted = false
+    private var collectionTask: Task<Void, Never>?
+    private var playTask: Task<Void, Never>?
+    private var probeTask: Task<Void, Never>?
+    private var paletteTask: Task<Void, Never>?
+    private var translateTask: Task<Void, Never>?
+    private var downloadTasks: [String: Task<Void, Never>] = [:]
+    private var sleepTimerTask: Task<Void, Never>?
+    private var activePlaySeq: UInt64 = 0
+
+    init() {
+        let cfg = URLSessionConfiguration.default
+        cfg.timeoutIntervalForRequest = 14
+        cfg.timeoutIntervalForResource = 30
+        cfg.httpShouldSetCookies = false
+        let sess = URLSession(configuration: cfg)
+        self.session = sess
+        self.ytm = YtmEngine(session: sess)
+        self.spotify = SpotifyEngine(session: sess, defaults: defaults)
+        self.downloadManager = DownloadManager()
+        self.resolver = LosslessResolver(ytm: ytm, downloads: downloadManager)
+        self.lyricsEngine = LyricsEngine(session: sess)
+
+        restorePreferencesAndCaches()
+        wirePlayerCallbacks()
+        refreshDownloads()
+        refreshAll()
+    }
+
+    private func restorePreferencesAndCaches() {
+        let ytmCookie = defaults.string(forKey: "ytm_cookie")?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let spDc = defaults.string(forKey: "spotify_sp_dc")?.trimmingCharacters(in: .whitespacesAndNewlines)
+        ytm.cookie = (ytmCookie?.isEmpty == false) ? ytmCookie : nil
+        spotify.spDc = (spDc?.isEmpty == false) ? spDc : nil
+
+        let loadedSettings = AppSettings.load(defaults: defaults)
+        settings = loadedSettings
+        artworkPalette = ArtworkPalette.base(platform: .YOUTUBE, preset: loadedSettings.themePreset)
+        ytmSignedIn = ytm.isSignedIn
+        spotifySignedIn = spotify.isSignedIn
+
+        recentSearchesYt = (defaults.string(forKey: "recent_yt") ?? "")
+            .components(separatedBy: "\n").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        recentSearchesSp = (defaults.string(forKey: "recent_sp") ?? "")
+            .components(separatedBy: "\n").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+
+        if let data = defaults.data(forKey: "cache_ytm_home"),
+           let home = try? JSONDecoder().decode(YtmHomeResponse.self, from: data) {
+            ytmHome = home
+        }
+        if let data = defaults.data(forKey: "cache_sp_home"),
+           let home = try? JSONDecoder().decode(SpotifyHomeResponse.self, from: data) {
+            spotifyHome = home
+        }
+        if let data = defaults.data(forKey: "cache_ytm_lib"),
+           let lib = try? JSONDecoder().decode(YtmLibraryResponse.self, from: data) {
+            ytmLibrary = lib
+        }
+        if let data = defaults.data(forKey: "cache_sp_lib"),
+           let lib = try? JSONDecoder().decode(SpotifyLibraryResponse.self, from: data) {
+            spotifyLibrary = lib
+        }
+    }
+
+    private func wirePlayerCallbacks() {
+        playerEngine.onTick = { [weak self] posMs, playerDurMs, playing, buffering in
+            guard let self, !self.isResolving else { return }
+            self.isPlaying = playing
+            self.isBuffering = buffering
+
+            let fallbackDur = Int64(self.currentTrack?.effectiveDurationSec ?? 0) * 1000
+            let effectiveDur = playerDurMs > 0 ? playerDurMs : (self.durationMs > 0 ? self.durationMs : fallbackDur)
+            self.durationMs = effectiveDur
+            self.positionMs = effectiveDur > 0 ? min(max(posMs, 0), effectiveDur) : max(posMs, 0)
+
+            if let a = self.abLoopStartMs, let b = self.abLoopEndMs, b > a + 500, posMs >= b, playing {
+                self.playerEngine.seek(toMs: a)
+            }
+        }
+        playerEngine.onEnded = { [weak self] in
+            self?.handleTrackEnded()
+        }
+        playerEngine.onError = { [weak self] msg in
+            guard let self else { return }
+            self.isBuffering = false
+            self.isResolving = false
+            self.error = "Lỗi phát nhạc: \(msg)"
+        }
+        playerEngine.onRemoteNext = { [weak self] in self?.nextTrack() }
+        playerEngine.onRemotePrevious = { [weak self] in self?.prevTrack() }
+        playerEngine.onRemoteToggle = { [weak self] in self?.togglePlayPause() }
+    }
+
+    private func handleTrackEnded() {
+        if sleepAfterCurrentTrack {
+            sleepAfterCurrentTrack = false
+            isPlaying = false
+            return
+        }
+        if repeatOne {
+            playerEngine.seek(toMs: 0)
+            playerEngine.play()
+            return
+        }
+        if shuffleEnabled && queue.count > 1 {
+            queueIndex = Int.random(in: 0..<queue.count)
+            playCurrent()
+            return
+        }
+        if settings.autoplay {
+            nextTrack()
+        } else {
+            isPlaying = false
+            positionMs = 0
+        }
+    }
+
+    // MARK: - Settings & Theme
+
+    func updateSettings(_ transform: (inout AppSettings) -> Void) {
+        let prev = settings
+        var next = prev
+        transform(&next)
+        next = next.clamped()
+        settings = next
+        AppSettings.save(next, defaults: defaults)
+
+        if prev.playbackSpeed != next.playbackSpeed {
+            playerEngine.setPlaybackSpeed(next.playbackSpeed)
+        }
+        if prev.normalizeVolume != next.normalizeVolume {
+            playerEngine.applyVolume(normalize: next.normalizeVolume)
+        }
+        if prev.dynamicColor != next.dynamicColor || prev.themePreset != next.themePreset {
+            artworkPalette = ArtworkPalette.base(platform: platform, preset: next.themePreset)
+            if next.dynamicColor {
+                refreshArtworkPalette(currentTrack?.thumb)
+            }
+        }
+        if prev.lyricsTranslateLang != next.lyricsTranslateLang {
+            applyTranslationIfNeeded(trackId: currentTrack?.id, base: lyrics, lang: next.lyricsTranslateLang)
+        }
+    }
+
+    private func refreshArtworkPalette(_ thumbUrl: String?) {
+        guard settings.dynamicColor, let thumbUrl, !thumbUrl.isEmpty, let url = URL(string: thumbUrl) else {
+            artworkPalette = ArtworkPalette.base(platform: platform, preset: settings.themePreset)
+            return
+        }
+        paletteTask?.cancel()
+        paletteTask = Task {
+            guard let (data, _) = try? await session.data(from: url),
+                  let image = UIImage(data: data),
+                  let extracted = ArtworkPalette.extract(from: image) else { return }
+            if !Task.isCancelled && settings.dynamicColor {
+                self.artworkPalette = extracted
+            }
+        }
+    }
+
+    // MARK: - Platform, Tabs, Home, Library
+
+    func switchPlatform(to: PlatformMode) {
+        guard platform != to else { return }
+        suggestTask?.cancel()
+        searchTask?.cancel()
+        collectionTask?.cancel()
+        searchSubmitted = false
+        platform = to
+        searchQuery = ""
+        loadingSearch = false
+        loadingCollection = false
+        suggest = SuggestResponse()
+        searchResults = nil
+        collectionDetail = nil
+        error = nil
+        if !(settings.dynamicColor && currentTrack != nil) {
+            artworkPalette = ArtworkPalette.base(platform: to, preset: settings.themePreset)
+        }
+        loadHomeIfNeeded()
+        loadLibraryIfNeeded()
+    }
+
+    func selectTab(_ newTab: MainTab) {
+        collectionTask?.cancel()
+        tab = newTab
+        collectionDetail = nil
+        loadingCollection = false
+        error = nil
+        switch newTab {
+        case .HOME: loadHomeIfNeeded()
+        case .LIBRARY:
+            refreshDownloads()
+            loadLibraryIfNeeded()
+        default: break
+        }
+    }
+
+    func openLogin(_ mode: PlatformMode) {
+        activeLogin = mode
+    }
+
+    func dismissLogin() {
+        activeLogin = nil
+    }
+
+    func onGoogleSignedIn(cookie: String) {
+        ytm.cookie = cookie
+        defaults.set(cookie, forKey: "ytm_cookie")
+        ytmSignedIn = ytm.isSignedIn
+        activeLogin = nil
+        error = nil
+        loadHome(force: true)
+        loadLibrary(force: true)
+    }
+
+    func signOutGoogle() {
+        ytm.cookie = nil
+        defaults.removeObject(forKey: "ytm_cookie")
+        ytmSignedIn = false
+        ytmLibrary = YtmLibraryResponse()
+        if platform == .YOUTUBE { loadHome(force: true) }
+    }
+
+    func onSpotifySignedIn(spDc: String) {
+        spotify.spDc = spDc
+        spotify.invalidateSession()
+        defaults.set(spDc, forKey: "spotify_sp_dc")
+        spotifySignedIn = true
+        activeLogin = nil
+        error = nil
+        loadHome(force: true)
+        loadLibrary(force: true)
+    }
+
+    func signOutSpotify() {
+        spotify.spDc = nil
+        spotify.invalidateSession()
+        defaults.removeObject(forKey: "spotify_sp_dc")
+        spotifySignedIn = false
+        spotifyLibrary = SpotifyLibraryResponse()
+        if platform == .SPOTIFY { loadHome(force: true) }
+    }
+
+    func selectYtmMood(_ mood: String) {
+        guard selectedYtmMood != mood else { return }
+        selectedYtmMood = mood
+        let apiMood: String
+        switch mood {
+        case "Thư giãn": apiMood = "Relax"
+        case "Nạp năng lượng": apiMood = "Energize"
+        case "Tập thể dục": apiMood = "Workout"
+        case "Tập trung": apiMood = "Focus"
+        case "Đi làm": apiMood = "Commute"
+        default: apiMood = "All"
+        }
+        loadHome(force: true, moodOverride: apiMood)
+    }
+
+    func selectSpotifyFilter(_ filter: String) {
+        selectedSpotifyFilter = filter
+    }
+
+    func refreshAll() {
+        loadHome(force: true)
+        loadLibrary(force: true)
+    }
+
+    func clearSearchHistory() {
+        defaults.removeObject(forKey: "recent_yt")
+        defaults.removeObject(forKey: "recent_sp")
+        recentSearchesYt = []
+        recentSearchesSp = []
+    }
+
+    func clearAppCache() {
+        defaults.removeObject(forKey: "cache_ytm_home")
+        defaults.removeObject(forKey: "cache_sp_home")
+        defaults.removeObject(forKey: "cache_ytm_lib")
+        defaults.removeObject(forKey: "cache_sp_lib")
+        refreshAll()
+    }
+
+    func refreshDownloads() {
+        downloadedTracks = downloadManager.listDownloaded()
+    }
+
+    private func loadHomeIfNeeded() {
+        let empty = platform == .SPOTIFY
+            ? (spotifyHome.shelves.isEmpty && spotifyHome.recommendedTracks.isEmpty)
+            : (ytmHome.shelves.isEmpty && ytmHome.quickPicks.isEmpty)
+        if empty { loadHome(force: false) }
+    }
+
+    func loadHome(force: Bool = true, moodOverride: String? = nil) {
+        let mode = platform
+        let mood = moodOverride ?? {
+            switch selectedYtmMood {
+            case "Thư giãn": return "Relax"
+            case "Nạp năng lượng": return "Energize"
+            case "Tập thể dục": return "Workout"
+            case "Tập trung": return "Focus"
+            case "Đi làm": return "Commute"
+            default: return "All"
+            }
+        }()
+        if !force && loadingHome { return }
+        Task {
+            loadingHome = true
+            error = nil
+            do {
+                if mode == .YOUTUBE {
+                    let res = try await ytm.home(mood: mood)
+                    if let d = try? JSONEncoder().encode(res) { defaults.set(d, forKey: "cache_ytm_home") }
+                    ytmHome = res
+                } else {
+                    let res = try await spotify.home()
+                    if let d = try? JSONEncoder().encode(res) { defaults.set(d, forKey: "cache_sp_home") }
+                    spotifyHome = res
+                }
+                loadingHome = false
+            } catch {
+                loadingHome = false
+                self.error = error.localizedDescription
+            }
+        }
+    }
+
+    private func loadLibraryIfNeeded() {
+        let empty = platform == .SPOTIFY
+            ? (spotifyLibrary.likedTracks.isEmpty && spotifyLibrary.playlists.isEmpty)
+            : (ytmLibrary.liked.isEmpty && ytmLibrary.playlists.isEmpty)
+        if empty { loadLibrary(force: false) }
+    }
+
+    func loadLibrary(force: Bool = true) {
+        let mode = platform
+        if !force && loadingLibrary { return }
+        Task {
+            loadingLibrary = true
+            if mode == .YOUTUBE {
+                let lib = await ytm.library()
+                likedIds.formUnion(lib.liked.map { $0.id })
+                if let d = try? JSONEncoder().encode(lib) { defaults.set(d, forKey: "cache_ytm_lib") }
+                ytmLibrary = lib
+            } else {
+                let lib = await spotify.library()
+                likedIds.formUnion(lib.likedTracks.map { $0.id })
+                if let d = try? JSONEncoder().encode(lib) { defaults.set(d, forKey: "cache_sp_lib") }
+                spotifyLibrary = lib
+            }
+            loadingLibrary = false
+        }
+    }
+
+    // MARK: - Collections & Search
+
+    func openCard(_ card: CardItem) {
+        if let tr = card.track {
+            playTrack(tr)
+            return
+        }
+        if card.id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            selectTab(.SEARCH)
+            submitSearch(card.title)
+            return
+        }
+        let mode = platform
+        collectionTask?.cancel()
+        loadingCollection = true
+        error = nil
+        collectionDetail = CollectionDetail(
+            id: card.id,
+            kind: card.kind,
+            title: card.title,
+            subtitle: card.subtitle,
+            thumb: card.thumb,
+            platform: mode
+        )
+        collectionTask = Task {
+            do {
+                let detail = mode == .YOUTUBE
+                    ? try await ytm.collection(browseId: card.id, kind: card.kind, fallbackTitle: card.title, fallbackThumb: card.thumb)
+                    : try await spotify.collection(id: card.id, kind: card.kind, fallbackTitle: card.title, fallbackThumb: card.thumb)
+                if !Task.isCancelled && platform == mode && collectionDetail?.id == card.id {
+                    collectionDetail = detail
+                    loadingCollection = false
+                }
+            } catch {
+                if error is CancellationError || Task.isCancelled { return }
+                if platform == mode && collectionDetail?.id == card.id {
+                    loadingCollection = false
+                    self.error = error.localizedDescription
+                }
+            }
+        }
+    }
+
+    func closeCollection() {
+        collectionTask?.cancel()
+        collectionDetail = nil
+        loadingCollection = false
+    }
+
+    func onSearchQueryChanged(_ q: String) {
+        suggestTask?.cancel()
+        searchTask?.cancel()
+        searchSubmitted = false
+        searchQuery = q
+        loadingSearch = false
+        searchResults = nil
+        error = nil
+
+        let trimmed = q.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            suggest = SuggestResponse()
+            return
+        }
+
+        let mode = platform
+        suggestTask = Task {
+            try? await Task.sleep(nanoseconds: 200_000_000)
+            guard !Task.isCancelled else { return }
+            do {
+                let res = mode == .YOUTUBE
+                    ? try await ytm.suggestions(trimmed)
+                    : try await spotify.suggestions(trimmed)
+                if !Task.isCancelled && platform == mode && searchQuery == q {
+                    suggest = res
+                }
+            } catch {
+                if error is CancellationError || Task.isCancelled { return }
+                if platform == mode && searchQuery == q && suggest.suggestions.isEmpty && suggest.hits.isEmpty {
+                    self.error = error.localizedDescription
+                }
+            }
+        }
+    }
+
+    func retrySearch() {
+        if searchSubmitted || searchResults != nil {
+            submitSearch(searchQuery)
+        } else {
+            onSearchQueryChanged(searchQuery)
+        }
+    }
+
+    func submitSearch(_ query: String? = nil) {
+        let q = (query ?? searchQuery).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else { return }
+        let mode = platform
+        suggestTask?.cancel()
+        searchTask?.cancel()
+        searchSubmitted = true
+        searchQuery = q
+        loadingSearch = true
+        suggest = SuggestResponse()
+        error = nil
+
+        searchTask = Task {
+            do {
+                let res = mode == .YOUTUBE
+                    ? try await ytm.search(q)
+                    : try await spotify.search(q)
+                guard !Task.isCancelled else { return }
+                if platform == mode && searchQuery.trimmingCharacters(in: .whitespacesAndNewlines) == q && searchSubmitted {
+                    let current = (mode == .SPOTIFY ? recentSearchesSp : recentSearchesYt)
+                        .filter { $0.compare(q, options: .caseInsensitive) != .orderedSame }
+                    let updated = Array(([q] + current).prefix(12))
+                    let key = mode == .SPOTIFY ? "recent_sp" : "recent_yt"
+                    defaults.set(updated.joined(separator: "\n"), forKey: key)
+                    if mode == .SPOTIFY { recentSearchesSp = updated } else { recentSearchesYt = updated }
+                    searchResults = res
+                    loadingSearch = false
+                    error = nil
+                }
+            } catch {
+                if error is CancellationError || Task.isCancelled { return }
+                if platform == mode && searchQuery.trimmingCharacters(in: .whitespacesAndNewlines) == q && searchSubmitted {
+                    loadingSearch = false
+                    self.error = error.localizedDescription
+                }
+            }
+        }
+    }
+
+    // MARK: - Playback, Source Switching & Track Controls
+
+    func playQueue(_ tracks: [TrackItem], startIndex: Int = 0) {
+        guard !tracks.isEmpty else { return }
+        queue = tracks
+        queueIndex = min(max(startIndex, 0), tracks.count - 1)
+        playCurrent()
+    }
+
+    func playTrack(_ track: TrackItem) {
+        playQueue([track], startIndex: 0)
+    }
+
+    func switchActiveSource(_ sourceId: AudioSourceId) {
+        guard currentTrack != nil else { return }
+        let resumeMs = positionMs > 1500 ? positionMs : 0
+        playCurrent(sourceOverride: sourceId, seekToMsOnReady: resumeMs)
+    }
+
+    func probeCurrentTrackSources(force: Bool = false) {
+        guard let track = currentTrack else { return }
+        if !force && (probingSources || availableSources.count >= 3) { return }
+        probeTask?.cancel()
+        probeTask = Task {
+            probingSources = true
+            let probed = await resolver.probeAllSources(track: track, settings: settings)
+            guard !Task.isCancelled else { return }
+            if currentTrack?.id == track.id {
+                var merged: [ResolvedAudio] = []
+                var seen = Set<AudioSourceId>()
+                for item in ([activeAudio].compactMap { $0 } + probed.candidates) {
+                    if seen.insert(item.sourceId).inserted { merged.append(item) }
+                }
+                availableSources = merged
+                if !probed.trace.isEmpty { resolveTrace = probed.trace }
+            }
+            probingSources = false
+        }
+    }
+
+    private func playCurrent(sourceOverride: AudioSourceId = .AUTO, seekToMsOnReady: Int64 = 0) {
+        guard let track = currentTrack else { return }
+        activePlaySeq &+= 1
+        let mySeq = activePlaySeq
+
+        playTask?.cancel()
+        probeTask?.cancel()
+        translateTask?.cancel()
+
+        playerEngine.stopImmediately()
+
+        let fallbackDur = Int64(track.effectiveDurationSec) * 1000
+        let keepLyrics = seekToMsOnReady > 0 && !lyrics.lines.isEmpty
+
+        isPlaying = false
+        isResolving = true
+        isBuffering = true
+        positionMs = seekToMsOnReady
+        durationMs = fallbackDur
+        qualityBadge = "Đang dò nguồn..."
+        sourceLabel = sourceOverride != .AUTO ? sourceOverride.label : ""
+        activeSourceOverride = sourceOverride
+        probingSources = false
+        if seekToMsOnReady == 0 {
+            availableSources = []
+            resolveTrace = []
+            abLoopStartMs = nil
+            abLoopEndMs = nil
+            refreshArtworkPalette(track.thumb)
+        }
+        if !keepLyrics {
+            lyrics = LyricsResponse()
+        }
+        error = nil
+
+        playTask = Task {
+            if !keepLyrics {
+                Task {
+                    let fetched = await lyricsEngine.fetch(track: track)
+                    if !Task.isCancelled && self.activePlaySeq == mySeq && self.currentTrack?.id == track.id {
+                        self.lyrics = fetched
+                        self.applyTranslationIfNeeded(trackId: track.id, base: fetched, lang: self.settings.lyricsTranslateLang)
+                    }
+                }
+            }
+
+            do {
+                let res = try await resolver.resolve(track: track, settings: settings, preferredSource: sourceOverride)
+                guard !Task.isCancelled && activePlaySeq == mySeq && currentTrack?.id == track.id else { return }
+                let stream = res.selected
+                let dur = stream.durationMs > 0 ? stream.durationMs : fallbackDur
+                var merged: [ResolvedAudio] = []
+                var seen = Set<AudioSourceId>()
+                for cand in (res.candidates + availableSources) {
+                    if seen.insert(cand.sourceId).inserted { merged.append(cand) }
+                }
+                isResolving = false
+                durationMs = dur
+                activeAudio = stream
+                availableSources = merged
+                if !res.trace.isEmpty { resolveTrace = res.trace }
+                resolveMs = res.totalMs
+                qualityBadge = stream.qualityBadge()
+                sourceLabel = stream.sourceLabel
+
+                if let url = URL(string: stream.url) {
+                    playerEngine.loadAndPlay(
+                        url: url,
+                        seekToMs: seekToMsOnReady,
+                        speed: settings.playbackSpeed,
+                        normalizeVolume: settings.normalizeVolume,
+                        track: track
+                    )
+                } else {
+                    error = "URL luồng âm thanh không hợp lệ"
+                }
+            } catch {
+                if error is CancellationError || Task.isCancelled { return }
+                if activePlaySeq == mySeq {
+                    isResolving = false
+                    isBuffering = false
+                    qualityBadge = ""
+                    self.error = "Không phát được: \(error.localizedDescription)"
+                }
+            }
+        }
+    }
+
+    private func applyTranslationIfNeeded(trackId: String?, base: LyricsResponse, lang: String) {
+        translateTask?.cancel()
+        guard let trackId, !base.lines.isEmpty, lang != "off" else {
+            if lang == "off" && lyrics.lines.contains(where: { $0.translation != nil }) {
+                translatingLyrics = false
+                lyrics.lines = lyrics.lines.map { var c = $0; c.translation = nil; return c }
+            }
+            return
+        }
+        translateTask = Task {
+            translatingLyrics = true
+            let translated = await lyricsEngine.translateLines(base.lines, targetLang: lang)
+            if !Task.isCancelled && currentTrack?.id == trackId {
+                lyrics.lines = translated
+            }
+            translatingLyrics = false
+        }
+    }
+
+    func togglePlayPause() {
+        if isResolving { return }
+        if !playerEngine.hasCurrentItem {
+            playCurrent()
+            return
+        }
+        if playerEngine.isPlaying {
+            playerEngine.pause()
+        } else {
+            playerEngine.play()
+        }
+    }
+
+    func seekToFraction(_ frac: Float) {
+        guard durationMs > 0 else { return }
+        let clampedFrac = Double(min(max(frac, 0), 1))
+        let target = Int64(clampedFrac * Double(durationMs))
+        playerEngine.seek(toMs: target)
+        positionMs = target
+    }
+
+    func seekToMs(_ targetMs: Int64) {
+        let clamped = durationMs > 0 ? min(max(targetMs, 0), durationMs) : max(targetMs, 0)
+        playerEngine.seek(toMs: clamped)
+        positionMs = clamped
+    }
+
+    func nextTrack() {
+        guard queueIndex + 1 < queue.count else { return }
+        queueIndex += 1
+        playCurrent()
+    }
+
+    func prevTrack() {
+        if positionMs > 3000 {
+            playerEngine.seek(toMs: 0)
+            positionMs = 0
+            return
+        }
+        guard queueIndex > 0 else { return }
+        queueIndex -= 1
+        playCurrent()
+    }
+
+    func toggleShuffle() { shuffleEnabled.toggle() }
+    func toggleRepeatOne() { repeatOne.toggle() }
+
+    func setSleepTimerMinutes(_ minutes: Int) {
+        sleepTimerTask?.cancel()
+        sleepAfterCurrentTrack = false
+        if minutes <= 0 {
+            sleepTimerRemainingMs = 0
+            return
+        }
+        sleepTimerRemainingMs = Int64(minutes) * 60_000
+        sleepTimerTask = Task {
+            while !Task.isCancelled && sleepTimerRemainingMs > 0 {
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                if Task.isCancelled { return }
+                let next = max(sleepTimerRemainingMs - 1000, 0)
+                sleepTimerRemainingMs = next
+                if next == 0 {
+                    playerEngine.pause()
+                    isPlaying = false
+                }
+            }
+        }
+    }
+
+    func setSleepAfterCurrentTrack(_ enabled: Bool) {
+        sleepTimerTask?.cancel()
+        sleepTimerRemainingMs = 0
+        sleepAfterCurrentTrack = enabled
+    }
+
+    func cycleAbLoop() {
+        let pos = positionMs
+        if abLoopStartMs == nil {
+            abLoopStartMs = pos
+            abLoopEndMs = nil
+        } else if abLoopEndMs == nil, let start = abLoopStartMs, pos > start + 500 {
+            abLoopEndMs = pos
+            playerEngine.seek(toMs: start)
+        } else {
+            abLoopStartMs = nil
+            abLoopEndMs = nil
+        }
+    }
+
+    func toggleLike(_ track: TrackItem) {
+        let nowLiked = !likedIds.contains(track.id)
+        if nowLiked { likedIds.insert(track.id) } else { likedIds.remove(track.id) }
+        Task {
+            if track.isSpotify {
+                _ = await spotify.setLiked(spotifyTrackId: track.spotifyTrackId, like: nowLiked)
+            } else {
+                _ = await ytm.setLiked(videoId: track.id, like: nowLiked)
+            }
+        }
+    }
+
+    // MARK: - Offline Downloads + Cancel Dialog
+
+    func downloadTrack(_ track: TrackItem) {
+        if downloadProgress[track.id] != nil {
+            requestCancelDownload(track)
+            return
+        }
+        if downloadManager.localFile(trackId: track.id) != nil { return }
+        downloadProgress[track.id] = -1
+        error = nil
+
+        let task = Task {
+            do {
+                let resolved: ResolvedAudio
+                if let active = activeAudio, currentTrack?.id == track.id, !active.isLocal, !active.url.isEmpty {
+                    resolved = active
+                } else {
+                    resolved = try await resolver.resolve(track: track, settings: settings).selected
+                }
+                _ = try await downloadManager.download(track: track, audio: resolved) { [weak self] frac in
+                    Task { @MainActor in
+                        guard let self, self.downloadProgress[track.id] != nil else { return }
+                        self.downloadProgress[track.id] = frac
+                    }
+                }
+                downloadTasks.removeValue(forKey: track.id)
+                refreshDownloads()
+                downloadProgress.removeValue(forKey: track.id)
+                if cancelDownloadCandidate?.id == track.id { cancelDownloadCandidate = nil }
+                showTransientStatus("Đã tải xong: \(track.title)")
+            } catch {
+                downloadTasks.removeValue(forKey: track.id)
+                downloadProgress.removeValue(forKey: track.id)
+                if cancelDownloadCandidate?.id == track.id { cancelDownloadCandidate = nil }
+                if !(error is CancellationError) && !Task.isCancelled {
+                    self.error = "Tải xuống thất bại: \(error.localizedDescription)"
+                }
+            }
+        }
+        downloadTasks[track.id] = task
+    }
+
+    func requestCancelDownload(_ track: TrackItem) {
+        if downloadProgress[track.id] != nil {
+            cancelDownloadCandidate = track
+        }
+    }
+
+    func dismissCancelDownload() {
+        cancelDownloadCandidate = nil
+    }
+
+    func confirmCancelDownload() {
+        guard let track = cancelDownloadCandidate else { return }
+        downloadManager.cancel(trackId: track.id)
+        downloadTasks.removeValue(forKey: track.id)?.cancel()
+        downloadProgress.removeValue(forKey: track.id)
+        cancelDownloadCandidate = nil
+        showTransientStatus("Đã huỷ tải xuống: \(track.title)")
+    }
+
+    func deleteDownload(_ trackId: String) {
+        downloadManager.delete(trackId: trackId)
+        refreshDownloads()
+    }
+
+    private func showTransientStatus(_ msg: String) {
+        statusMessage = msg
+        Task {
+            try? await Task.sleep(nanoseconds: 2_600_000_000)
+            if statusMessage == msg { statusMessage = nil }
+        }
+    }
+}

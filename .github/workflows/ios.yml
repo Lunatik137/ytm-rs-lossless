@@ -1,0 +1,97 @@
+name: iOS IPA
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'ios/**'
+      - '.github/workflows/ios.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-ios-ipa:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Generate Xcode Project (XcodeGen)
+        working-directory: ios
+        run: |
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            brew install xcodegen
+          fi
+          xcodegen generate
+
+      - name: Run Unit Tests on iOS Simulator
+        working-directory: ios
+        run: |
+          SIM_ID=$(python3 - <<'PY'
+          import json, subprocess
+          data = json.loads(subprocess.check_output(["xcrun", "simctl", "list", "devices", "available", "-j"]).decode())
+          best = None
+          for rt, devs in sorted(data.get("devices", {}).items(), reverse=True):
+              if "iOS" not in rt:
+                  continue
+              for d in devs:
+                  if d.get("isAvailable") and "iPhone" in d.get("name", ""):
+                      best = d["udid"]
+                      break
+              if best:
+                  break
+          print(best or "")
+          PY
+          )
+          echo "Selected Simulator UDID: $SIM_ID"
+          if [ -n "$SIM_ID" ]; then
+            xcodebuild test \
+              -project YtmRsLossless.xcodeproj \
+              -scheme YtmRsLossless \
+              -destination "platform=iOS Simulator,id=$SIM_ID" \
+              CODE_SIGNING_ALLOWED=NO
+          else
+            xcodebuild test \
+              -project YtmRsLossless.xcodeproj \
+              -scheme YtmRsLossless \
+              -destination "generic/platform=iOS Simulator" \
+              CODE_SIGNING_ALLOWED=NO
+          fi
+
+      - name: Build Unsigned Release iOS App (arm64)
+        working-directory: ios
+        run: |
+          xcodebuild \
+            -project YtmRsLossless.xcodeproj \
+            -scheme YtmRsLossless \
+            -configuration Release \
+            -sdk iphoneos \
+            -arch arm64 \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            clean build
+
+      - name: Package IPA
+        working-directory: ios
+        run: |
+          mkdir -p build/ipa/Payload ../dist
+          cp -R build/Build/Products/Release-iphoneos/YtmRsLossless.app build/ipa/Payload/
+          (cd build/ipa && zip -qry ../../dist/ytm-rs-lossless-0.4.4-ios.ipa Payload)
+          ls -lh ../dist/ytm-rs-lossless-0.4.4-ios.ipa
+
+      - uses: actions/upload-artifact@v4
+        continue-on-error: true
+        with:
+          name: ytm-rs-lossless-ios-ipa
+          path: dist/ytm-rs-lossless-0.4.4-ios.ipa
+
+      - name: Attach IPA to GitHub Release v0.4.4
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v0.4.4
+          files: dist/ytm-rs-lossless-0.4.4-ios.ipa
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

@@ -1,0 +1,594 @@
+import SwiftUI
+import UIKit
+
+struct NowPlayingView: View {
+    @ObservedObject var store: PlayerStore
+    @State private var innerTab: NowPlayingInnerTab = .PLAYER
+    @State private var draggingFraction: Double? = nil
+    @State private var showSleepSheet: Bool = false
+
+    var body: some View {
+        let track = store.currentTrack
+        let s = store.settings
+        let accent = store.accentColor
+
+        ZStack {
+            if s.themePreset == .AMOLED && !s.kawarpMesh {
+                Color.black.ignoresSafeArea()
+            } else {
+                KawarpMeshBackground(palette: store.artworkPalette, animate: s.kawarpMesh)
+            }
+
+            VStack(spacing: 0) {
+                headerBar(track: track, accent: accent)
+
+                Group {
+                    switch innerTab {
+                    case .PLAYER:
+                        playerBody(track: track, accent: accent)
+                    case .UP_NEXT:
+                        upNextBody(accent: accent)
+                    case .LYRICS:
+                        KaraokeLyricsView(store: store)
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                bottomTabs(accent: accent)
+            }
+        }
+        .preferredColorScheme(.dark)
+        .onChange(of: innerTab) { newTab in
+            UIApplication.shared.isIdleTimerDisabled = (newTab == .LYRICS && store.settings.keepScreenOnLyrics)
+        }
+        .onDisappear {
+            UIApplication.shared.isIdleTimerDisabled = false
+        }
+        .sheet(isPresented: $store.sourceSheetOpen) {
+            SourceSwitcherSheet(store: store)
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
+        }
+        .sheet(isPresented: $showSleepSheet) {
+            sleepTimerSheet(accent: accent)
+                .presentationDetents([.height(340)])
+                .presentationDragIndicator(.visible)
+        }
+        .sheet(item: $store.detailTrack) { dTrack in
+            TrackDetailSheet(store: store, track: dTrack)
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
+        }
+    }
+
+    private func headerBar(track: TrackItem?, accent: Color) -> some View {
+        HStack(spacing: 8) {
+            Button {
+                store.nowPlayingOpen = false
+            } label: {
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 18, weight: .semibold))
+                    .foregroundColor(.white)
+                    .frame(width: 36, height: 36)
+            }
+
+            Spacer()
+
+            Button {
+                store.probeCurrentTrackSources(force: false)
+                store.sourceSheetOpen = true
+            } label: {
+                HStack(spacing: 6) {
+                    Text(pillLabel)
+                        .font(.system(size: 12, weight: .semibold))
+                        .lineLimit(1)
+                        .foregroundColor(.white)
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundColor(.white.opacity(0.85))
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .background(Capsule().fill(Color.white.opacity(0.14)))
+            }
+
+            Spacer()
+
+            if let t = track {
+                HStack(spacing: 4) {
+                    Button {
+                        store.probeCurrentTrackSources(force: false)
+                        store.detailTrack = t
+                    } label: {
+                        Image(systemName: "info.circle")
+                            .font(.system(size: 19))
+                            .foregroundColor(.white.opacity(0.9))
+                            .frame(width: 34, height: 34)
+                    }
+                    CircularDownloadButton(
+                        isDownloaded: store.downloadedTracks.contains { $0.id == t.id },
+                        progress: store.downloadProgress[t.id],
+                        accent: accent,
+                        size: 36
+                    ) {
+                        store.downloadTrack(t)
+                    }
+                }
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.top, 10)
+        .padding(.bottom, 6)
+    }
+
+    private var pillLabel: String {
+        if store.isResolving { return "Đang dò nguồn..." }
+        if !store.qualityBadge.isEmpty && !store.sourceLabel.isEmpty {
+            return "\(store.qualityBadge) · \(store.sourceLabel)"
+        }
+        if !store.qualityBadge.isEmpty { return store.qualityBadge }
+        return "Chọn nguồn phát"
+    }
+
+    private func playerBody(track: TrackItem?, accent: Color) -> some View {
+        ScrollView(showsIndicators: false) {
+            VStack(spacing: 18) {
+                AsyncArtworkView(urlString: track?.thumb, cornerRadius: 20, fallbackIcon: "music.note")
+                    .frame(maxWidth: 330)
+                    .aspectRatio(1, contentMode: .fit)
+                    .shadow(color: .black.opacity(0.55), radius: 24, y: 12)
+                    .padding(.top, 14)
+                    .padding(.horizontal, 28)
+
+                if let t = track {
+                    HStack(alignment: .center, spacing: 12) {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(t.title)
+                                .font(.system(size: 22, weight: .bold))
+                                .foregroundColor(.white)
+                                .lineLimit(2)
+                            Text(t.artist)
+                                .font(.system(size: 15))
+                                .foregroundColor(.white.opacity(0.75))
+                                .lineLimit(1)
+                        }
+                        Spacer()
+                        Button {
+                            store.toggleLike(t)
+                        } label: {
+                            let liked = store.likedIds.contains(t.id)
+                            Image(systemName: liked ? "heart.fill" : "heart")
+                                .font(.system(size: 22))
+                                .foregroundColor(liked ? accent : .white.opacity(0.85))
+                                .frame(width: 40, height: 40)
+                        }
+                    }
+                    .padding(.horizontal, 24)
+                }
+
+                // Scrubber + Time labels
+                VStack(spacing: 6) {
+                    let dur = max(store.durationMs, 1)
+                    let liveFrac = Double(store.positionMs) / Double(dur)
+                    let shownFrac = draggingFraction ?? min(max(liveFrac, 0), 1)
+                    Slider(
+                        value: Binding(
+                            get: { shownFrac },
+                            set: { draggingFraction = $0 }
+                        ),
+                        in: 0...1,
+                        onEditingChanged: { editing in
+                            if !editing, let val = draggingFraction {
+                                store.seekToFraction(Float(val))
+                                draggingFraction = nil
+                            }
+                        }
+                    )
+                    .tint(.white)
+
+                    HStack {
+                        let shownMs = draggingFraction.map { Int64($0 * Double(store.durationMs)) } ?? store.positionMs
+                        Text(formatTimeMs(shownMs))
+                        Spacer()
+                        Text(formatTimeMs(store.durationMs))
+                    }
+                    .font(.system(size: 12).monospacedDigit())
+                    .foregroundColor(.white.opacity(0.68))
+                }
+                .padding(.horizontal, 24)
+
+                // Transport buttons
+                HStack(spacing: 22) {
+                    Button { store.toggleShuffle() } label: {
+                        Image(systemName: "shuffle")
+                            .font(.system(size: 19, weight: .semibold))
+                            .foregroundColor(store.shuffleEnabled ? accent : .white.opacity(0.72))
+                            .frame(width: 40, height: 40)
+                    }
+                    Button { store.prevTrack() } label: {
+                        Image(systemName: "backward.end.fill")
+                            .font(.system(size: 26))
+                            .foregroundColor(.white)
+                            .frame(width: 48, height: 48)
+                    }
+                    Button { store.togglePlayPause() } label: {
+                        ZStack {
+                            Circle()
+                                .fill(Color.white)
+                                .frame(width: 68, height: 68)
+                            if store.isResolving || store.isBuffering {
+                                ProgressView().tint(.black)
+                            } else {
+                                Image(systemName: store.isPlaying ? "pause.fill" : "play.fill")
+                                    .font(.system(size: 28))
+                                    .foregroundColor(.black)
+                                    .offset(x: store.isPlaying ? 0 : 2)
+                            }
+                        }
+                    }
+                    Button { store.nextTrack() } label: {
+                        Image(systemName: "forward.end.fill")
+                            .font(.system(size: 26))
+                            .foregroundColor(.white)
+                            .frame(width: 48, height: 48)
+                    }
+                    Button { store.toggleRepeatOne() } label: {
+                        Image(systemName: "repeat.1")
+                            .font(.system(size: 19, weight: .semibold))
+                            .foregroundColor(store.repeatOne ? accent : .white.opacity(0.72))
+                            .frame(width: 40, height: 40)
+                    }
+                }
+
+                // Quick feature chips matching PC / Android
+                HStack(spacing: 10) {
+                    Button {
+                        let nextSpeed: Float
+                        switch store.settings.playbackSpeed {
+                        case ..<0.9: nextSpeed = 1.0
+                        case 0.9..<1.15: nextSpeed = 1.25
+                        case 1.15..<1.4: nextSpeed = 1.5
+                        default: nextSpeed = 0.85
+                        }
+                        store.updateSettings { $0.playbackSpeed = nextSpeed }
+                    } label: {
+                        Text(String(format: "%.2gx", store.settings.playbackSpeed))
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 7)
+                            .background(Capsule().fill(Color.white.opacity(0.12)))
+                    }
+
+                    Button { store.cycleAbLoop() } label: {
+                        let active = store.abLoopStartMs != nil
+                        let txt: String = {
+                            if store.abLoopStartMs != nil && store.abLoopEndMs != nil { return "A-B Bật" }
+                            if store.abLoopStartMs != nil { return "A -> ?" }
+                            return "A-B"
+                        }()
+                        Text(txt)
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 7)
+                            .background(Capsule().fill(active ? accent.opacity(0.36) : Color.white.opacity(0.12)))
+                    }
+
+                    Button { showSleepSheet = true } label: {
+                        let active = store.sleepTimerRemainingMs > 0 || store.sleepAfterCurrentTrack
+                        let txt: String = {
+                            if store.sleepAfterCurrentTrack { return "Hết bài" }
+                            if store.sleepTimerRemainingMs > 0 {
+                                return "\(max(1, store.sleepTimerRemainingMs / 60_000))p"
+                            }
+                            return "Hẹn giờ"
+                        }()
+                        Text(txt)
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 7)
+                            .background(Capsule().fill(active ? accent.opacity(0.36) : Color.white.opacity(0.12)))
+                    }
+
+                    Button {
+                        store.nowPlayingOpen = false
+                        store.selectTab(.SETTINGS)
+                        store.settingsSection = "sound"
+                    } label: {
+                        Text("EQ")
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 7)
+                            .background(Capsule().fill(Color.white.opacity(0.12)))
+                    }
+                }
+                .padding(.bottom, 16)
+            }
+        }
+    }
+
+    private func upNextBody(accent: Color) -> some View {
+        ScrollView {
+            LazyVStack(spacing: 4) {
+                ForEach(Array(store.queue.enumerated()), id: \.offset) { idx, t in
+                    TrackRowView(
+                        track: t,
+                        highlight: idx == store.queueIndex,
+                        accent: accent,
+                        isDownloaded: store.downloadedTracks.contains { $0.id == t.id },
+                        downloadProgress: store.downloadProgress[t.id],
+                        onDownload: { store.downloadTrack(t) },
+                        onInfo: {
+                            store.probeCurrentTrackSources(force: false)
+                            store.detailTrack = t
+                        }
+                    ) {
+                        store.playQueue(store.queue, startIndex: idx)
+                    }
+                }
+            }
+            .padding(.vertical, 8)
+        }
+    }
+
+    private func bottomTabs(accent: Color) -> some View {
+        HStack {
+            ForEach(NowPlayingInnerTab.allCases, id: \.self) { t in
+                Button {
+                    innerTab = t
+                } label: {
+                    VStack(spacing: 4) {
+                        Text(t.rawValue)
+                            .font(.system(size: 12, weight: innerTab == t ? .bold : .medium))
+                            .foregroundColor(innerTab == t ? .white : AppColors.textSecondary)
+                        Rectangle()
+                            .fill(innerTab == t ? accent : Color.clear)
+                            .frame(width: 28, height: 2.5)
+                            .cornerRadius(2)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 10)
+                }
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.bottom, 6)
+    }
+
+    private func sleepTimerSheet(accent: Color) -> some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("Hẹn giờ tắt nhạc")
+                .font(.system(size: 19, weight: .bold))
+                .foregroundColor(.white)
+            let presets: [(Int, String)] = [(0, "Tắt hẹn giờ"), (10, "10 phút"), (15, "15 phút"), (30, "30 phút"), (45, "45 phút"), (60, "60 phút")]
+            LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 10) {
+                ForEach(presets, id: \.0) { mins, label in
+                    Button {
+                        store.setSleepTimerMinutes(mins)
+                        showSleepSheet = false
+                    } label: {
+                        Text(label)
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundColor(.white)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 10)
+                            .background(RoundedRectangle(cornerRadius: 12).fill(Color.white.opacity(0.09)))
+                    }
+                }
+            }
+            Button {
+                store.setSleepAfterCurrentTrack(!store.sleepAfterCurrentTrack)
+                showSleepSheet = false
+            } label: {
+                Text(store.sleepAfterCurrentTrack ? "Đang chọn: Tắt sau khi hết bài này" : "Tắt sau khi hết bài này")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundColor(.white)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 11)
+                    .background(RoundedRectangle(cornerRadius: 12).fill(store.sleepAfterCurrentTrack ? accent.opacity(0.35) : Color.white.opacity(0.09)))
+            }
+            Spacer()
+        }
+        .padding(20)
+        .background(Color(hex: 0x101218).ignoresSafeArea())
+        .preferredColorScheme(.dark)
+    }
+}
+
+struct SourceSwitcherSheet: View {
+    @ObservedObject var store: PlayerStore
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            List {
+                if store.probingSources {
+                    HStack(spacing: 10) {
+                        ProgressView().tint(store.accentColor)
+                        Text("Đang kiểm tra các nguồn lossless...")
+                            .foregroundColor(AppColors.textSecondary)
+                    }
+                    .listRowBackground(Color.white.opacity(0.05))
+                }
+
+                Section("Tự động") {
+                    Button {
+                        store.switchActiveSource(.AUTO)
+                        dismiss()
+                    } label: {
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Tự động (Lossless ưu tiên)")
+                                    .font(.system(size: 15, weight: .semibold))
+                                    .foregroundColor(.white)
+                                Text("Qobuz Hi-Res -> Monochrome -> NetEase -> JioSaavn -> YouTube")
+                                    .font(.system(size: 12))
+                                    .foregroundColor(AppColors.textSecondary)
+                            }
+                            Spacer()
+                            if store.activeSourceOverride == .AUTO {
+                                Image(systemName: "checkmark").foregroundColor(store.accentColor)
+                            }
+                        }
+                    }
+                    .listRowBackground(Color.white.opacity(0.06))
+                }
+
+                Section("Nguồn khả dụng") {
+                    let allSources: [AudioSourceId] = [.QOBUZ_HIRES, .MONOCHROME, .NETEASE, .JIOSAAVN, .YOUTUBE]
+                    ForEach(allSources) { sid in
+                        let cand = store.availableSources.first { $0.sourceId == sid }
+                        let trace = store.resolveTrace.first { $0.sourceId == sid }
+                        let isCurrent = store.activeAudio?.sourceId == sid
+                        Button {
+                            store.switchActiveSource(sid)
+                            dismiss()
+                        } label: {
+                            HStack {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(sid.label)
+                                        .font(.system(size: 14.5, weight: .semibold))
+                                        .foregroundColor(.white)
+                                    if let c = cand {
+                                        Text(c.qualityBadge())
+                                            .font(.system(size: 12, weight: .medium))
+                                            .foregroundColor(c.lossless ? AppColors.spotifyGreen : store.accentColor)
+                                    } else if let tr = trace {
+                                        Text("\(tr.outcome) (\(tr.elapsedMs)ms)")
+                                            .font(.system(size: 12))
+                                            .foregroundColor(AppColors.textSecondary)
+                                    } else {
+                                        Text("Chạm để chuyển sang nguồn này")
+                                            .font(.system(size: 12))
+                                            .foregroundColor(AppColors.textSecondary)
+                                    }
+                                }
+                                Spacer()
+                                if isCurrent {
+                                    Image(systemName: "checkmark.circle.fill").foregroundColor(store.accentColor)
+                                }
+                            }
+                        }
+                        .listRowBackground(Color.white.opacity(0.06))
+                    }
+                }
+            }
+            .scrollContentBackground(.hidden)
+            .background(Color(hex: 0x0E1016))
+            .navigationTitle("Chuyển nguồn phát")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Quét lại") { store.probeCurrentTrackSources(force: true) }
+                        .foregroundColor(store.accentColor)
+                }
+            }
+        }
+        .preferredColorScheme(.dark)
+    }
+}
+
+struct TrackDetailSheet: View {
+    @ObservedObject var store: PlayerStore
+    let track: TrackItem
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        let active = store.activeAudio
+        NavigationStack {
+            List {
+                Section {
+                    HStack(spacing: 14) {
+                        AsyncArtworkView(urlString: track.thumb, cornerRadius: 12)
+                            .frame(width: 68, height: 68)
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(track.title)
+                                .font(.system(size: 17, weight: .bold))
+                                .foregroundColor(.white)
+                            Text(track.artist)
+                                .font(.system(size: 13.5))
+                                .foregroundColor(AppColors.textSecondary)
+                            if let alb = track.album, !alb.isEmpty {
+                                Text("Album: \(alb)")
+                                    .font(.system(size: 12))
+                                    .foregroundColor(AppColors.textMuted)
+                            }
+                        }
+                    }
+                }
+                .listRowBackground(Color.white.opacity(0.05))
+
+                Section("Thông tin luồng phát") {
+                    detailRow("Trạng thái", active != nil ? active!.qualityBadge() : "Chưa phát")
+                    detailRow("Nguồn", active?.sourceLabel ?? track.sourceTag)
+                    if let sr = active?.sampleRate, sr > 0 {
+                        detailRow("Tần số / Bit", "\(active?.bitDepth ?? 16)-bit / \(sr) Hz")
+                    }
+                    if let sz = active?.sizeBytes, sz > 0 {
+                        detailRow("Dung lượng", String(format: "%.2f MB", Double(sz) / 1_048_576.0))
+                    }
+                    if let host = active?.streamHost {
+                        detailRow("Máy chủ", host)
+                    }
+                    detailRow("Mã định danh", track.id)
+                    if let isrc = track.isrc { detailRow("ISRC", isrc) }
+                    if store.resolveMs > 0 { detailRow("Thời gian dò", "\(store.resolveMs) ms") }
+                }
+                .listRowBackground(Color.white.opacity(0.05))
+
+                if !store.resolveTrace.isEmpty {
+                    Section("Nhật ký dò nguồn") {
+                        ForEach(store.resolveTrace) { entry in
+                            HStack {
+                                Image(systemName: entry.matched ? "checkmark.circle.fill" : "xmark.circle")
+                                    .foregroundColor(entry.matched ? AppColors.spotifyGreen : AppColors.textMuted)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(entry.sourceName)
+                                        .font(.system(size: 14, weight: .semibold))
+                                        .foregroundColor(.white)
+                                    Text("\(entry.outcome) · \(entry.elapsedMs)ms")
+                                        .font(.system(size: 12))
+                                        .foregroundColor(AppColors.textSecondary)
+                                }
+                            }
+                            .listRowBackground(Color.white.opacity(0.05))
+                        }
+                    }
+                }
+            }
+            .scrollContentBackground(.hidden)
+            .background(Color(hex: 0x0E1016))
+            .navigationTitle("Chi tiết bài hát")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Đóng") { dismiss() }
+                }
+            }
+        }
+        .preferredColorScheme(.dark)
+    }
+
+    private func detailRow(_ k: String, _ v: String) -> some View {
+        HStack {
+            Text(k).foregroundColor(AppColors.textSecondary)
+            Spacer()
+            Text(v).foregroundColor(.white).multilineTextAlignment(.trailing)
+        }
+        .font(.system(size: 13.5))
+    }
+}
+
+private extension TrackItem {
+    var sourceTag: String { isSpotify ? "Spotify" : "YouTube Music" }
+}
+
+func formatTimeMs(_ ms: Int64) -> String {
+    let totalSec = max(Int(ms / 1000), 0)
+    let m = totalSec / 60
+    let s = totalSec % 60
+    return String(format: "%d:%02d", m, s)
+}

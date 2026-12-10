@@ -1,0 +1,295 @@
+import Foundation
+
+enum PlatformMode: String, Codable, CaseIterable, Hashable {
+    case YOUTUBE
+    case SPOTIFY
+}
+
+enum MainTab: String, CaseIterable, Hashable {
+    case HOME
+    case SEARCH
+    case LIBRARY
+    case SETTINGS
+
+    var title: String {
+        switch self {
+        case .HOME: return "Trang chủ"
+        case .SEARCH: return "Tìm kiếm"
+        case .LIBRARY: return "Thư viện"
+        case .SETTINGS: return "Cài đặt"
+        }
+    }
+
+    var systemIcon: String {
+        switch self {
+        case .HOME: return "house.fill"
+        case .SEARCH: return "magnifyingglass"
+        case .LIBRARY: return "music.note.list"
+        case .SETTINGS: return "gearshape.fill"
+        }
+    }
+}
+
+enum AudioQualityMode: String, Codable, CaseIterable, Hashable {
+    case AUTO_LOSSLESS
+    case YTM_ONLY
+}
+
+enum AudioSourceId: String, Codable, CaseIterable, Hashable, Identifiable {
+    case AUTO = "auto"
+    case QOBUZ_HIRES = "qobuz_hires"
+    case MONOCHROME = "monochrome"
+    case NETEASE = "netease"
+    case JIOSAAVN = "jiosaavn"
+    case YOUTUBE = "youtube"
+    case OFFLINE = "offline"
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .AUTO: return "Tự động (Lossless ưu tiên)"
+        case .QOBUZ_HIRES: return "Qobuz Hi-Res (24-bit FLAC)"
+        case .MONOCHROME: return "Monochrome (Tidal FLAC)"
+        case .NETEASE: return "NetEase (FLAC / 320k)"
+        case .JIOSAAVN: return "JioSaavn (320k HQ)"
+        case .YOUTUBE: return "YouTube Music Direct"
+        case .OFFLINE: return "Offline (Đã tải)"
+        }
+    }
+}
+
+struct TrackItem: Codable, Hashable, Identifiable {
+    var id: String = ""
+    var title: String = ""
+    var artist: String = ""
+    var album: String? = nil
+    var thumb: String? = nil
+    var durationSec: Int? = nil
+    var duration: Int? = nil
+    var explicit: Bool = false
+    var spotify: Bool = false
+    var isrc: String? = nil
+    var localPath: String? = nil
+
+    enum CodingKeys: String, CodingKey {
+        case id, title, artist, album, thumb
+        case durationSec = "duration_sec"
+        case duration, explicit, spotify, isrc
+        case localPath = "local_path"
+    }
+
+    var effectiveDurationSec: Int {
+        durationSec ?? duration ?? 0
+    }
+
+    var isSpotify: Bool {
+        spotify || id.hasPrefix("sp:")
+    }
+
+    var spotifyTrackId: String {
+        id.hasPrefix("sp:") ? String(id.dropFirst(3)) : id
+    }
+}
+
+struct CardItem: Codable, Hashable, Identifiable {
+    var title: String = ""
+    var subtitle: String = ""
+    var thumb: String? = nil
+    var kind: String = ""
+    var id: String = ""
+    var round: Bool = false
+    var track: TrackItem? = nil
+
+    var uniqueKey: String { "\(kind):\(id):\(title)" }
+}
+
+struct ShelfItem: Codable, Hashable, Identifiable {
+    var title: String = ""
+    var cards: [CardItem] = []
+    var tracks: [TrackItem] = []
+
+    var id: String { title + ":" + String(cards.count) }
+}
+
+struct SuggestTerm: Codable, Hashable, Identifiable {
+    var text: String = ""
+    var forget: String? = nil
+
+    var id: String { text }
+}
+
+struct SuggestResponse: Codable, Hashable {
+    var suggestions: [SuggestTerm] = []
+    var hits: [CardItem] = []
+}
+
+struct SearchResponse: Codable, Hashable {
+    var query: String = ""
+    var tracks: [TrackItem] = []
+    var albums: [CardItem] = []
+    var artists: [CardItem] = []
+    var playlists: [CardItem] = []
+}
+
+struct YtmHomeResponse: Codable, Hashable {
+    var quickPicks: [TrackItem] = []
+    var shelves: [ShelfItem] = []
+
+    enum CodingKeys: String, CodingKey {
+        case quickPicks = "quick_picks"
+        case shelves
+    }
+}
+
+struct SpotifyHomeResponse: Codable, Hashable {
+    var greeting: String = ""
+    var recommendedTracks: [TrackItem] = []
+    var recentlyPlayed: [TrackItem] = []
+    var shelves: [ShelfItem] = []
+
+    enum CodingKeys: String, CodingKey {
+        case greeting
+        case recommendedTracks = "recommended_tracks"
+        case recentlyPlayed = "recently_played"
+        case shelves
+    }
+}
+
+struct SpotifyLibraryResponse: Codable, Hashable {
+    var likedTotal: Int = 0
+    var likedTracks: [TrackItem] = []
+    var playlists: [CardItem] = []
+
+    enum CodingKeys: String, CodingKey {
+        case likedTotal = "liked_total"
+        case likedTracks = "liked_tracks"
+        case playlists
+    }
+}
+
+struct YtmLibraryResponse: Codable, Hashable {
+    var liked: [TrackItem] = []
+    var playlists: [CardItem] = []
+}
+
+struct CollectionDetail: Codable, Hashable, Identifiable {
+    var id: String = ""
+    var kind: String = ""
+    var title: String = ""
+    var subtitle: String = ""
+    var thumb: String? = nil
+    var tracks: [TrackItem] = []
+    var platform: PlatformMode = .YOUTUBE
+}
+
+struct LyricWord: Codable, Hashable, Identifiable {
+    var startMs: Int64 = 0
+    var durMs: Int64 = 0
+    var text: String = ""
+    var isBg: Bool = false
+
+    var id: String { "\(startMs):\(isBg ? 1 : 0):\(text)" }
+
+    enum CodingKeys: String, CodingKey {
+        case startMs = "start_ms"
+        case durMs = "dur_ms"
+        case text
+        case isBg = "is_bg"
+    }
+}
+
+struct LyricLine: Codable, Hashable, Identifiable {
+    var startMs: Int64 = 0
+    var endMs: Int64 = 0
+    var text: String = ""
+    var translation: String? = nil
+    var words: [LyricWord] = []
+    var instrumental: Bool = false
+    var agent: String? = nil
+
+    var id: String { "\(startMs):\(endMs):\(instrumental ? 1 : 0):\(text)" }
+
+    enum CodingKeys: String, CodingKey {
+        case startMs = "start_ms"
+        case endMs = "end_ms"
+        case text, translation, words, instrumental, agent
+    }
+}
+
+struct LyricsResponse: Codable, Hashable {
+    var lines: [LyricLine] = []
+    var plain: String? = nil
+    var source: String? = nil
+    var isWordSynced: Bool = false
+
+    enum CodingKeys: String, CodingKey {
+        case lines, plain, source
+        case isWordSynced = "is_word_synced"
+    }
+}
+
+struct ResolvedAudio: Hashable, Identifiable {
+    var url: String = ""
+    var codec: String = ""
+    var lossless: Bool = false
+    var bitDepth: Int? = nil
+    var sampleRate: Int? = nil
+    var bitrateKbps: Int? = nil
+    var sourceLabel: String = ""
+    var sourceId: AudioSourceId = .YOUTUBE
+    var durationMs: Int64 = 0
+    var isHls: Bool = false
+    var isLocal: Bool = false
+    var sizeBytes: Int64? = nil
+    var channels: Int? = 2
+    var streamHost: String? = nil
+    var resolveMs: Int64 = 0
+
+    var id: String { "\(sourceId.rawValue):\(url)" }
+
+    func qualityBadge() -> String {
+        if isLocal && !lossless {
+            return codec.isEmpty ? "Offline" : codec
+        }
+        var out = ""
+        if lossless {
+            out += codec.isEmpty ? "FLAC" : codec
+            if let b = bitDepth, let sr = sampleRate, sr > 0 {
+                out += String(format: " %db/%.1fk", b, Double(sr) / 1000.0)
+            }
+        } else {
+            out += codec.isEmpty ? "HQ" : codec
+            if let br = bitrateKbps, br > 0 {
+                out += " \(br)k"
+            }
+        }
+        if isLocal {
+            out += " · Offline"
+        }
+        return out
+    }
+}
+
+struct ResolveTraceEntry: Hashable, Identifiable {
+    var sourceId: AudioSourceId
+    var sourceName: String
+    var elapsedMs: Int64
+    var matched: Bool
+    var outcome: String
+
+    var id: String { sourceId.rawValue }
+}
+
+struct ResolveResult: Hashable {
+    var selected: ResolvedAudio
+    var candidates: [ResolvedAudio] = []
+    var trace: [ResolveTraceEntry] = []
+    var totalMs: Int64 = 0
+}
+
+enum NowPlayingInnerTab: String, CaseIterable, Hashable {
+    case PLAYER = "TRÌNH PHÁT"
+    case UP_NEXT = "TIẾP THEO"
+    case LYRICS = "LỜI BÀI HÁT"
+}

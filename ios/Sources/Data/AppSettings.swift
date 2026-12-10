@@ -1,0 +1,127 @@
+import Foundation
+
+enum ThemePreset: String, Codable, CaseIterable, Hashable, Identifiable {
+    case DEFAULT
+    case KAWARP
+    case SPOTIFY_DARK
+    case AMOLED
+    case OCEAN
+    case SUNSET
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .DEFAULT: return "Mặc định"
+        case .KAWARP: return "Kawarp Glow"
+        case .SPOTIFY_DARK: return "Spotify Dark"
+        case .AMOLED: return "AMOLED Đen tuyệt đối"
+        case .OCEAN: return "Ocean Blue"
+        case .SUNSET: return "Sunset Warm"
+        }
+    }
+}
+
+enum EqPreset: String, Codable, CaseIterable, Hashable, Identifiable {
+    case FLAT
+    case BASS_BOOST
+    case VOCAL
+    case ROCK
+    case POP
+    case JAZZ
+    case ELECTRONIC
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .FLAT: return "Mặc định (Flat)"
+        case .BASS_BOOST: return "Tăng Bass"
+        case .VOCAL: return "Giọng hát (Vocal)"
+        case .ROCK: return "Rock"
+        case .POP: return "Pop"
+        case .JAZZ: return "Jazz"
+        case .ELECTRONIC: return "Electronic"
+        }
+    }
+
+    var bandMillibels: [Int] {
+        switch self {
+        case .FLAT: return [0, 0, 0, 0, 0]
+        case .BASS_BOOST: return [550, 350, 0, 100, 200]
+        case .VOCAL: return [-150, 100, 450, 350, 100]
+        case .ROCK: return [400, 200, -100, 300, 450]
+        case .POP: return [-100, 250, 400, 200, -100]
+        case .JAZZ: return [300, 150, -150, 200, 350]
+        case .ELECTRONIC: return [450, 300, 0, 250, 450]
+        }
+    }
+}
+
+struct AppSettings: Codable, Hashable {
+    // 1. Listening - Playback
+    var qualityMode: AudioQualityMode = .AUTO_LOSSLESS
+    var autoplay: Bool = true
+    var playbackSpeed: Float = 1.0
+
+    // 2. Listening - Sound & EQ
+    var normalizeVolume: Bool = true
+    var eqEnabled: Bool = false
+    var eqPreset: EqPreset = .FLAT
+    var eqBandsMb: [Int] = [0, 0, 0, 0, 0]
+    var bassBoostStrength: Int = 0
+
+    // 3. Listening - Lyrics
+    var lyricsTextScale: Float = 1.0
+    var lyricsBold: Bool = true
+    var lyricsCentered: Bool = false
+    var lyricsGlow: Bool = true
+    var lyricsDimDistant: Bool = true
+    var lyricsBlurDistant: Bool = true
+    var lyricsWordWave: Bool = true
+    var lyricsOffsetMs: Int = 0
+    var lyricsTranslateLang: String = "off"
+
+    // 4. Look & Feel - Themes & Appearance
+    var dynamicColor: Bool = true
+    var kawarpMesh: Bool = true
+    var themePreset: ThemePreset = .KAWARP
+    var showQualityBadge: Bool = true
+    var keepScreenOnLyrics: Bool = true
+
+    // 5. Sources
+    var sourceQobuzHiRes: Bool = true
+    var sourceMonochrome: Bool = true
+    var sourceNetease: Bool = true
+    var sourceJiosaavn: Bool = true
+
+    func clamped() -> AppSettings {
+        var copy = self
+        copy.playbackSpeed = min(max(playbackSpeed, 0.75), 2.0)
+        copy.bassBoostStrength = min(max(bassBoostStrength, 0), 1000)
+        copy.lyricsTextScale = min(max(lyricsTextScale, 0.7), 1.6)
+        copy.lyricsOffsetMs = min(max(lyricsOffsetMs, -2000), 2000)
+        if eqBandsMb.count == 5 {
+            copy.eqBandsMb = eqBandsMb.map { min(max($0, -1200), 1200) }
+        } else {
+            copy.eqBandsMb = [0, 0, 0, 0, 0]
+        }
+        return copy
+    }
+
+    private static let key = "app_settings_v1"
+
+    static func load(defaults: UserDefaults = .standard) -> AppSettings {
+        guard let data = defaults.data(forKey: key),
+              let decoded = try? JSONDecoder().decode(AppSettings.self, from: data) else {
+            return AppSettings()
+        }
+        return decoded.clamped()
+    }
+
+    static func save(_ settings: AppSettings, defaults: UserDefaults = .standard) {
+        if let data = try? JSONEncoder().encode(settings.clamped()) {
+            defaults.set(data, forKey: key)
+        }
+    }
+}

@@ -1,0 +1,686 @@
+import SwiftUI
+
+struct TopPlatformHeader: View {
+    @ObservedObject var store: PlayerStore
+
+    var body: some View {
+        let isSp = store.platform == .SPOTIFY
+        let signedIn = isSp ? store.spotifySignedIn : store.ytmSignedIn
+        let accent = isSp ? AppColors.spotifyGreen : AppColors.ytmAccent
+
+        HStack(spacing: 10) {
+            PlatformLogoBadge(platform: store.platform, size: 28)
+
+            // Segmented YT / Spotify Switcher
+            HStack(spacing: 2) {
+                platformTabButton("YT", target: .YOUTUBE, active: store.platform == .YOUTUBE, color: AppColors.ytmAccent)
+                platformTabButton("Spotify", target: .SPOTIFY, active: store.platform == .SPOTIFY, color: AppColors.spotifyGreen)
+            }
+            .padding(3)
+            .background(Capsule().fill(Color.white.opacity(0.08)))
+
+            Spacer()
+
+            Text(store.settings.qualityMode == .AUTO_LOSSLESS ? "FLAC" : "YTM")
+                .font(.system(size: 11, weight: .bold))
+                .foregroundColor(store.accentColor)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .background(Capsule().fill(store.accentColor.opacity(0.18)))
+
+            Button {
+                store.openLogin(store.platform)
+            } label: {
+                ZStack(alignment: .bottomTrailing) {
+                    Image(systemName: signedIn ? "person.crop.circle.fill" : "person.crop.circle")
+                        .font(.system(size: 21))
+                        .foregroundColor(signedIn ? accent : AppColors.textSecondary)
+                    if signedIn {
+                        Circle()
+                            .fill(accent)
+                            .frame(width: 7, height: 7)
+                    }
+                }
+                .frame(width: 30, height: 30)
+            }
+
+            Button {
+                store.refreshAll()
+            } label: {
+                Image(systemName: "arrow.clockwise")
+                    .font(.system(size: 17, weight: .semibold))
+                    .foregroundColor(AppColors.textSecondary)
+                    .frame(width: 30, height: 30)
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 8)
+    }
+
+    private func platformTabButton(_ title: String, target: PlatformMode, active: Bool, color: Color) -> some View {
+        Button {
+            store.switchPlatform(to: target)
+        } label: {
+            Text(title)
+                .font(.system(size: 12.5, weight: .bold))
+                .foregroundColor(active ? (target == .SPOTIFY ? .black : .white) : AppColors.textSecondary)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 5)
+                .background(Capsule().fill(active ? color : Color.clear))
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+struct HomeScreen: View {
+    @ObservedObject var store: PlayerStore
+
+    var body: some View {
+        let accent = store.accentColor
+        ScrollView(showsIndicators: false) {
+            LazyVStack(alignment: .leading, spacing: 14) {
+                if let err = store.error {
+                    ErrorBannerView(message: err) { store.refreshAll() }
+                        .padding(.horizontal, 16)
+                }
+
+                if store.platform == .YOUTUBE {
+                    let moods = ["Tất cả", "Thư giãn", "Nạp năng lượng", "Tập thể dục", "Tập trung", "Đi làm"]
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach(moods, id: \.self) { mood in
+                                let sel = store.selectedYtmMood == mood
+                                Button { store.selectYtmMood(mood) } label: {
+                                    Text(mood)
+                                        .font(.system(size: 13, weight: sel ? .bold : .medium))
+                                        .foregroundColor(sel ? .white : AppColors.textSecondary)
+                                        .padding(.horizontal, 14)
+                                        .padding(.vertical, 7)
+                                        .background(Capsule().fill(sel ? accent : Color.white.opacity(0.08)))
+                                }
+                            }
+                        }
+                        .padding(.horizontal, 16)
+                    }
+
+                    if store.loadingHome && store.ytmHome.shelves.isEmpty && store.ytmHome.quickPicks.isEmpty {
+                        loadingSpinner(accent: accent)
+                    }
+
+                    if !store.ytmHome.quickPicks.isEmpty {
+                        SectionHeaderView(title: "Lựa chọn nhanh")
+                        ForEach(Array(store.ytmHome.quickPicks.enumerated()), id: \.offset) { idx, t in
+                            trackRow(t, queue: store.ytmHome.quickPicks, idx: idx, accent: accent)
+                        }
+                    }
+
+                    ForEach(store.ytmHome.shelves) { shelf in
+                        if !shelf.cards.isEmpty {
+                            SectionHeaderView(title: shelf.title)
+                            CardShelfRow(cards: shelf.cards) { store.openCard($0) }
+                        } else if !shelf.tracks.isEmpty {
+                            SectionHeaderView(title: shelf.title)
+                            ForEach(Array(shelf.tracks.prefix(6).enumerated()), id: \.offset) { idx, t in
+                                trackRow(t, queue: shelf.tracks, idx: idx, accent: accent)
+                            }
+                        }
+                    }
+                } else {
+                    let spHome = store.spotifyHome
+                    if !spHome.greeting.isEmpty {
+                        Text(spHome.greeting)
+                            .font(.system(size: 24, weight: .bold))
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 16)
+                    }
+
+                    let filters = ["Tất cả", "Nhạc", "Playlist"]
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach(filters, id: \.self) { f in
+                                let sel = store.selectedSpotifyFilter == f
+                                Button { store.selectSpotifyFilter(f) } label: {
+                                    Text(f)
+                                        .font(.system(size: 13, weight: sel ? .bold : .medium))
+                                        .foregroundColor(sel ? .black : AppColors.textSecondary)
+                                        .padding(.horizontal, 14)
+                                        .padding(.vertical, 7)
+                                        .background(Capsule().fill(sel ? AppColors.spotifyGreen : Color.white.opacity(0.08)))
+                                }
+                            }
+                        }
+                        .padding(.horizontal, 16)
+                    }
+
+                    if store.loadingHome && spHome.shelves.isEmpty && spHome.recommendedTracks.isEmpty {
+                        loadingSpinner(accent: AppColors.spotifyGreen)
+                    }
+
+                    if (store.selectedSpotifyFilter == "Tất cả" || store.selectedSpotifyFilter == "Nhạc"),
+                       !spHome.recommendedTracks.isEmpty {
+                        SectionHeaderView(title: "Gợi ý hôm nay")
+                        ForEach(Array(spHome.recommendedTracks.enumerated()), id: \.offset) { idx, t in
+                            trackRow(t, queue: spHome.recommendedTracks, idx: idx, accent: AppColors.spotifyGreen)
+                        }
+                    }
+
+                    if store.selectedSpotifyFilter == "Tất cả" || store.selectedSpotifyFilter == "Playlist" {
+                        ForEach(spHome.shelves) { shelf in
+                            let filteredCards = store.selectedSpotifyFilter == "Playlist"
+                                ? shelf.cards.filter { $0.kind == "playlist" || $0.kind == "album" }
+                                : shelf.cards
+                            if !filteredCards.isEmpty {
+                                SectionHeaderView(title: shelf.title)
+                                CardShelfRow(cards: filteredCards) { store.openCard($0) }
+                            }
+                        }
+                    }
+                }
+            }
+            .padding(.top, 4)
+            .padding(.bottom, 150)
+        }
+    }
+
+    private func trackRow(_ t: TrackItem, queue: [TrackItem], idx: Int, accent: Color) -> some View {
+        TrackRowView(
+            track: t,
+            highlight: store.currentTrack?.id == t.id,
+            accent: accent,
+            isDownloaded: store.downloadedTracks.contains { $0.id == t.id },
+            downloadProgress: store.downloadProgress[t.id],
+            onDownload: { store.downloadTrack(t) },
+            onInfo: {
+                store.probeCurrentTrackSources(force: false)
+                store.detailTrack = t
+            }
+        ) {
+            store.playQueue(queue, startIndex: idx)
+        }
+    }
+
+    private func loadingSpinner(accent: Color) -> some View {
+        HStack {
+            Spacer()
+            ProgressView().tint(accent).padding(24)
+            Spacer()
+        }
+    }
+}
+
+struct SearchScreen: View {
+    @ObservedObject var store: PlayerStore
+
+    var body: some View {
+        let accent = store.accentColor
+        let placeholder = store.platform == .SPOTIFY
+            ? "Tìm bài hát, nghệ sĩ trên Spotify..."
+            : "Tìm bài hát, album trên YouTube Music..."
+
+        VStack(spacing: 0) {
+            HStack(spacing: 10) {
+                Image(systemName: "magnifyingglass")
+                    .foregroundColor(AppColors.textSecondary)
+                TextField(
+                    "",
+                    text: Binding(
+                        get: { store.searchQuery },
+                        set: { store.onSearchQueryChanged($0) }
+                    ),
+                    prompt: Text(placeholder).foregroundColor(AppColors.textSecondary)
+                )
+                .foregroundColor(.white)
+                .font(.system(size: 15))
+                .submitLabel(.search)
+                .onSubmit { store.submitSearch() }
+                .autocorrectionDisabled(true)
+                .textInputAutocapitalization(.never)
+
+                if !store.searchQuery.isEmpty {
+                    Button {
+                        store.onSearchQueryChanged("")
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .foregroundColor(AppColors.textSecondary)
+                    }
+                }
+            }
+            .padding(.horizontal, 14)
+            .frame(height: 44)
+            .background(RoundedRectangle(cornerRadius: 22).fill(Color.white.opacity(0.09)))
+            .padding(.horizontal, 16)
+            .padding(.vertical, 6)
+
+            ScrollView(showsIndicators: false) {
+                LazyVStack(alignment: .leading, spacing: 6) {
+                    if let err = store.error {
+                        ErrorBannerView(message: err) { store.retrySearch() }
+                            .padding(.horizontal, 16)
+                            .padding(.top, 4)
+                    }
+
+                    if store.loadingSearch {
+                        HStack {
+                            Spacer()
+                            ProgressView().tint(accent).padding(24)
+                            Spacer()
+                        }
+                    }
+
+                    if let res = store.searchResults {
+                        if !res.tracks.isEmpty {
+                            SectionHeaderView(title: "Bài hát")
+                            ForEach(Array(res.tracks.enumerated()), id: \.offset) { idx, t in
+                                TrackRowView(
+                                    track: t,
+                                    highlight: store.currentTrack?.id == t.id,
+                                    accent: accent,
+                                    isDownloaded: store.downloadedTracks.contains { $0.id == t.id },
+                                    downloadProgress: store.downloadProgress[t.id],
+                                    onDownload: { store.downloadTrack(t) },
+                                    onInfo: {
+                                        store.probeCurrentTrackSources(force: false)
+                                        store.detailTrack = t
+                                    }
+                                ) {
+                                    store.playQueue(res.tracks, startIndex: idx)
+                                }
+                            }
+                        }
+                        if !res.artists.isEmpty {
+                            SectionHeaderView(title: "Nghệ sĩ")
+                            CardShelfRow(cards: res.artists) { store.openCard($0) }
+                        }
+                        if !res.albums.isEmpty {
+                            SectionHeaderView(title: "Album")
+                            CardShelfRow(cards: res.albums) { store.openCard($0) }
+                        }
+                        if !res.playlists.isEmpty {
+                            SectionHeaderView(title: "Playlist")
+                            CardShelfRow(cards: res.playlists) { store.openCard($0) }
+                        }
+                    } else {
+                        if store.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !store.recentSearches.isEmpty {
+                            SectionHeaderView(title: "Tìm kiếm gần đây")
+                            ForEach(store.recentSearches, id: \.self) { term in
+                                suggestionRow(text: term, isHistory: true) {
+                                    store.submitSearch(term)
+                                }
+                            }
+                        }
+                        ForEach(store.suggest.suggestions) { term in
+                            suggestionRow(text: term.text, isHistory: term.forget != nil) {
+                                store.submitSearch(term.text)
+                            }
+                        }
+                        if !store.suggest.hits.isEmpty {
+                            SectionHeaderView(title: "Kết quả hàng đầu")
+                            ForEach(store.suggest.hits) { hit in
+                                Button { store.openCard(hit) } label: {
+                                    HStack(spacing: 12) {
+                                        AsyncArtworkView(urlString: hit.thumb, cornerRadius: hit.round ? 24 : 8)
+                                            .frame(width: 48, height: 48)
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text(hit.title)
+                                                .font(.system(size: 14.5, weight: .semibold))
+                                                .foregroundColor(.white)
+                                                .lineLimit(1)
+                                            Text(hit.subtitle)
+                                                .font(.system(size: 12.5))
+                                                .foregroundColor(AppColors.textSecondary)
+                                                .lineLimit(1)
+                                        }
+                                        Spacer()
+                                    }
+                                    .padding(.horizontal, 16)
+                                    .padding(.vertical, 6)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+                }
+                .padding(.bottom, 150)
+            }
+        }
+    }
+
+    private func suggestionRow(text: String, isHistory: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 12) {
+                Image(systemName: isHistory ? "clock.arrow.circlepath" : "magnifyingglass")
+                    .font(.system(size: 15))
+                    .foregroundColor(AppColors.textSecondary)
+                    .frame(width: 22)
+                Text(text)
+                    .font(.system(size: 14.5))
+                    .foregroundColor(.white)
+                    .lineLimit(1)
+                Spacer()
+                Image(systemName: "arrow.up.left")
+                    .font(.system(size: 13))
+                    .foregroundColor(AppColors.textMuted)
+            }
+            .padding(.horizontal, 18)
+            .padding(.vertical, 10)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+struct LibraryScreen: View {
+    @ObservedObject var store: PlayerStore
+
+    var body: some View {
+        let accent = store.accentColor
+        let signedIn = store.platform == .SPOTIFY ? store.spotifySignedIn : store.ytmSignedIn
+
+        ScrollView(showsIndicators: false) {
+            LazyVStack(alignment: .leading, spacing: 10) {
+                if !signedIn {
+                    HStack(spacing: 12) {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("Đồng bộ thư viện \(store.platform == .SPOTIFY ? "Spotify" : "YouTube Music")")
+                                .font(.system(size: 15, weight: .bold))
+                                .foregroundColor(.white)
+                            Text("Đăng nhập để xem bài hát đã thích và playlist cá nhân.")
+                                .font(.system(size: 12.5))
+                                .foregroundColor(AppColors.textSecondary)
+                        }
+                        Spacer()
+                        Button {
+                            store.openLogin(store.platform)
+                        } label: {
+                            Text("Đăng nhập")
+                                .font(.system(size: 13, weight: .bold))
+                                .foregroundColor(.black)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 8)
+                                .background(Capsule().fill(.white))
+                        }
+                    }
+                    .padding(14)
+                    .background(RoundedRectangle(cornerRadius: 14).fill(Color.white.opacity(0.07)))
+                    .padding(.horizontal, 16)
+                }
+
+                if !store.downloadedTracks.isEmpty {
+                    SectionHeaderView(title: "Đã tải xuống (\(store.downloadedTracks.count))")
+                    ForEach(Array(store.downloadedTracks.enumerated()), id: \.offset) { idx, t in
+                        TrackRowView(
+                            track: t,
+                            highlight: store.currentTrack?.id == t.id,
+                            accent: accent,
+                            isDownloaded: true,
+                            downloadProgress: store.downloadProgress[t.id],
+                            onDownload: { store.downloadTrack(t) },
+                            onDeleteDownload: { store.deleteDownload(t.id) },
+                            onInfo: {
+                                store.probeCurrentTrackSources(force: false)
+                                store.detailTrack = t
+                            }
+                        ) {
+                            store.playQueue(store.downloadedTracks, startIndex: idx)
+                        }
+                    }
+                }
+
+                let liked = store.platform == .SPOTIFY ? store.spotifyLibrary.likedTracks : store.ytmLibrary.liked
+                let playlists = store.platform == .SPOTIFY ? store.spotifyLibrary.playlists : store.ytmLibrary.playlists
+
+                if !liked.isEmpty {
+                    SectionHeaderView(title: "Bài hát đã thích")
+                    ForEach(Array(liked.enumerated()), id: \.offset) { idx, t in
+                        TrackRowView(
+                            track: t,
+                            highlight: store.currentTrack?.id == t.id,
+                            accent: accent,
+                            isDownloaded: store.downloadedTracks.contains { $0.id == t.id },
+                            downloadProgress: store.downloadProgress[t.id],
+                            onDownload: { store.downloadTrack(t) },
+                            onInfo: {
+                                store.probeCurrentTrackSources(force: false)
+                                store.detailTrack = t
+                            }
+                        ) {
+                            store.playQueue(liked, startIndex: idx)
+                        }
+                    }
+                }
+
+                if !playlists.isEmpty {
+                    SectionHeaderView(title: "Playlist")
+                    CardShelfRow(cards: playlists) { store.openCard($0) }
+                }
+            }
+            .padding(.top, 6)
+            .padding(.bottom, 150)
+        }
+    }
+}
+
+struct CollectionDetailView: View {
+    @ObservedObject var store: PlayerStore
+    let detail: CollectionDetail
+
+    var body: some View {
+        let accent = store.accentColor
+        VStack(spacing: 0) {
+            HStack {
+                Button { store.closeCollection() } label: {
+                    Image(systemName: "chevron.left")
+                        .font(.system(size: 18, weight: .semibold))
+                        .foregroundColor(.white)
+                        .padding(8)
+                }
+                Text(detail.title)
+                    .font(.system(size: 17, weight: .bold))
+                    .foregroundColor(.white)
+                    .lineLimit(1)
+                Spacer()
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+
+            ScrollView(showsIndicators: false) {
+                VStack(spacing: 14) {
+                    AsyncArtworkView(urlString: detail.thumb, cornerRadius: 16)
+                        .frame(width: 190, height: 190)
+                        .shadow(color: .black.opacity(0.45), radius: 16, y: 8)
+                        .padding(.top, 8)
+
+                    VStack(spacing: 4) {
+                        Text(detail.title)
+                            .font(.system(size: 20, weight: .bold))
+                            .foregroundColor(.white)
+                            .multilineTextAlignment(.center)
+                        Text(detail.subtitle)
+                            .font(.system(size: 13.5))
+                            .foregroundColor(AppColors.textSecondary)
+                    }
+                    .padding(.horizontal, 20)
+
+                    if !detail.tracks.isEmpty {
+                        Button {
+                            store.playQueue(detail.tracks, startIndex: 0)
+                        } label: {
+                            Label("Phát tất cả", systemImage: "play.fill")
+                                .font(.system(size: 14.5, weight: .bold))
+                                .foregroundColor(.black)
+                                .padding(.horizontal, 24)
+                                .padding(.vertical, 10)
+                                .background(Capsule().fill(Color.white))
+                        }
+                    }
+
+                    if store.loadingCollection && detail.tracks.isEmpty {
+                        ProgressView().tint(accent).padding(24)
+                    }
+
+                    LazyVStack(spacing: 2) {
+                        ForEach(Array(detail.tracks.enumerated()), id: \.offset) { idx, t in
+                            TrackRowView(
+                                track: t,
+                                highlight: store.currentTrack?.id == t.id,
+                                accent: accent,
+                                isDownloaded: store.downloadedTracks.contains { $0.id == t.id },
+                                downloadProgress: store.downloadProgress[t.id],
+                                onDownload: { store.downloadTrack(t) },
+                                onInfo: {
+                                    store.probeCurrentTrackSources(force: false)
+                                    store.detailTrack = t
+                                }
+                            ) {
+                                store.playQueue(detail.tracks, startIndex: idx)
+                            }
+                        }
+                    }
+                }
+                .padding(.bottom, 150)
+            }
+        }
+        .background(Color(hex: 0x090A0F).ignoresSafeArea())
+    }
+}
+
+struct SectionHeaderView: View {
+    let title: String
+
+    var body: some View {
+        Text(title)
+            .font(.system(size: 18, weight: .bold))
+            .foregroundColor(.white)
+            .padding(.horizontal, 16)
+            .padding(.top, 8)
+            .padding(.bottom, 2)
+    }
+}
+
+struct ErrorBannerView: View {
+    let message: String
+    let onRetry: () -> Void
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Text(message)
+                .font(.system(size: 13))
+                .foregroundColor(.white)
+                .lineLimit(3)
+            Spacer()
+            Button("Thử lại", action: onRetry)
+                .font(.system(size: 13, weight: .bold))
+                .foregroundColor(.white)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(Capsule().fill(Color.white.opacity(0.18)))
+        }
+        .padding(12)
+        .background(RoundedRectangle(cornerRadius: 12).fill(Color.red.opacity(0.26)))
+    }
+}
+
+struct TrackRowView: View {
+    let track: TrackItem
+    let highlight: Bool
+    let accent: Color
+    let isDownloaded: Bool
+    let downloadProgress: Float?
+    let onDownload: () -> Void
+    var onDeleteDownload: (() -> Void)? = nil
+    let onInfo: () -> Void
+    let onTap: () -> Void
+
+    var body: some View {
+        HStack(spacing: 12) {
+            AsyncArtworkView(urlString: track.thumb, cornerRadius: 8)
+                .frame(width: 50, height: 50)
+
+            VStack(alignment: .leading, spacing: 3) {
+                Text(track.title)
+                    .font(.system(size: 14.5, weight: highlight ? .bold : .semibold))
+                    .foregroundColor(highlight ? accent : .white)
+                    .lineLimit(1)
+                HStack(spacing: 5) {
+                    if track.explicit {
+                        Text("E")
+                            .font(.system(size: 9.5, weight: .bold))
+                            .foregroundColor(.black)
+                            .padding(.horizontal, 4)
+                            .padding(.vertical, 1)
+                            .background(RoundedRectangle(cornerRadius: 3).fill(AppColors.textSecondary))
+                    }
+                    Text(track.artist)
+                        .font(.system(size: 12.5))
+                        .foregroundColor(AppColors.textSecondary)
+                        .lineLimit(1)
+                }
+            }
+
+            Spacer(minLength: 4)
+
+            HStack(spacing: 4) {
+                CircularDownloadButton(
+                    isDownloaded: isDownloaded,
+                    progress: downloadProgress,
+                    accent: accent,
+                    size: 34,
+                    action: onDownload
+                )
+                Button(action: onInfo) {
+                    Image(systemName: "info.circle")
+                        .font(.system(size: 17))
+                        .foregroundColor(AppColors.textSecondary)
+                        .frame(width: 32, height: 34)
+                }
+                .buttonStyle(.plain)
+                if let onDel = onDeleteDownload {
+                    Button(action: onDel) {
+                        Image(systemName: "trash")
+                            .font(.system(size: 15))
+                            .foregroundColor(.red.opacity(0.85))
+                            .frame(width: 30, height: 34)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 7)
+        .contentShape(Rectangle())
+        .onTapGesture(perform: onTap)
+    }
+}
+
+struct CardShelfRow: View {
+    let cards: [CardItem]
+    let onTap: (CardItem) -> Void
+
+    var body: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(alignment: .top, spacing: 12) {
+                ForEach(cards, id: \.uniqueKey) { c in
+                    Button { onTap(c) } label: {
+                        VStack(alignment: c.round ? .center : .leading, spacing: 6) {
+                            AsyncArtworkView(urlString: c.thumb, cornerRadius: c.round ? 68 : 12)
+                                .frame(width: 136, height: 136)
+                            Text(c.title)
+                                .font(.system(size: 13.5, weight: .semibold))
+                                .foregroundColor(.white)
+                                .lineLimit(1)
+                            if !c.subtitle.isEmpty {
+                                Text(c.subtitle)
+                                    .font(.system(size: 12))
+                                    .foregroundColor(AppColors.textSecondary)
+                                    .lineLimit(1)
+                            }
+                        }
+                        .frame(width: 136)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 16)
+        }
+    }
+}

@@ -1,0 +1,438 @@
+import SwiftUI
+
+struct WordFlowLayout: Layout {
+    var horizontalSpacing: CGFloat = 0
+    var verticalSpacing: CGFloat = 2
+    var centered: Bool = false
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let maxW = proposal.width ?? .infinity
+        let rows = computeRows(maxWidth: maxW, subviews: subviews)
+        let totalHeight = rows.reduce(CGFloat(0)) { acc, row in
+            acc + row.height + (acc > 0 ? verticalSpacing : 0)
+        }
+        let maxWidthUsed = rows.map { $0.width }.max() ?? 0
+        return CGSize(width: maxW.isFinite ? maxW : maxWidthUsed, height: totalHeight)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        let rows = computeRows(maxWidth: bounds.width, subviews: subviews)
+        var y = bounds.minY
+        for row in rows {
+            var x = centered ? bounds.minX + max(0, (bounds.width - row.width) / 2) : bounds.minX
+            for item in row.items {
+                let sz = item.size
+                item.subview.place(
+                    at: CGPoint(x: x, y: y + (row.height - sz.height) / 2),
+                    proposal: ProposedViewSize(sz)
+                )
+                x += sz.width + horizontalSpacing
+            }
+            y += row.height + verticalSpacing
+        }
+    }
+
+    private struct RowItem {
+        let subview: LayoutSubview
+        let size: CGSize
+    }
+
+    private struct Row {
+        var items: [RowItem] = []
+        var width: CGFloat = 0
+        var height: CGFloat = 0
+    }
+
+    private func computeRows(maxWidth: CGFloat, subviews: Subviews) -> [Row] {
+        var rows: [Row] = []
+        var current = Row()
+        let limit = maxWidth.isFinite ? maxWidth : CGFloat.greatestFiniteMagnitude
+        for sv in subviews {
+            let sz = sv.sizeThatFits(.unspecified)
+            let extraSpace = current.items.isEmpty ? 0 : horizontalSpacing
+            if !current.items.isEmpty && current.width + extraSpace + sz.width > limit {
+                rows.append(current)
+                current = Row(items: [RowItem(subview: sv, size: sz)], width: sz.width, height: sz.height)
+            } else {
+                current.items.append(RowItem(subview: sv, size: sz))
+                current.width += extraSpace + sz.width
+                current.height = max(current.height, sz.height)
+            }
+        }
+        if !current.items.isEmpty { rows.append(current) }
+        return rows
+    }
+}
+
+struct KaraokeLyricsView: View {
+    @ObservedObject var store: PlayerStore
+    @State private var userScrolledAway: Bool = false
+
+    var body: some View {
+        let lyrics = store.lyrics
+        let settings = store.settings
+        let effectivePosMs = max(store.positionMs + Int64(settings.lyricsOffsetMs), 0)
+
+        VStack(spacing: 0) {
+            HStack {
+                Text(lyricsSourceTitle(lyrics))
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .foregroundColor(.white.opacity(0.88))
+                    .lineLimit(1)
+                Spacer()
+                if store.translatingLyrics {
+                    HStack(spacing: 6) {
+                        ProgressView().tint(store.accentColor).scaleEffect(0.75)
+                        Text("Đang dịch...")
+                            .font(.system(size: 12))
+                            .foregroundColor(AppColors.textSecondary)
+                    }
+                }
+            }
+            .padding(.horizontal, 20)
+            .padding(.top, 8)
+            .padding(.bottom, 4)
+
+            if lyrics.lines.isEmpty {
+                ScrollView {
+                    if let plain = lyrics.plain, !plain.isEmpty {
+                        Text(plain)
+                            .font(.system(size: 18 * CGFloat(settings.lyricsTextScale), weight: settings.lyricsBold ? .semibold : .regular))
+                            .foregroundColor(.white.opacity(0.88))
+                            .multilineTextAlignment(settings.lyricsCentered ? .center : .leading)
+                            .frame(maxWidth: .infinity, alignment: settings.lyricsCentered ? .center : .leading)
+                            .padding(.horizontal, 24)
+                            .padding(.vertical, 24)
+                    } else {
+                        VStack(spacing: 12) {
+                            Image(systemName: "text.quote")
+                                .font(.system(size: 40))
+                                .foregroundColor(AppColors.textSecondary.opacity(0.6))
+                            Text("Chưa có lời cho bài hát này")
+                                .font(.system(size: 15))
+                                .foregroundColor(AppColors.textSecondary)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.top, 96)
+                    }
+                }
+            } else {
+                let activeIdx = resolveActiveIndex(lines: lyrics.lines, posMs: effectivePosMs)
+                ScrollViewReader { proxy in
+                    ZStack(alignment: .bottom) {
+                        ScrollView(showsIndicators: false) {
+                            LazyVStack(alignment: settings.lyricsCentered ? .center : .leading, spacing: 14) {
+                                Color.clear.frame(height: 56)
+                                ForEach(Array(lyrics.lines.enumerated()), id: \.offset) { idx, line in
+                                    lyricLineView(
+                                        line: line,
+                                        idx: idx,
+                                        activeIdx: activeIdx,
+                                        effectivePosMs: effectivePosMs,
+                                        isWordSynced: lyrics.isWordSynced,
+                                        settings: settings
+                                    )
+                                    .id(idx)
+                                    .contentShape(Rectangle())
+                                    .onTapGesture {
+                                        userScrolledAway = false
+                                        store.seekToMs(line.startMs)
+                                    }
+                                }
+                                Color.clear.frame(height: 110)
+                            }
+                            .padding(.horizontal, 20)
+                        }
+                        .simultaneousGesture(
+                            DragGesture().onChanged { _ in
+                                if !userScrolledAway { userScrolledAway = true }
+                            }
+                        )
+                        .onChange(of: activeIdx) { newIdx in
+                            guard !userScrolledAway, newIdx >= 0 else { return }
+                            withAnimation(.easeInOut(duration: 0.35)) {
+                                proxy.scrollTo(newIdx, anchor: .center)
+                            }
+                        }
+
+                        if userScrolledAway && activeIdx >= 0 {
+                            Button {
+                                userScrolledAway = false
+                                withAnimation(.easeInOut(duration: 0.35)) {
+                                    proxy.scrollTo(activeIdx, anchor: .center)
+                                }
+                            } label: {
+                                Label("Đồng bộ lại", systemImage: "scope")
+                                    .font(.system(size: 13, weight: .semibold))
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
+                                    .foregroundColor(.white)
+                                    .padding(.horizontal, 14)
+                                    .padding(.vertical, 8)
+                                    .background(Capsule().fill(store.accentColor.opacity(0.94)))
+                                    .shadow(color: .black.opacity(0.45), radius: 8, y: 4)
+                            }
+                            .padding(.bottom, 12)
+                        }
+                    }
+                }
+            }
+
+            lyricsControlStrip
+                .padding(.horizontal, 16)
+                .padding(.vertical, 8)
+        }
+    }
+
+    @ViewBuilder
+    private func lyricLineView(
+        line: LyricLine,
+        idx: Int,
+        activeIdx: Int,
+        effectivePosMs: Int64,
+        isWordSynced: Bool,
+        settings: AppSettings
+    ) -> some View {
+        let isActive = idx == activeIdx
+        let isJustPast = activeIdx > idx && (effectivePosMs - line.endMs) >= 0 && (effectivePosMs - line.endMs) <= 500
+        let dist = activeIdx >= 0 ? abs(idx - activeIdx) : 0
+
+        if line.instrumental {
+            if isActive {
+                InstrumentalDotsRow(
+                    posMs: effectivePosMs,
+                    startMs: line.startMs,
+                    endMs: line.endMs,
+                    accent: store.accentColor,
+                    centered: settings.lyricsCentered
+                )
+            } else {
+                Text("• • •")
+                    .font(.system(size: 16, weight: .medium))
+                    .foregroundColor(.white.opacity(0.26))
+                    .frame(maxWidth: .infinity, alignment: settings.lyricsCentered ? .center : .leading)
+                    .padding(.vertical, 4)
+            }
+        } else {
+            let lineOpacity: Double = {
+                if isActive { return 1.0 }
+                if isJustPast { return 0.65 }
+                if !settings.lyricsDimDistant || activeIdx < 0 { return 0.78 }
+                switch dist {
+                case 0: return 1.0
+                case 1: return 0.72
+                case 2: return 0.56
+                case 3: return 0.42
+                case 4: return 0.30
+                default: return 0.22
+                }
+            }()
+            let blurRadius: CGFloat = {
+                if isActive || isJustPast || !settings.lyricsBlurDistant || activeIdx < 0 || dist <= 1 { return 0 }
+                return min(CGFloat(dist - 1) * 0.9, 3.2)
+            }()
+            let alignment: Alignment = settings.lyricsCentered ? .center : .leading
+            let textAlign: TextAlignment = settings.lyricsCentered ? .center : .leading
+
+            VStack(alignment: settings.lyricsCentered ? .center : .leading, spacing: 4) {
+                if isActive || isJustPast {
+                    ActiveKaraokeWordsView(
+                        line: line,
+                        effectivePosMs: effectivePosMs,
+                        isActive: isActive,
+                        isWordSynced: isWordSynced,
+                        accent: store.accentColor,
+                        settings: settings
+                    )
+                } else {
+                    Text(line.text)
+                        .font(.system(
+                            size: 18.5 * CGFloat(settings.lyricsTextScale),
+                            weight: settings.lyricsBold ? .semibold : .medium
+                        ))
+                        .foregroundColor(.white.opacity(activeIdx > idx ? 0.52 : 0.65))
+                        .multilineTextAlignment(textAlign)
+                }
+
+                if let tr = line.translation, !tr.isEmpty {
+                    Text(tr)
+                        .font(.system(size: 13.5 * CGFloat(settings.lyricsTextScale)))
+                        .foregroundColor(.white.opacity(isActive ? 0.78 : 0.45))
+                        .multilineTextAlignment(textAlign)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: alignment)
+            .scaleEffect(isActive ? 1.0 : 0.96, anchor: settings.lyricsCentered ? .center : .leading)
+            .opacity(lineOpacity)
+            .blur(radius: blurRadius)
+            .animation(.easeOut(duration: 0.22), value: isActive)
+        }
+    }
+
+    private var lyricsControlStrip: some View {
+        let s = store.settings
+        return HStack(spacing: 8) {
+            Button {
+                let next = s.lyricsTranslateLang == "vi" ? "off" : "vi"
+                store.updateSettings { $0.lyricsTranslateLang = next }
+            } label: {
+                Text(s.lyricsTranslateLang == "vi" ? "Dịch: VI" : "Dịch")
+                    .font(.system(size: 12, weight: .semibold))
+                    .lineLimit(1)
+                    .foregroundColor(s.lyricsTranslateLang != "off" ? .white : AppColors.textSecondary)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(Capsule().fill(s.lyricsTranslateLang != "off" ? store.accentColor.opacity(0.32) : Color.white.opacity(0.08)))
+            }
+
+            Button {
+                store.updateSettings { $0.lyricsGlow.toggle() }
+            } label: {
+                Text("Glow")
+                    .font(.system(size: 12, weight: .semibold))
+                    .lineLimit(1)
+                    .foregroundColor(s.lyricsGlow ? .white : AppColors.textSecondary)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(Capsule().fill(s.lyricsGlow ? store.accentColor.opacity(0.32) : Color.white.opacity(0.08)))
+            }
+
+            Button {
+                store.updateSettings { $0.lyricsBlurDistant.toggle() }
+            } label: {
+                Text("Mờ sâu")
+                    .font(.system(size: 12, weight: .semibold))
+                    .lineLimit(1)
+                    .foregroundColor(s.lyricsBlurDistant ? .white : AppColors.textSecondary)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(Capsule().fill(s.lyricsBlurDistant ? store.accentColor.opacity(0.32) : Color.white.opacity(0.08)))
+            }
+
+            Spacer()
+
+            HStack(spacing: 4) {
+                Button {
+                    store.updateSettings { $0.lyricsOffsetMs -= 200 }
+                } label: {
+                    Text("-")
+                        .font(.system(size: 14, weight: .bold))
+                        .foregroundColor(.white)
+                        .frame(width: 26, height: 26)
+                }
+                Text(String(format: "%.1fs", Double(s.lyricsOffsetMs) / 1000.0))
+                    .font(.system(size: 11.5, weight: .semibold).monospacedDigit())
+                    .foregroundColor(.white)
+                Button {
+                    store.updateSettings { $0.lyricsOffsetMs += 200 }
+                } label: {
+                    Text("+")
+                        .font(.system(size: 14, weight: .bold))
+                        .foregroundColor(.white)
+                        .frame(width: 26, height: 26)
+                }
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 2)
+            .background(Capsule().fill(Color.white.opacity(0.08)))
+        }
+    }
+
+    private func lyricsSourceTitle(_ lyr: LyricsResponse) -> String {
+        guard let src = lyr.source, !src.isEmpty else { return "Lời bài hát" }
+        return "Lời bài hát · \(src)"
+    }
+
+    private func resolveActiveIndex(lines: [LyricLine], posMs: Int64) -> Int {
+        var found = -1
+        for (i, l) in lines.enumerated() {
+            if l.startMs <= posMs { found = i } else { break }
+        }
+        return found
+    }
+}
+
+private struct ActiveKaraokeWordsView: View {
+    let line: LyricLine
+    let effectivePosMs: Int64
+    let isActive: Bool
+    let isWordSynced: Bool
+    let accent: Color
+    let settings: AppSettings
+
+    var body: some View {
+        let mainWords = line.words.filter { !$0.isBg }
+        let wordsToShow = mainWords.isEmpty
+            ? [LyricWord(startMs: line.startMs, durMs: max(line.endMs - line.startMs, 1500), text: line.text)]
+            : mainWords
+        let hasSpaces = wordsToShow.contains { $0.text.hasPrefix(" ") || $0.text.hasSuffix(" ") }
+        let baseFontSize = 22.0 * CGFloat(settings.lyricsTextScale)
+        let weight: Font.Weight = settings.lyricsBold ? .bold : .semibold
+
+        WordFlowLayout(horizontalSpacing: 0, verticalSpacing: 2, centered: settings.lyricsCentered) {
+            ForEach(Array(wordsToShow.enumerated()), id: \.offset) { wIdx, w in
+                let rawDur = max(w.durMs, (isWordSynced ? 90 : 180))
+                let progress: Double = {
+                    if effectivePosMs < w.startMs { return 0 }
+                    if effectivePosMs >= w.startMs + rawDur { return 1 }
+                    return Double(effectivePosMs - w.startMs) / Double(rawDur)
+                }()
+                let liftY: CGFloat = {
+                    guard settings.lyricsWordWave, isActive, progress > 0 else { return 0 }
+                    let p = min(progress, 1.0)
+                    return -2.5 * CGFloat(sin(p * .pi * 0.78))
+                }()
+                let postFade: Double = (!isActive && effectivePosMs > line.endMs)
+                    ? max(1.0 - Double(effectivePosMs - line.endMs) / 500.0, 0.0)
+                    : 1.0
+                let shownText = (!hasSpaces && wIdx < wordsToShow.count - 1) ? "\(w.text) " : w.text
+                let isLit = progress > 0.05
+
+                ZStack(alignment: .leading) {
+                    Text(shownText)
+                        .font(.system(size: baseFontSize, weight: weight))
+                        .foregroundColor(.white.opacity(0.40))
+
+                    Text(shownText)
+                        .font(.system(size: baseFontSize, weight: weight))
+                        .foregroundColor(.white)
+                        .mask(
+                            GeometryReader { g in
+                                Rectangle()
+                                    .frame(width: g.size.width * CGFloat(progress))
+                            }
+                        )
+                        .shadow(
+                            color: (settings.lyricsGlow && isActive && isLit) ? accent.opacity(0.55 * postFade) : .clear,
+                            radius: (settings.lyricsGlow && isActive && isLit) ? 6 : 0
+                        )
+                }
+                .offset(y: liftY)
+            }
+        }
+    }
+}
+
+private struct InstrumentalDotsRow: View {
+    let posMs: Int64
+    let startMs: Int64
+    let endMs: Int64
+    let accent: Color
+    let centered: Bool
+
+    var body: some View {
+        let span = Double(max(endMs - startMs, 1000))
+        let p = min(max(Double(posMs - startMs) / span, 0), 1)
+        HStack(spacing: 10) {
+            ForEach(0..<3, id: \.self) { i in
+                let threshold = Double(i + 1) / 3.5
+                let lit = p >= threshold
+                Circle()
+                    .fill(lit ? accent : Color.white.opacity(0.30))
+                    .frame(width: lit ? 10 : 8, height: lit ? 10 : 8)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: centered ? .center : .leading)
+        .padding(.vertical, 8)
+    }
+}

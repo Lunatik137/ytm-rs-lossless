@@ -18,6 +18,9 @@ WebView2Loader.dll
 data/
 /data/
 !android/**/data/
+!ios/**/Data/
+ios/build/
+ios/*.xcodeproj/
 *.log
 *.prev.log
 *.ron
