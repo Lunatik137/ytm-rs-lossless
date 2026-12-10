@@ -47,7 +47,7 @@ class LoginActivity : ComponentActivity() {
         internal fun shouldInstallGoogleImeFix(url: String?): Boolean =
             url != null && url.contains("://accounts.google.com", ignoreCase = true)
 
-        private const val GOOGLE_IME_FIX_JS = """
+        private val GOOGLE_IME_FIX_JS = """
             (function() {
               if (window.__ytmrsImeFixInstalled) return;
               window.__ytmrsImeFixInstalled = true;
