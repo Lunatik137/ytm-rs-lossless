@@ -83,6 +83,7 @@ pub enum AuthOutcome {
 }
 
 /// Spawns `--ext-auth` in a child process and returns the captured callback URL (or `Cancelled`).
+#[allow(dead_code)]
 pub fn obtain(
     profile_dir: PathBuf,
     url: &str,

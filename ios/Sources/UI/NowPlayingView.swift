@@ -425,7 +425,7 @@ struct SourceSwitcherSheet: View {
                                 Text("Tự động (Lossless ưu tiên)")
                                     .font(.system(size: 15, weight: .semibold))
                                     .foregroundColor(.white)
-                                Text("Qobuz Hi-Res -> Monochrome -> NetEase -> JioSaavn -> YouTube")
+                                Text("Qobuz Hi-Res -> Monochrome -> NetEase -> QQ Music -> JioSaavn -> YouTube")
                                     .font(.system(size: 12))
                                     .foregroundColor(AppColors.textSecondary)
                             }
@@ -439,7 +439,7 @@ struct SourceSwitcherSheet: View {
                 }
 
                 Section("Nguồn khả dụng") {
-                    let allSources: [AudioSourceId] = [.QOBUZ_HIRES, .MONOCHROME, .NETEASE, .JIOSAAVN, .YOUTUBE]
+                    let allSources: [AudioSourceId] = [.QOBUZ_HIRES, .MONOCHROME, .NETEASE, .QQ_MUSIC, .JIOSAAVN, .YOUTUBE]
                     ForEach(allSources) { sid in
                         let cand = store.availableSources.first { $0.sourceId == sid }
                         let trace = store.resolveTrace.first { $0.sourceId == sid }

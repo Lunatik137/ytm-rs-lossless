@@ -1,3 +1,4 @@
+import CommonCrypto
 import Foundation
 
 final class LosslessResolver {
@@ -67,6 +68,7 @@ final class LosslessResolver {
         let qobuzTask = settings.sourceQobuzHiRes ? Task { await self.probeSingleSource(track: track, sourceId: .QOBUZ_HIRES) } : nil
         let monoTask = settings.sourceMonochrome ? Task { await self.probeSingleSource(track: track, sourceId: .MONOCHROME) } : nil
         let neteaseTask = settings.sourceNetease ? Task { await self.probeSingleSource(track: track, sourceId: .NETEASE) } : nil
+        let qqTask = settings.sourceQqMusic ? Task { await self.probeSingleSource(track: track, sourceId: .QQ_MUSIC) } : nil
         let saavnTask = settings.sourceJiosaavn ? Task { await self.probeSingleSource(track: track, sourceId: .JIOSAAVN) } : nil
         let ytmTask = Task { await self.probeSingleSource(track: track, sourceId: .YOUTUBE) }
 
@@ -79,12 +81,13 @@ final class LosslessResolver {
             if let audio = pair.0 { collected.append(audio) }
         }
 
+        // Fast path: return immediately only when Qobuz Hi-Res resolves verified 24-bit FLAC
         if let qTask = qobuzTask {
             let qRes = await awaitWithTimeout(seconds: 4.5, task: qTask)
                 ?? (nil, ResolveTraceEntry(sourceId: .QOBUZ_HIRES, sourceName: "Qobuz Hi-Res", elapsedMs: 4500, matched: false, outcome: "Quá thời gian chờ"))
             record(qRes)
-            if let qAudio = qRes.0, qAudio.lossless {
-                [monoTask, neteaseTask, saavnTask, ytmTask].compactMap { $0 }.forEach { $0.cancel() }
+            if let qAudio = qRes.0, qAudio.lossless, (qAudio.bitDepth ?? 16) >= 24 {
+                [monoTask, neteaseTask, qqTask, saavnTask, ytmTask].compactMap { $0 }.forEach { $0.cancel() }
                 return ResolveResult(selected: qAudio, candidates: collected, trace: trace, totalMs: elapsedMsSince(t0))
             }
         }
@@ -93,51 +96,79 @@ final class LosslessResolver {
             let mRes = await awaitWithTimeout(seconds: 4.0, task: mTask)
                 ?? (nil, ResolveTraceEntry(sourceId: .MONOCHROME, sourceName: "Monochrome", elapsedMs: 4000, matched: false, outcome: "Quá thời gian chờ"))
             record(mRes)
-            if let mAudio = mRes.0, mAudio.lossless {
-                [neteaseTask, saavnTask, ytmTask].compactMap { $0 }.forEach { $0.cancel() }
-                return ResolveResult(selected: mAudio, candidates: collected, trace: trace, totalMs: elapsedMsSince(t0))
-            }
         }
 
-        var neteasePair: (ResolvedAudio?, ResolveTraceEntry)? = nil
         if let nTask = neteaseTask {
-            let nRes = await awaitWithTimeout(seconds: 3.5, task: nTask)
-                ?? (nil, ResolveTraceEntry(sourceId: .NETEASE, sourceName: "NetEase", elapsedMs: 3500, matched: false, outcome: "Quá thời gian chờ"))
-            neteasePair = nRes
+            let nRes = await awaitWithTimeout(seconds: 3.8, task: nTask)
+                ?? (nil, ResolveTraceEntry(sourceId: .NETEASE, sourceName: "NetEase", elapsedMs: 3800, matched: false, outcome: "Quá thời gian chờ"))
             record(nRes)
-            if let nAudio = nRes.0, nAudio.lossless {
-                [saavnTask, ytmTask].compactMap { $0 }.forEach { $0.cancel() }
-                return ResolveResult(selected: nAudio, candidates: collected, trace: trace, totalMs: elapsedMsSince(t0))
-            }
         }
 
-        if let nAudio = neteasePair?.0 {
-            saavnTask?.cancel()
-            ytmTask.cancel()
-            return ResolveResult(selected: nAudio, candidates: collected, trace: trace, totalMs: elapsedMsSince(t0))
+        if let qmTask = qqTask {
+            let qmRes = await awaitWithTimeout(seconds: 3.8, task: qmTask)
+                ?? (nil, ResolveTraceEntry(sourceId: .QQ_MUSIC, sourceName: "QQ Music", elapsedMs: 3800, matched: false, outcome: "Quá thời gian chờ"))
+            record(qmRes)
+        }
+
+        if let bestLossless = pickBestLossless(from: collected) {
+            [saavnTask, ytmTask].compactMap { $0 }.forEach { $0.cancel() }
+            return ResolveResult(selected: bestLossless, candidates: collected, trace: trace, totalMs: elapsedMsSince(t0))
         }
 
         if let sTask = saavnTask {
             let sRes = await awaitWithTimeout(seconds: 3.5, task: sTask)
                 ?? (nil, ResolveTraceEntry(sourceId: .JIOSAAVN, sourceName: "JioSaavn", elapsedMs: 3500, matched: false, outcome: "Quá thời gian chờ"))
             record(sRes)
-            if let sAudio = sRes.0 {
-                ytmTask.cancel()
-                return ResolveResult(selected: sAudio, candidates: collected, trace: trace, totalMs: elapsedMsSince(t0))
-            }
+        }
+
+        if let bestHq = pickBestHq(from: collected) {
+            ytmTask.cancel()
+            return ResolveResult(selected: bestHq, candidates: collected, trace: trace, totalMs: elapsedMsSince(t0))
         }
 
         let ytRes = await ytmTask.value
         record(ytRes)
-        guard let ytAudio = ytRes.0 else {
+        guard let ytAudio = ytRes.0 ?? collected.first else {
             throw NSError(domain: "LosslessResolver", code: -4, userInfo: [NSLocalizedDescriptionKey: ytRes.1.outcome])
         }
         return ResolveResult(selected: ytAudio, candidates: collected, trace: trace, totalMs: elapsedMsSince(t0))
     }
 
+    private func sourceTierPriority(_ id: AudioSourceId) -> Int {
+        switch id {
+        case .QOBUZ_HIRES: return 5
+        case .MONOCHROME: return 4
+        case .NETEASE: return 3
+        case .QQ_MUSIC: return 2
+        case .JIOSAAVN: return 1
+        default: return 0
+        }
+    }
+
+    private func pickBestLossless(from items: [ResolvedAudio]) -> ResolvedAudio? {
+        items.filter { $0.lossless }.max { a, b in
+            let ab = (a.bitDepth ?? 16) >= 24 ? 2 : 1
+            let bb = (b.bitDepth ?? 16) >= 24 ? 2 : 1
+            if ab != bb { return ab < bb }
+            let asr = a.sampleRate ?? 44100
+            let bsr = b.sampleRate ?? 44100
+            if asr != bsr { return asr < bsr }
+            return sourceTierPriority(a.sourceId) < sourceTierPriority(b.sourceId)
+        }
+    }
+
+    private func pickBestHq(from items: [ResolvedAudio]) -> ResolvedAudio? {
+        items.filter { ($0.bitrateKbps ?? 0) >= 256 }.max { a, b in
+            let ak = a.bitrateKbps ?? 0
+            let bk = b.bitrateKbps ?? 0
+            if ak != bk { return ak < bk }
+            return sourceTierPriority(a.sourceId) < sourceTierPriority(b.sourceId)
+        }
+    }
+
     func probeAllSources(track: TrackItem, settings: AppSettings) async -> ResolveResult {
         let t0 = Date()
-        let sources: [AudioSourceId] = [.QOBUZ_HIRES, .MONOCHROME, .NETEASE, .JIOSAAVN, .YOUTUBE]
+        let sources: [AudioSourceId] = [.QOBUZ_HIRES, .MONOCHROME, .NETEASE, .QQ_MUSIC, .JIOSAAVN, .YOUTUBE]
 
         let pairs = await withTaskGroup(of: (Int, (ResolvedAudio?, ResolveTraceEntry)).self) { group in
             for (idx, sid) in sources.enumerated() {
@@ -147,6 +178,7 @@ final class LosslessResolver {
                     case .QOBUZ_HIRES: enabled = settings.sourceQobuzHiRes
                     case .MONOCHROME: enabled = settings.sourceMonochrome
                     case .NETEASE: enabled = settings.sourceNetease
+                    case .QQ_MUSIC: enabled = settings.sourceQqMusic
                     case .JIOSAAVN: enabled = settings.sourceJiosaavn
                     default: enabled = true
                     }
@@ -166,7 +198,7 @@ final class LosslessResolver {
 
         let candidates = pairs.compactMap { $0.0 }
         let trace = pairs.map { $0.1 }
-        let selected = candidates.first(where: { $0.lossless })
+        let selected = pickBestLossless(from: candidates)
             ?? candidates.first
             ?? ResolvedAudio(sourceLabel: "Không tìm thấy", sourceId: .YOUTUBE)
         return ResolveResult(selected: selected, candidates: candidates, trace: trace, totalMs: elapsedMsSince(t0))
@@ -185,6 +217,8 @@ final class LosslessResolver {
                 resolved = await tryMonochromeFlac(track)
             case .NETEASE:
                 resolved = await tryNeteaseLosslessOrHq(track)
+            case .QQ_MUSIC:
+                resolved = await tryQqMusic(track)
             case .JIOSAAVN:
                 resolved = await tryJioSaavnHq(track)
             case .YOUTUBE:
@@ -242,15 +276,21 @@ final class LosslessResolver {
     // MARK: - Providers
 
     private func tryQobuzHiRes(_ track: TrackItem) async -> ResolvedAudio? {
-        let queries = LosslessMatching.buildQueries(track)
+        var queries: [String] = []
+        if let isrc = track.isrc?.trimmingCharacters(in: .whitespacesAndNewlines), !isrc.isEmpty {
+            queries.append(isrc)
+        }
+        for q in LosslessMatching.buildQueries(track).prefix(3) where !queries.contains(q) {
+            queries.append(q)
+        }
         guard !queries.isEmpty else { return nil }
 
         var seenIds = Set<String>()
         var rankedAll: [(String, Double, Int, Int, Int)] = []
 
-        for q in queries.prefix(2) {
+        for q in queries {
             let encQ = urlEnc(q)
-            guard let url = URL(string: "https://arcod.xyz/api/search?q=\(encQ)&limit=10") else { continue }
+            guard let url = URL(string: "https://arcod.xyz/api/search?q=\(encQ)&limit=20") else { continue }
             var req = URLRequest(url: url)
             req.setValue(YtmEngine.visionOsUA, forHTTPHeaderField: "User-Agent")
             req.setValue("application/json", forHTTPHeaderField: "Accept")
@@ -261,11 +301,14 @@ final class LosslessResolver {
                 JsonSafe.dict(JsonSafe.dict(root["data"])?["tracks"])?["items"]
             )
             for obj in items {
-                guard let id = JsonSafe.string(obj["id"]), seenIds.insert(id).inserted else { continue }
+                guard let rawId = JsonSafe.string(obj["id"]) else { continue }
+                let id = rawId.hasPrefix("tidal:") ? String(rawId.dropFirst(6)) : rawId
+                guard !id.isEmpty, seenIds.insert(id).inserted else { continue }
                 let baseTitle = JsonSafe.string(obj["title"]) ?? ""
                 let version = JsonSafe.string(obj["version"])
                 let fullTitle = (version?.isEmpty == false) ? "\(baseTitle) (\(version!))" : baseTitle
                 let artist = JsonSafe.string(JsonSafe.dict(obj["performer"])?["name"])
+                    ?? JsonSafe.string(JsonSafe.dict(obj["artist"])?["name"])
                     ?? JsonSafe.string(obj["artist"])
                     ?? JsonSafe.string(JsonSafe.dict(obj["composer"])?["name"])
                     ?? ""
@@ -283,7 +326,7 @@ final class LosslessResolver {
         }
 
         let sorted = rankedAll.sorted { $0.1 > $1.1 }
-        for (id, _, durSec, catBits, catRate) in sorted.prefix(2) {
+        for (id, _, durSec, catBits, catRate) in sorted.prefix(3) {
             for qTier in ["27", "7", "6"] {
                 guard let streamUrl = URL(string: "https://arcod.xyz/api/player/stream/\(id)?quality=\(qTier)") else { continue }
                 var req = URLRequest(url: streamUrl)
@@ -323,57 +366,86 @@ final class LosslessResolver {
         let queries = LosslessMatching.buildQueries(track)
         guard !queries.isEmpty else { return nil }
 
-        var seenIds = Set<String>()
-        var rankedAll: [(String, Double, Int)] = []
+        let bases = ["https://apiv2.monochrome.st/default", "https://tracks.monochrome.st"]
+        for base in bases {
+            var seenIds = Set<String>()
+            var rankedAll: [(String, Double, Int)] = []
 
-        for q in queries.prefix(2) {
-            let encQ = urlEnc(q)
-            guard let url = URL(string: "https://tracks.monochrome.st/search/tracks?q=\(encQ)&limit=10") else { continue }
-            var req = URLRequest(url: url)
-            req.setValue(YtmEngine.visionOsUA, forHTTPHeaderField: "User-Agent")
-            guard let (data, resp) = try? await fastSession.data(for: req),
-                  let code = (resp as? HTTPURLResponse)?.statusCode, (200...299).contains(code),
-                  let anyJson = JsonSafe.parseAny(data) else { continue }
+            for q in queries.prefix(2) {
+                let encQ = urlEnc(q)
+                guard let url = URL(string: "\(base)/search/tracks?q=\(encQ)&limit=12") else { continue }
+                var req = URLRequest(url: url)
+                req.setValue(YtmEngine.visionOsUA, forHTTPHeaderField: "User-Agent")
+                req.setValue("application/json", forHTTPHeaderField: "Accept")
+                guard let (data, resp) = try? await fastSession.data(for: req),
+                      let code = (resp as? HTTPURLResponse)?.statusCode, (200...299).contains(code),
+                      let anyJson = JsonSafe.parseAny(data) else { continue }
 
-            let candidates: [[String: Any]]
-            if let dict = JsonSafe.dict(anyJson) {
-                candidates = JsonSafe.dictArray(dict["tracks"] ?? dict["items"] ?? dict["data"] ?? dict["results"])
-            } else {
-                candidates = JsonSafe.dictArray(anyJson)
+                let candidates: [[String: Any]]
+                if let dict = JsonSafe.dict(anyJson) {
+                    candidates = JsonSafe.dictArray(dict["tracks"] ?? dict["items"] ?? dict["data"] ?? dict["results"])
+                } else {
+                    candidates = JsonSafe.dictArray(anyJson)
+                }
+
+                for obj in candidates {
+                    if JsonSafe.bool(obj["playable"]) == false { continue }
+                    let id = JsonSafe.string(obj["id"])
+                        ?? JsonSafe.string(obj["trackId"])
+                        ?? JsonSafe.string(obj["track_id"])
+                        ?? ""
+                    guard !id.isEmpty, seenIds.insert(id).inserted else { continue }
+                    let title = JsonSafe.string(obj["title"]) ?? ""
+                    let artist = JsonSafe.string(obj["artist"])
+                        ?? JsonSafe.dictArray(obj["artists"]).first.flatMap { JsonSafe.string($0["name"]) }
+                        ?? (JsonSafe.array(obj["artistNames"])?.compactMap { JsonSafe.string($0) }.joined(separator: ", "))
+                        ?? JsonSafe.string(obj["artistName"])
+                        ?? ""
+                    let dur = LosslessMatching.normalizeDurationSec(JsonSafe.int(obj["duration"]) ?? JsonSafe.int(obj["duration_sec"]) ?? 0)
+                    let candIsrc = JsonSafe.string(obj["isrc"])
+                    let sc = LosslessMatching.scoreMatch(target: track, candTitle: title, candArtist: artist, candDurSec: dur, candIsrc: candIsrc)
+                    if sc >= 0.54 { rankedAll.append((id, sc, dur)) }
+                }
+                if rankedAll.contains(where: { $0.1 >= 0.90 }) { break }
             }
 
-            for obj in candidates {
-                if JsonSafe.bool(obj["playable"]) == false { continue }
-                let id = JsonSafe.string(obj["id"])
-                    ?? JsonSafe.string(obj["trackId"])
-                    ?? JsonSafe.string(obj["track_id"])
-                    ?? ""
-                guard !id.isEmpty, seenIds.insert(id).inserted else { continue }
-                let title = JsonSafe.string(obj["title"]) ?? ""
-                let artist = JsonSafe.string(obj["artist"])
-                    ?? JsonSafe.dictArray(obj["artists"]).first.flatMap { JsonSafe.string($0["name"]) }
-                    ?? (JsonSafe.array(obj["artistNames"])?.compactMap { JsonSafe.string($0) }.joined(separator: ", "))
-                    ?? JsonSafe.string(obj["artistName"])
-                    ?? ""
-                let dur = LosslessMatching.normalizeDurationSec(JsonSafe.int(obj["duration"]) ?? JsonSafe.int(obj["duration_sec"]) ?? 0)
-                let candIsrc = JsonSafe.string(obj["isrc"])
-                let sc = LosslessMatching.scoreMatch(target: track, candTitle: title, candArtist: artist, candDurSec: dur, candIsrc: candIsrc)
-                if sc >= 0.54 { rankedAll.append((id, sc, dur)) }
-            }
-            if rankedAll.contains(where: { $0.1 >= 0.90 }) { break }
-        }
-
-        let sorted = rankedAll.sorted { $0.1 > $1.1 }
-        for (id, _, durSec) in sorted.prefix(2) {
-            if let probed = await probeFlacHeader(
-                urlStr: "https://tracks.monochrome.st/track/\(id)",
-                fallbackBits: 16,
-                fallbackRate: 44100,
-                durSec: durSec > 0 ? durSec : track.effectiveDurationSec,
-                sourceId: .MONOCHROME,
-                sourceLabel: "Monochrome FLAC"
-            ) {
-                return probed
+            let sorted = rankedAll.sorted { $0.1 > $1.1 }
+            for (id, _, durSec) in sorted.prefix(2) {
+                let trackUrlStr = "\(base)/track/\(id)"
+                if let direct = await probeFlacHeader(
+                    urlStr: trackUrlStr,
+                    fallbackBits: 16,
+                    fallbackRate: 44100,
+                    durSec: durSec > 0 ? durSec : track.effectiveDurationSec,
+                    sourceId: .MONOCHROME,
+                    sourceLabel: "Monochrome FLAC"
+                ) {
+                    return direct
+                }
+                if let trackUrl = URL(string: trackUrlStr) {
+                    var req = URLRequest(url: trackUrl)
+                    req.setValue(YtmEngine.visionOsUA, forHTTPHeaderField: "User-Agent")
+                    req.setValue("application/json", forHTTPHeaderField: "Accept")
+                    if let (data, resp) = try? await fastSession.data(for: req),
+                       let code = (resp as? HTTPURLResponse)?.statusCode, (200...299).contains(code),
+                       let root = JsonSafe.parseObject(data) {
+                        let dataObj = JsonSafe.dict(root["data"]) ?? root
+                        if let candUrl = JsonSafe.string(dataObj["url"])
+                            ?? JsonSafe.string(dataObj["streamUrl"])
+                            ?? JsonSafe.string(dataObj["downloadUrl"]),
+                           candUrl.hasPrefix("http"),
+                           let probed = await probeFlacHeader(
+                               urlStr: candUrl,
+                               fallbackBits: 16,
+                               fallbackRate: 44100,
+                               durSec: durSec > 0 ? durSec : track.effectiveDurationSec,
+                               sourceId: .MONOCHROME,
+                               sourceLabel: "Monochrome FLAC"
+                           ) {
+                            return probed
+                        }
+                    }
+                }
             }
         }
         return nil
@@ -445,66 +517,262 @@ final class LosslessResolver {
         guard !queries.isEmpty else { return nil }
 
         var seenIds = Set<String>()
-        var rankedAll: [(String, Double)] = []
+        var rankedAll: [(String, Double, Int)] = []
 
+        // 1. Primary fast catalog search: music.163.com cloudsearch (~430ms)
         for q in queries.prefix(2) {
             let encQ = urlEnc(q)
-            guard let url = URL(string: "https://music-api.gdstudio.xyz/api.php?types=search&source=netease&name=\(encQ)&count=8&pages=1") else { continue }
+            guard let url = URL(string: "https://music.163.com/api/cloudsearch/pc?s=\(encQ)&type=1&limit=10&offset=0") else { continue }
             var req = URLRequest(url: url)
             req.setValue(YtmEngine.visionOsUA, forHTTPHeaderField: "User-Agent")
+            req.setValue("https://music.163.com/", forHTTPHeaderField: "Referer")
+            req.setValue("application/json", forHTTPHeaderField: "Accept")
             guard let (data, resp) = try? await fastSession.data(for: req),
                   let code = (resp as? HTTPURLResponse)?.statusCode, (200...299).contains(code),
-                  let arr = JsonSafe.parseArray(data) else { continue }
+                  let root = JsonSafe.parseObject(data) else { continue }
 
-            for obj in arr.compactMap({ JsonSafe.dict($0) }) {
+            let songs = JsonSafe.dictArray(JsonSafe.dict(root["result"])?["songs"])
+            for obj in songs {
                 let id = JsonSafe.string(obj["id"]) ?? ""
                 guard !id.isEmpty, seenIds.insert(id).inserted else { continue }
                 let title = JsonSafe.string(obj["name"]) ?? ""
-                let artists = (JsonSafe.array(obj["artist"])?.compactMap { JsonSafe.string($0) }.joined(separator: ", ")) ?? ""
-                let sc = LosslessMatching.scoreMatch(target: track, candTitle: title, candArtist: artists, candDurSec: 0)
-                if sc >= 0.56 { rankedAll.append((id, sc)) }
+                let artistList = JsonSafe.dictArray(obj["ar"] ?? obj["artists"])
+                let artists = artistList.compactMap { JsonSafe.string($0["name"]) }.joined(separator: ", ")
+                let durSec = LosslessMatching.normalizeDurationSec(JsonSafe.int(obj["dt"]) ?? JsonSafe.int(obj["duration"]) ?? 0)
+                let sc = LosslessMatching.scoreMatch(target: track, candTitle: title, candArtist: artists, candDurSec: durSec)
+                if sc >= 0.56 { rankedAll.append((id, sc, durSec)) }
             }
             if rankedAll.contains(where: { $0.1 >= 0.88 }) { break }
         }
 
-        guard let bestId = rankedAll.max(by: { $0.1 < $1.1 })?.0 else { return nil }
-        for br in [999, 320] {
-            guard let url = URL(string: "https://music-api.gdstudio.xyz/api.php?types=url&source=netease&id=\(bestId)&br=\(br)") else { continue }
-            var req = URLRequest(url: url)
-            req.setValue(YtmEngine.visionOsUA, forHTTPHeaderField: "User-Agent")
-            guard let (data, resp) = try? await fastSession.data(for: req),
-                  let code = (resp as? HTTPURLResponse)?.statusCode, (200...299).contains(code),
-                  let obj = JsonSafe.parseObject(data),
-                  let streamUrl = JsonSafe.string(obj["url"]),
-                  streamUrl.hasPrefix("http") else { continue }
-            let size = JsonSafe.int64(obj["size"]) ?? 0
-            if (1...600_000).contains(size) { continue }
-            let actualBr = JsonSafe.int(obj["br"]) ?? br
-            let isFlac = streamUrl.localizedCaseInsensitiveContains(".flac") || actualBr >= 740
-            if isFlac {
-                return ResolvedAudio(
-                    url: streamUrl,
-                    codec: "FLAC",
-                    lossless: true,
-                    bitDepth: 16,
-                    sampleRate: 44100,
-                    sourceLabel: "NetEase FLAC",
-                    sourceId: .NETEASE,
-                    durationMs: Int64(track.effectiveDurationSec) * 1000,
-                    sizeBytes: size > 0 ? size : nil,
-                    streamHost: URL(string: streamUrl)?.host?.lowercased()
-                )
+        // 2. Fallback catalog search via GDStudio
+        if rankedAll.isEmpty {
+            for q in queries.prefix(2) {
+                let encQ = urlEnc(q)
+                guard let url = URL(string: "https://music-api.gdstudio.xyz/api.php?types=search&source=netease&name=\(encQ)&count=8&pages=1") else { continue }
+                var req = URLRequest(url: url)
+                req.setValue(YtmEngine.visionOsUA, forHTTPHeaderField: "User-Agent")
+                guard let (data, resp) = try? await fastSession.data(for: req),
+                      let code = (resp as? HTTPURLResponse)?.statusCode, (200...299).contains(code),
+                      let arr = JsonSafe.parseArray(data) else { continue }
+
+                for obj in arr.compactMap({ JsonSafe.dict($0) }) {
+                    let id = JsonSafe.string(obj["id"]) ?? ""
+                    guard !id.isEmpty, seenIds.insert(id).inserted else { continue }
+                    let title = JsonSafe.string(obj["name"]) ?? ""
+                    let artists = (JsonSafe.array(obj["artist"])?.compactMap { JsonSafe.string($0) }.joined(separator: ", ")) ?? ""
+                    let sc = LosslessMatching.scoreMatch(target: track, candTitle: title, candArtist: artists, candDurSec: 0)
+                    if sc >= 0.56 { rankedAll.append((id, sc, 0)) }
+                }
+                if rankedAll.contains(where: { $0.1 >= 0.88 }) { break }
+            }
+        }
+
+        let topCandidates = rankedAll.sorted { $0.1 > $1.1 }.prefix(2)
+        for (bestId, _, candDurSec) in topCandidates {
+            let durSec = candDurSec > 0 ? candDurSec : track.effectiveDurationSec
+            for br in [999, 320] {
+                guard let url = URL(string: "https://music-api.gdstudio.xyz/api.php?types=url&source=netease&id=\(bestId)&br=\(br)") else { continue }
+                var req = URLRequest(url: url)
+                req.setValue(YtmEngine.visionOsUA, forHTTPHeaderField: "User-Agent")
+                guard let (data, resp) = try? await fastSession.data(for: req),
+                      let code = (resp as? HTTPURLResponse)?.statusCode, (200...299).contains(code),
+                      let obj = JsonSafe.parseObject(data),
+                      var streamUrl = JsonSafe.string(obj["url"]) else { continue }
+                if streamUrl.lowercased().hasPrefix("http://") {
+                    streamUrl = "https://" + streamUrl.dropFirst(7)
+                }
+                guard streamUrl.hasPrefix("https://") else { continue }
+                let size = JsonSafe.int64(obj["size"]) ?? 0
+                let actualBr = JsonSafe.int(obj["br"]) ?? br
+                if (1...600_000).contains(size) { continue }
+                if durSec > 65 && size > 0 && actualBr > 0 {
+                    let estSec = Double(size) * 8.0 / (Double(actualBr) * 1000.0)
+                    if estSec < 48.0 { continue }
+                }
+                let isFlac = streamUrl.localizedCaseInsensitiveContains(".flac") || actualBr >= 740
+                if isFlac {
+                    if let probed = await probeFlacHeader(
+                        urlStr: streamUrl,
+                        fallbackBits: 16,
+                        fallbackRate: 44100,
+                        durSec: durSec,
+                        sourceId: .NETEASE,
+                        sourceLabel: "NetEase FLAC"
+                    ) {
+                        return probed
+                    }
+                    return ResolvedAudio(
+                        url: streamUrl,
+                        codec: "FLAC",
+                        lossless: true,
+                        bitDepth: 16,
+                        sampleRate: 44100,
+                        sourceLabel: "NetEase FLAC",
+                        sourceId: .NETEASE,
+                        durationMs: Int64(durSec) * 1000,
+                        sizeBytes: size > 0 ? size : nil,
+                        streamHost: URL(string: streamUrl)?.host?.lowercased()
+                    )
+                } else if await probeDirectAudioUrl(streamUrl) {
+                    return ResolvedAudio(
+                        url: streamUrl,
+                        codec: "MP3",
+                        lossless: false,
+                        bitrateKbps: actualBr > 0 ? actualBr : 320,
+                        sourceLabel: "NetEase HQ",
+                        sourceId: .NETEASE,
+                        durationMs: Int64(durSec) * 1000,
+                        sizeBytes: size > 0 ? size : nil,
+                        streamHost: URL(string: streamUrl)?.host?.lowercased()
+                    )
+                }
+            }
+        }
+        return nil
+    }
+
+    private func tryQqMusic(_ track: TrackItem) async -> ResolvedAudio? {
+        guard let q = LosslessMatching.buildQueries(track).first,
+              let musicuUrl = URL(string: "https://u.y.qq.com/cgi-bin/musicu.fcg") else { return nil }
+        let guid = "7890123456"
+
+        let searchPayload: [String: Any] = [
+            "comm": ["ct": 24, "cv": 0],
+            "req": [
+                "module": "music.search.SearchCgiService",
+                "method": "DoSearchForQQMusicDesktop",
+                "param": [
+                    "grp": 1,
+                    "num_per_page": 10,
+                    "page_num": 1,
+                    "query": q,
+                    "search_type": 0
+                ]
+            ]
+        ]
+        guard let searchBody = try? JSONSerialization.data(withJSONObject: searchPayload) else { return nil }
+        var searchReq = URLRequest(url: musicuUrl)
+        searchReq.httpMethod = "POST"
+        searchReq.httpBody = searchBody
+        searchReq.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")
+        searchReq.setValue(YtmEngine.visionOsUA, forHTTPHeaderField: "User-Agent")
+        searchReq.setValue("https://y.qq.com/", forHTTPHeaderField: "Referer")
+        searchReq.setValue("https://y.qq.com", forHTTPHeaderField: "Origin")
+
+        guard let (sData, sResp) = try? await fastSession.data(for: searchReq),
+              let sCode = (sResp as? HTTPURLResponse)?.statusCode, (200...299).contains(sCode),
+              let sRoot = JsonSafe.parseObject(sData) else { return nil }
+
+        let songList = JsonSafe.dictArray(
+            JsonSafe.dict(
+                JsonSafe.dict(
+                    JsonSafe.dict(
+                        JsonSafe.dict(sRoot["req"])?["data"]
+                    )?["body"]
+                )?["song"]
+            )?["list"]
+        )
+
+        var best: (String, String, Int, Double)? = nil
+        for obj in songList {
+            let mid = JsonSafe.string(obj["mid"]) ?? ""
+            guard !mid.isEmpty else { continue }
+            let mediaMid = JsonSafe.string(JsonSafe.dict(obj["file"])?["media_mid"]) ?? mid
+            let baseTitle = JsonSafe.string(obj["title"]) ?? JsonSafe.string(obj["name"]) ?? ""
+            let subTitle = JsonSafe.string(obj["subtitle"])
+            let fullTitle = (subTitle?.isEmpty == false) ? "\(baseTitle) (\(subTitle!))" : baseTitle
+            let singers = JsonSafe.dictArray(obj["singer"]).compactMap { JsonSafe.string($0["name"]) }.joined(separator: ", ")
+            let durSec = LosslessMatching.normalizeDurationSec(JsonSafe.int(obj["interval"]) ?? 0)
+            let sc = LosslessMatching.scoreMatch(target: track, candTitle: fullTitle, candArtist: singers, candDurSec: durSec)
+            if sc >= 0.56 && (best == nil || sc > best!.3) {
+                best = (mid, mediaMid, durSec, sc)
+            }
+        }
+        guard let picked = best else { return nil }
+        let (mid, mediaMid, durSec, _) = picked
+
+        let tiers: [(String, String, Bool)] = [
+            ("F000", ".flac", true),
+            ("M800", ".mp3", false),
+            ("C400", ".m4a", false)
+        ]
+        let filenames = tiers.map { "\($0.0)\(mediaMid)\($0.1)" }
+        let vkeyPayload: [String: Any] = [
+            "comm": ["ct": 24, "cv": 0],
+            "req_0": [
+                "module": "music.vkey.GetVkey",
+                "method": "UrlGetVkey",
+                "param": [
+                    "uin": "0",
+                    "guid": guid,
+                    "songmid": Array(repeating: mid, count: filenames.count),
+                    "filename": filenames,
+                    "songtype": Array(repeating: 0, count: filenames.count),
+                    "ctx": 0,
+                    "loginflag": 1,
+                    "platform": "20"
+                ]
+            ]
+        ]
+        guard let vkeyBody = try? JSONSerialization.data(withJSONObject: vkeyPayload) else { return nil }
+        var vkeyReq = URLRequest(url: musicuUrl)
+        vkeyReq.httpMethod = "POST"
+        vkeyReq.httpBody = vkeyBody
+        vkeyReq.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")
+        vkeyReq.setValue(YtmEngine.visionOsUA, forHTTPHeaderField: "User-Agent")
+        vkeyReq.setValue("https://y.qq.com/", forHTTPHeaderField: "Referer")
+        vkeyReq.setValue("https://y.qq.com", forHTTPHeaderField: "Origin")
+
+        guard let (vDataBytes, vResp) = try? await fastSession.data(for: vkeyReq),
+              let vCode = (vResp as? HTTPURLResponse)?.statusCode, (200...299).contains(vCode),
+              let vRoot = JsonSafe.parseObject(vDataBytes),
+              let vData = JsonSafe.dict(JsonSafe.dict(vRoot["req_0"])?["data"]) else { return nil }
+
+        let midUrlInfo = JsonSafe.dictArray(vData["midurlinfo"])
+        let rawSip = JsonSafe.array(vData["sip"])?.first.flatMap { JsonSafe.string($0) }?
+            .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let sipHttps = rawSip.map { $0.lowercased().hasPrefix("http://") ? "https://" + $0.dropFirst(7) : $0 }
+        let hostBase = (sipHttps?.hasPrefix("https://") == true) ? sipHttps! : "https://isure.stream.qqmusic.qq.com"
+
+        for i in 0..<min(midUrlInfo.count, tiers.count) {
+            let purl = JsonSafe.string(midUrlInfo[i]["purl"]) ?? ""
+            guard !purl.isEmpty else { continue }
+            let lowPurl = purl.lowercased()
+            if lowPurl.contains(".mflac") || lowPurl.contains(".mgg") || lowPurl.contains(".mmp4") || lowPurl.contains(".mnac") {
+                continue
+            }
+            let (_, ext, isFlacTier) = tiers[i]
+            let fullUrl: String
+            if lowPurl.hasPrefix("http://") {
+                fullUrl = "https://" + purl.dropFirst(7)
+            } else if lowPurl.hasPrefix("https://") {
+                fullUrl = purl
             } else {
+                fullUrl = "\(hostBase)/\(purl.trimmingCharacters(in: CharacterSet(charactersIn: "/")))"
+            }
+            let effDur = durSec > 0 ? durSec : track.effectiveDurationSec
+            if isFlacTier {
+                if let probed = await probeFlacHeader(
+                    urlStr: fullUrl,
+                    fallbackBits: 16,
+                    fallbackRate: 44100,
+                    durSec: effDur,
+                    sourceId: .QQ_MUSIC,
+                    sourceLabel: "QQ Music FLAC"
+                ) {
+                    return probed
+                }
+            } else if await probeDirectAudioUrl(fullUrl) {
                 return ResolvedAudio(
-                    url: streamUrl,
-                    codec: "MP3",
+                    url: fullUrl,
+                    codec: ext == ".m4a" ? "AAC" : "MP3",
                     lossless: false,
-                    bitrateKbps: actualBr > 0 ? actualBr : 320,
-                    sourceLabel: "NetEase HQ",
-                    sourceId: .NETEASE,
-                    durationMs: Int64(track.effectiveDurationSec) * 1000,
-                    sizeBytes: size > 0 ? size : nil,
-                    streamHost: URL(string: streamUrl)?.host?.lowercased()
+                    bitrateKbps: ext == ".mp3" ? 320 : 192,
+                    sourceLabel: "QQ Music HQ",
+                    sourceId: .QQ_MUSIC,
+                    durationMs: Int64(effDur) * 1000,
+                    streamHost: URL(string: fullUrl)?.host?.lowercased()
                 )
             }
         }
@@ -512,8 +780,82 @@ final class LosslessResolver {
     }
 
     private func tryJioSaavnHq(_ track: TrackItem) async -> ResolvedAudio? {
-        guard let q = LosslessMatching.buildQueries(track).first else { return nil }
-        let encQ = urlEnc(q)
+        let queries = LosslessMatching.buildQueries(track)
+        guard !queries.isEmpty else { return nil }
+
+        // 1. Direct JioSaavn API + DES-ECB decrypt
+        for q in queries.prefix(2) {
+            let encQ = urlEnc(q)
+            guard let directUrl = URL(string: "https://www.jiosaavn.com/api.php?__call=search.getResults&_format=json&_marker=0&api_version=4&ctx=web6dot0&p=1&n=10&q=\(encQ)") else { continue }
+            var req = URLRequest(url: directUrl)
+            req.setValue(YtmEngine.visionOsUA, forHTTPHeaderField: "User-Agent")
+            req.setValue("application/json", forHTTPHeaderField: "Accept")
+            guard let (data, resp) = try? await fastSession.data(for: req),
+                  let code = (resp as? HTTPURLResponse)?.statusCode, (200...299).contains(code),
+                  let root = JsonSafe.parseObject(data) else { continue }
+
+            let items = JsonSafe.dictArray(root["results"])
+            var best: (String, Bool, Int, Double)? = nil
+            for obj in items {
+                let title = JsonSafe.string(obj["title"]) ?? JsonSafe.string(obj["song"]) ?? ""
+                let more = JsonSafe.dict(obj["more_info"])
+                let encUrl = JsonSafe.string(more?["encrypted_media_url"]) ?? JsonSafe.string(obj["encrypted_media_url"]) ?? ""
+                guard !title.isEmpty, !encUrl.isEmpty else { continue }
+                let primaryList = JsonSafe.dictArray(JsonSafe.dict(more?["artistMap"])?["primary_artists"])
+                    .compactMap { JsonSafe.string($0["name"]) }
+                    .joined(separator: ", ")
+                let artist = !primaryList.isEmpty ? primaryList : (
+                    JsonSafe.string(obj["primary_artists"])
+                        ?? JsonSafe.string(obj["subtitle"])?.components(separatedBy: " - ").first
+                        ?? ""
+                )
+                let durSec = LosslessMatching.normalizeDurationSec(
+                    JsonSafe.int(more?["duration"]) ?? JsonSafe.int(obj["duration"]) ?? 0
+                )
+                let is320 = (JsonSafe.string(more?["320kbps"])?.lowercased() == "true")
+                    || (JsonSafe.bool(more?["320kbps"]) == true)
+                    || (JsonSafe.string(obj["320kbps"])?.lowercased() == "true")
+                let sc = LosslessMatching.scoreMatch(target: track, candTitle: title, candArtist: artist, candDurSec: durSec)
+                if sc >= 0.62 && (best == nil || sc > best!.3) {
+                    best = (encUrl, is320, durSec, sc)
+                }
+            }
+            if let hit = best, let decrypted = LosslessMatching.saavnDecryptUrl(hit.0) {
+                var urlsToTry: [String] = []
+                if hit.1 {
+                    let u320 = decrypted
+                        .replacingOccurrences(of: "_96.mp4", with: "_320.mp4", options: .caseInsensitive)
+                        .replacingOccurrences(of: "_160.mp4", with: "_320.mp4", options: .caseInsensitive)
+                        .replacingOccurrences(of: "_96.m4a", with: "_320.m4a", options: .caseInsensitive)
+                        .replacingOccurrences(of: "_160.m4a", with: "_320.m4a", options: .caseInsensitive)
+                    urlsToTry.append(u320)
+                }
+                let u160 = decrypted
+                    .replacingOccurrences(of: "_96.mp4", with: "_160.mp4", options: .caseInsensitive)
+                    .replacingOccurrences(of: "_96.m4a", with: "_160.m4a", options: .caseInsensitive)
+                if !urlsToTry.contains(u160) { urlsToTry.append(u160) }
+                if !urlsToTry.contains(decrypted) { urlsToTry.append(decrypted) }
+
+                for candUrl in urlsToTry {
+                    if await probeDirectAudioUrl(candUrl) {
+                        let kbps = candUrl.contains("_320.") ? 320 : (candUrl.contains("_160.") ? 160 : 128)
+                        return ResolvedAudio(
+                            url: candUrl,
+                            codec: "AAC",
+                            lossless: false,
+                            bitrateKbps: kbps,
+                            sourceLabel: "JioSaavn Direct HQ",
+                            sourceId: .JIOSAAVN,
+                            durationMs: Int64(hit.2 > 0 ? hit.2 : track.effectiveDurationSec) * 1000,
+                            streamHost: URL(string: candUrl)?.host?.lowercased()
+                        )
+                    }
+                }
+            }
+        }
+
+        // 2. Fallback via GDStudio mirror
+        let encQ = urlEnc(queries[0])
         guard let searchUrl = URL(string: "https://music-api.gdstudio.xyz/api.php?types=search&source=jiosaavn&name=\(encQ)&count=5&pages=1") else { return nil }
         var searchReq = URLRequest(url: searchUrl)
         searchReq.setValue(YtmEngine.visionOsUA, forHTTPHeaderField: "User-Agent")
@@ -555,6 +897,22 @@ final class LosslessResolver {
         )
     }
 
+    private func probeDirectAudioUrl(_ urlStr: String) async -> Bool {
+        guard let url = URL(string: urlStr) else { return false }
+        var req = URLRequest(url: url)
+        req.setValue("bytes=0-31", forHTTPHeaderField: "Range")
+        req.setValue(YtmEngine.visionOsUA, forHTTPHeaderField: "User-Agent")
+        guard let (data, resp) = try? await fastSession.data(for: req),
+              let httpResp = resp as? HTTPURLResponse,
+              (200...299).contains(httpResp.statusCode) || httpResp.statusCode == 206 else {
+            return false
+        }
+        let ctype = (httpResp.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
+        if ctype.contains("text/html") || ctype.contains("json") { return false }
+        let bytes = Array(data)
+        return !bytes.isEmpty && !(bytes.count >= 5 && bytes[0] == 0x3C)
+    }
+
     // MARK: - Helpers
 
     private func parseTotalBytesFromHeaders(contentRange: String?, contentLength: String?) -> Int64? {
@@ -570,7 +928,8 @@ final class LosslessResolver {
     }
 
     private func urlEnc(_ s: String) -> String {
-        s.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? s
+        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-._~"))
+        return s.addingPercentEncoding(withAllowedCharacters: allowed) ?? s
     }
 
     private func elapsedMsSince(_ t0: Date) -> Int64 {
@@ -598,13 +957,60 @@ enum LosslessMatching {
         let mainArtist = firstArtist(track.artist)
         let featArtist = extractFeaturedArtist(track.title)
         var out: [String] = []
-        if !mainArtist.isEmpty { out.append("\(bare) \(mainArtist)") }
+        if !mainArtist.isEmpty {
+            let primary = "\(bare) \(mainArtist)"
+            out.append(primary)
+            let foldedTitle = norm(bare)
+            let foldedArtist = norm(mainArtist)
+            if !foldedTitle.isEmpty && !foldedArtist.isEmpty {
+                let foldedQuery = "\(foldedTitle) \(foldedArtist)"
+                if foldedQuery.compare(primary, options: .caseInsensitive) != .orderedSame && !out.contains(foldedQuery) {
+                    out.append(foldedQuery)
+                }
+            }
+        }
         if !featArtist.isEmpty && featArtist.compare(mainArtist, options: .caseInsensitive) != .orderedSame {
             let q2 = "\(bare) \(featArtist)"
             if !out.contains(q2) { out.append(q2) }
         }
         if !out.contains(bare) { out.append(bare) }
         return out
+    }
+
+    static func saavnDecryptUrl(_ encryptedBase64: String) -> String? {
+        let trimmed = encryptedBase64.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              let cipherData = Data(base64Encoded: trimmed, options: [.ignoreUnknownCharacters]),
+              !cipherData.isEmpty,
+              let keyData = "38346591".data(using: .ascii),
+              keyData.count == kCCKeySizeDES else { return nil }
+        var outLength = 0
+        var outData = Data(count: cipherData.count + kCCBlockSizeDES)
+        let status: CCCryptorStatus = outData.withUnsafeMutableBytes { outBytes in
+            cipherData.withUnsafeBytes { inBytes in
+                keyData.withUnsafeBytes { keyBytes in
+                    CCCrypt(
+                        CCOperation(kCCDecrypt),
+                        CCAlgorithm(kCCAlgorithmDES),
+                        CCOptions(kCCOptionECBMode | kCCOptionPKCS7Padding),
+                        keyBytes.baseAddress, kCCKeySizeDES,
+                        nil,
+                        inBytes.baseAddress, cipherData.count,
+                        outBytes.baseAddress, outBytes.count,
+                        &outLength
+                    )
+                }
+            }
+        }
+        guard status == kCCSuccess, outLength > 0 else { return nil }
+        outData.count = outLength
+        guard let plain = String(data: outData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) else {
+            return nil
+        }
+        if plain.lowercased().hasPrefix("http://") {
+            return "https://" + plain.dropFirst(7)
+        }
+        return plain.lowercased().hasPrefix("https://") ? plain : nil
     }
 
     static func scoreMatch(

@@ -62,6 +62,7 @@ data class AppSettings(
     val sourceQobuzHiRes: Boolean = true,
     val sourceMonochrome: Boolean = true,
     val sourceNetease: Boolean = true,
+    val sourceQqMusic: Boolean = true,
     val sourceJiosaavn: Boolean = true
 ) {
     fun clamped(): AppSettings = copy(

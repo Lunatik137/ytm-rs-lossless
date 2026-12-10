@@ -26,6 +26,7 @@ enum class AudioSourceId(val key: String, val label: String) {
     QOBUZ_HIRES("qobuz_hires", "Qobuz Hi-Res (24-bit FLAC)"),
     MONOCHROME("monochrome", "Monochrome (Tidal FLAC)"),
     NETEASE("netease", "NetEase (FLAC / 320k)"),
+    QQ_MUSIC("qq_music", "QQ Music (FLAC / 320k)"),
     JIOSAAVN("jiosaavn", "JioSaavn (320k HQ)"),
     YOUTUBE("youtube", "YouTube Music Direct"),
     OFFLINE("offline", "Offline (Đã tải)")

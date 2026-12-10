@@ -93,7 +93,50 @@ struct AppSettings: Codable, Hashable {
     var sourceQobuzHiRes: Bool = true
     var sourceMonochrome: Bool = true
     var sourceNetease: Bool = true
+    var sourceQqMusic: Bool = true
     var sourceJiosaavn: Bool = true
+
+    enum CodingKeys: String, CodingKey {
+        case qualityMode, autoplay, playbackSpeed
+        case normalizeVolume, eqEnabled, eqPreset, eqBandsMb, bassBoostStrength
+        case lyricsTextScale, lyricsBold, lyricsCentered, lyricsGlow, lyricsDimDistant
+        case lyricsBlurDistant, lyricsWordWave, lyricsOffsetMs, lyricsTranslateLang
+        case dynamicColor, kawarpMesh, themePreset, showQualityBadge, keepScreenOnLyrics
+        case sourceQobuzHiRes, sourceMonochrome, sourceNetease, sourceQqMusic, sourceJiosaavn
+    }
+
+    init() {}
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        qualityMode = try c.decodeIfPresent(AudioQualityMode.self, forKey: .qualityMode) ?? .AUTO_LOSSLESS
+        autoplay = try c.decodeIfPresent(Bool.self, forKey: .autoplay) ?? true
+        playbackSpeed = try c.decodeIfPresent(Float.self, forKey: .playbackSpeed) ?? 1.0
+        normalizeVolume = try c.decodeIfPresent(Bool.self, forKey: .normalizeVolume) ?? true
+        eqEnabled = try c.decodeIfPresent(Bool.self, forKey: .eqEnabled) ?? false
+        eqPreset = try c.decodeIfPresent(EqPreset.self, forKey: .eqPreset) ?? .FLAT
+        eqBandsMb = try c.decodeIfPresent([Int].self, forKey: .eqBandsMb) ?? [0, 0, 0, 0, 0]
+        bassBoostStrength = try c.decodeIfPresent(Int.self, forKey: .bassBoostStrength) ?? 0
+        lyricsTextScale = try c.decodeIfPresent(Float.self, forKey: .lyricsTextScale) ?? 1.0
+        lyricsBold = try c.decodeIfPresent(Bool.self, forKey: .lyricsBold) ?? true
+        lyricsCentered = try c.decodeIfPresent(Bool.self, forKey: .lyricsCentered) ?? false
+        lyricsGlow = try c.decodeIfPresent(Bool.self, forKey: .lyricsGlow) ?? true
+        lyricsDimDistant = try c.decodeIfPresent(Bool.self, forKey: .lyricsDimDistant) ?? true
+        lyricsBlurDistant = try c.decodeIfPresent(Bool.self, forKey: .lyricsBlurDistant) ?? true
+        lyricsWordWave = try c.decodeIfPresent(Bool.self, forKey: .lyricsWordWave) ?? true
+        lyricsOffsetMs = try c.decodeIfPresent(Int.self, forKey: .lyricsOffsetMs) ?? 0
+        lyricsTranslateLang = try c.decodeIfPresent(String.self, forKey: .lyricsTranslateLang) ?? "off"
+        dynamicColor = try c.decodeIfPresent(Bool.self, forKey: .dynamicColor) ?? true
+        kawarpMesh = try c.decodeIfPresent(Bool.self, forKey: .kawarpMesh) ?? true
+        themePreset = try c.decodeIfPresent(ThemePreset.self, forKey: .themePreset) ?? .KAWARP
+        showQualityBadge = try c.decodeIfPresent(Bool.self, forKey: .showQualityBadge) ?? true
+        keepScreenOnLyrics = try c.decodeIfPresent(Bool.self, forKey: .keepScreenOnLyrics) ?? true
+        sourceQobuzHiRes = try c.decodeIfPresent(Bool.self, forKey: .sourceQobuzHiRes) ?? true
+        sourceMonochrome = try c.decodeIfPresent(Bool.self, forKey: .sourceMonochrome) ?? true
+        sourceNetease = try c.decodeIfPresent(Bool.self, forKey: .sourceNetease) ?? true
+        sourceQqMusic = try c.decodeIfPresent(Bool.self, forKey: .sourceQqMusic) ?? true
+        sourceJiosaavn = try c.decodeIfPresent(Bool.self, forKey: .sourceJiosaavn) ?? true
+    }
 
     func clamped() -> AppSettings {
         var copy = self

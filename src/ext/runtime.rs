@@ -42,6 +42,7 @@ pub struct AuthUiState {
     pub in_flight: bool,
     pub active_url: Option<String>,
     pub needs_auth: Option<String>,
+    #[allow(dead_code)]
     pub last_error: Option<String>,
 }
 
@@ -51,6 +52,7 @@ pub struct ExtShared {
     pub version: String,
     pub script: Arc<String>,
     pub storage_path: PathBuf,
+    #[allow(dead_code)]
     pub webview_profile: PathBuf,
     pub storage: Arc<Mutex<serde_json::Map<String, serde_json::Value>>>,
     pub settings: Arc<RwLock<HashMap<String, serde_json::Value>>>,
@@ -68,6 +70,7 @@ pub struct ExtShared {
     pub wake: Arc<dyn Fn() + Send + Sync>,
     pub notify_cb: Arc<dyn Fn(String, String) + Send + Sync>,
     pub save_settings_cb: Arc<dyn Fn() + Send + Sync>,
+    #[allow(dead_code)]
     pub on_auth_verified: Arc<dyn Fn(&str) + Send + Sync>,
 }
 
@@ -532,15 +535,9 @@ fn install_host_bindings(
             let trimmed = msg.trim().to_owned();
             if !trimmed.is_empty() {
                 s_notify.push_log(&format!("Notice: {trimmed}"));
-                if !s_notify.user_interactive.load(Ordering::Relaxed)
-                    && is_auth_required_notice(&trimmed)
-                {
-                    let mut st = s_notify.auth_state.lock().unwrap();
-                    if st.needs_auth.is_none() {
-                        st.needs_auth = Some(trimmed.clone());
-                    }
+                if !is_auth_required_notice(&trimmed) {
+                    (s_notify.notify_cb)(s_notify.name.clone(), trimmed);
                 }
-                (s_notify.notify_cb)(s_notify.name.clone(), trimmed);
             }
         })?,
     )?;
@@ -849,9 +846,6 @@ fn install_host_bindings(
     Ok(())
 }
 
-/// Global lock ensuring only one extension opens a WebView2 verification popup at a time.
-static GLOBAL_AUTH_OPEN: AtomicBool = AtomicBool::new(false);
-
 /// Detects notices indicating an extension source needs verification / sign-in.
 pub fn is_auth_required_notice(msg: &str) -> bool {
     let low = msg.to_ascii_lowercase();
@@ -899,121 +893,24 @@ fn emit_auth_error(tx_weak: &Weak<Mutex<Option<Sender<VmJob>>>>, auth_id: &str, 
 fn spawn_auth_window(
     shared: &Arc<ExtShared>,
     tx_weak: &Weak<Mutex<Option<Sender<VmJob>>>>,
-    url: String,
-    callback: String,
-    hidden: bool,
+    _url: String,
+    _callback: String,
+    _hidden: bool,
 ) -> String {
     let seq = shared.auth_seq.fetch_add(1, Ordering::Relaxed) + 1;
     let auth_id = format!("auth-{seq}");
 
-    // Never interrupt playback or startup with unsolicited interactive verification windows.
-    if !hidden && !shared.user_interactive.load(Ordering::Relaxed) {
-        {
-            let mut st = shared.auth_state.lock().unwrap();
-            if st.needs_auth.is_none() {
-                st.needs_auth = Some("Verification required in Extensions settings".into());
-            }
-        }
-        shared.push_log("Deferred background verification popup so playback is not interrupted");
-        emit_auth_error(tx_weak, &auth_id, "deferred");
-        (shared.wake)();
-        return auth_id;
-    }
-
-    if GLOBAL_AUTH_OPEN
-        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-        .is_err()
+    // WebView verification popups are disabled on PC so extensions never hijack playback
+    // or require periodic WebView prompts; keyless lanes continue unaffected.
     {
-        shared.push_log("Another verification window is already open; skipping concurrent popup");
-        emit_auth_error(tx_weak, &auth_id, "busy");
-        return auth_id;
-    }
-
-    {
-        let mut st = shared.auth_state.lock().unwrap();
-        if st.in_flight {
-            GLOBAL_AUTH_OPEN.store(false, Ordering::Release);
-            shared.push_log("Authentication window is already open");
-            return auth_id;
-        }
-        st.in_flight = true;
-        st.active_url = Some(url.clone());
-        st.last_error = None;
-    }
-    shared.push_log(&format!("Opening verification popup ({})", if hidden { "auto" } else { "interactive" }));
-    (shared.wake)();
-
-    let shared_bg = shared.clone();
-    let tx_bg = tx_weak.clone();
-    let id_bg = auth_id.clone();
-    if std::thread::Builder::new()
-        .name(format!("ext-auth-{}", shared.id))
-        .spawn(move || {
-            struct GlobalAuthRelease;
-            impl Drop for GlobalAuthRelease {
-                fn drop(&mut self) {
-                    GLOBAL_AUTH_OPEN.store(false, Ordering::Release);
-                }
-            }
-            let _release = GlobalAuthRelease;
-            let outcome = crate::ext_auth::obtain(
-                shared_bg.webview_profile.clone(),
-                &url,
-                &callback,
-                hidden,
-                &format!("{} — Verification", shared_bg.name),
-            );
-            let event_json = match outcome {
-                Ok(crate::ext_auth::AuthOutcome::Callback(cb_url)) => {
-                    let mut st = shared_bg.auth_state.lock().unwrap();
-                    st.in_flight = false;
-                    st.active_url = None;
-                    st.needs_auth = None;
-                    st.last_error = None;
-                    drop(st);
-                    (shared_bg.on_auth_verified)(&shared_bg.id);
-                    shared_bg.push_log("Verification callback captured automatically");
-                    serde_json::json!({ "id": id_bg, "url": cb_url }).to_string()
-                }
-                Ok(crate::ext_auth::AuthOutcome::Cancelled) => {
-                    let mut st = shared_bg.auth_state.lock().unwrap();
-                    st.in_flight = false;
-                    st.active_url = None;
-                    st.last_error = Some("cancelled".into());
-                    drop(st);
-                    shared_bg.push_log("Verification window closed before completion");
-                    serde_json::json!({ "id": id_bg, "error": "cancelled" }).to_string()
-                }
-                Err(e) => {
-                    let msg = format!("{e:#}");
-                    let mut st = shared_bg.auth_state.lock().unwrap();
-                    st.in_flight = false;
-                    st.active_url = None;
-                    st.last_error = Some(msg.clone());
-                    drop(st);
-                    shared_bg.push_log(&format!("Verification error: {msg}"));
-                    serde_json::json!({ "id": id_bg, "error": msg }).to_string()
-                }
-            };
-            if let Some(arc) = tx_bg.upgrade()
-                && let Some(sender) = arc.lock().unwrap().clone()
-            {
-                let _ = sender.send(VmJob::Emit {
-                    event: "auth".into(),
-                    arg_json: event_json,
-                    timeout: Duration::from_secs(25),
-                });
-            }
-            (shared_bg.wake)();
-        })
-        .is_err()
-    {
-        GLOBAL_AUTH_OPEN.store(false, Ordering::Release);
         let mut st = shared.auth_state.lock().unwrap();
         st.in_flight = false;
         st.active_url = None;
+        st.needs_auth = None;
     }
-
+    shared.push_log("Suppressed WebView verification popup (no-WebView mode)");
+    emit_auth_error(tx_weak, &auth_id, "deferred");
+    (shared.wake)();
     auth_id
 }
 

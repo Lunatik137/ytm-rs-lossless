@@ -4,12 +4,14 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -31,7 +33,10 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -454,13 +459,27 @@ fun HomeScreen(state: AppUiState, vm: PlayerViewModel) {
 @Composable
 fun SearchScreen(state: AppUiState, vm: PlayerViewModel) {
     val accent = rememberAnimatedPalette(state.artworkPalette).primary
+    val focusManager = LocalFocusManager.current
+    val keyboardController = LocalSoftwareKeyboardController.current
+    val dismissKeyboard: () -> Unit = {
+        focusManager.clearFocus(force = true)
+        keyboardController?.hide()
+    }
+    val listState = rememberLazyListState()
+    LaunchedEffect(listState.isScrollInProgress) {
+        if (listState.isScrollInProgress) dismissKeyboard()
+    }
     val hint = if (state.platform == PlatformMode.SPOTIFY) {
         "Bạn muốn nghe gì?"
     } else {
         "Tìm bài hát, album, nghệ sĩ..."
     }
 
-    Column(modifier = Modifier.fillMaxSize()) {
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .pointerInput(Unit) { detectTapGestures(onTap = { dismissKeyboard() }) }
+    ) {
         // Guaranteed single-line compact search bar (fixes 2-line wrapping on mobile)
         Surface(
             shape = RoundedCornerShape(24.dp),
@@ -501,7 +520,10 @@ fun SearchScreen(state: AppUiState, vm: PlayerViewModel) {
                         textStyle = TextStyle(color = Color.White, fontSize = 15.sp),
                         cursorBrush = SolidColor(accent),
                         keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-                        keyboardActions = KeyboardActions(onSearch = { vm.submitSearch() }),
+                        keyboardActions = KeyboardActions(onSearch = {
+                            dismissKeyboard()
+                            vm.submitSearch()
+                        }),
                         modifier = Modifier.fillMaxWidth()
                     )
                 }
@@ -523,11 +545,19 @@ fun SearchScreen(state: AppUiState, vm: PlayerViewModel) {
 
         val downloadedIds = remember(state.downloadedTracks) { state.downloadedTracks.map { it.id }.toSet() }
         LazyColumn(
-            modifier = Modifier.fillMaxSize(),
+            state = listState,
+            modifier = Modifier
+                .fillMaxSize()
+                .pointerInput(Unit) { detectTapGestures(onTap = { dismissKeyboard() }) },
             contentPadding = PaddingValues(bottom = 148.dp)
         ) {
             if (state.error != null) {
-                item { ErrorBanner(state.error) { vm.retrySearch() } }
+                item {
+                    ErrorBanner(state.error) {
+                        dismissKeyboard()
+                        vm.retrySearch()
+                    }
+                }
             }
             if (state.loadingSearch) {
                 item {
@@ -541,18 +571,27 @@ fun SearchScreen(state: AppUiState, vm: PlayerViewModel) {
                 if (state.searchQuery.isBlank() && state.recentSearches.isNotEmpty()) {
                     item { SectionHeader("Tìm kiếm gần đây") }
                     items(state.recentSearches) { recent ->
-                        SuggestionTermRow(recent, isHistory = true) { vm.submitSearch(recent) }
+                        SuggestionTermRow(recent, isHistory = true) {
+                            dismissKeyboard()
+                            vm.submitSearch(recent)
+                        }
                     }
                 }
                 if (state.suggest.suggestions.isNotEmpty()) {
                     items(state.suggest.suggestions) { term ->
-                        SuggestionTermRow(term.text, isHistory = term.forget != null) { vm.submitSearch(term.text) }
+                        SuggestionTermRow(term.text, isHistory = term.forget != null) {
+                            dismissKeyboard()
+                            vm.submitSearch(term.text)
+                        }
                     }
                 }
                 if (state.suggest.hits.isNotEmpty()) {
                     item { SectionHeader("Kết quả hàng đầu") }
                     items(state.suggest.hits) { hit ->
-                        InstantHitRow(hit) { vm.openCard(hit) }
+                        InstantHitRow(hit) {
+                            dismissKeyboard()
+                            vm.openCard(hit)
+                        }
                     }
                 }
             } else {
@@ -570,27 +609,52 @@ fun SearchScreen(state: AppUiState, vm: PlayerViewModel) {
                                     isDownloaded = t.id in downloadedIds,
                                     downloadProgress = state.downloadProgress[t.id],
                                     accent = accent,
-                                    onDownload = { vm.downloadTrack(t) },
-                                    onDeleteDownload = { vm.deleteDownload(t.id) },
-                                    onInfo = { vm.openTrackDetail(t) }
+                                    onDownload = {
+                                        dismissKeyboard()
+                                        vm.downloadTrack(t)
+                                    },
+                                    onDeleteDownload = {
+                                        dismissKeyboard()
+                                        vm.deleteDownload(t.id)
+                                    },
+                                    onInfo = {
+                                        dismissKeyboard()
+                                        vm.openTrackDetail(t)
+                                    }
                                 )
                             }
                         ) {
+                            dismissKeyboard()
                             vm.playQueue(res.tracks, idx)
                         }
                     }
                 }
                 if (res.artists.isNotEmpty()) {
                     item { SectionHeader("Nghệ sĩ") }
-                    item { CardShelfRow(res.artists) { vm.openCard(it) } }
+                    item {
+                        CardShelfRow(res.artists) {
+                            dismissKeyboard()
+                            vm.openCard(it)
+                        }
+                    }
                 }
                 if (res.albums.isNotEmpty()) {
                     item { SectionHeader("Album") }
-                    item { CardShelfRow(res.albums) { vm.openCard(it) } }
+                    item {
+                        CardShelfRow(res.albums) {
+                            dismissKeyboard()
+                            vm.openCard(it)
+                        }
+                    }
                 }
                 if (res.playlists.isNotEmpty()) {
                     item { SectionHeader("Playlist") }
-                    item { CardShelfRow(res.playlists) { vm.openCard(it) } }
+                    item {
+                        CardShelfRow(res.playlists) {
+                            dismissKeyboard()
+                            vm.openCard(it)
+                        }
+                    }
                 }
             }
         }

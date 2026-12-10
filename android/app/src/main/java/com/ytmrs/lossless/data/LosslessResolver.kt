@@ -10,17 +10,26 @@ import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.longOrNull
+import kotlinx.serialization.json.put
+import kotlinx.serialization.json.putJsonObject
+import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
 import java.net.URI
 import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
 import java.text.Normalizer
+import java.util.Base64
 import java.util.concurrent.TimeUnit
+import javax.crypto.Cipher
+import javax.crypto.spec.SecretKeySpec
 import kotlin.math.abs
 
 class LosslessResolver(
@@ -96,11 +105,12 @@ class LosslessResolver(
             )
         }
 
-        // 3. Parallel race across Qobuz Hi-Res (24-bit), Monochrome (Tidal), NetEase, JioSaavn + YTM Direct
+        // 3. Parallel race across Qobuz Hi-Res (24-bit), Monochrome (Tidal), NetEase, QQ Music, JioSaavn + YTM Direct
         coroutineScope {
             val qobuzJob = if (settings.sourceQobuzHiRes) async { probeSingleSource(track, AudioSourceId.QOBUZ_HIRES) } else null
             val monoJob = if (settings.sourceMonochrome) async { probeSingleSource(track, AudioSourceId.MONOCHROME) } else null
             val neteaseJob = if (settings.sourceNetease) async { probeSingleSource(track, AudioSourceId.NETEASE) } else null
+            val qqJob = if (settings.sourceQqMusic) async { probeSingleSource(track, AudioSourceId.QQ_MUSIC) } else null
             val saavnJob = if (settings.sourceJiosaavn) async { probeSingleSource(track, AudioSourceId.JIOSAAVN) } else null
             val ytmJob = async { probeSingleSource(track, AudioSourceId.YOUTUBE) }
 
@@ -113,15 +123,16 @@ class LosslessResolver(
                 pair.first?.let(collected::add)
             }
 
-            // Wait up to 4.5s for Qobuz Hi-Res (24-bit) first
+            // Fast path: return immediately only when Qobuz Hi-Res resolves verified 24-bit FLAC
             val qobuzRes = qobuzJob?.let { j ->
                 withTimeoutOrNull(4500L) { j.await() }
-                    ?: null to ResolveTraceEntry(AudioSourceId.QOBUZ_HIRES, "Qobuz Hi-Res", 4500L, false, "Quá thời gian chờ")
+                    ?: (null to ResolveTraceEntry(AudioSourceId.QOBUZ_HIRES, "Qobuz Hi-Res", 4500L, false, "Quá thời gian chờ"))
             }
             record(qobuzRes)
-            if (qobuzRes?.first?.lossless == true) {
-                val quickOthers = listOfNotNull(monoJob, neteaseJob, saavnJob, ytmJob)
-                quickOthers.forEach { if (it.isCompleted) record(runCatching { it.getCompleted() }.getOrNull()) else it.cancel() }
+            if (qobuzRes?.first?.let { it.lossless && (it.bitDepth ?: 16) >= 24 } == true) {
+                listOfNotNull(monoJob, neteaseJob, qqJob, saavnJob, ytmJob).forEach {
+                    if (it.isCompleted) record(runCatching { it.getCompleted() }.getOrNull()) else it.cancel()
+                }
                 return@coroutineScope ResolveResult(
                     selected = qobuzRes.first!!,
                     candidates = collected.toList(),
@@ -130,46 +141,36 @@ class LosslessResolver(
                 )
             }
 
+            // Wait for remaining lossless & HQ sources within the race budget and pick by strict quality rank
             val monoRes = monoJob?.let { j ->
                 withTimeoutOrNull(4000L) { j.await() }
-                    ?: null to ResolveTraceEntry(AudioSourceId.MONOCHROME, "Monochrome", 4000L, false, "Quá thời gian chờ")
+                    ?: (null to ResolveTraceEntry(AudioSourceId.MONOCHROME, "Monochrome", 4000L, false, "Quá thời gian chờ"))
             }
             record(monoRes)
-            if (monoRes?.first?.lossless == true) {
-                listOfNotNull(neteaseJob, saavnJob, ytmJob).forEach {
-                    if (it.isCompleted) record(runCatching { it.getCompleted() }.getOrNull()) else it.cancel()
-                }
-                return@coroutineScope ResolveResult(
-                    selected = monoRes.first!!,
-                    candidates = collected.toList(),
-                    trace = trace,
-                    totalMs = System.currentTimeMillis() - t0
-                )
-            }
 
             val neteaseRes = neteaseJob?.let { j ->
-                withTimeoutOrNull(3500L) { j.await() }
-                    ?: null to ResolveTraceEntry(AudioSourceId.NETEASE, "NetEase", 3500L, false, "Quá thời gian chờ")
+                withTimeoutOrNull(3800L) { j.await() }
+                    ?: (null to ResolveTraceEntry(AudioSourceId.NETEASE, "NetEase", 3800L, false, "Quá thời gian chờ"))
             }
             record(neteaseRes)
-            if (neteaseRes?.first?.lossless == true) {
+
+            val qqRes = qqJob?.let { j ->
+                withTimeoutOrNull(3800L) { j.await() }
+                    ?: (null to ResolveTraceEntry(AudioSourceId.QQ_MUSIC, "QQ Music", 3800L, false, "Quá thời gian chờ"))
+            }
+            record(qqRes)
+
+            val bestLossless = collected.filter { it.lossless }.maxWithOrNull(compareBy<ResolvedAudio>(
+                { if ((it.bitDepth ?: 16) >= 24) 2 else 1 },
+                { it.sampleRate ?: 44100 },
+                { sourceTierPriority(it.sourceId) }
+            ))
+            if (bestLossless != null) {
                 listOfNotNull(saavnJob, ytmJob).forEach {
                     if (it.isCompleted) record(runCatching { it.getCompleted() }.getOrNull()) else it.cancel()
                 }
                 return@coroutineScope ResolveResult(
-                    selected = neteaseRes.first!!,
-                    candidates = collected.toList(),
-                    trace = trace,
-                    totalMs = System.currentTimeMillis() - t0
-                )
-            }
-
-            // Prefer 320k HQ (NetEase / JioSaavn) over standard YTM when FLAC is unavailable
-            if (neteaseRes?.first != null) {
-                saavnJob?.let { if (it.isCompleted) record(runCatching { it.getCompleted() }.getOrNull()) else it.cancel() }
-                ytmJob.let { if (it.isCompleted) record(runCatching { it.getCompleted() }.getOrNull()) else it.cancel() }
-                return@coroutineScope ResolveResult(
-                    selected = neteaseRes.first!!,
+                    selected = bestLossless,
                     candidates = collected.toList(),
                     trace = trace,
                     totalMs = System.currentTimeMillis() - t0
@@ -178,13 +179,18 @@ class LosslessResolver(
 
             val saavnRes = saavnJob?.let { j ->
                 withTimeoutOrNull(3500L) { j.await() }
-                    ?: null to ResolveTraceEntry(AudioSourceId.JIOSAAVN, "JioSaavn", 3500L, false, "Quá thời gian chờ")
+                    ?: (null to ResolveTraceEntry(AudioSourceId.JIOSAAVN, "JioSaavn", 3500L, false, "Quá thời gian chờ"))
             }
             record(saavnRes)
-            if (saavnRes?.first != null) {
+
+            val bestHq = collected.filter { (it.bitrateKbps ?: 0) >= 256 }.maxWithOrNull(compareBy<ResolvedAudio>(
+                { it.bitrateKbps ?: 0 },
+                { sourceTierPriority(it.sourceId) }
+            ))
+            if (bestHq != null) {
                 if (ytmJob.isCompleted) record(runCatching { ytmJob.getCompleted() }.getOrNull()) else ytmJob.cancel()
                 return@coroutineScope ResolveResult(
-                    selected = saavnRes.first!!,
+                    selected = bestHq,
                     candidates = collected.toList(),
                     trace = trace,
                     totalMs = System.currentTimeMillis() - t0
@@ -193,7 +199,7 @@ class LosslessResolver(
 
             val ytRes = ytmJob.await()
             record(ytRes)
-            val yt = ytRes.first ?: error(ytRes.second.outcome)
+            val yt = ytRes.first ?: collected.firstOrNull() ?: error(ytRes.second.outcome)
             ResolveResult(
                 selected = yt,
                 candidates = collected.toList(),
@@ -203,13 +209,23 @@ class LosslessResolver(
         }
     }
 
+    private fun sourceTierPriority(id: AudioSourceId): Int = when (id) {
+        AudioSourceId.QOBUZ_HIRES -> 5
+        AudioSourceId.MONOCHROME -> 4
+        AudioSourceId.NETEASE -> 3
+        AudioSourceId.QQ_MUSIC -> 2
+        AudioSourceId.JIOSAAVN -> 1
+        else -> 0
+    }
+
     /** Probe all enabled sources concurrently so Source Switcher / Track Details shows exact live formats. */
     suspend fun probeAllSources(track: TrackItem, settings: AppSettings): ResolveResult = withContext(Dispatchers.IO) {
         val t0 = System.currentTimeMillis()
-        val sources = mutableListOf(
+        val sources = listOf(
             AudioSourceId.QOBUZ_HIRES,
             AudioSourceId.MONOCHROME,
             AudioSourceId.NETEASE,
+            AudioSourceId.QQ_MUSIC,
             AudioSourceId.JIOSAAVN,
             AudioSourceId.YOUTUBE
         )
@@ -220,6 +236,7 @@ class LosslessResolver(
                         AudioSourceId.QOBUZ_HIRES -> settings.sourceQobuzHiRes
                         AudioSourceId.MONOCHROME -> settings.sourceMonochrome
                         AudioSourceId.NETEASE -> settings.sourceNetease
+                        AudioSourceId.QQ_MUSIC -> settings.sourceQqMusic
                         AudioSourceId.JIOSAAVN -> settings.sourceJiosaavn
                         else -> true
                     }
@@ -234,8 +251,11 @@ class LosslessResolver(
         }
         val candidates = pairs.mapNotNull { it.first }
         val trace = pairs.map { it.second }
-        val selected = candidates.firstOrNull { it.lossless }
-            ?: candidates.firstOrNull()
+        val selected = candidates.filter { it.lossless }.maxWithOrNull(compareBy<ResolvedAudio>(
+            { it.bitDepth ?: 16 },
+            { it.sampleRate ?: 44100 },
+            { sourceTierPriority(it.sourceId) }
+        )) ?: candidates.firstOrNull()
             ?: ResolvedAudio(sourceId = AudioSourceId.YOUTUBE, sourceLabel = "Không tìm thấy")
         ResolveResult(
             selected = selected,
@@ -255,6 +275,7 @@ class LosslessResolver(
                 AudioSourceId.QOBUZ_HIRES -> tryQobuzHiRes(track)
                 AudioSourceId.MONOCHROME -> tryMonochromeFlac(track)
                 AudioSourceId.NETEASE -> tryNeteaseLosslessOrHq(track)
+                AudioSourceId.QQ_MUSIC -> tryQqMusic(track)
                 AudioSourceId.JIOSAAVN -> tryJioSaavnHq(track)
                 AudioSourceId.YOUTUBE -> {
                     val videoId = resolveYtmVideoId(track)
@@ -309,15 +330,18 @@ class LosslessResolver(
      * (verified 24-bit / 48 kHz FLAC on SECRET & major catalog).
      */
     private fun tryQobuzHiRes(track: TrackItem): ResolvedAudio? {
-        val queries = buildQueries(track)
+        val queries = buildList {
+            track.isrc?.trim()?.takeIf { it.isNotBlank() }?.let(::add)
+            addAll(buildQueries(track).take(3))
+        }.distinct()
         if (queries.isEmpty()) return null
 
         val rankedAll = mutableListOf<Triple<String, Double, Triple<Int, Int, Int>>>()
         val seenIds = HashSet<String>()
 
-        for (q in queries.take(2)) {
+        for (q in queries) {
             val searchReq = Request.Builder()
-                .url("https://arcod.xyz/api/search?q=${enc(q)}&limit=10")
+                .url("https://arcod.xyz/api/search?q=${enc(q)}&limit=20")
                 .header("User-Agent", YtmEngine.VISIONOS_UA)
                 .header("Accept", "application/json")
                 .build()
@@ -334,12 +358,13 @@ class LosslessResolver(
             }.getOrElse { emptyList() }
 
             for (obj in items) {
-                val id = obj["id"]?.primOrNull?.contentOrNull ?: continue
-                if (!seenIds.add(id)) continue
+                val id = obj["id"]?.primOrNull?.contentOrNull?.removePrefix("tidal:") ?: continue
+                if (id.isBlank() || !seenIds.add(id)) continue
                 val baseTitle = obj["title"]?.primOrNull?.contentOrNull.orEmpty()
                 val version = obj["version"]?.primOrNull?.contentOrNull
                 val fullTitle = if (!version.isNullOrBlank()) "$baseTitle ($version)" else baseTitle
                 val artist = obj["performer"]?.objOrNull?.get("name")?.primOrNull?.contentOrNull
+                    ?: obj["artist"]?.objOrNull?.get("name")?.primOrNull?.contentOrNull
                     ?: obj["artist"]?.primOrNull?.contentOrNull
                     ?: obj["composer"]?.objOrNull?.get("name")?.primOrNull?.contentOrNull
                     ?: ""
@@ -357,7 +382,7 @@ class LosslessResolver(
         }
 
         val sorted = rankedAll.sortedByDescending { it.second }
-        for ((id, _, meta) in sorted.take(2)) {
+        for ((id, _, meta) in sorted.take(3)) {
             for (qTier in listOf("27", "7", "6")) {
                 val streamReq = Request.Builder()
                     .url("https://arcod.xyz/api/player/stream/$id?quality=$qTier")
@@ -402,64 +427,96 @@ class LosslessResolver(
         val queries = buildQueries(track)
         if (queries.isEmpty()) return null
 
-        val seenIds = HashSet<String>()
-        val rankedAll = mutableListOf<Triple<String, Double, Int>>()
+        val bases = listOf("https://apiv2.monochrome.st/default", "https://tracks.monochrome.st")
+        for (base in bases) {
+            val seenIds = HashSet<String>()
+            val rankedAll = mutableListOf<Triple<String, Double, Int>>()
 
-        for (q in queries.take(2)) {
-            val searchReq = Request.Builder()
-                .url("https://tracks.monochrome.st/search/tracks?q=${enc(q)}&limit=10")
-                .header("User-Agent", YtmEngine.VISIONOS_UA)
-                .build()
+            for (q in queries.take(2)) {
+                val searchReq = Request.Builder()
+                    .url("$base/search/tracks?q=${enc(q)}&limit=12")
+                    .header("User-Agent", YtmEngine.VISIONOS_UA)
+                    .header("Accept", "application/json")
+                    .build()
 
-            val candidates = runCatching {
-                fastHttp.newCall(searchReq).execute().use { resp ->
-                    if (!resp.isSuccessful) return@use emptyList()
-                    val raw = resp.body?.string() ?: return@use emptyList()
-                    val el = json.parseToJsonElement(raw)
-                    when (el) {
-                        is JsonObject -> (el["tracks"] ?: el["items"] ?: el["data"] ?: el["results"])?.arrOrNull?.mapNotNull { it as? JsonObject }.orEmpty()
-                        else -> el.arrOrNull?.mapNotNull { it as? JsonObject }.orEmpty()
+                val candidates = runCatching {
+                    fastHttp.newCall(searchReq).execute().use { resp ->
+                        if (!resp.isSuccessful) return@use emptyList()
+                        val raw = resp.body?.string() ?: return@use emptyList()
+                        val el = json.parseToJsonElement(raw)
+                        when (el) {
+                            is JsonObject -> (el["tracks"] ?: el["items"] ?: el["data"] ?: el["results"])?.arrOrNull
+                                ?.mapNotNull { it as? JsonObject }.orEmpty()
+                            else -> el.arrOrNull?.mapNotNull { it as? JsonObject }.orEmpty()
+                        }
                     }
+                }.getOrElse { emptyList() }
+
+                for (obj in candidates) {
+                    if (obj["playable"]?.primOrNull?.booleanOrNull == false) continue
+                    val id = obj["id"]?.primOrNull?.contentOrNull
+                        ?: obj["trackId"]?.primOrNull?.contentOrNull
+                        ?: obj["track_id"]?.primOrNull?.contentOrNull.orEmpty()
+                    if (id.isBlank() || !seenIds.add(id)) continue
+
+                    val title = obj["title"]?.primOrNull?.contentOrNull.orEmpty()
+                    val artist = obj["artist"]?.primOrNull?.contentOrNull
+                        ?: (obj["artists"] as? JsonArray)?.firstOrNull()?.objOrNull?.get("name")?.primOrNull?.contentOrNull
+                        ?: (obj["artistNames"] as? JsonArray)?.mapNotNull { it.primOrNull?.contentOrNull }?.joinToString(", ")
+                        ?: obj["artistName"]?.primOrNull?.contentOrNull.orEmpty()
+                    val rawDur = obj["duration"]?.primOrNull?.intOrNull
+                        ?: obj["duration_sec"]?.primOrNull?.intOrNull
+                        ?: 0
+                    val dur = LosslessMatching.normalizeDurationSec(rawDur)
+                    val candIsrc = obj["isrc"]?.primOrNull?.contentOrNull
+                    val sc = LosslessMatching.scoreMatch(track, title, artist, dur, candIsrc)
+                    if (sc >= 0.54) rankedAll.add(Triple(id, sc, dur))
                 }
-            }.getOrElse { emptyList() }
+                if (rankedAll.any { it.second >= 0.90 }) break
+            }
 
-            for (obj in candidates) {
-                if (obj["playable"]?.primOrNull?.booleanOrNull == false) continue
-                val id = obj["id"]?.primOrNull?.contentOrNull
-                    ?: obj["trackId"]?.primOrNull?.contentOrNull
-                    ?: obj["track_id"]?.primOrNull?.contentOrNull.orEmpty()
-                if (id.isBlank() || !seenIds.add(id)) continue
+            val ranked = rankedAll.sortedByDescending { it.second }
+            for ((id, _, durSec) in ranked.take(2)) {
+                val trackUrl = "$base/track/$id"
+                val direct = probeFlacHeader(
+                    url = trackUrl,
+                    fallbackBits = 16,
+                    fallbackRate = 44100,
+                    durSec = if (durSec > 0) durSec else track.effectiveDurationSec,
+                    sourceId = AudioSourceId.MONOCHROME,
+                    sourceLabel = "Monochrome FLAC"
+                )
+                if (direct != null) return direct
 
-                val title = obj["title"]?.primOrNull?.contentOrNull.orEmpty()
-                val artist = obj["artist"]?.primOrNull?.contentOrNull
-                    ?: (obj["artists"] as? JsonArray)?.firstOrNull()?.objOrNull?.get("name")?.primOrNull?.contentOrNull
-                    ?: (obj["artistNames"] as? JsonArray)?.mapNotNull { it.primOrNull?.contentOrNull }?.joinToString(", ")
-                    ?: obj["artistName"]?.primOrNull?.contentOrNull.orEmpty()
-                val rawDur = obj["duration"]?.primOrNull?.intOrNull
-                    ?: obj["duration_sec"]?.primOrNull?.intOrNull
-                    ?: 0
-                val dur = LosslessMatching.normalizeDurationSec(rawDur)
-                val candIsrc = obj["isrc"]?.primOrNull?.contentOrNull
-                val sc = LosslessMatching.scoreMatch(track, title, artist, dur, candIsrc)
-                if (sc >= 0.54) {
-                    rankedAll.add(Triple(id, sc, dur))
+                // Handle JSON redirect payload if Monochrome endpoint returns JSON instead of raw stream
+                val jsonStreamUrl = runCatching {
+                    val req = Request.Builder()
+                        .url(trackUrl)
+                        .header("User-Agent", YtmEngine.VISIONOS_UA)
+                        .header("Accept", "application/json")
+                        .build()
+                    fastHttp.newCall(req).execute().use { resp ->
+                        if (!resp.isSuccessful) return@use null
+                        val raw = resp.body?.string() ?: return@use null
+                        val root = json.parseToJsonElement(raw).objOrNull ?: return@use null
+                        val dataObj = root["data"]?.objOrNull ?: root
+                        dataObj["url"]?.primOrNull?.contentOrNull
+                            ?: dataObj["streamUrl"]?.primOrNull?.contentOrNull
+                            ?: dataObj["downloadUrl"]?.primOrNull?.contentOrNull
+                    }
+                }.getOrNull()
+                if (!jsonStreamUrl.isNullOrBlank() && jsonStreamUrl.startsWith("http")) {
+                    val probed = probeFlacHeader(
+                        url = jsonStreamUrl,
+                        fallbackBits = 16,
+                        fallbackRate = 44100,
+                        durSec = if (durSec > 0) durSec else track.effectiveDurationSec,
+                        sourceId = AudioSourceId.MONOCHROME,
+                        sourceLabel = "Monochrome FLAC"
+                    )
+                    if (probed != null) return probed
                 }
             }
-            if (rankedAll.any { it.second >= 0.90 }) break
-        }
-
-        val ranked = rankedAll.sortedByDescending { it.second }
-        for ((id, _, durSec) in ranked.take(2)) {
-            val streamUrl = "https://tracks.monochrome.st/track/$id"
-            val probed = probeFlacHeader(
-                url = streamUrl,
-                fallbackBits = 16,
-                fallbackRate = 44100,
-                durSec = if (durSec > 0) durSec else track.effectiveDurationSec,
-                sourceId = AudioSourceId.MONOCHROME,
-                sourceLabel = "Monochrome FLAC"
-            )
-            if (probed != null) return probed
         }
         return null
     }
@@ -530,85 +587,368 @@ class LosslessResolver(
         val rankedAll = mutableListOf<Triple<String, Double, Int>>()
         val seenIds = HashSet<String>()
 
+        // 1. Primary fast catalog search: music.163.com cloudsearch (~430ms)
         for (q in queries.take(2)) {
             val searchReq = Request.Builder()
-                .url("https://music-api.gdstudio.xyz/api.php?types=search&source=netease&name=${enc(q)}&count=8&pages=1")
+                .url("https://music.163.com/api/cloudsearch/pc?s=${enc(q)}&type=1&limit=10&offset=0")
                 .header("User-Agent", YtmEngine.VISIONOS_UA)
+                .header("Referer", "https://music.163.com/")
+                .header("Accept", "application/json")
                 .build()
 
-            val candidates = runCatching {
+            val songs = runCatching {
                 fastHttp.newCall(searchReq).execute().use { resp ->
                     if (!resp.isSuccessful) return@use emptyList()
                     val raw = resp.body?.string() ?: return@use emptyList()
-                    json.parseToJsonElement(raw).arrOrNull?.mapNotNull { it as? JsonObject }.orEmpty()
+                    val root = json.parseToJsonElement(raw).objOrNull ?: return@use emptyList()
+                    root["result"]?.objOrNull?.get("songs")?.arrOrNull
+                        ?.mapNotNull { it as? JsonObject }.orEmpty()
                 }
             }.getOrElse { emptyList() }
 
-            for (obj in candidates) {
+            for (obj in songs) {
                 val id = obj["id"]?.primOrNull?.contentOrNull.orEmpty()
                 if (id.isBlank() || !seenIds.add(id)) continue
                 val title = obj["name"]?.primOrNull?.contentOrNull.orEmpty()
-                val artists = (obj["artist"] as? JsonArray)
-                    ?.mapNotNull { it.primOrNull?.contentOrNull }
+                val artists = ((obj["ar"] as? JsonArray) ?: (obj["artists"] as? JsonArray))
+                    ?.mapNotNull { it.objOrNull?.get("name")?.primOrNull?.contentOrNull }
                     ?.joinToString(", ").orEmpty()
-                val sc = LosslessMatching.scoreMatch(track, title, artists, 0)
-                if (sc >= 0.56) rankedAll.add(Triple(id, sc, 0))
+                val durSec = LosslessMatching.normalizeDurationSec(
+                    obj["dt"]?.primOrNull?.intOrNull ?: obj["duration"]?.primOrNull?.intOrNull ?: 0
+                )
+                val sc = LosslessMatching.scoreMatch(track, title, artists, durSec)
+                if (sc >= 0.56) rankedAll.add(Triple(id, sc, durSec))
             }
             if (rankedAll.any { it.second >= 0.88 }) break
         }
 
-        val bestId = rankedAll.maxByOrNull { it.second }?.first ?: return null
-        for (br in listOf(999, 320)) {
-            val urlReq = Request.Builder()
-                .url("https://music-api.gdstudio.xyz/api.php?types=url&source=netease&id=$bestId&br=$br")
-                .header("User-Agent", YtmEngine.VISIONOS_UA)
-                .build()
-            val resolved = runCatching {
-                fastHttp.newCall(urlReq).execute().use { resp ->
-                    if (!resp.isSuccessful) return@use null
-                    val raw = resp.body?.string() ?: return@use null
-                    val obj = json.parseToJsonElement(raw).objOrNull ?: return@use null
-                    val url = obj["url"]?.primOrNull?.contentOrNull ?: return@use null
-                    if (!url.startsWith("http")) return@use null
-                    val size = obj["size"]?.primOrNull?.longOrNull ?: 0L
-                    if (size in 1L..600_000L) return@use null
-                    val actualBr = obj["br"]?.primOrNull?.intOrNull ?: br
-                    val isFlac = url.contains(".flac", true) || actualBr >= 740
-                    if (isFlac) {
-                        ResolvedAudio(
-                            url = url,
-                            codec = "FLAC",
-                            lossless = true,
-                            bitDepth = 16,
-                            sampleRate = 44100,
-                            sourceLabel = "NetEase FLAC",
-                            sourceId = AudioSourceId.NETEASE,
-                            durationMs = track.effectiveDurationSec * 1000L,
-                            sizeBytes = size.takeIf { it > 0L },
-                            streamHost = hostOf(url)
-                        )
-                    } else {
-                        ResolvedAudio(
-                            url = url,
-                            codec = "MP3",
-                            lossless = false,
-                            bitrateKbps = if (actualBr > 0) actualBr else 320,
-                            sourceLabel = "NetEase HQ",
-                            sourceId = AudioSourceId.NETEASE,
-                            durationMs = track.effectiveDurationSec * 1000L,
-                            sizeBytes = size.takeIf { it > 0L },
-                            streamHost = hostOf(url)
-                        )
+        // 2. Fallback catalog search via GDStudio if direct NetEase returned nothing
+        if (rankedAll.isEmpty()) {
+            for (q in queries.take(2)) {
+                val searchReq = Request.Builder()
+                    .url("https://music-api.gdstudio.xyz/api.php?types=search&source=netease&name=${enc(q)}&count=8&pages=1")
+                    .header("User-Agent", YtmEngine.VISIONOS_UA)
+                    .build()
+
+                val candidates = runCatching {
+                    fastHttp.newCall(searchReq).execute().use { resp ->
+                        if (!resp.isSuccessful) return@use emptyList()
+                        val raw = resp.body?.string() ?: return@use emptyList()
+                        json.parseToJsonElement(raw).arrOrNull?.mapNotNull { it as? JsonObject }.orEmpty()
                     }
+                }.getOrElse { emptyList() }
+
+                for (obj in candidates) {
+                    val id = obj["id"]?.primOrNull?.contentOrNull.orEmpty()
+                    if (id.isBlank() || !seenIds.add(id)) continue
+                    val title = obj["name"]?.primOrNull?.contentOrNull.orEmpty()
+                    val artists = (obj["artist"] as? JsonArray)
+                        ?.mapNotNull { it.primOrNull?.contentOrNull }
+                        ?.joinToString(", ").orEmpty()
+                    val sc = LosslessMatching.scoreMatch(track, title, artists, 0)
+                    if (sc >= 0.56) rankedAll.add(Triple(id, sc, 0))
                 }
-            }.getOrNull()
-            if (resolved != null) return resolved
+                if (rankedAll.any { it.second >= 0.88 }) break
+            }
+        }
+
+        val topCandidates = rankedAll.sortedByDescending { it.second }.take(2)
+        for ((bestId, _, candDurSec) in topCandidates) {
+            val durSec = candDurSec.takeIf { it > 0 } ?: track.effectiveDurationSec
+            for (br in listOf(999, 320)) {
+                val urlReq = Request.Builder()
+                    .url("https://music-api.gdstudio.xyz/api.php?types=url&source=netease&id=$bestId&br=$br")
+                    .header("User-Agent", YtmEngine.VISIONOS_UA)
+                    .build()
+                val resolved = runCatching {
+                    fastHttp.newCall(urlReq).execute().use { resp ->
+                        if (!resp.isSuccessful) return@use null
+                        val raw = resp.body?.string() ?: return@use null
+                        val obj = json.parseToJsonElement(raw).objOrNull ?: return@use null
+                        val url = obj["url"]?.primOrNull?.contentOrNull?.replace("^http://".toRegex(RegexOption.IGNORE_CASE), "https://")
+                            ?: return@use null
+                        if (!url.startsWith("https://")) return@use null
+                        val size = obj["size"]?.primOrNull?.longOrNull ?: 0L
+                        val actualBr = obj["br"]?.primOrNull?.intOrNull ?: br
+                        // Guard against 30s VIP preview clips
+                        if (size in 1L..600_000L) return@use null
+                        if (durSec > 65 && size > 0L && actualBr > 0) {
+                            val estSec = (size * 8.0) / (actualBr * 1000.0)
+                            if (estSec < 48.0) return@use null
+                        }
+                        val isFlac = url.contains(".flac", true) || actualBr >= 740
+                        if (isFlac) {
+                            probeFlacHeader(
+                                url = url,
+                                fallbackBits = 16,
+                                fallbackRate = 44100,
+                                durSec = durSec,
+                                sourceId = AudioSourceId.NETEASE,
+                                sourceLabel = "NetEase FLAC"
+                            ) ?: ResolvedAudio(
+                                url = url,
+                                codec = "FLAC",
+                                lossless = true,
+                                bitDepth = 16,
+                                sampleRate = 44100,
+                                sourceLabel = "NetEase FLAC",
+                                sourceId = AudioSourceId.NETEASE,
+                                durationMs = durSec * 1000L,
+                                sizeBytes = size.takeIf { it > 0L },
+                                streamHost = hostOf(url)
+                            )
+                        } else {
+                            if (!probeDirectAudioUrl(url)) return@use null
+                            ResolvedAudio(
+                                url = url,
+                                codec = "MP3",
+                                lossless = false,
+                                bitrateKbps = if (actualBr > 0) actualBr else 320,
+                                sourceLabel = "NetEase HQ",
+                                sourceId = AudioSourceId.NETEASE,
+                                durationMs = durSec * 1000L,
+                                sizeBytes = size.takeIf { it > 0L },
+                                streamHost = hostOf(url)
+                            )
+                        }
+                    }
+                }.getOrNull()
+                if (resolved != null) return resolved
+            }
+        }
+        return null
+    }
+
+    private fun tryQqMusic(track: TrackItem): ResolvedAudio? {
+        val queries = buildQueries(track)
+        val q = queries.firstOrNull() ?: return null
+        val jsonMedia = "application/json; charset=utf-8".toMediaType()
+        val guid = "7890123456"
+
+        val searchBody = buildJsonObject {
+            putJsonObject("comm") {
+                put("ct", 24)
+                put("cv", 0)
+            }
+            putJsonObject("req") {
+                put("module", "music.search.SearchCgiService")
+                put("method", "DoSearchForQQMusicDesktop")
+                putJsonObject("param") {
+                    put("grp", 1)
+                    put("num_per_page", 10)
+                    put("page_num", 1)
+                    put("query", q)
+                    put("search_type", 0)
+                }
+            }
+        }.toString()
+
+        val searchReq = Request.Builder()
+            .url("https://u.y.qq.com/cgi-bin/musicu.fcg")
+            .post(searchBody.toRequestBody(jsonMedia))
+            .header("User-Agent", YtmEngine.VISIONOS_UA)
+            .header("Referer", "https://y.qq.com/")
+            .header("Origin", "https://y.qq.com")
+            .build()
+
+        val songList = runCatching {
+            fastHttp.newCall(searchReq).execute().use { resp ->
+                if (!resp.isSuccessful) return@use emptyList()
+                val raw = resp.body?.string() ?: return@use emptyList()
+                val root = json.parseToJsonElement(raw).objOrNull ?: return@use emptyList()
+                root["req"]?.objOrNull?.get("data")?.objOrNull?.get("body")?.objOrNull
+                    ?.get("song")?.objOrNull?.get("list")?.arrOrNull
+                    ?.mapNotNull { it as? JsonObject }.orEmpty()
+            }
+        }.getOrElse { emptyList() }
+
+        val ranked = songList.mapNotNull { obj ->
+            val mid = obj["mid"]?.primOrNull?.contentOrNull.orEmpty()
+            if (mid.isBlank()) return@mapNotNull null
+            val mediaMid = obj["file"]?.objOrNull?.get("media_mid")?.primOrNull?.contentOrNull ?: mid
+            val baseTitle = obj["title"]?.primOrNull?.contentOrNull
+                ?: obj["name"]?.primOrNull?.contentOrNull.orEmpty()
+            val subTitle = obj["subtitle"]?.primOrNull?.contentOrNull?.takeIf { it.isNotBlank() }
+            val fullTitle = if (subTitle != null) "$baseTitle ($subTitle)" else baseTitle
+            val singers = (obj["singer"] as? JsonArray)
+                ?.mapNotNull { it.objOrNull?.get("name")?.primOrNull?.contentOrNull }
+                ?.joinToString(", ").orEmpty()
+            val durSec = LosslessMatching.normalizeDurationSec(obj["interval"]?.primOrNull?.intOrNull ?: 0)
+            val sc = LosslessMatching.scoreMatch(track, fullTitle, singers, durSec)
+            if (sc >= 0.56) Triple(Triple(mid, mediaMid, durSec), sc, fullTitle) else null
+        }.sortedByDescending { it.second }
+
+        val picked = ranked.firstOrNull()?.first ?: return null
+        val (mid, mediaMid, durSec) = picked
+
+        val tiers = listOf(
+            Triple("F000", ".flac", true),
+            Triple("M800", ".mp3", false),
+            Triple("C400", ".m4a", false)
+        )
+        val filenames = tiers.map { (prefix, ext, _) -> "$prefix$mediaMid$ext" }
+
+        val vkeyBody = buildJsonObject {
+            putJsonObject("comm") {
+                put("ct", 24)
+                put("cv", 0)
+            }
+            putJsonObject("req_0") {
+                put("module", "music.vkey.GetVkey")
+                put("method", "UrlGetVkey")
+                putJsonObject("param") {
+                    put("uin", "0")
+                    put("guid", guid)
+                    put("songmid", buildJsonArray { repeat(filenames.size) { add(kotlinx.serialization.json.JsonPrimitive(mid)) } })
+                    put("filename", buildJsonArray { filenames.forEach { add(kotlinx.serialization.json.JsonPrimitive(it)) } })
+                    put("songtype", buildJsonArray { repeat(filenames.size) { add(kotlinx.serialization.json.JsonPrimitive(0)) } })
+                    put("ctx", 0)
+                    put("loginflag", 1)
+                    put("platform", "20")
+                }
+            }
+        }.toString()
+
+        val vkeyReq = Request.Builder()
+            .url("https://u.y.qq.com/cgi-bin/musicu.fcg")
+            .post(vkeyBody.toRequestBody(jsonMedia))
+            .header("User-Agent", YtmEngine.VISIONOS_UA)
+            .header("Referer", "https://y.qq.com/")
+            .header("Origin", "https://y.qq.com")
+            .build()
+
+        val vData = runCatching {
+            fastHttp.newCall(vkeyReq).execute().use { resp ->
+                if (!resp.isSuccessful) return@use null
+                val raw = resp.body?.string() ?: return@use null
+                val root = json.parseToJsonElement(raw).objOrNull ?: return@use null
+                root["req_0"]?.objOrNull?.get("data")?.objOrNull
+            }
+        }.getOrNull() ?: return null
+
+        val midUrlInfo = vData["midurlinfo"]?.arrOrNull ?: return null
+        val rawSip = (vData["sip"] as? JsonArray)?.firstOrNull()?.primOrNull?.contentOrNull
+            ?.trimEnd('/')?.replace("^http://".toRegex(RegexOption.IGNORE_CASE), "https://")
+        val hostBase = rawSip?.takeIf { it.startsWith("https://") } ?: "https://isure.stream.qqmusic.qq.com"
+
+        for (i in 0 until minOf(midUrlInfo.size, tiers.size)) {
+            val purl = midUrlInfo[i].objOrNull?.get("purl")?.primOrNull?.contentOrNull.orEmpty()
+            if (purl.isBlank()) continue
+            if (Regex("""\.(?:mflac|mgg|mmp4|mnac)""", RegexOption.IGNORE_CASE).containsMatchIn(purl)) continue
+            val (_, ext, isFlacTier) = tiers[i]
+            val fullUrl = if (purl.startsWith("http", ignoreCase = true)) {
+                purl.replace("^http://".toRegex(RegexOption.IGNORE_CASE), "https://")
+            } else {
+                "$hostBase/${purl.trimStart('/')}"
+            }
+            val effDur = if (durSec > 0) durSec else track.effectiveDurationSec
+            if (isFlacTier) {
+                val probed = probeFlacHeader(
+                    url = fullUrl,
+                    fallbackBits = 16,
+                    fallbackRate = 44100,
+                    durSec = effDur,
+                    sourceId = AudioSourceId.QQ_MUSIC,
+                    sourceLabel = "QQ Music FLAC"
+                )
+                if (probed != null) return probed
+            } else if (probeDirectAudioUrl(fullUrl)) {
+                return ResolvedAudio(
+                    url = fullUrl,
+                    codec = if (ext == ".m4a") "AAC" else "MP3",
+                    lossless = false,
+                    bitrateKbps = if (ext == ".mp3") 320 else 192,
+                    sourceLabel = "QQ Music HQ",
+                    sourceId = AudioSourceId.QQ_MUSIC,
+                    durationMs = effDur * 1000L,
+                    streamHost = hostOf(fullUrl)
+                )
+            }
         }
         return null
     }
 
     private fun tryJioSaavnHq(track: TrackItem): ResolvedAudio? {
-        val q = buildQueries(track).firstOrNull() ?: return null
+        val queries = buildQueries(track)
+        if (queries.isEmpty()) return null
+
+        // 1. Direct JioSaavn API + DES-ECB decrypt (works even if gdstudio mirror is down)
+        for (q in queries.take(2)) {
+            val directReq = Request.Builder()
+                .url("https://www.jiosaavn.com/api.php?__call=search.getResults&_format=json&_marker=0&api_version=4&ctx=web6dot0&p=1&n=10&q=${enc(q)}")
+                .header("User-Agent", YtmEngine.VISIONOS_UA)
+                .header("Accept", "application/json")
+                .build()
+
+            val items = runCatching {
+                fastHttp.newCall(directReq).execute().use { resp ->
+                    if (!resp.isSuccessful) return@use emptyList()
+                    val raw = resp.body?.string() ?: return@use emptyList()
+                    val root = json.parseToJsonElement(raw).objOrNull ?: return@use emptyList()
+                    root["results"]?.arrOrNull?.mapNotNull { it as? JsonObject }.orEmpty()
+                }
+            }.getOrElse { emptyList() }
+
+            val best = items.mapNotNull { obj ->
+                val title = obj["title"]?.primOrNull?.contentOrNull
+                    ?: obj["song"]?.primOrNull?.contentOrNull.orEmpty()
+                val more = obj["more_info"]?.objOrNull
+                val encUrl = more?.get("encrypted_media_url")?.primOrNull?.contentOrNull
+                    ?: obj["encrypted_media_url"]?.primOrNull?.contentOrNull.orEmpty()
+                if (title.isBlank() || encUrl.isBlank()) return@mapNotNull null
+
+                val artist = (more?.get("artistMap")?.objOrNull?.get("primary_artists") as? JsonArray)
+                    ?.mapNotNull { it.objOrNull?.get("name")?.primOrNull?.contentOrNull }
+                    ?.joinToString(", ")
+                    ?.takeIf { it.isNotBlank() }
+                    ?: obj["primary_artists"]?.primOrNull?.contentOrNull
+                    ?: obj["subtitle"]?.primOrNull?.contentOrNull?.substringBefore(" - ")
+                    ?: ""
+                val durSec = LosslessMatching.normalizeDurationSec(
+                    more?.get("duration")?.primOrNull?.contentOrNull?.toIntOrNull()
+                        ?: obj["duration"]?.primOrNull?.contentOrNull?.toIntOrNull()
+                        ?: 0
+                )
+                val is320 = more?.get("320kbps")?.primOrNull?.contentOrNull.equals("true", ignoreCase = true) ||
+                    obj["320kbps"]?.primOrNull?.contentOrNull.equals("true", ignoreCase = true)
+                val sc = LosslessMatching.scoreMatch(track, title, artist, durSec)
+                if (sc >= 0.62) Triple(Triple(encUrl, is320, durSec), sc, title) else null
+            }.maxByOrNull { it.second }?.first
+
+            if (best != null) {
+                val (encUrl, is320, durSec) = best
+                val decrypted = LosslessMatching.saavnDecryptUrl(encUrl)
+                if (!decrypted.isNullOrBlank()) {
+                    val urlsToTry = buildList {
+                        if (is320) add(decrypted.replace(Regex("""_(?:96|160)\.(mp4|m4a)""", RegexOption.IGNORE_CASE), "_320.$1"))
+                        add(decrypted.replace(Regex("""_96\.(mp4|m4a)""", RegexOption.IGNORE_CASE), "_160.$1"))
+                        add(decrypted)
+                    }.distinct()
+                    for ((idx, candUrl) in urlsToTry.withIndex()) {
+                        if (probeDirectAudioUrl(candUrl)) {
+                            val kbps = when {
+                                candUrl.contains("_320.") || (is320 && idx == 0) -> 320
+                                candUrl.contains("_160.") -> 160
+                                else -> 128
+                            }
+                            return ResolvedAudio(
+                                url = candUrl,
+                                codec = "AAC",
+                                lossless = false,
+                                bitrateKbps = kbps,
+                                sourceLabel = "JioSaavn Direct HQ",
+                                sourceId = AudioSourceId.JIOSAAVN,
+                                durationMs = (durSec.takeIf { it > 0 } ?: track.effectiveDurationSec) * 1000L,
+                                streamHost = hostOf(candUrl)
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Fallback via GDStudio mirror if direct JioSaavn missed
+        val q = queries.first()
         val searchReq = Request.Builder()
             .url("https://music-api.gdstudio.xyz/api.php?types=search&source=jiosaavn&name=${enc(q)}&count=5&pages=1")
             .header("User-Agent", YtmEngine.VISIONOS_UA)
@@ -662,6 +1002,25 @@ class LosslessResolver(
         }.getOrNull()
     }
 
+    private fun probeDirectAudioUrl(url: String): Boolean {
+        val req = Request.Builder()
+            .url(url)
+            .header("Range", "bytes=0-31")
+            .header("User-Agent", YtmEngine.VISIONOS_UA)
+            .build()
+        return runCatching {
+            fastHttp.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful && resp.code != 206) return@use false
+                val ctype = resp.header("Content-Type").orEmpty()
+                if (ctype.contains("text/html", ignoreCase = true) || ctype.contains("json", ignoreCase = true)) {
+                    return@use false
+                }
+                val head = resp.body?.bytes() ?: ByteArray(0)
+                head.isNotEmpty() && !(head.size >= 5 && head[0] == '<'.code.toByte())
+            }
+        }.getOrDefault(false)
+    }
+
     internal fun buildQueries(track: TrackItem): List<String> = LosslessMatching.buildQueries(track)
 
     private fun parseTotalBytesFromHeaders(contentRange: String?, contentLength: String?): Long? {
@@ -685,12 +1044,39 @@ object LosslessMatching {
         val mainArtist = firstArtist(track.artist)
         val featArtist = extractFeaturedArtist(track.title)
         val list = LinkedHashSet<String>()
-        if (mainArtist.isNotBlank()) list.add("$bare $mainArtist")
+        if (mainArtist.isNotBlank()) {
+            list.add("$bare $mainArtist")
+            val foldedTitle = norm(bare)
+            val foldedArtist = norm(mainArtist)
+            if (foldedTitle.isNotBlank() && foldedArtist.isNotBlank()) {
+                val foldedQuery = "$foldedTitle $foldedArtist"
+                if (!foldedQuery.equals("$bare $mainArtist", ignoreCase = true)) {
+                    list.add(foldedQuery)
+                }
+            }
+        }
         if (featArtist.isNotBlank() && !featArtist.equals(mainArtist, ignoreCase = true)) {
             list.add("$bare $featArtist")
         }
         list.add(bare)
         return list.toList()
+    }
+
+    fun saavnDecryptUrl(encryptedBase64: String): String? {
+        val trimmed = encryptedBase64.trim()
+        if (trimmed.isEmpty()) return null
+        return runCatching {
+            val cipherBytes = Base64.getDecoder().decode(trimmed)
+            val keySpec = SecretKeySpec("38346591".toByteArray(StandardCharsets.US_ASCII), "DES")
+            val cipher = Cipher.getInstance("DES/ECB/PKCS5Padding")
+            cipher.init(Cipher.DECRYPT_MODE, keySpec)
+            val plain = String(cipher.doFinal(cipherBytes), StandardCharsets.UTF_8).trim()
+            if (plain.startsWith("http://", ignoreCase = true)) {
+                "https://" + plain.substring(7)
+            } else if (plain.startsWith("https://", ignoreCase = true)) {
+                plain
+            } else null
+        }.getOrNull()
     }
 
     fun scoreMatch(

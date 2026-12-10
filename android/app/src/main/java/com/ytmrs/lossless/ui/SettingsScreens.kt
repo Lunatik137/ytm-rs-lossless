@@ -473,6 +473,10 @@ private fun SettingsDetailView(
                             vm.updateSettings { it.copy(sourceNetease = v) }
                         }
                         Spacer(Modifier.height(8.dp))
+                        ToggleTile("QQ Music (FLAC / 320k)", "Nguồn FLAC 16-bit & 320k từ QQ Music", s.sourceQqMusic, accent) { v ->
+                            vm.updateSettings { it.copy(sourceQqMusic = v) }
+                        }
+                        Spacer(Modifier.height(8.dp))
                         ToggleTile("JioSaavn HQ 320k AAC", "Dự phòng 320k tốc độ cao", s.sourceJiosaavn, accent) { v ->
                             vm.updateSettings { it.copy(sourceJiosaavn = v) }
                         }

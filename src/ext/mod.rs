@@ -890,16 +890,7 @@ impl ExtManager {
                     .iter()
                     .enumerate()
                     .filter(|(_, e)| {
-                        if !e.enabled || !e.manifest.supports_hook("audio.source") || is_excluded(&e.manifest.id) {
-                            return false;
-                        }
-                        // During normal Auto playback, skip extensions waiting on re-verification
-                        // so they never stall playback or spam auth errors; they rejoin automatically
-                        // once verified in Settings -> Extensions (still evaluated in TestExt / Pinned).
-                        if !track.test && e.worker.shared.auth_state.lock().unwrap().needs_auth.is_some() {
-                            return false;
-                        }
-                        true
+                        e.enabled && e.manifest.supports_hook("audio.source") && !is_excluded(&e.manifest.id)
                     })
                     .map(|(idx, e)| (e.manifest.id.clone(), idx, (e.manifest.name.clone(), e.worker.clone())))
                     .collect(),
@@ -1124,9 +1115,7 @@ impl ExtManager {
                 .map(str::to_owned)
                 .unwrap_or_else(|| outcome.to_owned());
             if outcome == "sign-in" {
-                let mut st = worker.shared.auth_state.lock().unwrap();
-                st.needs_auth = Some(detail.clone());
-                worker.shared.push_log(&format!("Auth needed: {detail}"));
+                worker.shared.push_log(&format!("Auth skipped (no-WebView mode): {detail}"));
                 self.health.record_failure(&ext_id, ms, &detail, crate::unix_secs());
                 (self.wake)();
             } else if outcome == "rate-limited" || outcome == "server-down" {
@@ -1261,8 +1250,16 @@ impl ExtManager {
         let headers = extract_headers(val.get("headers"));
         let mut parsed_mpd = None;
         let mut final_url = url;
-        let mut sample_rate = val.get("sampleRate").and_then(|v| v.as_u64()).and_then(|v| u32::try_from(v).ok());
-        let mut bit_depth = val.get("bitDepth").and_then(|v| v.as_u64()).and_then(|v| u32::try_from(v).ok());
+        let mut sample_rate = val
+            .get("sampleRate")
+            .and_then(|v| v.as_u64())
+            .filter(|&v| v > 0)
+            .and_then(|v| u32::try_from(v).ok());
+        let mut bit_depth = val
+            .get("bitDepth")
+            .and_then(|v| v.as_u64())
+            .filter(|&v| v > 0)
+            .and_then(|v| u32::try_from(v).ok());
         let mut duration_ms = val.get("durationMs").and_then(|v| v.as_u64()).filter(|&v| v > 0);
         let expires_in_ms = val.get("expiresInMs").and_then(|v| v.as_u64()).filter(|&v| v > 0);
         let bitrate_kbps = val
@@ -1294,9 +1291,30 @@ impl ExtManager {
             && mpd::classify_audio_descriptor(Some(u), false, None, None, None, None) == mpd::AudioDescriptorClass::Ambiguous
         {
             // Ambiguous direct URL: inspect magic bytes before declaring lossless vs HQ lossy.
-            let (hdr_lossless, hdr_codec) = self.verify_direct_audio_header(u, &headers, allow_lossy).await?;
+            let (hdr_lossless, hdr_codec, hdr_bits, hdr_sr) = self.verify_direct_audio_header(u, &headers, allow_lossy).await?;
             is_lossless = hdr_lossless;
             resolved_codec = hdr_codec;
+            bit_depth = bit_depth.or(hdr_bits);
+            sample_rate = sample_rate.or(hdr_sr);
+        } else if is_lossless
+            && parsed_mpd.is_none()
+            && (bit_depth.is_none() || sample_rate.is_none())
+            && let Some(u) = final_url.as_deref()
+        {
+            let is_mock_host = url::Url::parse(u)
+                .ok()
+                .and_then(|p| p.host_str().map(str::to_owned))
+                .is_some_and(|h| h == "example.com" || h.ends_with(".example.com") || h == "localhost" || h == "127.0.0.1");
+            if !is_mock_host
+                && let Ok(Ok((true, _, hdr_bits, hdr_sr))) = tokio::time::timeout(
+                    Duration::from_millis(2500),
+                    self.verify_direct_audio_header(u, &headers, allow_lossy),
+                )
+                .await
+            {
+                bit_depth = bit_depth.or(hdr_bits);
+                sample_rate = sample_rate.or(hdr_sr);
+            }
         }
 
         if !is_lossless {
@@ -1329,7 +1347,7 @@ impl ExtManager {
         })
     }
 
-    async fn verify_direct_audio_header(&self, url: &str, headers: &[(String, String)], allow_lossy: bool) -> anyhow::Result<(bool, String)> {
+    async fn verify_direct_audio_header(&self, url: &str, headers: &[(String, String)], allow_lossy: bool) -> anyhow::Result<(bool, String, Option<u32>, Option<u32>)> {
         let mut req = self
             .http
             .get(url)
@@ -1356,7 +1374,10 @@ impl ExtManager {
         let is_flac = head.starts_with(b"fLaC");
         let is_fmp4 = head.get(4..8) == Some(b"ftyp");
         if is_flac || (is_fmp4 && ct.contains("flac")) {
-            return Ok((true, "FLAC".into()));
+            let (bits, sr) = parse_flac_streaminfo(head)
+                .map(|(b, r)| (Some(b), Some(r)))
+                .unwrap_or((None, None));
+            return Ok((true, "FLAC".into(), bits, sr));
         }
         if allow_lossy {
             let is_adts = head.len() >= 2 && head[0] == 0xFF && (head[1] & 0xF6) == 0xF0;
@@ -1364,14 +1385,27 @@ impl ExtManager {
                 || (head.len() >= 2 && head[0] == 0xFF && (head[1] & 0xE0) == 0xE0 && !is_adts)
                 || ct.contains("mpeg");
             if is_mp3 {
-                return Ok((false, "MP3".into()));
+                return Ok((false, "MP3".into(), None, None));
             }
             if is_fmp4 || is_adts || ct.contains("mp4") || ct.contains("aac") {
-                return Ok((false, "AAC".into()));
+                return Ok((false, "AAC".into(), None, None));
             }
         }
         anyhow::bail!("stream header is not lossless FLAC (content-type: {ct})")
     }
+}
+
+fn parse_flac_streaminfo(head: &[u8]) -> Option<(u32, u32)> {
+    if head.len() < 22 || !head.starts_with(b"fLaC") {
+        return None;
+    }
+    let b18 = u32::from(head[18]);
+    let b19 = u32::from(head[19]);
+    let b20 = u32::from(head[20]);
+    let b21 = u32::from(head[21]);
+    let sample_rate = (b18 << 12) | (b19 << 4) | (b20 >> 4);
+    let bit_depth = (((b20 & 0x01) << 4) | (b21 >> 4)) + 1;
+    ((8_000..=384_000).contains(&sample_rate) && (8..=32).contains(&bit_depth)).then_some((bit_depth, sample_rate))
 }
 
 fn seed_starter_extensions(exts_dir: &Path, exts_file: &Path) {
@@ -2316,5 +2350,104 @@ myspoti.provide("audio.source", function(track) {
         assert_eq!(res.bit_depth, Some(24), "expected 24-bit Hi-Res FLAC, got {:?}", res);
         drop(mgr);
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn no_webview_popup_does_not_lock_out_keyless_source() {
+        let tmp = std::env::temp_dir().join(format!("ytm-ext-nowebview-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let ext_dir = tmp.join("extensions").join("test.multi");
+        std::fs::create_dir_all(&ext_dir).unwrap();
+        std::fs::write(
+            ext_dir.join("manifest.json"),
+            r#"{"id":"test.multi","name":"Multi","version":"1.0","main":"main.js","provides":["audio.source"]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            ext_dir.join("main.js"),
+            r#"
+            myspoti.on("button", function () {
+                myspoti.auth.open({ url: "https://example.com/auth", callback: "spotiflac://ok", hidden: false });
+                myspoti.notify("Una sorgente richiede una nuova verifica nelle impostazioni.");
+            });
+            myspoti.provide("audio.source", function (track) {
+                myspoti.auth.open({ url: "https://example.com/auth", callback: "spotiflac://ok", hidden: true });
+                myspoti.notify("Una sorgente richiede una nuova verifica nelle impostazioni.");
+                return {
+                    provider: "ArcodKeyless",
+                    codec: "flac",
+                    lossless: true,
+                    bitDepth: 24,
+                    sampleRate: 48000,
+                    url: "https://example.com/" + track.id + ".flac"
+                };
+            });
+            "#,
+        )
+        .unwrap();
+
+        let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        let http = reqwest::Client::new();
+        let catalog = Arc::new(crate::catalog::Client::new(http.clone(), &tmp));
+        let notify_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let notify_hits_cb = notify_hits.clone();
+        let mgr = ExtManager::new(
+            tmp.clone(),
+            rt.handle().clone(),
+            http,
+            catalog,
+            Arc::new(|| {}),
+            Arc::new(move |_, _| {
+                notify_hits_cb.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }),
+        );
+
+        mgr.click_button("test.multi", "verify_all");
+        std::thread::sleep(Duration::from_millis(120));
+
+        let snap = mgr
+            .snapshots()
+            .into_iter()
+            .find(|s| s.id == "test.multi")
+            .expect("extension loaded");
+        assert!(snap.auth_state.needs_auth.is_none(), "needs_auth must stay None when WebView popups are disabled");
+        assert!(!snap.auth_state.in_flight, "no WebView popup should run");
+        assert_eq!(notify_hits.load(std::sync::atomic::Ordering::Relaxed), 0, "auth verification toast should be suppressed");
+
+        let track = ExtTrackInput {
+            id: "sp:test".into(),
+            title: "SECRET".into(),
+            artist: "TINH HA".into(),
+            artists: vec!["TINH HA".into()],
+            album: None,
+            duration_ms: Some(281_000),
+            isrc: None,
+            explicit: None,
+            ahead: false,
+            again: false,
+            test: false,
+            quality: Some("hi-res".into()),
+        };
+        let (resolved, trace) = rt.block_on(mgr.resolve_audio_excluding(track, Duration::from_secs(4), &[]));
+        let stream = resolved.unwrap_or_else(|| panic!("expected keyless FLAC stream, trace={trace:?}"));
+        assert_eq!(stream.provider, "ArcodKeyless");
+        assert_eq!(stream.bit_depth, Some(24));
+
+        drop(mgr);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn parses_flac_streaminfo_24bit_48khz() {
+        // Minimal 22-byte fLaC header with 48000 Hz, 2ch, 24-bit packed at bytes 18..22:
+        // 48000 = 0x0BB80 -> b18=0x0B, b19=0xB8, b20=(0<<4)|(1<<1)|1 = 0x03, b21=(7<<4) = 0x70 -> (24-1=23 = 0x17 -> top bit 1 in b20, 0111 in b21)
+        let mut head = [0u8; 22];
+        head[..4].copy_from_slice(b"fLaC");
+        head[18] = 0x0B;
+        head[19] = 0xB8;
+        head[20] = 0x03;
+        head[21] = 0x70;
+        assert_eq!(super::parse_flac_streaminfo(&head), Some((24, 48_000)));
+        assert_eq!(super::parse_flac_streaminfo(b"ID3"), None);
     }
 }

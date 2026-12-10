@@ -347,6 +347,7 @@ private struct SettingsDetailView: View {
                         toggleTile("Qobuz Hi-Res (24-bit / 96kHz FLAC)", "Nguồn Hi-Res ưu tiên hàng đầu như PC", isOn: s.sourceQobuzHiRes, accent: accent) { v in store.updateSettings { $0.sourceQobuzHiRes = v } }
                         toggleTile("Monochrome FLAC (24-bit / 16-bit)", "Nguồn Tidal FLAC ưu tiên tiếp theo", isOn: s.sourceMonochrome, accent: accent) { v in store.updateSettings { $0.sourceMonochrome = v } }
                         toggleTile("NetEase FLAC / MP3 320k", "Nguồn lossless & 320kbps đa vùng", isOn: s.sourceNetease, accent: accent) { v in store.updateSettings { $0.sourceNetease = v } }
+                        toggleTile("QQ Music (FLAC / 320k)", "Nguồn FLAC 16-bit & 320k từ QQ Music", isOn: s.sourceQqMusic, accent: accent) { v in store.updateSettings { $0.sourceQqMusic = v } }
                         toggleTile("JioSaavn HQ 320k AAC", "Dự phòng 320k tốc độ cao", isOn: s.sourceJiosaavn, accent: accent) { v in store.updateSettings { $0.sourceJiosaavn = v } }
 
                     case "app":

@@ -168,4 +168,23 @@ final class CoreLogicTests: XCTestCase {
             "https://i.scdn.co/image/ab67616d0000b2731234"
         )
     }
+
+    func testJioSaavnDesEcbAndFoldedQueriesAndQqMusicBackwardCompat() throws {
+        XCTAssertEqual(
+            LosslessMatching.saavnDecryptUrl("iPPGVzyogeiPwpro65A0eUaQggN+8+J4mELBR5ZydMKU+KewMUhPxQ=="),
+            "https://aac.saavncdn.com/123/test_96.mp4"
+        )
+        XCTAssertNil(LosslessMatching.saavnDecryptUrl("   "))
+        XCTAssertNil(LosslessMatching.saavnDecryptUrl("not-valid-base64!!!"))
+
+        let vnTrack = TrackItem(id: "sp:xr", title: "x\u{01B0}\u{01A1}ng r\u{1ED3}ng (intro)", artist: "Dangrangto, DONAL")
+        let queries = LosslessMatching.buildQueries(vnTrack)
+        XCTAssertTrue(queries.contains("x\u{01B0}\u{01A1}ng r\u{1ED3}ng (intro) Dangrangto"))
+        XCTAssertTrue(queries.contains("xuong rong intro Dangrangto"))
+
+        let legacyJson = #"{"qualityMode":"AUTO_LOSSLESS","sourceQobuzHiRes":true}"#
+        let decoded = try JSONDecoder().decode(AppSettings.self, from: Data(legacyJson.utf8))
+        XCTAssertTrue(decoded.sourceQqMusic)
+        XCTAssertTrue(AudioSourceId.allCases.contains(.QQ_MUSIC))
+    }
 }

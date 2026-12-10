@@ -29,6 +29,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -48,6 +50,8 @@ class MainActivity : ComponentActivity() {
             val vm: PlayerViewModel = viewModel()
             val state by vm.ui.collectAsState()
             val context = LocalContext.current
+            val focusManager = LocalFocusManager.current
+            val keyboardController = LocalSoftwareKeyboardController.current
             val animPalette = rememberAnimatedPalette(state.artworkPalette)
             val isAmoled = state.settings.themePreset == ThemePreset.AMOLED
 
@@ -156,7 +160,11 @@ class MainActivity : ComponentActivity() {
                             tabs.forEach { (tab, label, icon) ->
                                 NavigationBarItem(
                                     selected = state.tab == tab && state.collectionDetail == null,
-                                    onClick = { vm.selectTab(tab) },
+                                    onClick = {
+                                        focusManager.clearFocus(force = true)
+                                        keyboardController?.hide()
+                                        vm.selectTab(tab)
+                                    },
                                     icon = { Icon(icon, contentDescription = label) },
                                     label = { Text(label, maxLines = 1) },
                                     colors = NavigationBarItemDefaults.colors(

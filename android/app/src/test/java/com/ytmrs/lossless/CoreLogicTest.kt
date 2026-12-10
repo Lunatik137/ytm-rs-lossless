@@ -254,4 +254,25 @@ class CoreLogicTest {
             YtmEngine.upscaleThumb("https://i.scdn.co/image/ab67616d0000b2731234", 720)
         )
     }
+
+    @Test
+    fun jioSaavnDesEcbDecryptsAndBuildsFoldedVietnameseQueriesAndQqMusicSettings() {
+        assertEquals(
+            "https://aac.saavncdn.com/123/test_96.mp4",
+            LosslessMatching.saavnDecryptUrl("iPPGVzyogeiPwpro65A0eUaQggN+8+J4mELBR5ZydMKU+KewMUhPxQ==")
+        )
+        assertNull(LosslessMatching.saavnDecryptUrl("   "))
+        assertNull(LosslessMatching.saavnDecryptUrl("not-valid-base64!!!"))
+
+        val vnTrack = TrackItem(id = "sp:xr", title = "xương rồng (intro)", artist = "Dangrangto, DONAL")
+        val queries = LosslessMatching.buildQueries(vnTrack)
+        assertTrue(queries.contains("xương rồng (intro) Dangrangto"))
+        assertTrue(queries.contains("xuong rong intro Dangrangto"))
+
+        val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
+        val legacyJson = """{"qualityMode":"AUTO_LOSSLESS","sourceQobuzHiRes":true}"""
+        val decoded = json.decodeFromString<AppSettings>(legacyJson)
+        assertTrue(decoded.sourceQqMusic)
+        assertTrue(AudioSourceId.entries.contains(AudioSourceId.QQ_MUSIC))
+    }
 }

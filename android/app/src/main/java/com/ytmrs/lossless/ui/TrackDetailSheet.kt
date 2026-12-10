@@ -110,6 +110,7 @@ fun SourceSwitcherSheet(
                         add(AudioSourceId.QOBUZ_HIRES)
                         add(AudioSourceId.MONOCHROME)
                         add(AudioSourceId.NETEASE)
+                        add(AudioSourceId.QQ_MUSIC)
                         add(AudioSourceId.JIOSAAVN)
                         add(AudioSourceId.YOUTUBE)
                         if (isDownloaded) add(AudioSourceId.OFFLINE)
@@ -428,6 +429,7 @@ fun TrackDetailSheet(
                                 AudioSourceId.QOBUZ_HIRES to "Qobuz 24b",
                                 AudioSourceId.MONOCHROME to "Monochrome",
                                 AudioSourceId.NETEASE to "NetEase",
+                                AudioSourceId.QQ_MUSIC to "QQ Music",
                                 AudioSourceId.JIOSAAVN to "JioSaavn",
                                 AudioSourceId.YOUTUBE to "YT Music"
                             )

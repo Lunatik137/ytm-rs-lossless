@@ -1,4 +1,7 @@
 import SwiftUI
+#if canImport(UIKit)
+import UIKit
+#endif
 
 struct TopPlatformHeader: View {
     @ObservedObject var store: PlayerStore
@@ -210,6 +213,14 @@ struct HomeScreen: View {
 
 struct SearchScreen: View {
     @ObservedObject var store: PlayerStore
+    @FocusState private var searchFieldFocused: Bool
+
+    private func dismissKeyboard() {
+        searchFieldFocused = false
+        #if canImport(UIKit)
+        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+        #endif
+    }
 
     var body: some View {
         let accent = store.accentColor
@@ -229,10 +240,14 @@ struct SearchScreen: View {
                     ),
                     prompt: Text(placeholder).foregroundColor(AppColors.textSecondary)
                 )
+                .focused($searchFieldFocused)
                 .foregroundColor(.white)
                 .font(.system(size: 15))
                 .submitLabel(.search)
-                .onSubmit { store.submitSearch() }
+                .onSubmit {
+                    dismissKeyboard()
+                    store.submitSearch()
+                }
                 .autocorrectionDisabled(true)
                 .textInputAutocapitalization(.never)
 
@@ -254,7 +269,10 @@ struct SearchScreen: View {
             ScrollView(showsIndicators: false) {
                 LazyVStack(alignment: .leading, spacing: 6) {
                     if let err = store.error {
-                        ErrorBannerView(message: err) { store.retrySearch() }
+                        ErrorBannerView(message: err) {
+                            dismissKeyboard()
+                            store.retrySearch()
+                        }
                             .padding(.horizontal, 16)
                             .padding(.top, 4)
                     }
@@ -277,46 +295,65 @@ struct SearchScreen: View {
                                     accent: accent,
                                     isDownloaded: store.downloadedTracks.contains { $0.id == t.id },
                                     downloadProgress: store.downloadProgress[t.id],
-                                    onDownload: { store.downloadTrack(t) },
+                                    onDownload: {
+                                        dismissKeyboard()
+                                        store.downloadTrack(t)
+                                    },
                                     onInfo: {
+                                        dismissKeyboard()
                                         store.probeCurrentTrackSources(force: false)
                                         store.detailTrack = t
                                     }
                                 ) {
+                                    dismissKeyboard()
                                     store.playQueue(res.tracks, startIndex: idx)
                                 }
                             }
                         }
                         if !res.artists.isEmpty {
                             SectionHeaderView(title: "Nghệ sĩ")
-                            CardShelfRow(cards: res.artists) { store.openCard($0) }
+                            CardShelfRow(cards: res.artists) {
+                                dismissKeyboard()
+                                store.openCard($0)
+                            }
                         }
                         if !res.albums.isEmpty {
                             SectionHeaderView(title: "Album")
-                            CardShelfRow(cards: res.albums) { store.openCard($0) }
+                            CardShelfRow(cards: res.albums) {
+                                dismissKeyboard()
+                                store.openCard($0)
+                            }
                         }
                         if !res.playlists.isEmpty {
                             SectionHeaderView(title: "Playlist")
-                            CardShelfRow(cards: res.playlists) { store.openCard($0) }
+                            CardShelfRow(cards: res.playlists) {
+                                dismissKeyboard()
+                                store.openCard($0)
+                            }
                         }
                     } else {
                         if store.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !store.recentSearches.isEmpty {
                             SectionHeaderView(title: "Tìm kiếm gần đây")
                             ForEach(store.recentSearches, id: \.self) { term in
                                 suggestionRow(text: term, isHistory: true) {
+                                    dismissKeyboard()
                                     store.submitSearch(term)
                                 }
                             }
                         }
                         ForEach(store.suggest.suggestions) { term in
                             suggestionRow(text: term.text, isHistory: term.forget != nil) {
+                                dismissKeyboard()
                                 store.submitSearch(term.text)
                             }
                         }
                         if !store.suggest.hits.isEmpty {
                             SectionHeaderView(title: "Kết quả hàng đầu")
                             ForEach(store.suggest.hits) { hit in
-                                Button { store.openCard(hit) } label: {
+                                Button {
+                                    dismissKeyboard()
+                                    store.openCard(hit)
+                                } label: {
                                     HStack(spacing: 12) {
                                         AsyncArtworkView(urlString: hit.thumb, cornerRadius: hit.round ? 24 : 8)
                                             .frame(width: 48, height: 48)
@@ -342,6 +379,9 @@ struct SearchScreen: View {
                 }
                 .padding(.bottom, 150)
             }
+            .scrollDismissesKeyboard(.immediately)
+            .contentShape(Rectangle())
+            .simultaneousGesture(TapGesture().onEnded { dismissKeyboard() })
         }
     }
 

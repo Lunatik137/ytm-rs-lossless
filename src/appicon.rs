@@ -26,9 +26,10 @@ macro_rules! variant {
 }
 
 pub const CLASSIC: &str = "classic";
+pub const DEFAULT: &str = "kawarp";
 
 pub static ALL: &[Variant] = &[
-    Variant { id: CLASSIC, label: || crate::tr!("settings-app-icon-classic"), ico: include_bytes!("../assets/icon/icon.ico"), badge: include_bytes!("../site/badge/classic.png") },
+    Variant { id: CLASSIC, label: || crate::tr!("settings-app-icon-classic"), ico: include_bytes!("../assets/icon/variants/classic.ico"), badge: include_bytes!("../site/badge/classic.png") },
     variant!("official", || "YT Music"),
     variant!("smilering", || crate::tr!("settings-app-icon-smile-ring")),
     variant!("gear", || crate::tr!("settings-app-icon-rust-gear")),
@@ -44,7 +45,9 @@ pub static ALL: &[Variant] = &[
 const BADGE_BASE: &str = "https://grapedjuice.github.io/ytm-rs/badge/";
 
 pub fn get(id: &str) -> &'static Variant {
-    ALL.iter().find(|v| v.id == id).unwrap_or(&ALL[0])
+    ALL.iter()
+        .find(|v| v.id == id)
+        .unwrap_or_else(|| ALL.iter().find(|v| v.id == DEFAULT).unwrap_or(&ALL[0]))
 }
 
 impl Variant {
@@ -211,7 +214,7 @@ mod shortcuts {
     /// How many shortcuts were changed.
     pub fn sync(v: &Variant, data_dir: &Path) -> anyhow::Result<usize> {
         let exe = std::env::current_exe()?;
-        let icon = if v.id == super::CLASSIC { exe.clone() } else { super::icon_file(v, data_dir)? };
+        let icon = if v.id == super::DEFAULT { exe.clone() } else { super::icon_file(v, data_dir)? };
         // SAFETY: COM on this thread only, for the shell link objects below.
         unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()? };
         let mut changed = Vec::new();
@@ -500,7 +503,7 @@ mod desktop {
         let Some(data_home) = data_home else { return Ok(0) };
         let dirs = std::env::var("XDG_DATA_DIRS").ok().filter(|d| !d.is_empty()).unwrap_or_else(|| "/usr/local/share:/usr/share".into());
         let system: Vec<PathBuf> = dirs.split(':').filter(|d| !d.is_empty()).map(|d| Path::new(d).join("applications")).collect();
-        let icon = if v.id == super::CLASSIC { None } else { Some(icon_png(v, data_dir)?) };
+        let icon = if v.id == super::DEFAULT { None } else { Some(icon_png(v, data_dir)?) };
         let apps = data_home.join("applications");
         let changed = sync_at(icon.as_deref(), &apps, &system, &std::env::current_exe()?)?;
         if changed {
@@ -734,6 +737,7 @@ mod tests {
         assert_eq!(w(v.png(16)), 16);
         assert_eq!(w(v.png(50)), 64);
         assert_eq!(w(v.png(300)), 256);
-        assert_eq!(get("nonsense").id, CLASSIC);
+        assert_eq!(get("nonsense").id, DEFAULT);
+        assert_eq!(get("").id, DEFAULT);
     }
 }
