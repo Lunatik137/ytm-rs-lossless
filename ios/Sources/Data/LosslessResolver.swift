@@ -168,7 +168,7 @@ final class LosslessResolver {
         let trace = pairs.map { $0.1 }
         let selected = candidates.first(where: { $0.lossless })
             ?? candidates.first
-            ?? ResolvedAudio(sourceId: .YOUTUBE, sourceLabel: "Không tìm thấy")
+            ?? ResolvedAudio(sourceLabel: "Không tìm thấy", sourceId: .YOUTUBE)
         return ResolveResult(selected: selected, candidates: candidates, trace: trace, totalMs: elapsedMsSince(t0))
     }
 

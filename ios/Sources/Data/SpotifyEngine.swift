@@ -143,14 +143,21 @@ final class SpotifyEngine {
             var colon = pos
             while colon < comma && bytes[colon] != 0x3A { colon += 1 } // ':'
             if colon <= pos || colon >= comma { return nil }
-            for i in pos..<colon {
+            var idStart = pos
+            var idEnd = colon
+            if idEnd - idStart >= 3 && bytes[idStart] == 0x22 && bytes[idEnd - 1] == 0x22 {
+                idStart += 1
+                idEnd -= 1
+            }
+            if idStart >= idEnd { return nil }
+            for i in idStart..<idEnd {
                 if bytes[i] < 0x30 || bytes[i] > 0x39 { return nil }
             }
             if colon + 2 >= comma || bytes[colon + 1] != 0x22 || bytes[comma - 1] != 0x22 { return nil }
             for i in (colon + 2)..<(comma - 1) {
                 if bytes[i] == 0x22 { return nil }
             }
-            guard let id = String(bytes: bytes[pos..<colon], encoding: .utf8),
+            guard let id = String(bytes: bytes[idStart..<idEnd], encoding: .utf8),
                   let valStr = String(bytes: bytes[(colon + 2)..<(comma - 1)], encoding: .utf8),
                   !id.isEmpty, !valStr.isEmpty else {
                 return nil
