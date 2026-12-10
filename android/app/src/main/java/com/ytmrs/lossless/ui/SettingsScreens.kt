@@ -189,7 +189,7 @@ private fun SettingsDetailView(
                         ) { vm.updateSettings { it.copy(qualityMode = AudioQualityMode.YTM_ONLY) } }
                     }
                     item {
-                        ToggleTile("Tự động phát bài tiếp theo", "Tự chuyển sang bài tiếp theo trong hàng chờ", s.autoplay, accent) { v ->
+                        ToggleTile("Tự động phát bài tiếp theo", "Thêm bài tương tự khi hết hàng chờ", s.autoplay, accent) { v ->
                             vm.updateSettings { it.copy(autoplay = v) }
                         }
                     }

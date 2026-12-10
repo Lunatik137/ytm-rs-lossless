@@ -6,6 +6,7 @@ import android.media.MediaFormat
 import com.ytmrs.lossless.data.TrackItem
 import com.ytmrs.lossless.data.TransitionMode
 import com.ytmrs.lossless.data.YtmEngine
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.nio.ByteOrder
@@ -268,7 +269,8 @@ object AutoMixPlanner {
                     if (matched != null) {
                         val (ratio, effBpm) = matched
                         val baseMs = automixTransitionMs(8000, naturalFade, effBpm)
-                        val phaseNudge = headB.beatPhaseMs.coerceAtMost(headB.beatPeriodMs.coerceAtMost(1000))
+                        val period = headB.beatPeriodMs.coerceIn(1, 1000)
+                        val phaseNudge = Math.floorMod(headB.beatPhaseMs - silenceSkip, period)
                         val entrySkip = (silenceSkip + phaseNudge).coerceAtMost(headBMaxSeekMs)
                         return AutoMixPlan(
                             kind = MixPlanKind.BEAT_MATCH,
@@ -390,22 +392,19 @@ object AudioPcmAnalyzer {
                 val endUs = startUs + maxDurationUs
 
                 while (!sawOutputEos && levels.size < maxWindows) {
+                    ensureActive()
                     if (!sawInputEos) {
                         val inIdx = codec.dequeueInputBuffer(10_000L)
                         if (inIdx >= 0) {
                             val inBuf = codec.getInputBuffer(inIdx)
                             val read = if (inBuf != null) extractor.readSampleData(inBuf, 0) else -1
-                            if (read < 0) {
+                            if (read < 0 || extractor.sampleTime >= endUs) {
                                 codec.queueInputBuffer(inIdx, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
                                 sawInputEos = true
                             } else {
                                 val pts = extractor.sampleTime
                                 codec.queueInputBuffer(inIdx, 0, read, pts, 0)
-                                if (pts >= endUs) {
-                                    sawInputEos = true
-                                } else {
-                                    extractor.advance()
-                                }
+                                extractor.advance()
                             }
                         }
                     }

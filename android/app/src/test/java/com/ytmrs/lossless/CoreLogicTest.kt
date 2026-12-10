@@ -335,6 +335,7 @@ class CoreLogicTest {
         )
         assertEquals(com.ytmrs.lossless.player.MixPlanKind.BEAT_MATCH, beatPlan.kind)
         assertTrue(beatPlan.matched)
+        assertEquals(616, beatPlan.entrySkipMs)
         assertEquals(122f / 126f, beatPlan.initialTempoRatio, 0.002f)
 
         // Half-time / double-time match: 140 -> 71 BPM => 70 / 71

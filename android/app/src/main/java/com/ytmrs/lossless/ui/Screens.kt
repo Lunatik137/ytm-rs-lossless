@@ -149,6 +149,13 @@ private fun PlatformPill(label: String, selected: Boolean, accent: Color, onClic
     }
 }
 
+private val guestCharts = ShelfItem("Bảng xếp hạng Spotify", cards = listOf(
+    CardItem("Top 50 - Vietnam", "Spotify", "https://charts-images.scdn.co/assets/locale_en/regional/daily/region_vn_large.jpg",
+        "playlist", "37i9dQZEVXbLdGSmz6xilI"),
+    CardItem("Top 50 - Global", "Spotify", "https://charts-images.scdn.co/assets/locale_en/regional/daily/region_global_large.jpg",
+        "playlist", "37i9dQZEVXbMDoHDwVN2tF")
+))
+
 @Composable
 fun HomeScreen(state: AppUiState, vm: PlayerViewModel) {
     val isSp = state.platform == PlatformMode.SPOTIFY
@@ -188,11 +195,13 @@ fun HomeScreen(state: AppUiState, vm: PlayerViewModel) {
                 .distinctBy { it.id }
         }
     }
-    val filteredSpotifyShelves = remember(state.spotifyHome, state.spotifyLibrary, state.selectedSpotifyFilter) {
+    val filteredSpotifyShelves = remember(state.spotifyHome, state.spotifyLibrary, state.spotifySignedIn, state.selectedSpotifyFilter) {
         val baseShelves = if (state.selectedSpotifyFilter == "Tất cả" &&
             (state.spotifyHome.shelves.firstOrNull()?.cards?.size ?: 0) >= 4
         ) {
             state.spotifyHome.shelves.drop(1)
+        } else if (!state.spotifySignedIn && state.spotifyHome.shelves.isEmpty() && state.spotifyHome.recommendedTracks.isEmpty()) {
+            listOf(guestCharts)
         } else {
             state.spotifyHome.shelves
         }

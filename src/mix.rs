@@ -541,7 +541,9 @@ pub fn plan_automix(
             {
                 let base_ms = automix_transition_ms(8_000, natural_fade, Some(eff_bpm));
                 // Phase-align within at most 1 beat past leading true silence so musical intros stay intact.
-                let phase_nudge = b.beat_phase_ms.min(b.beat_period_ms.min(1000));
+                // Phase is measured from sample zero, including the silent intro.
+                let period = b.beat_period_ms.clamp(1, 1000);
+                let phase_nudge = (b.beat_phase_ms % period + period - silence_skip % period) % period;
                 let entry_skip_ms = silence_skip.saturating_add(phase_nudge).min(head_b_max_seek_ms);
                 return AutoMixPlan {
                     kind: MixPlanKind::BeatMatch,
@@ -731,7 +733,7 @@ mod tests {
         assert_eq!(p.kind, MixPlanKind::BeatMatch);
         assert!(p.matched);
         assert!((p.initial_tempo_ratio - (122.0 / 126.0)).abs() < 0.002);
-        assert_eq!(p.entry_skip_ms, 550);
+        assert_eq!(p.entry_skip_ms, 626);
 
         // Half-time / double-time: 140 BPM tail -> 71 BPM head => 70 / 71 ≈ 0.986.
         let tail_140 = BeatAnalysis { bpm: Some(140.0), confidence: 0.7, ..tail_122 };

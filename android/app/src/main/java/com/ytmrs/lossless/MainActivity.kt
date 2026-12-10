@@ -150,7 +150,7 @@ class MainActivity : ComponentActivity() {
                             .navigationBarsPadding()
                     ) {
                         MiniPlayerBar(state, vm) { vm.setNowPlayingOpen(true) }
-                        NavigationBar(containerColor = solidBottom) {
+                        NavigationBar(modifier = Modifier.height(60.dp), windowInsets = WindowInsets(0, 0, 0, 0), containerColor = solidBottom) {
                             val tabs = listOf(
                                 Triple(MainTab.HOME, "Trang chủ", Icons.Rounded.Home),
                                 Triple(MainTab.SEARCH, "Tìm kiếm", Icons.Rounded.Search),

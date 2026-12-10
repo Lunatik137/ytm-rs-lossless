@@ -17,7 +17,7 @@ use crate::transfer::spotify as base;
 
 const VAULT_KEY: &str = "spotify sp_dc";
 const TOKEN_TTL: Duration = Duration::from_secs(35 * 60);
-const EXTRA_OPS: [&str; 8] = [
+pub(crate) const EXTRA_OPS: [&str; 8] = [
     "home",
     "searchDesktop",
     "getAlbum",
@@ -1819,7 +1819,11 @@ async fn load_or_discover_hashes(client: &base::Client, cache_path: &PathBuf) ->
     {
         return stored.ops;
     }
-    let ops = base::discover_bundle_hashes(&client.http, &bundle, &EXTRA_OPS).await;
+    let mut ops = client.platform_hashes();
+    let missing: Vec<_> = EXTRA_OPS.iter().copied().filter(|op| !ops.contains_key(*op)).collect();
+    if !missing.is_empty() {
+        ops.extend(base::discover_bundle_hashes(&client.http, &bundle, &missing).await);
+    }
     if !ops.is_empty()
         && let Ok(json) = serde_json::to_string(&Stored { bundle, ops: ops.clone() })
     {

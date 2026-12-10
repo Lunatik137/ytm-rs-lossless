@@ -140,7 +140,8 @@ pub fn render_home(app: &mut App, ui: &mut Ui) {
     render_platform_header(app, ui, &greeting);
     ui.add_space(10.0);
 
-    if !app.backend.spotify().has_cookie() {
+    let guest = !app.backend.spotify().has_cookie();
+    if guest {
         settings_card(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 let (r, _) = ui.allocate_exact_size(vec2(32.0, 32.0), Sense::hover());
@@ -168,6 +169,21 @@ pub fn render_home(app: &mut App, ui: &mut Ui) {
         ui.add_space(12.0);
     }
 
+    if guest && app.spotify_ui.home.as_ref().is_none_or(|h| h.shelves.is_empty() && h.recommended_tracks.is_empty() && h.recently_played.is_empty()) {
+        static CHARTS: std::sync::LazyLock<[SpotifyCard; 2]> = std::sync::LazyLock::new(|| {
+            [
+                ("Top 50 - Vietnam", "37i9dQZEVXbLdGSmz6xilI", "vn"),
+                ("Top 50 - Global", "37i9dQZEVXbMDoHDwVN2tF", "global"),
+            ].map(|(title, id, region)| SpotifyCard {
+                title: title.into(),
+                subtitle: "Spotify".into(),
+                art: Some(format!("https://charts-images.scdn.co/assets/locale_en/regional/daily/region_{region}_large.jpg")),
+                kind: SpotifyCardKind::Playlist(id.into()),
+                tracks_count: None,
+            })
+        });
+        render_card_shelf(app, ui, &CHARTS[..]);
+    }
     if app.spotify_ui.home_loading && app.spotify_ui.home.is_none() {
         widgets::loader(ui);
         return;

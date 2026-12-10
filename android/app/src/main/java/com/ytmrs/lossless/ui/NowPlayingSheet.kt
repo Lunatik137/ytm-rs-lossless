@@ -40,6 +40,7 @@ import com.ytmrs.lossless.data.ThemePreset
 import com.ytmrs.lossless.data.TransitionMode
 import com.ytmrs.lossless.data.YtmEngine
 import com.ytmrs.lossless.player.AppUiState
+import com.ytmrs.lossless.player.QueueRepeat
 import com.ytmrs.lossless.player.PlayerViewModel
 import kotlin.math.PI
 import kotlin.math.cos
@@ -396,11 +397,11 @@ fun NowPlayingSheet(
                                 IconButton(onClick = { vm.nextTrack() }, modifier = Modifier.size(48.dp)) {
                                     Icon(Icons.Rounded.SkipNext, contentDescription = "Tiếp", tint = Color.White, modifier = Modifier.size(34.dp))
                                 }
-                                IconButton(onClick = { vm.toggleRepeatOne() }) {
+                                IconButton(onClick = { vm.cycleRepeat() }) {
                                     Icon(
-                                        Icons.Rounded.RepeatOne,
-                                        contentDescription = "Lặp 1 bài",
-                                        tint = if (state.repeatOne) accent else Color.White.copy(alpha = 0.65f),
+                                        if (state.repeatOne) Icons.Rounded.RepeatOne else Icons.Rounded.Repeat,
+                                        contentDescription = state.repeat.label,
+                                        tint = if (state.repeat != QueueRepeat.OFF) accent else Color.White.copy(alpha = 0.65f),
                                         modifier = Modifier.size(24.dp)
                                     )
                                 }
@@ -514,11 +515,11 @@ fun NowPlayingSheet(
                                             modifier = Modifier.size(19.dp)
                                         )
                                     }
-                                    IconButton(onClick = { vm.toggleRepeatOne() }, modifier = Modifier.size(34.dp)) {
+                                    IconButton(onClick = { vm.cycleRepeat() }, modifier = Modifier.size(34.dp)) {
                                         Icon(
-                                            Icons.Rounded.RepeatOne,
-                                            contentDescription = "Lặp 1 bài",
-                                            tint = if (state.repeatOne) accent else Color.White.copy(alpha = 0.6f),
+                                            if (state.repeatOne) Icons.Rounded.RepeatOne else Icons.Rounded.Repeat,
+                                            contentDescription = state.repeat.label,
+                                            tint = if (state.repeat != QueueRepeat.OFF) accent else Color.White.copy(alpha = 0.6f),
                                             modifier = Modifier.size(19.dp)
                                         )
                                     }
@@ -533,6 +534,15 @@ fun NowPlayingSheet(
                                 }
                             }
                             Spacer(Modifier.height(10.dp))
+                            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                                Column(Modifier.weight(1f)) {
+                                    Text("Tự động phát", color = Color.White)
+                                    Text("Thêm bài tương tự khi hết hàng chờ", color = Color.LightGray, fontSize = 13.sp)
+                                }
+                                Switch(checked = state.settings.autoplay, onCheckedChange = { enabled ->
+                                    vm.updateSettings { it.copy(autoplay = enabled) }
+                                })
+                            }
                             LazyColumn(modifier = Modifier.weight(1f)) {
                                 itemsIndexed(state.queue) { idx, item ->
                                     TrackRow(

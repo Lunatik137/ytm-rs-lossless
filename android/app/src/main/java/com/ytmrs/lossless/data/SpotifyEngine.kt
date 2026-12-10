@@ -33,6 +33,8 @@ import java.util.UUID
 import javax.crypto.Mac
 import javax.crypto.spec.SecretKeySpec
 
+private typealias SearchPage = Pair<SearchResponse, List<CardItem>>
+
 class SpotifyEngine(
     private val http: OkHttpClient,
     private val prefs: SharedPreferences
@@ -56,11 +58,18 @@ class SpotifyEngine(
         val clientToken: String,
         val clientVersion: String,
         val deviceId: String,
+        val bundleUrl: String,
         val hashes: Map<String, String>,
         val createdAtMs: Long
     )
 
     private var cachedSession: Session? = null
+    private val searchCache = java.util.Collections.synchronizedMap(
+        object : LinkedHashMap<Pair<Long, String>, SearchPage>(24, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Pair<Long, String>, SearchPage>?) = size > 24
+        }
+    )
+    private val accountVersion = java.util.concurrent.atomic.AtomicLong()
     private var cachedTotpSecret: Pair<Int, ByteArray>? = null
 
     val isSignedIn: Boolean
@@ -178,6 +187,8 @@ class SpotifyEngine(
     }
 
     fun invalidateSession() {
+        accountVersion.incrementAndGet()
+        searchCache.clear()
         cachedSession = null
     }
 
@@ -228,7 +239,12 @@ class SpotifyEngine(
             ?: error("Could not locate Spotify web-player JS bundle")
 
         // 2. Discover or reuse persisted GraphQL query hashes
-        val hashes = loadOrScanHashes(bundleUrl, force = force)
+        val cachedHashes = if (prefs.getString("sp_hashes_bundle_v2", null) == bundleUrl) {
+            prefs.getString("sp_hashes_map_v2", null)?.let { raw ->
+                runCatching { json.decodeFromString<Map<String, String>>(raw) }.getOrNull()
+            }
+        } else null
+        val hashes = FALLBACK_HASHES + cachedHashes.orEmpty()
 
         // 3. TOTP + /api/token
         val (ver, secretBytes) = getTotpSecret()
@@ -292,6 +308,7 @@ class SpotifyEngine(
             clientToken = clientToken,
             clientVersion = clientVersion,
             deviceId = deviceId,
+            bundleUrl = bundleUrl,
             hashes = hashes,
             createdAtMs = now
         ).also { cachedSession = it }
@@ -345,16 +362,7 @@ class SpotifyEngine(
         return "%06d".format(bin % 1_000_000)
     }
 
-    private suspend fun loadOrScanHashes(bundleUrl: String, force: Boolean = false): Map<String, String> {
-        val cachedBundle = prefs.getString("sp_hashes_bundle_v2", null)
-        val cachedJson = prefs.getString("sp_hashes_map_v2", null)
-        if (!force && cachedBundle == bundleUrl && !cachedJson.isNullOrBlank()) {
-            val map = runCatching { json.decodeFromString<Map<String, String>>(cachedJson) }.getOrNull()
-            if (map != null && map.containsKey("searchDesktop") && map.containsKey("fetchPlaylist")) {
-                return FALLBACK_HASHES + map
-            }
-        }
-
+    private suspend fun scanHashes(bundleUrl: String, operation: String, previous: Map<String, String>): Map<String, String> {
         val bundleJs = http.newCall(Request.Builder().url(bundleUrl).header("User-Agent", UA).build())
             .execute().use { resp ->
                 if (!resp.isSuccessful) error("Failed to fetch Spotify web-player JS")
@@ -364,10 +372,10 @@ class SpotifyEngine(
         val found = java.util.concurrent.ConcurrentHashMap<String, String>()
         scanOps(bundleJs, found)
 
-        if (REQUIRED_OPS.any { !found.containsKey(it) }) {
+        if (operation !in found.keys) {
             val chunks = parseStrictChunkUrls(bundleJs)
             for (batch in chunks.take(80).chunked(8)) {
-                if (REQUIRED_OPS.all { found.containsKey(it) }) break
+                if (operation in found.keys) break
                 coroutineScope {
                     batch.map { chunkUrl ->
                         async(Dispatchers.IO) {
@@ -382,7 +390,7 @@ class SpotifyEngine(
             }
         }
 
-        val merged = LinkedHashMap<String, String>(FALLBACK_HASHES).apply { putAll(found) }
+        val merged = LinkedHashMap(previous).apply { putAll(found) }
         if (found.isNotEmpty()) {
             prefs.edit()
                 .putString("sp_hashes_bundle_v2", bundleUrl)
@@ -405,21 +413,27 @@ class SpotifyEngine(
 
     private suspend fun pathfinder(operation: String, variables: JsonObject): JsonObject {
         var session = ensureSession(force = false)
-        val hash = session.hashes[operation] ?: error("Missing Spotify hash for $operation")
-        val body = buildJsonObject {
-            put("variables", variables)
-            put("operationName", operation)
-            put("extensions", buildJsonObject {
-                put("persistedQuery", buildJsonObject {
-                    put("version", 1)
-                    put("sha256Hash", hash)
-                })
-            })
+        suspend fun discoverHashes() = mutex.withLock {
+            val latest = cachedSession
+            if (latest != null && latest.bundleUrl == session.bundleUrl && latest.hashes !== session.hashes &&
+                latest.hashes.containsKey(operation)) latest.hashes
+            else scanHashes(session.bundleUrl, operation, latest?.takeIf { it.bundleUrl == session.bundleUrl }?.hashes ?: session.hashes).also {
+                if (latest?.bundleUrl == session.bundleUrl) cachedSession = latest.copy(hashes = it)
+            }
         }
-
+        var hashes = session.hashes
+        if (operation !in hashes) hashes = discoverHashes()
         for (attempt in 0..1) {
-            if (attempt == 1) {
-                session = ensureSession(force = true)
+            val hash = hashes[operation] ?: error("Missing Spotify hash for $operation")
+            val body = buildJsonObject {
+                put("variables", variables)
+                put("operationName", operation)
+                put("extensions", buildJsonObject {
+                    put("persistedQuery", buildJsonObject {
+                        put("version", 1)
+                        put("sha256Hash", hash)
+                    })
+                })
             }
             val req = Request.Builder()
                 .url("https://api-partner.spotify.com/pathfinder/v2/query")
@@ -430,26 +444,24 @@ class SpotifyEngine(
                 .header("Accept-Language", "en")
                 .header("User-Agent", UA)
                 .build()
-            var shouldRetry = false
+            var refreshSession = false
+            var refreshHashes = false
             val parsedResult = http.newCall(req).execute().use { resp ->
                 if (resp.code == 401 && attempt == 0) {
-                    shouldRetry = true
+                    refreshSession = true
                     return@use null
                 }
                 val raw = resp.body?.string().orEmpty()
                 if (attempt == 0 && raw.contains("PersistedQueryNotFound", ignoreCase = true)) {
-                    shouldRetry = true
+                    refreshHashes = true
                     return@use null
                 }
                 if (!resp.isSuccessful) error("Spotify $operation HTTP ${resp.code}")
                 val parsed = json.parseToJsonElement(raw).objOrNull ?: error("Invalid Spotify $operation JSON")
-                if (attempt == 0 && parsed["errors"] != null && parsed["data"].objOrNull == null) {
-                    shouldRetry = true
-                    return@use null
-                }
                 parsed
             }
-            if (shouldRetry) continue
+            if (refreshSession) session = ensureSession(force = true)
+            if (refreshHashes) hashes = discoverHashes()
             if (parsedResult != null) return parsedResult
         }
         error("Spotify $operation unauthorized")
@@ -563,9 +575,11 @@ class SpotifyEngine(
 
         // Anonymous fallback: populate vibrant Spotify Discover playlists + trending tracks right away
         if (shelves.isEmpty() && recTracks.isEmpty()) {
-            val top = runCatching { search("Today's Top Hits") }.getOrNull()
-            val chill = runCatching { search("Chill Pop Hits") }.getOrNull()
-            val vpop = runCatching { search("V-Pop Trending") }.getOrNull()
+            val (top, chill, vpop) = coroutineScope {
+                listOf("Today's Top Hits", "Chill Pop Hits", "V-Pop Trending").map { query ->
+                    async { runCatching { search(query) }.getOrNull() }
+                }.awaitAll()
+            }
             top?.tracks?.let { recTracks.addAll(it.take(10)) }
             listOfNotNull(
                 top?.playlists?.takeIf { it.isNotEmpty() }?.let { ShelfItem("Top Hits Playlists", cards = it.take(8)) },
@@ -592,7 +606,7 @@ class SpotifyEngine(
     suspend fun suggestions(query: String): SuggestResponse = withContext(Dispatchers.IO) {
         val q = query.trim()
         if (q.isEmpty()) return@withContext SuggestResponse()
-        val (sr, topHits) = searchDesktopRaw(q, limit = 6, topResults = 4)
+        val (sr, topHits) = searchResults(q)
 
         val terms = LinkedHashSet<String>()
         val addTerm = { raw: String ->
@@ -625,7 +639,17 @@ class SpotifyEngine(
     suspend fun search(query: String): SearchResponse = withContext(Dispatchers.IO) {
         val q = query.trim()
         if (q.isEmpty()) return@withContext SearchResponse()
-        searchDesktopRaw(q, limit = 15, topResults = 5).first
+        searchResults(q).first
+    }
+
+    private suspend fun searchResults(q: String): SearchPage {
+        val key = accountVersion.get() to q
+        searchCache.get(key)?.let { return it }
+        val result = searchDesktopRaw(q, limit = 15, topResults = 5)
+        val (page, hits) = result
+        if (page.tracks.isNotEmpty() || page.albums.isNotEmpty() || page.artists.isNotEmpty() ||
+            page.playlists.isNotEmpty() || hits.isNotEmpty()) searchCache.put(key, result)
+        return result
     }
 
     private suspend fun searchDesktopRaw(q: String, limit: Int, topResults: Int): Pair<SearchResponse, List<CardItem>> {

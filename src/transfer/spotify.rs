@@ -666,7 +666,7 @@ async fn query_hashes(http: &reqwest::Client, bundle: &str, data_dir: &Path) -> 
     let js = http.get(bundle).send().await?.error_for_status()?.text().await?;
     let mut ops = std::collections::BTreeMap::new();
     let scan = |ops: &mut std::collections::BTreeMap<String, String>, text: &str| {
-        for op in OPERATIONS {
+        for op in OPERATIONS.into_iter().chain(crate::spotify::EXTRA_OPS) {
             if !ops.contains_key(op)
                 && let Some(h) = find_hash(text, op)
             {
@@ -675,13 +675,13 @@ async fn query_hashes(http: &reqwest::Client, bundle: &str, data_dir: &Path) -> 
         }
     };
     scan(&mut ops, &js);
-    if ops.len() < OPERATIONS.len() {
+    if OPERATIONS.iter().any(|op| !ops.contains_key(*op)) {
         let mut chunks = stream::iter(chunk_urls(&js)).map(|url| async move { http.get(url).send().await.ok()?.text().await.ok() }).buffer_unordered(8);
         while let Some(chunk) = chunks.next().await {
             if let Some(chunk) = chunk {
                 scan(&mut ops, &chunk);
             }
-            if ops.len() == OPERATIONS.len() {
+            if OPERATIONS.iter().all(|op| ops.contains_key(*op)) {
                 break;
             }
         }
@@ -739,6 +739,10 @@ fn parse_id_map(s: &str) -> Option<Vec<(&str, &str)>> {
 }
 
 impl Client {
+    pub(crate) fn platform_hashes(&self) -> std::collections::BTreeMap<String, String> {
+        self.hashes.ops.clone()
+    }
+
     pub(crate) fn bundle_url(&self) -> &str {
         &self.hashes.bundle
     }

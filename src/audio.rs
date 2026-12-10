@@ -37,6 +37,7 @@ pub enum AudioCmd {
     GaplessStarted(u64),
     /// A decoder positioned at `at`, replacing the current one; only the latest seek's lands.
     Replace { generation: u64, seek: u64, decoder: TrackDecoder, at: Duration, seekable: bool },
+    SeekFailed { generation: u64, seek: u64, event: AudioEvent },
     Pause,
     Resume,
     Stop,
@@ -963,7 +964,7 @@ type Prepared = Arc<std::sync::Mutex<Option<Receiver<anyhow::Result<TrackDecoder
 
 /// Build a decoder for `j` (it may wait for the download) and hand it to the audio thread.
 /// `pending`: the seek asked for since, if any.
-fn build_seek(mut j: SeekJob, pending: &std::sync::Mutex<Option<SeekJob>>, tx: &Sender<AudioCmd>, events: &Sender<AudioEvent>) {
+fn build_seek(mut j: SeekJob, pending: &std::sync::Mutex<Option<SeekJob>>, tx: &Sender<AudioCmd>) {
     let seekable = !j.pos.is_zero();
     let prepared = if seekable { j.prepared.lock().unwrap().take() } else { None };
     let decoder = prepared.and_then(|rx| rx.recv().ok()).unwrap_or_else(|| stream::decoder(j.shared.clone(), seekable));
@@ -980,24 +981,37 @@ fn build_seek(mut j: SeekJob, pending: &std::sync::Mutex<Option<SeekJob>>, tx: &
     let res = decoder.map_err(|e| e.to_string()).and_then(|mut d| {
         // Building it may have waited for the download: catch up.
         let pos = live.map_or(pos, |(p, at)| p + at.elapsed());
-        if seekable {
-            rodio::Source::try_seek(&mut d, pos).map_err(|e| e.to_string())?;
-        }
+        let pos = if seekable { seek_decoder(&mut d, pos)? } else { pos };
         Ok((d, pos))
     });
     match res {
         Ok((decoder, pos)) => {
             let _ = tx.send(AudioCmd::Replace { generation, seek, decoder, at: pos, seekable });
         }
-        Err(e) => match shared.failure() {
-            Some(failure) => {
-                let _ = events.send(AudioEvent::Interrupted { generation, at: pos, failure });
-            }
-            None => {
-                let _ = events.send(AudioEvent::Error(crate::tr!("audio-seek-failed", error = e)));
-            }
-        },
+        Err(e) => {
+            let event = match shared.failure() {
+                Some(failure) => AudioEvent::Interrupted { generation, at: pos, failure },
+                None => AudioEvent::Error(crate::tr!("audio-seek-failed", error = e)),
+            };
+            let _ = tx.send(AudioCmd::SeekFailed { generation, seek, event });
+        }
     }
+}
+
+// Some indices end at the last complete packet. Seek behind the target and
+// decode the remaining frames when the demuxer cannot land there directly.
+fn seek_decoder(source: &mut impl rodio::Source, target: Duration) -> Result<Duration, String> {
+    let target = source.total_duration().filter(|d| !d.is_zero()).map_or(target, |d| d.min(target));
+    if let Err(error) = source.try_seek(target) {
+        let start = target.saturating_sub(Duration::from_secs(2));
+        source.try_seek(start).map_err(|_| error.to_string())?;
+        let rate = f64::from(source.sample_rate().get());
+        let channels = usize::from(source.channels().get());
+        let frames = ((target - start).as_secs_f64() * rate).round() as usize;
+        let skipped = source.take(frames * channels).count();
+        return Ok(start + Duration::from_secs_f64((skipped / channels) as f64 / rate));
+    }
+    Ok(target)
 }
 
 /// A song fading out under the next one, kept until it's silent.
@@ -2247,6 +2261,8 @@ fn run(
     let mut prepared_seek = Prepared::default();
     // Latest seek; a slower, older seek's decoder must not land after a newer one.
     let mut seek_seq: u64 = 0;
+    let mut pending_seek = None;
+    let mut manual_outro = None;
     let seek_job: Arc<std::sync::Mutex<Option<SeekJob>>> = Default::default();
     let seek_busy = Arc::new(std::sync::atomic::AtomicBool::new(false));
     // Dev hook: YTM_DEVICE_LOST=<secs> acts as if the output device disconnected that
@@ -2562,6 +2578,7 @@ fn run(
                 if generation != current || seek != seek_seq {
                     continue;
                 }
+                pending_seek = None;
                 log::debug!("audio: seek to {at:?} via new decoder (seekable: {s})");
                 seekable = s;
                 // The next song may have started behind this one meanwhile: it goes with it.
@@ -2591,6 +2608,13 @@ fn run(
                 // Paused, nothing else tells the UI (and the system media controls) where it is now.
                 status.set_position(at.as_millis() as u64);
                 wake();
+            }
+            Ok(AudioCmd::SeekFailed { generation, seek, event }) => {
+                if generation == current && seek == seek_seq {
+                    pending_seek = None;
+                    let _ = events.send(event);
+                    wake();
+                }
             }
             Ok(AudioCmd::SleepAt(at)) => sleep = at.map(|at| SleepTimer::new(at, Instant::now())),
             Ok(AudioCmd::Pause) if output.pauses() && !player.is_paused() => {
@@ -2744,14 +2768,25 @@ fn run(
                     _ => unreachable!(),
                 };
                 seek_seq += 1;
+                pending_seek = None;
                 if current == 0 {
                     continue;
                 }
                 // Silence before the seek isn't silence after it (a hidden track's start).
                 quiet_from = None;
                 clear_queued(&mut queued, &mut prepare_sent, false);
-                // Back from the end (an A-B loop going round, say): the crossfade into the
-                // next song is due again when it gets there.
+                // A listener who seeks into the overlap wants to hear the outro.
+                // Seeking back out re-arms the next transition.
+                let window = if status.automix.load(Ordering::Relaxed) {
+                    9_500
+                } else {
+                    status.crossfade_ms.load(Ordering::Relaxed)
+                };
+                let overlap = Duration::from_millis(u64::from(window)).mul_f32(status.speed());
+                manual_outro = (live.is_none() && !overlap.is_zero()
+                    && music_end(length, tail_known(&tail).map(|a| a.tail)).or(length)
+                        .is_some_and(|end| pos.saturating_add(overlap) >= end))
+                    .then_some(current);
                 ending_sent = false;
                 prepare_mix_sent = false;
                 if status.mix_progress().is_some() || matches!(status.mix_state(), MixLifecycle::Preparing | MixLifecycle::Ready | MixLifecycle::Mixing) {
@@ -2795,14 +2830,15 @@ fn run(
                 if let Some(s) = shared.clone() {
                     // One builder at a time, always for the latest seek: a burst of seeks
                     // (a jam catching up) mustn't pile up threads waiting on the download.
+                    pending_seek = Some((current, seek_seq));
                     *seek_job.lock().unwrap() = Some(SeekJob { shared: s, prepared: prepared_seek.clone(), pos, live, generation: current, seek: seek_seq });
                     if !seek_busy.swap(true, Ordering::AcqRel) {
-                        let (job, busy, tx, events) = (seek_job.clone(), seek_busy.clone(), tx.clone(), events.clone());
+                        let (job, busy, tx) = (seek_job.clone(), seek_busy.clone(), tx.clone());
                         std::thread::spawn(move || {
                             loop {
                                 let next = job.lock().unwrap().take();
                                 match next {
-                                    Some(j) => build_seek(j, &job, &tx, &events),
+                                    Some(j) => build_seek(j, &job, &tx),
                                     None => {
                                         busy.store(false, Ordering::Release);
                                         // A seek that came in just now finds `busy` already false, or is taken here.
@@ -3063,7 +3099,7 @@ fn run(
             let auto_on = !bp && status.automix.load(Ordering::Relaxed);
             let repeat_one = status.repeat_one.load(Ordering::Relaxed);
             let seq_album = status.seq_album_next.load(Ordering::Relaxed);
-            let suppress_mix = bp || repeat_one || seq_album;
+            let suppress_mix = bp || repeat_one || seq_album || manual_outro == Some(current);
             let base_ms = status.crossfade_ms.load(Ordering::Relaxed);
             let eff_ms = if suppress_mix {
                 0
@@ -3098,7 +3134,8 @@ fn run(
             }
             // Prepare track B ~16s before expected transition when AutoMix is eligible.
             let prepare_lead = Duration::from_secs(16).mul_f32(status.speed());
-            if !prepare_mix_sent
+            let seeking = pending_seek == Some((current, seek_seq));
+            if !seeking && !prepare_mix_sent
                 && auto_on
                 && fades
                 && !status.hushed.load(Ordering::Relaxed)
@@ -3111,7 +3148,7 @@ fn run(
                 let _ = events.send(AudioEvent::PrepareMix { generation: current });
                 wake();
             }
-            if !ending_sent
+            if !seeking && !ending_sent
                 && fades
                 && !status.hushed.load(Ordering::Relaxed)
                 && !status.stop_at_end.load(Ordering::Relaxed)
@@ -3125,7 +3162,7 @@ fn run(
             }
             // Stage the next song's decoder ahead of the end when gapless is active (or AutoMix yielded to album/repeat-one/bit-perfect).
             let stage_before = GAPLESS_STAGE_BEFORE.mul_f32(status.speed());
-            if !prepare_sent
+            if !seeking && !prepare_sent
                 && queued.is_none()
                 && crossfade.is_zero()
                 && status.gapless.load(Ordering::Relaxed)
@@ -3146,7 +3183,8 @@ fn run(
             if status.skip_silence.load(Ordering::Relaxed)
                 && !status.hushed.load(Ordering::Relaxed)
                 && !next_started
-                && !seek_busy.load(Ordering::Acquire)
+                && manual_outro != Some(current)
+                && !seeking
                 && silent_tail(&mut quiet_from, status.level(), pos, length)
             {
                 if queued.is_some() {
@@ -3163,7 +3201,7 @@ fn run(
             }
             // Paused just before the end, the song's over only once it's played again:
             // the next one mustn't start playing.
-            if player.empty() && !status.hushed.load(Ordering::Relaxed) {
+            if !seeking && player.empty() && !status.hushed.load(Ordering::Relaxed) {
                 clear_queued(&mut queued, &mut prepare_sent, true);
                 // A failed download ends the decoder early: that's not the song ending.
                 let event = match shared.as_ref().and_then(|s| s.failure()) {
@@ -3946,6 +3984,33 @@ mod tests {
     /// The largest step from a sample to the next one on its channel. The sine's own is about 0.011.
     fn largest_step(out: &[f32]) -> f32 {
         out.windows(3).map(|w| (w[2] - w[0]).abs()).fold(0.0, f32::max)
+    }
+
+    #[test]
+    fn a_seek_past_the_last_indexed_packet_decodes_to_the_requested_frame() {
+        use rodio::Source;
+        struct SparseIndex(rodio::buffer::SamplesBuffer);
+        impl Iterator for SparseIndex {
+            type Item = f32;
+            fn next(&mut self) -> Option<f32> { self.0.next() }
+        }
+        impl Source for SparseIndex {
+            fn current_span_len(&self) -> Option<usize> { self.0.current_span_len() }
+            fn channels(&self) -> rodio::ChannelCount { self.0.channels() }
+            fn sample_rate(&self) -> rodio::SampleRate { self.0.sample_rate() }
+            fn total_duration(&self) -> Option<Duration> { self.0.total_duration() }
+            fn try_seek(&mut self, pos: Duration) -> Result<(), rodio::source::SeekError> {
+                if pos >= Duration::from_secs(1) {
+                    return Err(rodio::source::SeekError::Other(Arc::new(std::io::Error::other("no index entry"))));
+                }
+                self.0.try_seek(pos)
+            }
+        }
+        let mut source = SparseIndex(sine());
+        let target = Duration::from_millis(1995);
+        assert_eq!(seek_decoder(&mut source, target).unwrap(), target);
+        assert_eq!(source.by_ref().count(), 240 * 2);
+        assert_eq!(seek_decoder(&mut source, Duration::from_secs(3)).unwrap(), Duration::from_secs(2));
     }
 
     #[test]

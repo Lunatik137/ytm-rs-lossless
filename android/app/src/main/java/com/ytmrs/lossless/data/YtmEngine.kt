@@ -163,6 +163,28 @@ class YtmEngine(private val http: OkHttpClient) {
         )
     }
 
+    suspend fun radio(videoId: String): List<TrackItem> = withContext(Dispatchers.IO) {
+        val root = callWebRemix("next", buildJsonObject {
+            put("playlistId", "RDAMVM$videoId")
+            put("params", "wAEB8gECeAE%3D")
+            put("enablePersistentPlaylistPanel", true)
+            put("isAudioOnly", true)
+            put("tunerSettingValue", "AUTOMIX_SETTING_NORMAL")
+        })
+        val tabs = root["contents"].objOrNull?.get("singleColumnMusicWatchNextResultsRenderer").objOrNull
+            ?.get("tabbedRenderer").objOrNull?.get("watchNextTabbedResultsRenderer").objOrNull?.get("tabs").arrOrNull
+        val panel = tabs?.firstOrNull().objOrNull?.get("tabRenderer").objOrNull?.get("content").objOrNull
+            ?.get("musicQueueRenderer").objOrNull?.get("content").objOrNull?.get("playlistPanelRenderer").objOrNull
+        panel?.get("contents").arrOrNull.orEmpty().mapNotNull { item ->
+            val row = item.objOrNull ?: return@mapNotNull null
+            val video = row["playlistPanelVideoRenderer"].objOrNull ?: row["playlistPanelVideoWrapperRenderer"].objOrNull
+                ?.get("primaryRenderer").objOrNull?.get("playlistPanelVideoRenderer").objOrNull ?: return@mapNotNull null
+            val id = video["videoId"].primOrNull?.contentOrNull ?: return@mapNotNull null
+            TrackItem(id = id, title = runsText(video["title"]), artist = cleanArtistSub(runsText(video["longBylineText"])),
+                thumb = lastThumb(video["thumbnail"]), durationSec = parseDurationFromSub(runsText(video["lengthText"])))
+        }
+    }
+
     suspend fun suggestions(query: String): SuggestResponse = withContext(Dispatchers.IO) {
         val q = query.trim()
         if (q.isEmpty()) return@withContext SuggestResponse()

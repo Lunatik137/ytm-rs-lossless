@@ -159,7 +159,7 @@ object AutoMixDeckBridge {
             val active = primary ?: return
             val secondary = standby ?: return
             if (mixingToken != null) {
-                if (!isPlaying && secondary.isPlaying) {
+                if (!isPlaying && active.playbackState != Player.STATE_ENDED && secondary.isPlaying) {
                     secondary.pause()
                 } else if (isPlaying && !secondary.isPlaying && active.playbackState == Player.STATE_READY) {
                     secondary.play()
@@ -215,7 +215,7 @@ object AutoMixDeckBridge {
 
     fun isStandbyReadyFor(token: MixPrepareToken): Boolean {
         val sb = standby ?: return false
-        return preparedToken == token && (preparedReady || sb.playbackState == Player.STATE_READY)
+        return preparedToken == token && sb.playbackState == Player.STATE_READY
     }
 
     fun beginMix(token: MixPrepareToken, plan: AutoMixPlan, baseSpeed: Float): Boolean {
@@ -273,6 +273,11 @@ object AutoMixDeckBridge {
 
         oldActive.removeListener(primaryListener)
         newActive.removeListener(standbyListener)
+        val continuePlaying = oldActive.playWhenReady
+        // Detach the session before clearing A so controllers never receive A's stop as B's state.
+        primary = newActive
+        standby = oldActive
+        s.player = newActive
         oldActive.playWhenReady = false
         oldActive.pause()
         oldActive.stop()
@@ -291,9 +296,7 @@ object AutoMixDeckBridge {
         newActive.addListener(primaryListener)
         oldActive.addListener(standbyListener)
 
-        primary = newActive
-        standby = oldActive
-        s.player = newActive
+        newActive.playWhenReady = continuePlaying
         AudioFxBridge.attachSession(newActive.audioSessionId)
         onActiveChanged?.invoke(newActive)
 

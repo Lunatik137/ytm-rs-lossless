@@ -36,6 +36,10 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.random.Random
 
+enum class QueueRepeat(val label: String) {
+    OFF("Mặc định"), TRACK("Lặp một bài"), PLAYLIST("Lặp danh sách")
+}
+
 data class AppUiState(
     val platform: PlatformMode = PlatformMode.YOUTUBE,
     val tab: MainTab = MainTab.HOME,
@@ -101,7 +105,7 @@ data class AppUiState(
     val translatingLyrics: Boolean = false,
     val nowPlayingOpen: Boolean = false,
     val shuffleEnabled: Boolean = false,
-    val repeatOne: Boolean = false,
+    val repeat: QueueRepeat = QueueRepeat.OFF,
     val likedIds: Set<String> = emptySet(),
 
     // AutoMix live engine state
@@ -117,6 +121,8 @@ data class AppUiState(
     val abLoopStartMs: Long? = null,
     val abLoopEndMs: Long? = null
 ) {
+    val repeatOne: Boolean get() = repeat == QueueRepeat.TRACK
+
     val currentTrack: TrackItem?
         get() = queue.getOrNull(queueIndex)
 
@@ -151,6 +157,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     val ui: StateFlow<AppUiState> = _ui.asStateFlow()
 
     private var controller: MediaController? = null
+    private var homeJob: Job? = null
     private var suggestJob: Job? = null
     private var searchJob: Job? = null
     private var collectionJob: Job? = null
@@ -332,6 +339,8 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
 
                         override fun onPlaybackStateChanged(playbackState: Int) {
                             if (_ui.value.isResolving) return
+                            if (playbackState == Player.STATE_ENDED &&
+                                (mc.playbackState != Player.STATE_ENDED || mc.currentMediaItem?.mediaId != _ui.value.currentTrack?.id)) return
                             if (playbackState == Player.STATE_ENDED && AutoMixDeckBridge.isMixing()) {
                                 tickAutoMixCoordinator(_ui.value, controller?.currentPosition ?: 0L, _ui.value.durationMs)
                                 return
@@ -460,7 +469,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
             }
         }
 
-        val nextIdx = st.queueIndex + 1
+        val nextIdx = if (st.repeat == QueueRepeat.PLAYLIST && st.queueIndex == st.queue.lastIndex && st.queue.size > 1) 0 else st.queueIndex + 1
         if (st.shuffleEnabled || nextIdx !in st.queue.indices) return
         val nextTrack = st.queue[nextIdx]
         if (mode == TransitionMode.AUTOMIX && AutoMixPlanner.isSequentialAlbumPair(curr, nextTrack, st.shuffleEnabled)) {
@@ -691,16 +700,23 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
             controller?.play()
             return
         }
-        if (st.shuffleEnabled && st.queue.size > 1) {
-            val nextIdx = Random.nextInt(st.queue.size)
-            _ui.update { it.copy(queueIndex = nextIdx) }
-            playCurrent()
+        if (st.queueIndex < st.queue.lastIndex || st.repeat == QueueRepeat.PLAYLIST) {
+            nextTrack()
             return
         }
-        if (st.settings.autoplay) {
-            nextTrack()
-        } else {
-            _ui.update { it.copy(isPlaying = false, positionMs = 0L) }
+        _ui.update { it.copy(isPlaying = false) }
+        val seed = st.currentTrack ?: return
+        if (!st.settings.autoplay) return
+        viewModelScope.launch {
+            val results = runCatching {
+                if (seed.isSpotify) spotify.search(seed.artist).tracks else ytm.radio(seed.id)
+            }.getOrNull() ?: return@launch
+            val now = _ui.value
+            if (now.queueVersion != st.queueVersion || !now.settings.autoplay || now.repeat != QueueRepeat.OFF ||
+                controller?.playbackState != Player.STATE_ENDED) return@launch
+            val queuedIds = now.queue.mapTo(HashSet()) { it.id }
+            val related = results.filter { queuedIds.add(it.id) }
+            if (related.isNotEmpty()) playQueue(now.queue + related, now.queue.size)
         }
     }
 
@@ -755,6 +771,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
 
     fun switchPlatform(to: PlatformMode) {
         if (_ui.value.platform == to) return
+        homeJob?.cancel()
         suggestJob?.cancel()
         searchJob?.cancel()
         collectionJob?.cancel()
@@ -763,6 +780,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
             val fallbackPal = basePaletteFor(to, it.settings.themePreset)
             it.copy(
                 platform = to,
+                loadingHome = false,
                 searchQuery = "",
                 loadingSearch = false,
                 loadingCollection = false,
@@ -940,8 +958,9 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
             "Đi làm" -> "Commute"
             else -> "All"
         }
-        if (!force && _ui.value.loadingHome) return
-        viewModelScope.launch {
+        if (!force && homeJob?.isActive == true) return
+        homeJob?.cancel()
+        homeJob = viewModelScope.launch {
             _ui.update { it.copy(loadingHome = true, error = null) }
             runCatching {
                 when (mode) {
@@ -949,6 +968,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
                     PlatformMode.SPOTIFY -> spotify.home()
                 }
             }.onSuccess { result ->
+                if (!isActive) return@onSuccess
                 _ui.update { st ->
                     when (result) {
                         is YtmHomeResponse -> {
@@ -967,6 +987,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
                     }
                 }
             }.onFailure { e ->
+                if (!isActive) return@onFailure
                 _ui.update { it.copy(loadingHome = false, error = e.message ?: "Không tải được trang chủ") }
             }
         }
@@ -1395,6 +1416,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
             playCurrent()
             return
         }
+        if (mc.playbackState == Player.STATE_ENDED) mc.seekTo(0L)
         if (mc.isPlaying) mc.pause() else mc.play()
     }
 
@@ -1418,10 +1440,13 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     fun nextTrack() {
         cancelMixState()
         val st = _ui.value
-        if (st.queueIndex + 1 < st.queue.size) {
-            _ui.update { it.copy(queueIndex = st.queueIndex + 1, queueVersion = it.queueVersion + 1L) }
-            playCurrent()
-        }
+        if (st.queue.isEmpty()) return
+        val next = if (st.queueIndex < st.queue.lastIndex) st.queueIndex + 1
+            else if (st.repeat == QueueRepeat.PLAYLIST) 0 else return
+        val queue = if (st.shuffleEnabled) st.queue.toMutableList().apply {
+            java.util.Collections.swap(this, next, Random.nextInt(next, size))
+        } else st.queue
+        playQueue(queue, next)
     }
 
     fun prevTrack() {
@@ -1443,9 +1468,13 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         _ui.update { it.copy(shuffleEnabled = !it.shuffleEnabled, queueVersion = it.queueVersion + 1L) }
     }
 
-    fun toggleRepeatOne() {
+    fun cycleRepeat() {
         cancelMixState()
-        _ui.update { it.copy(repeatOne = !it.repeatOne, queueVersion = it.queueVersion + 1L) }
+        _ui.update { it.copy(repeat = when (it.repeat) {
+            QueueRepeat.OFF -> QueueRepeat.TRACK
+            QueueRepeat.TRACK -> QueueRepeat.PLAYLIST
+            QueueRepeat.PLAYLIST -> QueueRepeat.OFF
+        }, queueVersion = it.queueVersion + 1L) }
     }
 
     fun setSleepTimerMinutes(minutes: Int) {
