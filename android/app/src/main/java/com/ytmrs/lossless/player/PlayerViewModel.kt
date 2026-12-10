@@ -139,6 +139,9 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
 
     private var controller: MediaController? = null
     private var suggestJob: Job? = null
+    private var searchJob: Job? = null
+    private var collectionJob: Job? = null
+    private var searchSubmitted = false
     private var playJob: Job? = null
     private var probeJob: Job? = null
     private var paletteJob: Job? = null
@@ -360,11 +363,16 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     fun switchPlatform(to: PlatformMode) {
         if (_ui.value.platform == to) return
         suggestJob?.cancel()
+        searchJob?.cancel()
+        collectionJob?.cancel()
+        searchSubmitted = false
         _ui.update {
             val fallbackPal = basePaletteFor(to, it.settings.themePreset)
             it.copy(
                 platform = to,
                 searchQuery = "",
+                loadingSearch = false,
+                loadingCollection = false,
                 suggest = SuggestResponse(),
                 searchResults = null,
                 collectionDetail = null,
@@ -377,7 +385,8 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun selectTab(tab: MainTab) {
-        _ui.update { it.copy(tab = tab, collectionDetail = null) }
+        collectionJob?.cancel()
+        _ui.update { it.copy(tab = tab, collectionDetail = null, loadingCollection = false, error = null) }
         when (tab) {
             MainTab.HOME -> loadHomeIfNeeded()
             MainTab.LIBRARY -> {
@@ -584,9 +593,11 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
             return
         }
         val mode = _ui.value.platform
+        collectionJob?.cancel()
         _ui.update {
             it.copy(
                 loadingCollection = true,
+                error = null,
                 collectionDetail = CollectionDetail(
                     id = card.id,
                     kind = card.kind,
@@ -597,27 +608,35 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
                 )
             )
         }
-        viewModelScope.launch {
+        collectionJob = viewModelScope.launch {
             runCatching {
                 when (mode) {
                     PlatformMode.YOUTUBE -> ytm.collection(card.id, card.kind, card.title, card.thumb)
                     PlatformMode.SPOTIFY -> spotify.collection(card.id, card.kind, card.title, card.thumb)
                 }
             }.onSuccess { detail ->
-                _ui.update { it.copy(collectionDetail = detail, loadingCollection = false) }
+                if (_ui.value.platform == mode && _ui.value.collectionDetail?.id == card.id) {
+                    _ui.update { it.copy(collectionDetail = detail, loadingCollection = false) }
+                }
             }.onFailure { e ->
-                _ui.update { it.copy(loadingCollection = false, error = e.message) }
+                if (e is CancellationException) return@onFailure
+                if (_ui.value.platform == mode && _ui.value.collectionDetail?.id == card.id) {
+                    _ui.update { it.copy(loadingCollection = false, error = e.message) }
+                }
             }
         }
     }
 
     fun closeCollection() {
+        collectionJob?.cancel()
         _ui.update { it.copy(collectionDetail = null, loadingCollection = false) }
     }
 
     fun onSearchQueryChanged(q: String) {
-        _ui.update { it.copy(searchQuery = q, searchResults = null, error = null) }
         suggestJob?.cancel()
+        searchJob?.cancel()
+        searchSubmitted = false
+        _ui.update { it.copy(searchQuery = q, loadingSearch = false, searchResults = null, error = null) }
         if (q.trim().isEmpty()) {
             _ui.update { it.copy(suggest = SuggestResponse(), searchResults = null) }
             return
@@ -635,10 +654,23 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
                     _ui.update { it.copy(suggest = res) }
                 }
             }.onFailure { e ->
-                if (_ui.value.platform == mode && _ui.value.searchQuery == q && _ui.value.suggest.suggestions.isEmpty()) {
+                if (e is CancellationException) return@onFailure
+                if (_ui.value.platform == mode &&
+                    _ui.value.searchQuery == q &&
+                    _ui.value.suggest.suggestions.isEmpty() &&
+                    _ui.value.suggest.hits.isEmpty()
+                ) {
                     _ui.update { it.copy(error = e.message) }
                 }
             }
+        }
+    }
+
+    fun retrySearch() {
+        if (searchSubmitted || _ui.value.searchResults != null) {
+            submitSearch(_ui.value.searchQuery)
+        } else {
+            onSearchQueryChanged(_ui.value.searchQuery)
         }
     }
 
@@ -647,28 +679,42 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         if (q.isEmpty()) return
         val mode = _ui.value.platform
         suggestJob?.cancel()
+        searchJob?.cancel()
+        searchSubmitted = true
         _ui.update { st ->
-            val updatedRecent = (listOf(q) + st.recentSearches.filterNot { it.equals(q, true) }).take(12)
-            val key = if (mode == PlatformMode.SPOTIFY) "recent_sp" else "recent_yt"
-            prefs.edit().putString(key, updatedRecent.joinToString("\n")).apply()
             st.copy(
                 searchQuery = q,
                 loadingSearch = true,
                 suggest = SuggestResponse(),
-                recentSearchesYt = if (mode == PlatformMode.YOUTUBE) updatedRecent else st.recentSearchesYt,
-                recentSearchesSp = if (mode == PlatformMode.SPOTIFY) updatedRecent else st.recentSearchesSp
+                error = null
             )
         }
-        viewModelScope.launch {
+        searchJob = viewModelScope.launch {
             runCatching {
                 when (mode) {
                     PlatformMode.YOUTUBE -> ytm.search(q)
                     PlatformMode.SPOTIFY -> spotify.search(q)
                 }
             }.onSuccess { res ->
-                _ui.update { it.copy(searchResults = res, loadingSearch = false, error = null) }
+                if (_ui.value.platform == mode && _ui.value.searchQuery.trim() == q && searchSubmitted) {
+                    _ui.update { st ->
+                        val updatedRecent = (listOf(q) + st.recentSearches.filterNot { it.equals(q, true) }).take(12)
+                        val key = if (mode == PlatformMode.SPOTIFY) "recent_sp" else "recent_yt"
+                        prefs.edit().putString(key, updatedRecent.joinToString("\n")).apply()
+                        st.copy(
+                            searchResults = res,
+                            loadingSearch = false,
+                            error = null,
+                            recentSearchesYt = if (mode == PlatformMode.YOUTUBE) updatedRecent else st.recentSearchesYt,
+                            recentSearchesSp = if (mode == PlatformMode.SPOTIFY) updatedRecent else st.recentSearchesSp
+                        )
+                    }
+                }
             }.onFailure { e ->
-                _ui.update { it.copy(loadingSearch = false, error = e.message) }
+                if (e is CancellationException) return@onFailure
+                if (_ui.value.platform == mode && _ui.value.searchQuery.trim() == q && searchSubmitted) {
+                    _ui.update { it.copy(loadingSearch = false, error = e.message) }
+                }
             }
         }
     }

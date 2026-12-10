@@ -3,6 +3,9 @@ package com.ytmrs.lossless
 import com.ytmrs.lossless.data.*
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.intOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.RequestBody.Companion.toRequestBody
@@ -179,5 +182,35 @@ class CoreLogicTest {
         assertFalse(LoginActivity.shouldInstallGoogleImeFix("https://accounts.spotify.com/login"))
         assertFalse(LoginActivity.shouldInstallGoogleImeFix("https://music.youtube.com/"))
         assertFalse(LoginActivity.shouldInstallGoogleImeFix(null))
+    }
+
+    @Test
+    fun jsonSafeHelpersHandleJsonNullAndMismatchedTypes() {
+        val json = Json { ignoreUnknownKeys = true; isLenient = true }
+        val payload = json.parseToJsonElement(
+            """
+            {
+              "avatarImage": null,
+              "images": {"items": [null, {"sources": [{"url": null, "width": 300}]}]},
+              "ownerV2": {"data": null},
+              "yrc": null,
+              "performer": null,
+              "count": "not-an-int"
+            }
+            """.trimIndent()
+        ).objOrNull!!
+
+        assertNull(JsonNull.objOrNull)
+        assertNull(JsonNull.arrOrNull)
+        assertNull(JsonNull.primOrNull)
+        assertNull(payload["avatarImage"]?.objOrNull)
+        assertNull(payload["images"]?.objOrNull?.get("items")?.arrOrNull?.firstOrNull()?.objOrNull)
+        assertNull(payload["images"]?.objOrNull?.get("items")?.arrOrNull?.getOrNull(1)?.objOrNull?.get("sources")?.arrOrNull?.firstOrNull()?.objOrNull?.get("url")?.primOrNull?.contentOrNull)
+        assertNull(payload["ownerV2"]?.objOrNull?.get("data")?.objOrNull)
+        assertNull(payload["yrc"]?.objOrNull)
+        assertNull(payload["performer"]?.objOrNull)
+        assertNull(payload["images"]?.primOrNull)
+        assertNull(payload["count"]?.arrOrNull)
+        assertNull(payload["count"]?.primOrNull?.intOrNull)
     }
 }

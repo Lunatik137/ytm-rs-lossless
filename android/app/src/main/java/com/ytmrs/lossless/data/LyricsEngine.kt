@@ -10,9 +10,6 @@ import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
-import kotlinx.serialization.json.jsonArray
-import kotlinx.serialization.json.jsonObject
-import kotlinx.serialization.json.jsonPrimitive
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.net.URLEncoder
@@ -75,9 +72,9 @@ class LyricsEngine(private val http: OkHttpClient) {
             if (!track.album.isNullOrBlank()) append("&album=").append(enc(track.album))
         }
         val obj = requestJsonObject(url) ?: return null
-        val data = obj["data"]?.jsonObject ?: return null
-        val format = data["format"]?.jsonPrimitive?.contentOrNull?.lowercase().orEmpty()
-        val raw = data["lyrics"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() } ?: return null
+        val data = obj["data"]?.objOrNull ?: return null
+        val format = data["format"]?.primOrNull?.contentOrNull?.lowercase().orEmpty()
+        val raw = data["lyrics"]?.primOrNull?.contentOrNull?.takeIf { it.isNotBlank() } ?: return null
         val songDurMs = durSec * 1000L
 
         return when (format) {
@@ -117,7 +114,7 @@ class LyricsEngine(private val http: OkHttpClient) {
             http.newCall(searchReq).execute().use { resp ->
                 if (!resp.isSuccessful) return@use emptyList()
                 val raw = resp.body?.string() ?: return@use emptyList()
-                json.parseToJsonElement(raw).jsonObject["result"]?.jsonObject?.get("songs")?.jsonArray
+                json.parseToJsonElement(raw).objOrNull?.get("result")?.objOrNull?.get("songs")?.arrOrNull
                     ?.mapNotNull { it as? JsonObject }.orEmpty()
             }
         }.getOrElse { emptyList() }
@@ -128,12 +125,12 @@ class LyricsEngine(private val http: OkHttpClient) {
         val wantDurMs = track.effectiveDurationSec * 1000L
 
         val bestId = songs.mapNotNull { s ->
-            val id = s["id"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
-            val t = norm(s["name"]?.jsonPrimitive?.contentOrNull.orEmpty())
-            val arts = (s["ar"] ?: s["artists"])?.jsonArray?.mapNotNull {
-                it.jsonObject["name"]?.jsonPrimitive?.contentOrNull
+            val id = s["id"]?.primOrNull?.contentOrNull ?: return@mapNotNull null
+            val t = norm(s["name"]?.primOrNull?.contentOrNull.orEmpty())
+            val arts = (s["ar"] ?: s["artists"])?.arrOrNull?.mapNotNull {
+                it.objOrNull?.get("name")?.primOrNull?.contentOrNull
             }.orEmpty().joinToString(" ")
-            val dt = s["dt"]?.jsonPrimitive?.contentOrNull?.toLongOrNull() ?: 0L
+            val dt = s["dt"]?.primOrNull?.contentOrNull?.toLongOrNull() ?: 0L
             val titleOk = t == wantTitle || t.contains(wantTitle) || wantTitle.contains(t)
             if (!titleOk) return@mapNotNull null
             val durDiff = if (wantDurMs > 0 && dt > 0) abs(wantDurMs - dt) else 0L
@@ -150,12 +147,12 @@ class LyricsEngine(private val http: OkHttpClient) {
         val lyrJson = runCatching {
             http.newCall(lyrReq).execute().use { resp ->
                 if (!resp.isSuccessful) return@use null
-                json.parseToJsonElement(resp.body?.string() ?: return@use null).jsonObject
+                json.parseToJsonElement(resp.body?.string() ?: return@use null).objOrNull
             }
         }.getOrNull() ?: return null
 
-        val yrcRaw = lyrJson["yrc"]?.jsonObject?.get("lyric")?.jsonPrimitive?.contentOrNull.orEmpty()
-        val lrcRaw = lyrJson["lrc"]?.jsonObject?.get("lyric")?.jsonPrimitive?.contentOrNull.orEmpty()
+        val yrcRaw = lyrJson["yrc"]?.objOrNull?.get("lyric")?.primOrNull?.contentOrNull.orEmpty()
+        val lrcRaw = lyrJson["lrc"]?.objOrNull?.get("lyric")?.primOrNull?.contentOrNull.orEmpty()
         val songDurMs = wantDurMs.takeIf { it > 0L } ?: 0L
 
         if (yrcRaw.isNotBlank()) {
@@ -202,12 +199,12 @@ class LyricsEngine(private val http: OkHttpClient) {
             val list = arr.mapNotNull { it as? JsonObject }
             val best = list
                 .filter {
-                    val d = it["duration"]?.jsonPrimitive?.contentOrNull?.toDoubleOrNull()?.times(1000)?.toLong() ?: 0L
+                    val d = it["duration"]?.primOrNull?.contentOrNull?.toDoubleOrNull()?.times(1000)?.toLong() ?: 0L
                     songDurMs <= 0L || d <= 0L || abs(d - songDurMs) <= 8000L
                 }
                 .sortedBy {
-                    val syncedMissing = if (it["syncedLyrics"]?.jsonPrimitive?.contentOrNull.isNullOrBlank()) 1 else 0
-                    val d = it["duration"]?.jsonPrimitive?.contentOrNull?.toDoubleOrNull()?.times(1000)?.toLong() ?: 0L
+                    val syncedMissing = if (it["syncedLyrics"]?.primOrNull?.contentOrNull.isNullOrBlank()) 1 else 0
+                    val d = it["duration"]?.primOrNull?.contentOrNull?.toDoubleOrNull()?.times(1000)?.toLong() ?: 0L
                     syncedMissing * 100_000L + if (songDurMs > 0 && d > 0) abs(d - songDurMs) else 0L
                 }
                 .firstOrNull()
@@ -220,8 +217,8 @@ class LyricsEngine(private val http: OkHttpClient) {
     }
 
     private fun parseLrclibObject(obj: JsonObject, songDurMs: Long): LyricsResponse {
-        val synced = obj["syncedLyrics"]?.jsonPrimitive?.contentOrNull
-        val plain = obj["plainLyrics"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+        val synced = obj["syncedLyrics"]?.primOrNull?.contentOrNull
+        val plain = obj["plainLyrics"]?.primOrNull?.contentOrNull?.takeIf { it.isNotBlank() }
         val lines = if (!synced.isNullOrBlank()) LyricsParser.finalizeLines(LyricsParser.parseLrc(synced), songDurMs) else emptyList()
         return LyricsResponse(
             lines = lines,
@@ -257,7 +254,7 @@ class LyricsEngine(private val http: OkHttpClient) {
         http.newCall(req).execute().use { resp ->
             if (!resp.isSuccessful) return null
             val body = resp.body?.string() ?: return null
-            json.parseToJsonElement(body).jsonObject
+            json.parseToJsonElement(body).objOrNull
         }
     }.getOrNull()
 
@@ -269,7 +266,7 @@ class LyricsEngine(private val http: OkHttpClient) {
         http.newCall(req).execute().use { resp ->
             if (!resp.isSuccessful) return null
             val body = resp.body?.string() ?: return null
-            json.parseToJsonElement(body).jsonArray
+            json.parseToJsonElement(body).arrOrNull
         }
     }.getOrNull()
 
@@ -324,10 +321,10 @@ class LyricsEngine(private val http: OkHttpClient) {
             http.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) return@use null
                 val raw = resp.body?.string() ?: return@use null
-                val root = json.parseToJsonElement(raw).jsonArray
-                val segments = root.firstOrNull()?.jsonArray ?: return@use null
+                val root = json.parseToJsonElement(raw).arrOrNull ?: return@use null
+                val segments = root.firstOrNull()?.arrOrNull ?: return@use null
                 segments.mapNotNull { seg ->
-                    (seg as? JsonArray)?.firstOrNull()?.jsonPrimitive?.contentOrNull
+                    (seg as? JsonArray)?.firstOrNull()?.primOrNull?.contentOrNull
                 }.joinToString("")
             }
         }.getOrNull() ?: return List(expectedCount) { null }

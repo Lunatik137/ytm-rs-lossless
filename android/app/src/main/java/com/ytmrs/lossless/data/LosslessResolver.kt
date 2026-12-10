@@ -13,9 +13,6 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
-import kotlinx.serialization.json.jsonArray
-import kotlinx.serialization.json.jsonObject
-import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -329,29 +326,29 @@ class LosslessResolver(
                 fastHttp.newCall(searchReq).execute().use { resp ->
                     if (!resp.isSuccessful) return@use emptyList()
                     val raw = resp.body?.string() ?: return@use emptyList()
-                    val root = json.parseToJsonElement(raw).jsonObject
-                    root["data"]?.jsonObject?.get("tracks")?.jsonObject?.get("items")?.jsonArray
+                    val root = json.parseToJsonElement(raw).objOrNull ?: return@use emptyList()
+                    root["data"]?.objOrNull?.get("tracks")?.objOrNull?.get("items")?.arrOrNull
                         ?.mapNotNull { it as? JsonObject }
                         ?: emptyList()
                 }
             }.getOrElse { emptyList() }
 
             for (obj in items) {
-                val id = obj["id"]?.jsonPrimitive?.contentOrNull ?: continue
+                val id = obj["id"]?.primOrNull?.contentOrNull ?: continue
                 if (!seenIds.add(id)) continue
-                val baseTitle = obj["title"]?.jsonPrimitive?.contentOrNull.orEmpty()
-                val version = obj["version"]?.jsonPrimitive?.contentOrNull
+                val baseTitle = obj["title"]?.primOrNull?.contentOrNull.orEmpty()
+                val version = obj["version"]?.primOrNull?.contentOrNull
                 val fullTitle = if (!version.isNullOrBlank()) "$baseTitle ($version)" else baseTitle
-                val artist = obj["performer"]?.jsonObject?.get("name")?.jsonPrimitive?.contentOrNull
-                    ?: obj["artist"]?.jsonPrimitive?.contentOrNull
-                    ?: obj["composer"]?.jsonObject?.get("name")?.jsonPrimitive?.contentOrNull
+                val artist = obj["performer"]?.objOrNull?.get("name")?.primOrNull?.contentOrNull
+                    ?: obj["artist"]?.primOrNull?.contentOrNull
+                    ?: obj["composer"]?.objOrNull?.get("name")?.primOrNull?.contentOrNull
                     ?: ""
-                val dur = LosslessMatching.normalizeDurationSec(obj["duration"]?.jsonPrimitive?.intOrNull ?: 0)
-                val candIsrc = obj["isrc"]?.jsonPrimitive?.contentOrNull
+                val dur = LosslessMatching.normalizeDurationSec(obj["duration"]?.primOrNull?.intOrNull ?: 0)
+                val candIsrc = obj["isrc"]?.primOrNull?.contentOrNull
                 val sc = LosslessMatching.scoreMatch(track, fullTitle, artist, dur, candIsrc)
                 if (sc >= 0.56) {
-                    val catBits = obj["maximum_bit_depth"]?.jsonPrimitive?.intOrNull ?: 16
-                    val catRateKhz = obj["maximum_sampling_rate"]?.jsonPrimitive?.contentOrNull?.toDoubleOrNull() ?: 44.1
+                    val catBits = obj["maximum_bit_depth"]?.primOrNull?.intOrNull ?: 16
+                    val catRateKhz = obj["maximum_sampling_rate"]?.primOrNull?.contentOrNull?.toDoubleOrNull() ?: 44.1
                     val catRateHz = if (catRateKhz < 1000.0) (catRateKhz * 1000.0).toInt() else catRateKhz.toInt()
                     rankedAll.add(Triple(id, sc + (if (catBits >= 24) 0.05 else 0.0), Triple(dur, catBits, catRateHz)))
                 }
@@ -371,19 +368,19 @@ class LosslessResolver(
                     fastHttp.newCall(streamReq).execute().use { resp ->
                         if (!resp.isSuccessful) return@use null
                         val raw = resp.body?.string() ?: return@use null
-                        val root = json.parseToJsonElement(raw).jsonObject
-                        root["data"]?.jsonObject ?: root
+                        val root = json.parseToJsonElement(raw).objOrNull ?: return@use null
+                        root["data"]?.objOrNull ?: root
                     }
                 }.getOrNull() ?: continue
 
-                if (streamData["sample"]?.jsonPrimitive?.booleanOrNull == true ||
-                    streamData["preview"]?.jsonPrimitive?.booleanOrNull == true ||
-                    streamData["encrypted"]?.jsonPrimitive?.booleanOrNull == true
+                if (streamData["sample"]?.primOrNull?.booleanOrNull == true ||
+                    streamData["preview"]?.primOrNull?.booleanOrNull == true ||
+                    streamData["encrypted"]?.primOrNull?.booleanOrNull == true
                 ) continue
 
-                val url = streamData["url"]?.jsonPrimitive?.contentOrNull
-                    ?: streamData["streamUrl"]?.jsonPrimitive?.contentOrNull
-                    ?: streamData["downloadUrl"]?.jsonPrimitive?.contentOrNull
+                val url = streamData["url"]?.primOrNull?.contentOrNull
+                    ?: streamData["streamUrl"]?.primOrNull?.contentOrNull
+                    ?: streamData["downloadUrl"]?.primOrNull?.contentOrNull
                     ?: continue
                 if (!url.startsWith("https://") || url.contains(".mpd", ignoreCase = true)) continue
 
@@ -420,29 +417,29 @@ class LosslessResolver(
                     val raw = resp.body?.string() ?: return@use emptyList()
                     val el = json.parseToJsonElement(raw)
                     when (el) {
-                        is JsonObject -> (el["tracks"] ?: el["items"] ?: el["data"] ?: el["results"])?.jsonArray?.mapNotNull { it as? JsonObject }.orEmpty()
-                        else -> runCatching { el.jsonArray.mapNotNull { it as? JsonObject } }.getOrElse { emptyList() }
+                        is JsonObject -> (el["tracks"] ?: el["items"] ?: el["data"] ?: el["results"])?.arrOrNull?.mapNotNull { it as? JsonObject }.orEmpty()
+                        else -> el.arrOrNull?.mapNotNull { it as? JsonObject }.orEmpty()
                     }
                 }
             }.getOrElse { emptyList() }
 
             for (obj in candidates) {
-                if (obj["playable"]?.jsonPrimitive?.booleanOrNull == false) continue
-                val id = obj["id"]?.jsonPrimitive?.contentOrNull
-                    ?: obj["trackId"]?.jsonPrimitive?.contentOrNull
-                    ?: obj["track_id"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                if (obj["playable"]?.primOrNull?.booleanOrNull == false) continue
+                val id = obj["id"]?.primOrNull?.contentOrNull
+                    ?: obj["trackId"]?.primOrNull?.contentOrNull
+                    ?: obj["track_id"]?.primOrNull?.contentOrNull.orEmpty()
                 if (id.isBlank() || !seenIds.add(id)) continue
 
-                val title = obj["title"]?.jsonPrimitive?.contentOrNull.orEmpty()
-                val artist = obj["artist"]?.jsonPrimitive?.contentOrNull
-                    ?: (obj["artists"] as? JsonArray)?.firstOrNull()?.jsonObject?.get("name")?.jsonPrimitive?.contentOrNull
-                    ?: (obj["artistNames"] as? JsonArray)?.mapNotNull { it.jsonPrimitive.contentOrNull }?.joinToString(", ")
-                    ?: obj["artistName"]?.jsonPrimitive?.contentOrNull.orEmpty()
-                val rawDur = obj["duration"]?.jsonPrimitive?.intOrNull
-                    ?: obj["duration_sec"]?.jsonPrimitive?.intOrNull
+                val title = obj["title"]?.primOrNull?.contentOrNull.orEmpty()
+                val artist = obj["artist"]?.primOrNull?.contentOrNull
+                    ?: (obj["artists"] as? JsonArray)?.firstOrNull()?.objOrNull?.get("name")?.primOrNull?.contentOrNull
+                    ?: (obj["artistNames"] as? JsonArray)?.mapNotNull { it.primOrNull?.contentOrNull }?.joinToString(", ")
+                    ?: obj["artistName"]?.primOrNull?.contentOrNull.orEmpty()
+                val rawDur = obj["duration"]?.primOrNull?.intOrNull
+                    ?: obj["duration_sec"]?.primOrNull?.intOrNull
                     ?: 0
                 val dur = LosslessMatching.normalizeDurationSec(rawDur)
-                val candIsrc = obj["isrc"]?.jsonPrimitive?.contentOrNull
+                val candIsrc = obj["isrc"]?.primOrNull?.contentOrNull
                 val sc = LosslessMatching.scoreMatch(track, title, artist, dur, candIsrc)
                 if (sc >= 0.54) {
                     rankedAll.add(Triple(id, sc, dur))
@@ -543,16 +540,16 @@ class LosslessResolver(
                 fastHttp.newCall(searchReq).execute().use { resp ->
                     if (!resp.isSuccessful) return@use emptyList()
                     val raw = resp.body?.string() ?: return@use emptyList()
-                    json.parseToJsonElement(raw).jsonArray.mapNotNull { it as? JsonObject }
+                    json.parseToJsonElement(raw).arrOrNull?.mapNotNull { it as? JsonObject }.orEmpty()
                 }
             }.getOrElse { emptyList() }
 
             for (obj in candidates) {
-                val id = obj["id"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                val id = obj["id"]?.primOrNull?.contentOrNull.orEmpty()
                 if (id.isBlank() || !seenIds.add(id)) continue
-                val title = obj["name"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                val title = obj["name"]?.primOrNull?.contentOrNull.orEmpty()
                 val artists = (obj["artist"] as? JsonArray)
-                    ?.mapNotNull { it.jsonPrimitive.contentOrNull }
+                    ?.mapNotNull { it.primOrNull?.contentOrNull }
                     ?.joinToString(", ").orEmpty()
                 val sc = LosslessMatching.scoreMatch(track, title, artists, 0)
                 if (sc >= 0.56) rankedAll.add(Triple(id, sc, 0))
@@ -570,12 +567,12 @@ class LosslessResolver(
                 fastHttp.newCall(urlReq).execute().use { resp ->
                     if (!resp.isSuccessful) return@use null
                     val raw = resp.body?.string() ?: return@use null
-                    val obj = json.parseToJsonElement(raw).jsonObject
-                    val url = obj["url"]?.jsonPrimitive?.contentOrNull ?: return@use null
+                    val obj = json.parseToJsonElement(raw).objOrNull ?: return@use null
+                    val url = obj["url"]?.primOrNull?.contentOrNull ?: return@use null
                     if (!url.startsWith("http")) return@use null
-                    val size = obj["size"]?.jsonPrimitive?.longOrNull ?: 0L
+                    val size = obj["size"]?.primOrNull?.longOrNull ?: 0L
                     if (size in 1L..600_000L) return@use null
-                    val actualBr = obj["br"]?.jsonPrimitive?.intOrNull ?: br
+                    val actualBr = obj["br"]?.primOrNull?.intOrNull ?: br
                     val isFlac = url.contains(".flac", true) || actualBr >= 740
                     if (isFlac) {
                         ResolvedAudio(
@@ -617,18 +614,20 @@ class LosslessResolver(
             .header("User-Agent", YtmEngine.VISIONOS_UA)
             .build()
 
-        val candidates = fastHttp.newCall(searchReq).execute().use { resp ->
-            if (!resp.isSuccessful) return null
-            val raw = resp.body?.string() ?: return null
-            json.parseToJsonElement(raw).jsonArray.mapNotNull { it as? JsonObject }
-        }
+        val candidates = runCatching {
+            fastHttp.newCall(searchReq).execute().use { resp ->
+                if (!resp.isSuccessful) return@use emptyList()
+                val raw = resp.body?.string() ?: return@use emptyList()
+                json.parseToJsonElement(raw).arrOrNull?.mapNotNull { it as? JsonObject }.orEmpty()
+            }
+        }.getOrElse { emptyList() }
         val ranked = candidates
             .map { obj ->
-                val title = obj["name"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                val title = obj["name"]?.primOrNull?.contentOrNull.orEmpty()
                 val artists = (obj["artist"] as? JsonArray)
-                    ?.mapNotNull { it.jsonPrimitive.contentOrNull }
+                    ?.mapNotNull { it.primOrNull?.contentOrNull }
                     ?.joinToString(", ").orEmpty()
-                val id = obj["id"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                val id = obj["id"]?.primOrNull?.contentOrNull.orEmpty()
                 id to LosslessMatching.scoreMatch(track, title, artists, 0)
             }
             .filter { it.first.isNotBlank() && it.second >= 0.62 }
@@ -643,10 +642,10 @@ class LosslessResolver(
             fastHttp.newCall(urlReq).execute().use { resp ->
                 if (!resp.isSuccessful) return@use null
                 val raw = resp.body?.string() ?: return@use null
-                val obj = json.parseToJsonElement(raw).jsonObject
-                val url = obj["url"]?.jsonPrimitive?.contentOrNull ?: return@use null
+                val obj = json.parseToJsonElement(raw).objOrNull ?: return@use null
+                val url = obj["url"]?.primOrNull?.contentOrNull ?: return@use null
                 if (!url.startsWith("http")) return@use null
-                val size = obj["size"]?.jsonPrimitive?.longOrNull ?: 0L
+                val size = obj["size"]?.primOrNull?.longOrNull ?: 0L
                 if (size in 1L..600_000L) return@use null
                 ResolvedAudio(
                     url = url,

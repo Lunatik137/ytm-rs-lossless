@@ -527,7 +527,7 @@ fun SearchScreen(state: AppUiState, vm: PlayerViewModel) {
             contentPadding = PaddingValues(bottom = 148.dp)
         ) {
             if (state.error != null) {
-                item { ErrorBanner(state.error) { vm.submitSearch() } }
+                item { ErrorBanner(state.error) { vm.retrySearch() } }
             }
             if (state.loadingSearch) {
                 item {

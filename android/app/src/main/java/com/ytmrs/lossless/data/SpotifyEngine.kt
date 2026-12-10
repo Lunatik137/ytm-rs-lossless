@@ -18,9 +18,6 @@ import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
-import kotlinx.serialization.json.jsonArray
-import kotlinx.serialization.json.jsonObject
-import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
 import okhttp3.MediaType.Companion.toMediaType
@@ -219,7 +216,7 @@ class SpotifyEngine(
         val clientVersion = if (configB64.isNotBlank()) {
             runCatching {
                 val decoded = String(Base64.getDecoder().decode(configB64), Charsets.UTF_8)
-                json.parseToJsonElement(decoded).jsonObject["clientVersion"]?.jsonPrimitive?.contentOrNull
+                json.parseToJsonElement(decoded).objOrNull?.get("clientVersion")?.primOrNull?.contentOrNull
             }.getOrNull()
         } else {
             null
@@ -251,12 +248,12 @@ class SpotifyEngine(
         val (accessToken, clientId) = http.newCall(tokenReq).execute().use { resp ->
             val raw = resp.body?.string().orEmpty()
             if (!resp.isSuccessful) error("Spotify /api/token HTTP ${resp.code}")
-            val obj = json.parseToJsonElement(raw).jsonObject
-            if (dc != null && obj["isAnonymous"]?.jsonPrimitive?.booleanOrNull != false) {
+            val obj = json.parseToJsonElement(raw).objOrNull ?: error("Invalid Spotify token JSON")
+            if (dc != null && obj["isAnonymous"]?.primOrNull?.booleanOrNull != false) {
                 error("Spotify session expired — please sign in again")
             }
-            val at = obj["accessToken"]?.jsonPrimitive?.contentOrNull ?: error("No accessToken")
-            val cid = obj["clientId"]?.jsonPrimitive?.contentOrNull ?: error("No clientId")
+            val at = obj["accessToken"]?.primOrNull?.contentOrNull ?: error("No accessToken")
+            val cid = obj["clientId"]?.primOrNull?.contentOrNull ?: error("No clientId")
             at to cid
         }
 
@@ -284,8 +281,8 @@ class SpotifyEngine(
         val clientToken = http.newCall(ctReq).execute().use { resp ->
             val raw = resp.body?.string().orEmpty()
             if (!resp.isSuccessful) error("Spotify clienttoken HTTP ${resp.code}")
-            val obj = json.parseToJsonElement(raw).jsonObject
-            obj["granted_token"]?.jsonObject?.get("token")?.jsonPrimitive?.contentOrNull
+            val obj = json.parseToJsonElement(raw).objOrNull ?: error("Invalid Spotify clienttoken JSON")
+            obj["granted_token"]?.objOrNull?.get("token")?.primOrNull?.contentOrNull
                 ?: error("No granted client token")
         }
 
@@ -307,14 +304,14 @@ class SpotifyEngine(
             http.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) return@runCatching null
                 val raw = resp.body?.string() ?: return@runCatching null
-                val obj = json.parseToJsonElement(raw).jsonObject
+                val obj = json.parseToJsonElement(raw).objOrNull ?: return@runCatching null
                 var bestVer = -1
                 var bestBytes: ByteArray? = null
                 for ((k, v) in obj) {
                     val ver = k.toIntOrNull() ?: continue
                     val arr = v as? JsonArray ?: continue
                     if (ver > bestVer) {
-                        val b = arr.mapNotNull { it.jsonPrimitive.intOrNull?.toByte() }.toByteArray()
+                        val b = arr.mapNotNull { it.primOrNull?.intOrNull?.toByte() }.toByteArray()
                         if (b.isNotEmpty()) {
                             bestVer = ver
                             bestBytes = b
@@ -445,8 +442,8 @@ class SpotifyEngine(
                     return@use null
                 }
                 if (!resp.isSuccessful) error("Spotify $operation HTTP ${resp.code}")
-                val parsed = json.parseToJsonElement(raw).jsonObject
-                if (attempt == 0 && parsed["errors"] != null && parsed["data"] == null) {
+                val parsed = json.parseToJsonElement(raw).objOrNull ?: error("Invalid Spotify $operation JSON")
+                if (attempt == 0 && parsed["errors"] != null && parsed["data"].objOrNull == null) {
                     shouldRetry = true
                     return@use null
                 }
@@ -470,7 +467,7 @@ class SpotifyEngine(
         http.newCall(req).execute().use { resp ->
             val raw = resp.body?.string().orEmpty()
             if (!resp.isSuccessful) error("Spotify Web API HTTP ${resp.code}")
-            return json.parseToJsonElement(raw).jsonObject
+            return json.parseToJsonElement(raw).objOrNull ?: error("Invalid Spotify Web API JSON")
         }
     }
 
@@ -499,59 +496,59 @@ class SpotifyEngine(
         val recTracks = mutableListOf<TrackItem>()
 
         if (homeJson != null) {
-            val homeData = homeJson["data"]?.jsonObject?.get("home")?.jsonObject
-            greeting = homeData?.get("greeting")?.jsonObject?.get("transformedLabel")?.jsonPrimitive?.contentOrNull
-                ?: homeData?.get("greeting")?.jsonObject?.get("translatedBaseText")?.jsonPrimitive?.contentOrNull
+            val homeData = homeJson["data"]?.objOrNull?.get("home")?.objOrNull
+            greeting = homeData?.get("greeting")?.objOrNull?.get("transformedLabel")?.primOrNull?.contentOrNull
+                ?: homeData?.get("greeting")?.objOrNull?.get("translatedBaseText")?.primOrNull?.contentOrNull
                 ?: ""
 
-            val sections = homeData?.get("sectionContainer")?.jsonObject
-                ?.get("sections")?.jsonObject
-                ?.get("items")?.jsonArray.orEmpty()
+            val sections = homeData?.get("sectionContainer")?.objOrNull
+                ?.get("sections")?.objOrNull
+                ?.get("items")?.arrOrNull.orEmpty()
             for (sec in sections) {
                 val secObj = sec as? JsonObject ?: continue
-                val title = secObj["data"]?.jsonObject?.get("title")?.jsonObject?.get("transformedLabel")?.jsonPrimitive?.contentOrNull
-                    ?: secObj["data"]?.jsonObject?.get("title")?.jsonObject?.get("translatedBaseText")?.jsonPrimitive?.contentOrNull
+                val title = secObj["data"]?.objOrNull?.get("title")?.objOrNull?.get("transformedLabel")?.primOrNull?.contentOrNull
+                    ?: secObj["data"]?.objOrNull?.get("title")?.objOrNull?.get("translatedBaseText")?.primOrNull?.contentOrNull
                     ?: ""
-                val items = secObj["sectionItems"]?.jsonObject?.get("items")?.jsonArray.orEmpty()
+                val items = secObj["sectionItems"]?.objOrNull?.get("items")?.arrOrNull.orEmpty()
                 val cards = mutableListOf<CardItem>()
                 for (it in items) {
-                    val content = (it as? JsonObject)?.get("content")?.jsonObject ?: continue
-                    val data = content["data"]?.jsonObject ?: continue
-                    val typeName = data["__typename"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                    val content = (it as? JsonObject)?.get("content")?.objOrNull ?: continue
+                    val data = content["data"]?.objOrNull ?: continue
+                    val typeName = data["__typename"]?.primOrNull?.contentOrNull.orEmpty()
                     when {
                         typeName.contains("Track", true) -> {
-                            parsePfTrack(data, content["uri"]?.jsonPrimitive?.contentOrNull)?.let { tr ->
+                            parsePfTrack(data, content["uri"]?.primOrNull?.contentOrNull)?.let { tr ->
                                 recTracks.add(tr)
                                 cards.add(CardItem(tr.title, tr.artist, tr.thumb, "song", tr.id, track = tr))
                             }
                         }
                         typeName.contains("Playlist", true) -> {
-                            val uri = content["uri"]?.jsonPrimitive?.contentOrNull ?: data["uri"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                            val uri = content["uri"]?.primOrNull?.contentOrNull ?: data["uri"]?.primOrNull?.contentOrNull.orEmpty()
                             val pid = uri.substringAfterLast(":")
-                            val name = data["name"]?.jsonPrimitive?.contentOrNull.orEmpty()
-                            val owner = data["ownerV2"]?.jsonObject?.get("data")?.jsonObject?.get("name")?.jsonPrimitive?.contentOrNull ?: "Playlist"
-                            val thumb = pickPfImages(data["images"]?.jsonObject?.get("items")?.jsonArray?.firstOrNull()?.jsonObject?.get("sources")?.jsonArray)
+                            val name = data["name"]?.primOrNull?.contentOrNull.orEmpty()
+                            val owner = data["ownerV2"]?.objOrNull?.get("data")?.objOrNull?.get("name")?.primOrNull?.contentOrNull ?: "Playlist"
+                            val thumb = pickPfImages(data["images"]?.objOrNull?.get("items")?.arrOrNull?.firstOrNull()?.objOrNull?.get("sources")?.arrOrNull)
                             if (pid.isNotBlank() && name.isNotBlank()) {
                                 cards.add(CardItem(name, owner, thumb, "playlist", pid))
                             }
                         }
                         typeName.contains("Album", true) -> {
-                            val uri = content["uri"]?.jsonPrimitive?.contentOrNull ?: data["uri"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                            val uri = content["uri"]?.primOrNull?.contentOrNull ?: data["uri"]?.primOrNull?.contentOrNull.orEmpty()
                             val aid = uri.substringAfterLast(":")
-                            val name = data["name"]?.jsonPrimitive?.contentOrNull.orEmpty()
-                            val artist = data["artists"]?.jsonObject?.get("items")?.jsonArray
-                                ?.mapNotNull { it.jsonObject["profile"]?.jsonObject?.get("name")?.jsonPrimitive?.contentOrNull }
+                            val name = data["name"]?.primOrNull?.contentOrNull.orEmpty()
+                            val artist = data["artists"]?.objOrNull?.get("items")?.arrOrNull
+                                ?.mapNotNull { it.objOrNull?.get("profile")?.objOrNull?.get("name")?.primOrNull?.contentOrNull }
                                 ?.joinToString(", ").orEmpty()
-                            val thumb = pickPfImages(data["coverArt"]?.jsonObject?.get("sources")?.jsonArray)
+                            val thumb = pickPfImages(data["coverArt"]?.objOrNull?.get("sources")?.arrOrNull)
                             if (aid.isNotBlank() && name.isNotBlank()) {
                                 cards.add(CardItem(name, artist.ifBlank { "Album" }, thumb, "album", aid))
                             }
                         }
                         typeName.contains("Artist", true) -> {
-                            val uri = content["uri"]?.jsonPrimitive?.contentOrNull ?: data["uri"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                            val uri = content["uri"]?.primOrNull?.contentOrNull ?: data["uri"]?.primOrNull?.contentOrNull.orEmpty()
                             val arid = uri.substringAfterLast(":")
-                            val name = data["profile"]?.jsonObject?.get("name")?.jsonPrimitive?.contentOrNull.orEmpty()
-                            val thumb = pickPfImages(data["visuals"]?.jsonObject?.get("avatarImage")?.jsonObject?.get("sources")?.jsonArray)
+                            val name = data["profile"]?.objOrNull?.get("name")?.primOrNull?.contentOrNull.orEmpty()
+                            val thumb = pickPfImages(data["visuals"]?.objOrNull?.get("avatarImage")?.objOrNull?.get("sources")?.arrOrNull)
                             if (arid.isNotBlank() && name.isNotBlank()) {
                                 cards.add(CardItem(name, "Artist", thumb, "artist", arid, round = true))
                             }
@@ -650,32 +647,32 @@ class SpotifyEngine(
         }.getOrNull()
 
         if (pf != null) {
-            val s = pf["data"]?.jsonObject?.get("searchV2")?.jsonObject
+            val s = pf["data"]?.objOrNull?.get("searchV2")?.objOrNull
             if (s != null) {
-                val tracks = s["tracksV2"]?.jsonObject?.get("items")?.jsonArray.orEmpty().mapNotNull { it ->
-                    val item = (it as? JsonObject)?.get("item")?.jsonObject ?: return@mapNotNull null
-                    val rawData = item["data"]?.jsonObject
-                    val data = rawData?.get("track")?.jsonObject ?: rawData
-                    val uri = item["uri"]?.jsonPrimitive?.contentOrNull
-                        ?: item["_uri"]?.jsonPrimitive?.contentOrNull
-                        ?: data?.get("uri")?.jsonPrimitive?.contentOrNull
+                val tracks = s["tracksV2"]?.objOrNull?.get("items")?.arrOrNull.orEmpty().mapNotNull { it ->
+                    val item = (it as? JsonObject)?.get("item")?.objOrNull ?: return@mapNotNull null
+                    val rawData = item["data"]?.objOrNull
+                    val data = rawData?.get("track")?.objOrNull ?: rawData
+                    val uri = item["uri"]?.primOrNull?.contentOrNull
+                        ?: item["_uri"]?.primOrNull?.contentOrNull
+                        ?: data?.get("uri")?.primOrNull?.contentOrNull
                     parsePfTrack(data, uri)
                 }
-                val artists = s["artists"]?.jsonObject?.get("items")?.jsonArray.orEmpty().mapNotNull {
-                    parsePfArtistCard((it as? JsonObject)?.get("data")?.jsonObject)
+                val artists = s["artists"]?.objOrNull?.get("items")?.arrOrNull.orEmpty().mapNotNull {
+                    parsePfArtistCard((it as? JsonObject)?.get("data")?.objOrNull)
                 }
-                val albums = s["albumsV2"]?.jsonObject?.get("items")?.jsonArray.orEmpty().mapNotNull {
-                    parsePfAlbumCard((it as? JsonObject)?.get("data")?.jsonObject)
+                val albums = s["albumsV2"]?.objOrNull?.get("items")?.arrOrNull.orEmpty().mapNotNull {
+                    parsePfAlbumCard((it as? JsonObject)?.get("data")?.objOrNull)
                 }
-                val playlists = s["playlists"]?.jsonObject?.get("items")?.jsonArray.orEmpty().mapNotNull {
-                    parsePfPlaylistCard((it as? JsonObject)?.get("data")?.jsonObject)
+                val playlists = s["playlists"]?.objOrNull?.get("items")?.arrOrNull.orEmpty().mapNotNull {
+                    parsePfPlaylistCard((it as? JsonObject)?.get("data")?.objOrNull)
                 }
-                val topHits = s["topResultsV2"]?.jsonObject?.get("itemsV2")?.jsonArray.orEmpty().mapNotNull { item ->
-                    val wrap = (item as? JsonObject)?.get("item")?.jsonObject ?: return@mapNotNull null
-                    val rawData = wrap["data"]?.jsonObject ?: return@mapNotNull null
-                    val data = rawData["track"]?.jsonObject ?: rawData
-                    val tn = data["__typename"]?.jsonPrimitive?.contentOrNull.orEmpty()
-                    val uri = wrap["uri"]?.jsonPrimitive?.contentOrNull ?: wrap["_uri"]?.jsonPrimitive?.contentOrNull ?: data["uri"]?.jsonPrimitive?.contentOrNull
+                val topHits = s["topResultsV2"]?.objOrNull?.get("itemsV2")?.arrOrNull.orEmpty().mapNotNull { item ->
+                    val wrap = (item as? JsonObject)?.get("item")?.objOrNull ?: return@mapNotNull null
+                    val rawData = wrap["data"]?.objOrNull ?: return@mapNotNull null
+                    val data = rawData["track"]?.objOrNull ?: rawData
+                    val tn = data["__typename"]?.primOrNull?.contentOrNull.orEmpty()
+                    val uri = wrap["uri"]?.primOrNull?.contentOrNull ?: wrap["_uri"]?.primOrNull?.contentOrNull ?: data["uri"]?.primOrNull?.contentOrNull
                     when {
                         tn.contains("Track", true) || uri?.contains(":track:") == true -> parsePfTrack(data, uri)?.let { tr ->
                             CardItem(tr.title, "Song · ${tr.artist}", tr.thumb, "song", tr.id, track = tr)
@@ -699,30 +696,30 @@ class SpotifyEngine(
         // REST API fallback
         val encQ = URLEncoder.encode(q, StandardCharsets.UTF_8.toString())
         val v = webApiGet("https://api.spotify.com/v1/search?q=$encQ&type=track,artist,album,playlist&limit=$limit")
-        val tracks = v["tracks"]?.jsonObject?.get("items")?.jsonArray.orEmpty().mapNotNull {
+        val tracks = v["tracks"]?.objOrNull?.get("items")?.arrOrNull.orEmpty().mapNotNull {
             parseRestTrack(it as? JsonObject)
         }
-        val artists = v["artists"]?.jsonObject?.get("items")?.jsonArray.orEmpty().mapNotNull { obj ->
+        val artists = v["artists"]?.objOrNull?.get("items")?.arrOrNull.orEmpty().mapNotNull { obj ->
             val o = obj as? JsonObject ?: return@mapNotNull null
-            val id = o["id"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
-            val name = o["name"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
-            val thumb = o["images"]?.jsonArray?.firstOrNull()?.jsonObject?.get("url")?.jsonPrimitive?.contentOrNull
+            val id = o["id"]?.primOrNull?.contentOrNull ?: return@mapNotNull null
+            val name = o["name"]?.primOrNull?.contentOrNull ?: return@mapNotNull null
+            val thumb = o["images"]?.arrOrNull?.firstOrNull()?.objOrNull?.get("url")?.primOrNull?.contentOrNull
             CardItem(name, "Artist", thumb, "artist", id, round = true)
         }
-        val albums = v["albums"]?.jsonObject?.get("items")?.jsonArray.orEmpty().mapNotNull { obj ->
+        val albums = v["albums"]?.objOrNull?.get("items")?.arrOrNull.orEmpty().mapNotNull { obj ->
             val o = obj as? JsonObject ?: return@mapNotNull null
-            val id = o["id"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
-            val name = o["name"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
-            val art = o["artists"]?.jsonArray?.mapNotNull { it.jsonObject["name"]?.jsonPrimitive?.contentOrNull }?.joinToString(", ").orEmpty()
-            val thumb = o["images"]?.jsonArray?.firstOrNull()?.jsonObject?.get("url")?.jsonPrimitive?.contentOrNull
+            val id = o["id"]?.primOrNull?.contentOrNull ?: return@mapNotNull null
+            val name = o["name"]?.primOrNull?.contentOrNull ?: return@mapNotNull null
+            val art = o["artists"]?.arrOrNull?.mapNotNull { it.objOrNull?.get("name")?.primOrNull?.contentOrNull }?.joinToString(", ").orEmpty()
+            val thumb = o["images"]?.arrOrNull?.firstOrNull()?.objOrNull?.get("url")?.primOrNull?.contentOrNull
             CardItem(name, art.ifBlank { "Album" }, thumb, "album", id)
         }
-        val playlists = v["playlists"]?.jsonObject?.get("items")?.jsonArray.orEmpty().mapNotNull { obj ->
+        val playlists = v["playlists"]?.objOrNull?.get("items")?.arrOrNull.orEmpty().mapNotNull { obj ->
             val o = obj as? JsonObject ?: return@mapNotNull null
-            val id = o["id"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
-            val name = o["name"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
-            val owner = o["owner"]?.jsonObject?.get("display_name")?.jsonPrimitive?.contentOrNull ?: "Spotify"
-            val thumb = o["images"]?.jsonArray?.firstOrNull()?.jsonObject?.get("url")?.jsonPrimitive?.contentOrNull
+            val id = o["id"]?.primOrNull?.contentOrNull ?: return@mapNotNull null
+            val name = o["name"]?.primOrNull?.contentOrNull ?: return@mapNotNull null
+            val owner = o["owner"]?.objOrNull?.get("display_name")?.primOrNull?.contentOrNull ?: "Spotify"
+            val thumb = o["images"]?.arrOrNull?.firstOrNull()?.objOrNull?.get("url")?.primOrNull?.contentOrNull
             CardItem(name, owner, thumb, "playlist", id)
         }
         return SearchResponse(q, tracks, albums, artists, playlists) to emptyList()
@@ -742,20 +739,20 @@ class SpotifyEngine(
                 }
             )
         }.getOrNull()
-        val tracksNode = likedPf?.get("data")?.jsonObject?.get("me")?.jsonObject?.get("library")?.jsonObject?.get("tracks")?.jsonObject
+        val tracksNode = likedPf?.get("data")?.objOrNull?.get("me")?.objOrNull?.get("library")?.objOrNull?.get("tracks")?.objOrNull
         if (tracksNode != null) {
-            likedTotal = tracksNode["totalCount"]?.jsonPrimitive?.intOrNull ?: 0
-            for (item in tracksNode["items"]?.jsonArray.orEmpty()) {
-                val tWrap = (item as? JsonObject)?.get("track")?.jsonObject ?: continue
-                val uri = tWrap["_uri"]?.jsonPrimitive?.contentOrNull ?: tWrap["uri"]?.jsonPrimitive?.contentOrNull
-                parsePfTrack(tWrap["data"]?.jsonObject, uri)?.let(likedTracks::add)
+            likedTotal = tracksNode["totalCount"]?.primOrNull?.intOrNull ?: 0
+            for (item in tracksNode["items"]?.arrOrNull.orEmpty()) {
+                val tWrap = (item as? JsonObject)?.get("track")?.objOrNull ?: continue
+                val uri = tWrap["_uri"]?.primOrNull?.contentOrNull ?: tWrap["uri"]?.primOrNull?.contentOrNull
+                parsePfTrack(tWrap["data"]?.objOrNull, uri)?.let(likedTracks::add)
             }
         }
         if (likedTracks.isEmpty()) {
             runCatching { webApiGet("https://api.spotify.com/v1/me/tracks?limit=50") }.getOrNull()?.let { page ->
-                likedTotal = page["total"]?.jsonPrimitive?.intOrNull ?: 0
-                for (it in page["items"]?.jsonArray.orEmpty()) {
-                    parseRestTrack((it as? JsonObject)?.get("track")?.jsonObject)?.let(likedTracks::add)
+                likedTotal = page["total"]?.primOrNull?.intOrNull ?: 0
+                for (it in page["items"]?.arrOrNull.orEmpty()) {
+                    parseRestTrack((it as? JsonObject)?.get("track")?.objOrNull)?.let(likedTracks::add)
                 }
             }
         }
@@ -782,16 +779,16 @@ class SpotifyEngine(
             )
         }.getOrNull()
 
-        val libItems = libV3?.get("data")?.jsonObject?.get("me")?.jsonObject?.get("libraryV3")?.jsonObject?.get("items")?.jsonArray.orEmpty()
+        val libItems = libV3?.get("data")?.objOrNull?.get("me")?.objOrNull?.get("libraryV3")?.objOrNull?.get("items")?.arrOrNull.orEmpty()
         for (it in libItems) {
-            val itemObj = (it as? JsonObject)?.get("item")?.jsonObject ?: continue
-            val data = itemObj["data"]?.jsonObject ?: continue
-            val uri = itemObj["_uri"]?.jsonPrimitive?.contentOrNull ?: itemObj["uri"]?.jsonPrimitive?.contentOrNull.orEmpty()
+            val itemObj = (it as? JsonObject)?.get("item")?.objOrNull ?: continue
+            val data = itemObj["data"]?.objOrNull ?: continue
+            val uri = itemObj["_uri"]?.primOrNull?.contentOrNull ?: itemObj["uri"]?.primOrNull?.contentOrNull.orEmpty()
             if (!uri.contains(":playlist:")) continue
             val pid = uri.substringAfterLast(":")
-            val name = data["name"]?.jsonPrimitive?.contentOrNull.orEmpty()
-            val owner = data["ownerV2"]?.jsonObject?.get("data")?.jsonObject?.get("name")?.jsonPrimitive?.contentOrNull ?: "Spotify"
-            val thumb = pickPfImages(data["images"]?.jsonObject?.get("items")?.jsonArray?.firstOrNull()?.jsonObject?.get("sources")?.jsonArray)
+            val name = data["name"]?.primOrNull?.contentOrNull.orEmpty()
+            val owner = data["ownerV2"]?.objOrNull?.get("data")?.objOrNull?.get("name")?.primOrNull?.contentOrNull ?: "Spotify"
+            val thumb = pickPfImages(data["images"]?.objOrNull?.get("items")?.arrOrNull?.firstOrNull()?.objOrNull?.get("sources")?.arrOrNull)
             if (pid.isNotBlank() && name.isNotBlank()) {
                 playlists.add(CardItem(name, owner, thumb, "playlist", pid))
             }
@@ -799,12 +796,12 @@ class SpotifyEngine(
 
         if (playlists.isEmpty()) {
             runCatching { webApiGet("https://api.spotify.com/v1/me/playlists?limit=50") }.getOrNull()?.let { page ->
-                for (it in page["items"]?.jsonArray.orEmpty()) {
+                for (it in page["items"]?.arrOrNull.orEmpty()) {
                     val o = it as? JsonObject ?: continue
-                    val id = o["id"]?.jsonPrimitive?.contentOrNull ?: continue
-                    val name = o["name"]?.jsonPrimitive?.contentOrNull ?: continue
-                    val owner = o["owner"]?.jsonObject?.get("display_name")?.jsonPrimitive?.contentOrNull ?: "Spotify"
-                    val thumb = o["images"]?.jsonArray?.firstOrNull()?.jsonObject?.get("url")?.jsonPrimitive?.contentOrNull
+                    val id = o["id"]?.primOrNull?.contentOrNull ?: continue
+                    val name = o["name"]?.primOrNull?.contentOrNull ?: continue
+                    val owner = o["owner"]?.objOrNull?.get("display_name")?.primOrNull?.contentOrNull ?: "Spotify"
+                    val thumb = o["images"]?.arrOrNull?.firstOrNull()?.objOrNull?.get("url")?.primOrNull?.contentOrNull
                     playlists.add(CardItem(name, owner, thumb, "playlist", id))
                 }
             }
@@ -837,16 +834,16 @@ class SpotifyEngine(
                         }
                     )
                 }.getOrNull()
-                val album = pf?.get("data")?.jsonObject?.get("albumUnion")?.jsonObject
+                val album = pf?.get("data")?.objOrNull?.get("albumUnion")?.objOrNull
                 if (album != null) {
-                    val title = album["name"]?.jsonPrimitive?.contentOrNull ?: fallbackTitle
-                    val thumb = pickPfImages(album["coverArt"]?.jsonObject?.get("sources")?.jsonArray) ?: fallbackThumb
-                    val albumArtist = album["artists"]?.jsonObject?.get("items")?.jsonArray
-                        ?.mapNotNull { it.jsonObject["profile"]?.jsonObject?.get("name")?.jsonPrimitive?.contentOrNull }
+                    val title = album["name"]?.primOrNull?.contentOrNull ?: fallbackTitle
+                    val thumb = pickPfImages(album["coverArt"]?.objOrNull?.get("sources")?.arrOrNull) ?: fallbackThumb
+                    val albumArtist = album["artists"]?.objOrNull?.get("items")?.arrOrNull
+                        ?.mapNotNull { it.objOrNull?.get("profile")?.objOrNull?.get("name")?.primOrNull?.contentOrNull }
                         ?.joinToString(", ").orEmpty()
-                    val tracks = album["tracksV2"]?.jsonObject?.get("items")?.jsonArray.orEmpty().mapNotNull { row ->
-                        val tObj = (row as? JsonObject)?.get("track")?.jsonObject ?: return@mapNotNull null
-                        parsePfTrack(tObj, tObj["uri"]?.jsonPrimitive?.contentOrNull)?.copy(
+                    val tracks = album["tracksV2"]?.objOrNull?.get("items")?.arrOrNull.orEmpty().mapNotNull { row ->
+                        val tObj = (row as? JsonObject)?.get("track")?.objOrNull ?: return@mapNotNull null
+                        parsePfTrack(tObj, tObj["uri"]?.primOrNull?.contentOrNull)?.copy(
                             album = title,
                             thumb = thumb ?: fallbackThumb
                         )
@@ -856,15 +853,15 @@ class SpotifyEngine(
                     }
                 }
                 val v = webApiGet("https://api.spotify.com/v1/albums/$cleanId")
-                val title = v["name"]?.jsonPrimitive?.contentOrNull ?: fallbackTitle
-                val thumb = v["images"]?.jsonArray?.firstOrNull()?.jsonObject?.get("url")?.jsonPrimitive?.contentOrNull ?: fallbackThumb
-                val artistLine = v["artists"]?.jsonArray?.mapNotNull { it.jsonObject["name"]?.jsonPrimitive?.contentOrNull }?.joinToString(", ").orEmpty()
-                val tracks = v["tracks"]?.jsonObject?.get("items")?.jsonArray.orEmpty().mapNotNull { it ->
+                val title = v["name"]?.primOrNull?.contentOrNull ?: fallbackTitle
+                val thumb = v["images"]?.arrOrNull?.firstOrNull()?.objOrNull?.get("url")?.primOrNull?.contentOrNull ?: fallbackThumb
+                val artistLine = v["artists"]?.arrOrNull?.mapNotNull { it.objOrNull?.get("name")?.primOrNull?.contentOrNull }?.joinToString(", ").orEmpty()
+                val tracks = v["tracks"]?.objOrNull?.get("items")?.arrOrNull.orEmpty().mapNotNull { it ->
                     val o = it as? JsonObject ?: return@mapNotNull null
-                    val tid = o["id"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
-                    val tname = o["name"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
-                    val tArt = o["artists"]?.jsonArray?.mapNotNull { it.jsonObject["name"]?.jsonPrimitive?.contentOrNull }?.joinToString(", ").orEmpty()
-                    val dur = o["duration_ms"]?.jsonPrimitive?.longOrNull?.let { ((it + 500) / 1000).toInt() }
+                    val tid = o["id"]?.primOrNull?.contentOrNull ?: return@mapNotNull null
+                    val tname = o["name"]?.primOrNull?.contentOrNull ?: return@mapNotNull null
+                    val tArt = o["artists"]?.arrOrNull?.mapNotNull { it.objOrNull?.get("name")?.primOrNull?.contentOrNull }?.joinToString(", ").orEmpty()
+                    val dur = o["duration_ms"]?.primOrNull?.longOrNull?.let { ((it + 500) / 1000).toInt() }
                     TrackItem(id = "sp:$tid", title = tname, artist = tArt.ifBlank { artistLine }, album = title, thumb = thumb, durationSec = dur, spotify = true)
                 }
                 CollectionDetail(cleanId, "album", title, artistLine.ifBlank { "Album" }, thumb, tracks, PlatformMode.SPOTIFY)
@@ -881,20 +878,20 @@ class SpotifyEngine(
                         }
                     )
                 }.getOrNull()
-                val artist = pf?.get("data")?.jsonObject?.get("artistUnion")?.jsonObject
+                val artist = pf?.get("data")?.objOrNull?.get("artistUnion")?.objOrNull
                 if (artist != null) {
-                    val name = artist["profile"]?.jsonObject?.get("name")?.jsonPrimitive?.contentOrNull ?: fallbackTitle
-                    val thumb = pickPfImages(artist["visuals"]?.jsonObject?.get("avatarImage")?.jsonObject?.get("sources")?.jsonArray) ?: fallbackThumb
-                    val tracks = artist["discography"]?.jsonObject?.get("topTracks")?.jsonObject?.get("items")?.jsonArray.orEmpty().mapNotNull { row ->
-                        val tObj = (row as? JsonObject)?.get("track")?.jsonObject ?: return@mapNotNull null
-                        parsePfTrack(tObj, tObj["uri"]?.jsonPrimitive?.contentOrNull)
+                    val name = artist["profile"]?.objOrNull?.get("name")?.primOrNull?.contentOrNull ?: fallbackTitle
+                    val thumb = pickPfImages(artist["visuals"]?.objOrNull?.get("avatarImage")?.objOrNull?.get("sources")?.arrOrNull) ?: fallbackThumb
+                    val tracks = artist["discography"]?.objOrNull?.get("topTracks")?.objOrNull?.get("items")?.arrOrNull.orEmpty().mapNotNull { row ->
+                        val tObj = (row as? JsonObject)?.get("track")?.objOrNull ?: return@mapNotNull null
+                        parsePfTrack(tObj, tObj["uri"]?.primOrNull?.contentOrNull)
                     }
                     if (tracks.isNotEmpty()) {
                         return@withContext CollectionDetail(cleanId, "artist", name, "Top Tracks", thumb, tracks, PlatformMode.SPOTIFY)
                     }
                 }
                 val top = webApiGet("https://api.spotify.com/v1/artists/$cleanId/top-tracks?market=US")
-                val tracks = top["tracks"]?.jsonArray.orEmpty().mapNotNull { parseRestTrack(it as? JsonObject) }
+                val tracks = top["tracks"]?.arrOrNull.orEmpty().mapNotNull { parseRestTrack(it as? JsonObject) }
                 CollectionDetail(cleanId, "artist", fallbackTitle, "Top Tracks", fallbackThumb, tracks, PlatformMode.SPOTIFY)
             }
 
@@ -910,16 +907,16 @@ class SpotifyEngine(
                         }
                     )
                 }.getOrNull()
-                val p = pf?.get("data")?.jsonObject?.get("playlistV2")?.jsonObject
+                val p = pf?.get("data")?.objOrNull?.get("playlistV2")?.objOrNull
                 if (p != null) {
-                    val title = p["name"]?.jsonPrimitive?.contentOrNull ?: fallbackTitle
-                    val owner = p["ownerV2"]?.jsonObject?.get("data")?.jsonObject?.get("name")?.jsonPrimitive?.contentOrNull ?: "Spotify"
-                    val thumb = pickPfImages(p["images"]?.jsonObject?.get("items")?.jsonArray?.firstOrNull()?.jsonObject?.get("sources")?.jsonArray) ?: fallbackThumb
-                    val tracks = p["content"]?.jsonObject?.get("items")?.jsonArray.orEmpty().mapNotNull { row ->
+                    val title = p["name"]?.primOrNull?.contentOrNull ?: fallbackTitle
+                    val owner = p["ownerV2"]?.objOrNull?.get("data")?.objOrNull?.get("name")?.primOrNull?.contentOrNull ?: "Spotify"
+                    val thumb = pickPfImages(p["images"]?.objOrNull?.get("items")?.arrOrNull?.firstOrNull()?.objOrNull?.get("sources")?.arrOrNull) ?: fallbackThumb
+                    val tracks = p["content"]?.objOrNull?.get("items")?.arrOrNull.orEmpty().mapNotNull { row ->
                         val rowObj = row as? JsonObject ?: return@mapNotNull null
-                        val wrap = rowObj["itemV2"]?.jsonObject ?: rowObj["item"]?.jsonObject ?: rowObj
-                        val uri = wrap["_uri"]?.jsonPrimitive?.contentOrNull ?: wrap["uri"]?.jsonPrimitive?.contentOrNull ?: wrap["data"]?.jsonObject?.get("uri")?.jsonPrimitive?.contentOrNull
-                        val data = wrap["data"]?.jsonObject ?: wrap
+                        val wrap = rowObj["itemV2"]?.objOrNull ?: rowObj["item"]?.objOrNull ?: rowObj
+                        val uri = wrap["_uri"]?.primOrNull?.contentOrNull ?: wrap["uri"]?.primOrNull?.contentOrNull ?: wrap["data"]?.objOrNull?.get("uri")?.primOrNull?.contentOrNull
+                        val data = wrap["data"]?.objOrNull ?: wrap
                         parsePfTrack(data, uri)
                     }
                     if (tracks.isNotEmpty()) {
@@ -927,11 +924,11 @@ class SpotifyEngine(
                     }
                 }
                 val v = webApiGet("https://api.spotify.com/v1/playlists/$cleanId")
-                val title = v["name"]?.jsonPrimitive?.contentOrNull ?: fallbackTitle
-                val owner = v["owner"]?.jsonObject?.get("display_name")?.jsonPrimitive?.contentOrNull ?: "Spotify"
-                val thumb = v["images"]?.jsonArray?.firstOrNull()?.jsonObject?.get("url")?.jsonPrimitive?.contentOrNull ?: fallbackThumb
-                val tracks = v["tracks"]?.jsonObject?.get("items")?.jsonArray.orEmpty().mapNotNull {
-                    parseRestTrack((it as? JsonObject)?.get("track")?.jsonObject)
+                val title = v["name"]?.primOrNull?.contentOrNull ?: fallbackTitle
+                val owner = v["owner"]?.objOrNull?.get("display_name")?.primOrNull?.contentOrNull ?: "Spotify"
+                val thumb = v["images"]?.arrOrNull?.firstOrNull()?.objOrNull?.get("url")?.primOrNull?.contentOrNull ?: fallbackThumb
+                val tracks = v["tracks"]?.objOrNull?.get("items")?.arrOrNull.orEmpty().mapNotNull {
+                    parseRestTrack((it as? JsonObject)?.get("track")?.objOrNull)
                 }
                 CollectionDetail(cleanId, "playlist", title, owner, thumb ?: tracks.firstOrNull()?.thumb, tracks, PlatformMode.SPOTIFY)
             }
@@ -958,24 +955,24 @@ class SpotifyEngine(
 
     private fun parsePfTrack(data: JsonObject?, uriHint: String?): TrackItem? {
         if (data == null) return null
-        val uri = uriHint ?: data["uri"]?.jsonPrimitive?.contentOrNull ?: return null
+        val uri = uriHint ?: data["uri"]?.primOrNull?.contentOrNull ?: return null
         if (!uri.contains(":track:")) return null
         val id = uri.substringAfterLast(":")
-        val title = data["name"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+        val title = data["name"]?.primOrNull?.contentOrNull?.trim().orEmpty()
         if (id.isBlank() || title.isBlank()) return null
 
-        val artists = data["artists"]?.jsonObject?.get("items")?.jsonArray
-            ?.mapNotNull { it.jsonObject["profile"]?.jsonObject?.get("name")?.jsonPrimitive?.contentOrNull ?: it.jsonObject["name"]?.jsonPrimitive?.contentOrNull }
+        val artists = data["artists"]?.objOrNull?.get("items")?.arrOrNull
+            ?.mapNotNull { it.objOrNull?.get("profile")?.objOrNull?.get("name")?.primOrNull?.contentOrNull ?: it.objOrNull?.get("name")?.primOrNull?.contentOrNull }
             ?.joinToString(", ")
             .orEmpty()
-        val albumObj = data["albumOfTrack"]?.jsonObject
-        val albumName = albumObj?.get("name")?.jsonPrimitive?.contentOrNull
-        val thumb = pickPfImages(albumObj?.get("coverArt")?.jsonObject?.get("sources")?.jsonArray)
-        val durMs = data["trackDuration"]?.jsonObject?.get("totalMilliseconds")?.jsonPrimitive?.longOrNull
-            ?: data["duration"]?.jsonObject?.get("totalMilliseconds")?.jsonPrimitive?.longOrNull
-            ?: data["duration_ms"]?.jsonPrimitive?.longOrNull
+        val albumObj = data["albumOfTrack"]?.objOrNull
+        val albumName = albumObj?.get("name")?.primOrNull?.contentOrNull
+        val thumb = pickPfImages(albumObj?.get("coverArt")?.objOrNull?.get("sources")?.arrOrNull)
+        val durMs = data["trackDuration"]?.objOrNull?.get("totalMilliseconds")?.primOrNull?.longOrNull
+            ?: data["duration"]?.objOrNull?.get("totalMilliseconds")?.primOrNull?.longOrNull
+            ?: data["duration_ms"]?.primOrNull?.longOrNull
         val durSec = durMs?.let { ((it + 500) / 1000).toInt() }
-        val explicit = data["contentRating"]?.jsonObject?.get("label")?.jsonPrimitive?.contentOrNull == "EXPLICIT"
+        val explicit = data["contentRating"]?.objOrNull?.get("label")?.primOrNull?.contentOrNull == "EXPLICIT"
 
         return TrackItem(
             id = "sp:$id",
@@ -991,45 +988,45 @@ class SpotifyEngine(
 
     private fun parsePfArtistCard(data: JsonObject?): CardItem? {
         if (data == null) return null
-        val uri = data["uri"]?.jsonPrimitive?.contentOrNull ?: return null
+        val uri = data["uri"]?.primOrNull?.contentOrNull ?: return null
         val id = uri.substringAfterLast(":")
-        val name = data["profile"]?.jsonObject?.get("name")?.jsonPrimitive?.contentOrNull ?: return null
-        val thumb = pickPfImages(data["visuals"]?.jsonObject?.get("avatarImage")?.jsonObject?.get("sources")?.jsonArray)
+        val name = data["profile"]?.objOrNull?.get("name")?.primOrNull?.contentOrNull ?: return null
+        val thumb = pickPfImages(data["visuals"]?.objOrNull?.get("avatarImage")?.objOrNull?.get("sources")?.arrOrNull)
         return CardItem(name, "Artist", thumb, "artist", id, round = true)
     }
 
     private fun parsePfAlbumCard(data: JsonObject?): CardItem? {
         if (data == null) return null
-        val uri = data["uri"]?.jsonPrimitive?.contentOrNull ?: return null
+        val uri = data["uri"]?.primOrNull?.contentOrNull ?: return null
         val id = uri.substringAfterLast(":")
-        val name = data["name"]?.jsonPrimitive?.contentOrNull ?: return null
-        val artist = data["artists"]?.jsonObject?.get("items")?.jsonArray
-            ?.mapNotNull { it.jsonObject["profile"]?.jsonObject?.get("name")?.jsonPrimitive?.contentOrNull }
+        val name = data["name"]?.primOrNull?.contentOrNull ?: return null
+        val artist = data["artists"]?.objOrNull?.get("items")?.arrOrNull
+            ?.mapNotNull { it.objOrNull?.get("profile")?.objOrNull?.get("name")?.primOrNull?.contentOrNull }
             ?.joinToString(", ").orEmpty()
-        val thumb = pickPfImages(data["coverArt"]?.jsonObject?.get("sources")?.jsonArray)
+        val thumb = pickPfImages(data["coverArt"]?.objOrNull?.get("sources")?.arrOrNull)
         return CardItem(name, artist.ifBlank { "Album" }, thumb, "album", id)
     }
 
     private fun parsePfPlaylistCard(data: JsonObject?): CardItem? {
         if (data == null) return null
-        val uri = data["uri"]?.jsonPrimitive?.contentOrNull ?: return null
+        val uri = data["uri"]?.primOrNull?.contentOrNull ?: return null
         val id = uri.substringAfterLast(":")
-        val name = data["name"]?.jsonPrimitive?.contentOrNull ?: return null
-        val owner = data["ownerV2"]?.jsonObject?.get("data")?.jsonObject?.get("name")?.jsonPrimitive?.contentOrNull ?: "Spotify"
-        val thumb = pickPfImages(data["images"]?.jsonObject?.get("items")?.jsonArray?.firstOrNull()?.jsonObject?.get("sources")?.jsonArray)
+        val name = data["name"]?.primOrNull?.contentOrNull ?: return null
+        val owner = data["ownerV2"]?.objOrNull?.get("data")?.objOrNull?.get("name")?.primOrNull?.contentOrNull ?: "Spotify"
+        val thumb = pickPfImages(data["images"]?.objOrNull?.get("items")?.arrOrNull?.firstOrNull()?.objOrNull?.get("sources")?.arrOrNull)
         return CardItem(name, owner, thumb, "playlist", id)
     }
 
     private fun parseRestTrack(o: JsonObject?): TrackItem? {
         if (o == null) return null
-        val id = o["id"]?.jsonPrimitive?.contentOrNull ?: return null
-        val title = o["name"]?.jsonPrimitive?.contentOrNull ?: return null
-        val artist = o["artists"]?.jsonArray?.mapNotNull { it.jsonObject["name"]?.jsonPrimitive?.contentOrNull }?.joinToString(", ").orEmpty()
-        val albumObj = o["album"]?.jsonObject
-        val albumName = albumObj?.get("name")?.jsonPrimitive?.contentOrNull
-        val thumb = albumObj?.get("images")?.jsonArray?.firstOrNull()?.jsonObject?.get("url")?.jsonPrimitive?.contentOrNull
-        val durSec = o["duration_ms"]?.jsonPrimitive?.longOrNull?.let { ((it + 500) / 1000).toInt() }
-        val isrc = o["external_ids"]?.jsonObject?.get("isrc")?.jsonPrimitive?.contentOrNull
+        val id = o["id"]?.primOrNull?.contentOrNull ?: return null
+        val title = o["name"]?.primOrNull?.contentOrNull ?: return null
+        val artist = o["artists"]?.arrOrNull?.mapNotNull { it.objOrNull?.get("name")?.primOrNull?.contentOrNull }?.joinToString(", ").orEmpty()
+        val albumObj = o["album"]?.objOrNull
+        val albumName = albumObj?.get("name")?.primOrNull?.contentOrNull
+        val thumb = albumObj?.get("images")?.arrOrNull?.firstOrNull()?.objOrNull?.get("url")?.primOrNull?.contentOrNull
+        val durSec = o["duration_ms"]?.primOrNull?.longOrNull?.let { ((it + 500) / 1000).toInt() }
+        val isrc = o["external_ids"]?.objOrNull?.get("isrc")?.primOrNull?.contentOrNull
         return TrackItem(
             id = "sp:$id",
             title = title,
@@ -1038,7 +1035,7 @@ class SpotifyEngine(
             thumb = thumb,
             durationSec = durSec,
             isrc = isrc,
-            explicit = o["explicit"]?.jsonPrimitive?.booleanOrNull == true,
+            explicit = o["explicit"]?.primOrNull?.booleanOrNull == true,
             spotify = true
         )
     }
@@ -1046,8 +1043,8 @@ class SpotifyEngine(
     private fun pickPfImages(sources: JsonArray?): String? {
         val list = sources?.mapNotNull { it as? JsonObject }.orEmpty()
         if (list.isEmpty()) return null
-        return list.maxByOrNull { it["width"]?.jsonPrimitive?.intOrNull ?: 0 }?.get("url")?.jsonPrimitive?.contentOrNull
-            ?: list.lastOrNull()?.get("url")?.jsonPrimitive?.contentOrNull
+        return list.maxByOrNull { it["width"]?.primOrNull?.intOrNull ?: 0 }?.get("url")?.primOrNull?.contentOrNull
+            ?: list.lastOrNull()?.get("url")?.primOrNull?.contentOrNull
     }
 
     private fun between(text: String, start: String, end: String): String? {
