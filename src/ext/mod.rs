@@ -2,13 +2,14 @@
 
 pub mod health;
 pub mod mpd;
+pub mod native_lossless;
 pub mod runtime;
 pub mod store;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -239,6 +240,7 @@ pub struct ExtManager {
     notify_cb: Arc<dyn Fn(String, String) + Send + Sync>,
     source_prefs: RwLock<SourcePrefs>,
     source_epoch: AtomicU64,
+    builtin_lossless_enabled: AtomicBool,
     health: Arc<health::SourceHealthTracker>,
     extensions: Arc<RwLock<Vec<LoadedExt>>>,
     store_repos: RwLock<Vec<store::SavedStoreRepo>>,
@@ -279,6 +281,7 @@ impl ExtManager {
             notify_cb,
             source_prefs: RwLock::new(source_prefs),
             source_epoch: AtomicU64::new(0),
+            builtin_lossless_enabled: AtomicBool::new(true),
             health,
             extensions: Arc::new(RwLock::new(Vec::new())),
             store_repos: RwLock::new(repos),
@@ -292,6 +295,11 @@ impl ExtManager {
 
     pub fn source_epoch(&self) -> u64 {
         self.source_epoch.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_builtin_lossless_enabled(&self, enabled: bool) {
+        self.builtin_lossless_enabled.store(enabled, Ordering::Release);
     }
 
     pub fn abort_ahead_jobs(&self) {
@@ -876,6 +884,59 @@ impl ExtManager {
 
         let mode = self.source_mode();
         let is_excluded = |id: &str| exclude_ids.iter().any(|ex| ex == id);
+
+        if let SourceMode::Pinned { ref id } = mode
+            && native_lossless::is_builtin_source(id)
+        {
+            if is_excluded(id) {
+                return (None, Vec::new());
+            }
+            let http = crate::proxy::http();
+            let (stream_opt, mut step) = native_lossless::resolve_builtin_pinned(&http, track, id, allow_lossy).await;
+            if let Some(ref stream) = stream_opt {
+                step.matched = true;
+                if stream.lossless {
+                    self.health.record_flac_hit(&step.ext_id, step.elapsed_ms, &step.outcome);
+                } else {
+                    self.health.record_hq_hit(&step.ext_id, step.elapsed_ms, &step.outcome);
+                }
+            } else {
+                self.health.record_miss(&step.ext_id, step.elapsed_ms, &step.outcome);
+            }
+            return (stream_opt, vec![step]);
+        }
+
+        let mut initial_trace: Vec<ResolveTraceStep> = Vec::new();
+        let mut initial_best_lossy: Option<(ResolvedExtStream, usize)> = None;
+
+        if matches!(mode, SourceMode::Auto) && self.builtin_lossless_enabled.load(Ordering::Acquire) {
+            let http = crate::proxy::http();
+            let (builtin_lossless, builtin_hq, builtin_trace) =
+                native_lossless::resolve_builtin_auto(&http, track, exclude_ids, allow_lossy).await;
+            for step in &builtin_trace {
+                if step.matched {
+                    if builtin_lossless.as_ref().is_some_and(|s| s.ext_id == step.ext_id) {
+                        self.health.record_flac_hit(&step.ext_id, step.elapsed_ms, &step.outcome);
+                    } else if builtin_hq.as_ref().is_some_and(|s| s.ext_id == step.ext_id) {
+                        self.health.record_hq_hit(&step.ext_id, step.elapsed_ms, &step.outcome);
+                    }
+                } else if step.outcome != "timeout" {
+                    self.health.record_miss(&step.ext_id, step.elapsed_ms, &step.outcome);
+                }
+            }
+            if let Some(stream) = builtin_lossless {
+                return (Some(stream), builtin_trace);
+            }
+            initial_trace = builtin_trace;
+            if let Some(hq) = builtin_hq {
+                let idx = initial_trace
+                    .iter()
+                    .rposition(|s| s.ext_id == hq.ext_id)
+                    .unwrap_or(0);
+                initial_best_lossy = Some((hq, idx));
+            }
+        }
+
         let raw_candidates: Vec<(String, usize, (String, Arc<ExtWorker>))> = {
             let guard = self.extensions.read().unwrap();
             match &mode {
@@ -898,7 +959,13 @@ impl ExtManager {
         };
 
         if raw_candidates.is_empty() {
-            return (None, Vec::new());
+            if let Some((lossy, idx)) = initial_best_lossy {
+                if let Some(step) = initial_trace.get_mut(idx) {
+                    step.matched = true;
+                }
+                return (Some(lossy), initial_trace);
+            }
+            return (None, initial_trace);
         }
 
         let candidates: Vec<(String, String, Arc<ExtWorker>)> = if matches!(mode, SourceMode::Auto) {
@@ -958,8 +1025,8 @@ impl ExtManager {
 
         // Single candidate or non-hedged path runs straight through.
         if !prefs.hedged_lookup || candidates.len() <= 1 || !matches!(mode, SourceMode::Auto) {
-            let mut trace = Vec::new();
-            let mut best_lossy: Option<(ResolvedExtStream, usize)> = None;
+            let mut trace = initial_trace;
+            let mut best_lossy = initial_best_lossy;
             for (ext_id, ext_name, worker) in candidates {
                 let (payload, eff_lossy) = payload_for(&ext_id, &worker.shared.version);
                 let (stream_opt, step) = self
@@ -990,8 +1057,8 @@ impl ExtManager {
 
         let mut iter = candidates.into_iter();
         let mut inflight = FuturesUnordered::new();
-        let mut trace = Vec::new();
-        let mut best_lossy: Option<(ResolvedExtStream, usize)> = None;
+        let mut trace = initial_trace;
+        let mut best_lossy = initial_best_lossy;
 
         if let Some((ext_id, ext_name, worker)) = iter.next() {
             let (payload, eff_lossy) = payload_for(&ext_id, &worker.shared.version);
@@ -1395,7 +1462,7 @@ impl ExtManager {
     }
 }
 
-fn parse_flac_streaminfo(head: &[u8]) -> Option<(u32, u32)> {
+pub(crate) fn parse_flac_streaminfo(head: &[u8]) -> Option<(u32, u32)> {
     if head.len() < 22 || !head.starts_with(b"fLaC") {
         return None;
     }
@@ -1860,6 +1927,7 @@ myspoti.provide('audio.source', function(track) {
         let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
         let notify: Arc<dyn Fn(String, String) + Send + Sync> = Arc::new(|_, _| {});
         let mgr = ExtManager::new(tmp.clone(), rt.handle().clone(), http, catalog, wake, notify);
+        mgr.set_builtin_lossless_enabled(false);
 
         let track = ExtTrackInput {
             id: "dQw4w9WgXcQ".into(),
@@ -2011,6 +2079,7 @@ myspoti.provide("audio.source", function(track) {
         let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
         let notify: Arc<dyn Fn(String, String) + Send + Sync> = Arc::new(|_, _| {});
         let mgr = ExtManager::new(tmp.clone(), rt.handle().clone(), http, catalog, wake, notify);
+        mgr.set_builtin_lossless_enabled(false);
 
         let track = ExtTrackInput {
             id: "conmuacuoi".into(),
@@ -2401,6 +2470,7 @@ myspoti.provide("audio.source", function(track) {
                 notify_hits_cb.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }),
         );
+        mgr.set_builtin_lossless_enabled(false);
 
         mgr.click_button("test.multi", "verify_all");
         std::thread::sleep(Duration::from_millis(120));

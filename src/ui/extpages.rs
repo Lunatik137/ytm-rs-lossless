@@ -90,22 +90,35 @@ pub fn settings(app: &mut App, ui: &mut Ui) {
         };
         let current_mode_label = match &mode {
             SourceMode::Auto => tr!("ext-mode-auto-short").to_owned(),
-            SourceMode::Pinned { id } => snaps
-                .iter()
-                .find(|s| s.id == *id)
-                .map(|s| format!("#{} {}", s.rank, s.name))
+            SourceMode::Pinned { id } => crate::ext::native_lossless::builtin_source_label(id)
+                .map(str::to_owned)
+                .or_else(|| {
+                    snaps
+                        .iter()
+                        .find(|s| s.id == *id)
+                        .map(|s| format!("#{} {}", s.rank, s.name))
+                })
                 .unwrap_or_else(|| id.clone()),
             SourceMode::NativeOnly => tr!("ext-mode-native").to_owned(),
         };
 
         let mut new_mode: Option<(SourceMode, Option<String>)> = None;
+        let auto_total = crate::ext::native_lossless::BUILTIN_SOURCES.len() + snaps.len();
         setting_row_wide(ui, tr!("ext-playback-source"), Some(&mode_desc), 240.0, |ui| {
             let btn = dropdown_button(ui, &current_mode_label, 236.0, tr!("ext-playback-source"));
             widgets::menu_popup(&btn).show(|ui| {
                 widgets::menu_body(ui, 260.0);
-                if option_row(ui, &tr!("ext-mode-auto", n = snaps.len().max(1)), mode == SourceMode::Auto).clicked() {
+                if option_row(ui, &tr!("ext-mode-auto", n = auto_total), mode == SourceMode::Auto).clicked() {
                     new_mode = Some((SourceMode::Auto, None));
                     ui.close();
+                }
+                widgets::menu_divider(ui);
+                for spec in crate::ext::native_lossless::BUILTIN_SOURCES {
+                    let is_pinned = matches!(&mode, SourceMode::Pinned { id } if id == spec.id);
+                    if option_row(ui, spec.label, is_pinned).clicked() {
+                        new_mode = Some((SourceMode::Pinned { id: spec.id.to_owned() }, None));
+                        ui.close();
+                    }
                 }
                 if !snaps.is_empty() {
                     widgets::menu_divider(ui);
@@ -126,8 +139,8 @@ pub fn settings(app: &mut App, ui: &mut Ui) {
                             ui.close();
                         }
                     }
-                    widgets::menu_divider(ui);
                 }
+                widgets::menu_divider(ui);
                 if option_row(ui, tr!("ext-mode-native"), mode == SourceMode::NativeOnly).clicked() {
                     new_mode = Some((SourceMode::NativeOnly, None));
                     ui.close();
@@ -917,9 +930,6 @@ fn render_store_entry_card(
 
 fn source_chip_badge(app: &App) -> Option<(Vec<crate::ext::ExtSnapshot>, Option<crate::stream::StreamSourceInfo>, SourceMode, String, bool, bool)> {
     let snaps = app.backend.ext().snapshots();
-    if snaps.is_empty() {
-        return None;
-    }
     let info = app.audio.status.stream_info(app.generation);
     let mode = app.backend.ext().source_mode();
     let is_lossless = info.as_ref().is_some_and(|i| i.lossless);
@@ -1025,17 +1035,29 @@ pub fn source_chip(app: &mut App, ui: &mut Ui, center_y: f32, right_x: f32) -> O
                 app.hot_switch_stream_mode(SourceMode::Auto);
                 ui.close();
             }
-            for s in &snaps {
-                let pinned = matches!(&mode, SourceMode::Pinned { id } if *id == s.id);
-                let label = format!("#{} {}", s.rank, s.name);
-                if option_row(ui, &label, pinned).clicked() {
-                    if !s.enabled {
-                        ext_mgr.set_enabled(&s.id, true);
-                    }
-                    app.hot_switch_stream_mode(SourceMode::Pinned { id: s.id.clone() });
+            widgets::menu_divider(ui);
+            for spec in crate::ext::native_lossless::BUILTIN_SOURCES {
+                let pinned = matches!(&mode, SourceMode::Pinned { id } if id == spec.id);
+                if option_row(ui, spec.short_label, pinned).clicked() {
+                    app.hot_switch_stream_mode(SourceMode::Pinned { id: spec.id.to_owned() });
                     ui.close();
                 }
             }
+            if !snaps.is_empty() {
+                widgets::menu_divider(ui);
+                for s in &snaps {
+                    let pinned = matches!(&mode, SourceMode::Pinned { id } if *id == s.id);
+                    let label = format!("#{} {}", s.rank, s.name);
+                    if option_row(ui, &label, pinned).clicked() {
+                        if !s.enabled {
+                            ext_mgr.set_enabled(&s.id, true);
+                        }
+                        app.hot_switch_stream_mode(SourceMode::Pinned { id: s.id.clone() });
+                        ui.close();
+                    }
+                }
+            }
+            widgets::menu_divider(ui);
             if option_row(ui, tr!("ext-mode-native"), mode == SourceMode::NativeOnly).clicked() {
                 app.hot_switch_stream_mode(SourceMode::NativeOnly);
                 ui.close();
