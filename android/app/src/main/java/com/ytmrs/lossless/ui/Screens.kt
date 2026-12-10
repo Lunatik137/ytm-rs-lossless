@@ -1203,7 +1203,7 @@ fun CircularDownloadButton(
 ) {
     Box(
         modifier = Modifier
-            .size(36.dp)
+            .requiredSize(42.dp)
             .clip(CircleShape)
             .clickable(onClick = onClick),
         contentAlignment = Alignment.Center
@@ -1212,16 +1212,16 @@ fun CircularDownloadButton(
             progress != null && progress < 0f -> {
                 CircularProgressIndicator(
                     color = accent,
-                    strokeWidth = 2.5.dp,
-                    modifier = Modifier.size(22.dp)
+                    strokeWidth = 2.8.dp,
+                    modifier = Modifier.size(26.dp)
                 )
             }
             progress != null -> {
                 val pct = (progress.coerceIn(0f, 1f) * 100f).toInt()
-                Canvas(modifier = Modifier.size(28.dp)) {
-                    val strokePx = 2.6.dp.toPx()
+                Canvas(modifier = Modifier.size(34.dp)) {
+                    val strokePx = 3.dp.toPx()
                     drawArc(
-                        color = Color.White.copy(alpha = 0.22f),
+                        color = Color.White.copy(alpha = 0.24f),
                         startAngle = 0f,
                         sweepAngle = 360f,
                         useCenter = false,
@@ -1238,21 +1238,23 @@ fun CircularDownloadButton(
                 Text(
                     text = "$pct%",
                     color = Color.White,
-                    fontSize = 8.5.sp,
-                    fontWeight = FontWeight.Bold
+                    fontSize = 9.5.sp,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    softWrap = false
                 )
             }
             isDownloaded -> Icon(
                 Icons.Rounded.DownloadDone,
                 contentDescription = "Đã tải",
                 tint = AppColors.SpotifyGreen,
-                modifier = Modifier.size(21.dp)
+                modifier = Modifier.size(24.dp)
             )
             else -> Icon(
                 Icons.Rounded.Download,
                 contentDescription = "Tải xuống",
-                tint = AppColors.TextSecondary,
-                modifier = Modifier.size(21.dp)
+                tint = Color.White,
+                modifier = Modifier.size(24.dp)
             )
         }
     }

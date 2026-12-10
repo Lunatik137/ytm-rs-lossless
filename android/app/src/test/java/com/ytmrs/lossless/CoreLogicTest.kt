@@ -97,6 +97,29 @@ class CoreLogicTest {
     }
 
     @Test
+    fun lyricsParserPreservesSpacesAndBgVocalsInUnisonTtml() {
+        val ttml = """
+            <tt xmlns="http://www.w3.org/ns/ttml" xmlns:ttm="http://www.w3.org/ns/ttml#metadata">
+              <body><div>
+                <p begin="0:14.030" end="0:15.741" ttm:agent="v4"><span begin="0:14.030" end="0:14.253">Kể</span> <span begin="0:14.253" end="0:14.468">từ</span> <span begin="0:14.468" end="0:14.721">khi</span> <span begin="0:14.721" end="0:14.916">gặp</span> <span begin="0:14.916" end="0:15.519">em</span><span ttm:role="x-bg"><span begin="0:15.441" end="0:15.741">em</span></span></p>
+              </div></body>
+            </tt>
+        """.trimIndent()
+        val lines = LyricsParser.parseTtml(ttml, 280_000L)
+        // Intro >= 3500ms creates instrumental marker at index 0, sung line at index 1
+        assertEquals(2, lines.size)
+        assertTrue(lines[0].instrumental)
+        val line = lines[1]
+        assertEquals("Kể từ khi gặp em", line.text)
+        assertEquals("v4", line.agent)
+        assertEquals(6, line.words.size)
+        assertEquals(14030L, line.words[0].startMs)
+        assertFalse(line.words[0].isBg)
+        assertTrue(line.words.last().isBg)
+        assertEquals("em", line.words.last().text)
+    }
+
+    @Test
     fun resolvedAudioFormatsQualityBadgesCleanly() {
         val hiRes = ResolvedAudio(
             codec = "FLAC",

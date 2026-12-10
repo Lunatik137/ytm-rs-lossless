@@ -87,13 +87,16 @@ fun NowPlayingSheet(
                 .navigationBarsPadding()
                 .padding(horizontal = 20.dp, vertical = 10.dp)
         ) {
-            // Top bar: collapse + clickable quality/source switcher + info & circular download progress
+            // Top bar: collapse + flexible quality/source switcher + fixed-size info & circular download
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                IconButton(onClick = onDismiss) {
+                IconButton(
+                    onClick = onDismiss,
+                    modifier = Modifier.requiredSize(40.dp)
+                ) {
                     Icon(
                         Icons.Rounded.KeyboardArrowDown,
                         contentDescription = "Thu gọn",
@@ -102,46 +105,57 @@ fun NowPlayingSheet(
                     )
                 }
 
-                Surface(
-                    shape = RoundedCornerShape(50),
-                    color = accent.copy(alpha = 0.25f),
-                    modifier = Modifier.clickable {
-                        vm.openSourceSwitcher(true)
-                    }
+                Box(
+                    modifier = Modifier.weight(1f),
+                    contentAlignment = Alignment.Center
                 ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    Surface(
+                        shape = RoundedCornerShape(50),
+                        color = accent.copy(alpha = 0.25f),
+                        modifier = Modifier.clickable {
+                            vm.openSourceSwitcher(true)
+                        }
                     ) {
-                        Text(
-                            text = buildString {
-                                append(state.qualityBadge.ifBlank { "Nguồn phát" })
-                                if (state.sourceLabel.isNotBlank()) append(" · ${state.sourceLabel}")
-                            },
-                            color = Color.White,
-                            fontSize = 11.5.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.widthIn(max = 190.dp)
-                        )
-                        Icon(
-                            Icons.Rounded.KeyboardArrowDown,
-                            contentDescription = "Chuyển nguồn phát",
-                            tint = Color.White.copy(alpha = 0.85f),
-                            modifier = Modifier.size(16.dp)
-                        )
+                        Row(
+                            modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Text(
+                                text = buildString {
+                                    append(state.qualityBadge.ifBlank { "Nguồn phát" })
+                                    if (state.sourceLabel.isNotBlank()) append(" · ${state.sourceLabel}")
+                                },
+                                color = Color.White,
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f, fill = false)
+                            )
+                            Icon(
+                                Icons.Rounded.KeyboardArrowDown,
+                                contentDescription = "Chuyển nguồn phát",
+                                tint = Color.White.copy(alpha = 0.85f),
+                                modifier = Modifier.size(16.dp)
+                            )
+                        }
                     }
                 }
 
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    IconButton(onClick = { vm.openTrackDetail(track) }) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    IconButton(
+                        onClick = { vm.openTrackDetail(track) },
+                        modifier = Modifier.requiredSize(40.dp)
+                    ) {
                         Icon(
                             Icons.Rounded.Info,
                             contentDescription = "Chi tiết bài hát",
-                            tint = Color.White.copy(alpha = 0.9f),
-                            modifier = Modifier.size(21.dp)
+                            tint = Color.White.copy(alpha = 0.92f),
+                            modifier = Modifier.size(22.dp)
                         )
                     }
                     CircularDownloadButton(
@@ -324,7 +338,7 @@ fun NowPlayingSheet(
                                     else -> 1.0f
                                 }
                                 FeatureChip(
-                                    text = "${"%.2f".format(state.settings.playbackSpeed).trimEnd('0').trimEnd('.')}x",
+                                    text = "${String.format(java.util.Locale.US, "%.2f", state.settings.playbackSpeed).trimEnd('0').trimEnd('.')}x",
                                     active = state.settings.playbackSpeed != 1.0f,
                                     accent = accent
                                 ) {

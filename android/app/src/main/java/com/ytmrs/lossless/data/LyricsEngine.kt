@@ -15,9 +15,6 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import okhttp3.OkHttpClient
 import okhttp3.Request
-import org.xmlpull.v1.XmlPullParser
-import org.xmlpull.v1.XmlPullParserFactory
-import java.io.StringReader
 import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
 import java.text.Normalizer
@@ -250,157 +247,7 @@ class LyricsEngine(private val http: OkHttpClient) {
     /** Parse Apple-Music-style TTML with word-level `<span>` timings & duet agents (`v1`/`v2`). */
     internal fun parseTtmlForTest(xml: String, songDurMs: Long = 0L): List<LyricLine> = parseTtml(xml, songDurMs)
 
-    private fun parseTtml(xml: String, songDurMs: Long): List<LyricLine> {
-        val out = mutableListOf<LyricLine>()
-        runCatching {
-            val factory = XmlPullParserFactory.newInstance().apply { isNamespaceAware = true }
-            val parser = factory.newPullParser()
-            parser.setInput(StringReader(xml))
-
-            var inP = false
-            var pStart = 0L
-            var pEnd = 0L
-            var pAgent: String? = null
-            var pWords = mutableListOf<LyricWord>()
-            var pPlainBuf = StringBuilder()
-
-            var spanDepth = 0
-            var curSpanStart: Long? = null
-            var curSpanEnd: Long? = null
-            var curSpanIsBg = false
-            var curSpanBuf = StringBuilder()
-
-            var event = parser.eventType
-            while (event != XmlPullParser.END_DOCUMENT) {
-                when (event) {
-                    XmlPullParser.START_TAG -> {
-                        val name = parser.name?.lowercase().orEmpty()
-                        if (name == "p") {
-                            inP = true
-                            pStart = parseTtmlTimeMs(parser.getAttributeValue(null, "begin")) ?: 0L
-                            pEnd = parseTtmlTimeMs(parser.getAttributeValue(null, "end")) ?: 0L
-                            pAgent = attrByLocalName(parser, "agent")
-                            pWords = mutableListOf()
-                            pPlainBuf = StringBuilder()
-                        } else if (inP && name == "span") {
-                            val role = attrByLocalName(parser, "role")
-                            if (role.equals("x-translation", true) || role.equals("x-roman", true)) {
-                                // Skip embedded metadata spans
-                                skipSubtree(parser)
-                                event = parser.eventType
-                                continue
-                            }
-                            spanDepth++
-                            if (spanDepth == 1) {
-                                curSpanStart = parseTtmlTimeMs(parser.getAttributeValue(null, "begin"))
-                                curSpanEnd = parseTtmlTimeMs(parser.getAttributeValue(null, "end"))
-                                curSpanIsBg = role.equals("x-bg", true)
-                                curSpanBuf = StringBuilder()
-                            }
-                        }
-                    }
-
-                    XmlPullParser.TEXT -> {
-                        val txt = parser.text.orEmpty()
-                        if (inP) {
-                            if (spanDepth > 0) {
-                                curSpanBuf.append(txt)
-                            } else {
-                                pPlainBuf.append(txt)
-                            }
-                        }
-                    }
-
-                    XmlPullParser.END_TAG -> {
-                        val name = parser.name?.lowercase().orEmpty()
-                        if (inP && name == "span" && spanDepth > 0) {
-                            if (spanDepth == 1) {
-                                val wTxt = curSpanBuf.toString()
-                                val ws = curSpanStart
-                                val we = curSpanEnd
-                                if (wTxt.isNotEmpty()) {
-                                    if (ws != null) {
-                                        val dur = if (we != null && we >= ws) we - ws else 250L
-                                        pWords.add(LyricWord(startMs = ws, durMs = dur, text = wTxt, isBg = curSpanIsBg))
-                                    } else {
-                                        pPlainBuf.append(wTxt)
-                                    }
-                                }
-                            }
-                            spanDepth--
-                        } else if (inP && name == "p") {
-                            val fullText = if (pWords.isNotEmpty()) {
-                                pWords.joinToString("") { it.text }.trim()
-                            } else {
-                                pPlainBuf.toString().trim()
-                            }
-                            if (fullText.isNotBlank()) {
-                                val realStart = pWords.firstOrNull()?.startMs?.takeIf { pStart == 0L } ?: pStart
-                                val realEnd = pEnd.takeIf { it > realStart }
-                                    ?: pWords.lastOrNull()?.let { it.startMs + it.durMs }
-                                    ?: 0L
-                                out.add(
-                                    LyricLine(
-                                        startMs = realStart,
-                                        endMs = realEnd,
-                                        text = fullText,
-                                        words = pWords,
-                                        agent = pAgent
-                                    )
-                                )
-                            }
-                            inP = false
-                        }
-                    }
-                }
-                event = parser.next()
-            }
-        }
-        return LyricsParser.finalizeLines(out.sortedBy { it.startMs }, songDurMs)
-    }
-
-    private fun skipSubtree(parser: XmlPullParser) {
-        var depth = 1
-        while (depth > 0) {
-            when (parser.next()) {
-                XmlPullParser.START_TAG -> depth++
-                XmlPullParser.END_TAG -> depth--
-                XmlPullParser.END_DOCUMENT -> return
-            }
-        }
-    }
-
-    private fun attrByLocalName(parser: XmlPullParser, local: String): String? {
-        for (i in 0 until parser.attributeCount) {
-            if (parser.getAttributeName(i).substringAfterLast(':').equals(local, ignoreCase = true)) {
-                return parser.getAttributeValue(i)
-            }
-        }
-        return null
-    }
-
-    private fun parseTtmlTimeMs(raw: String?): Long? {
-        if (raw.isNullOrBlank()) return null
-        val t = raw.trim()
-        if (t.endsWith("ms")) return t.removeSuffix("ms").toDoubleOrNull()?.toLong()
-        if (t.endsWith("s")) return t.removeSuffix("s").toDoubleOrNull()?.times(1000.0)?.toLong()
-        val parts = t.split(":")
-        return when (parts.size) {
-            1 -> parts[0].toDoubleOrNull()?.times(1000.0)?.toLong()
-            2 -> {
-                val m = parts[0].toLongOrNull() ?: return null
-                val s = parts[1].toDoubleOrNull() ?: return null
-                m * 60_000L + (s * 1000.0).toLong()
-            }
-            3 -> {
-                val h = parts[0].toLongOrNull() ?: return null
-                val m = parts[1].toLongOrNull() ?: return null
-                val s = parts[2].toDoubleOrNull() ?: return null
-                h * 3_600_000L + m * 60_000L + (s * 1000.0).toLong()
-            }
-            else -> null
-        }
-    }
+    private fun parseTtml(xml: String, songDurMs: Long): List<LyricLine> = LyricsParser.parseTtml(xml, songDurMs)
 
     private fun requestJsonObject(url: String): JsonObject? = runCatching {
         val req = Request.Builder()
@@ -493,6 +340,169 @@ class LyricsEngine(private val http: OkHttpClient) {
 }
 
 object LyricsParser {
+    private data class TtmlSpanFrame(
+        val isBg: Boolean,
+        val startMs: Long?,
+        val endMs: Long?,
+        val buf: StringBuilder = StringBuilder()
+    )
+
+    fun parseTtml(xml: String, songDurMs: Long): List<LyricLine> {
+        val out = mutableListOf<LyricLine>()
+        val pRegex = Regex("""<p\b([^>]*)>(.*?)</p>""", setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE))
+        val tagRegex = Regex("""<(/?)([A-Za-z0-9:_-]+)([^>]*)>""", setOf(RegexOption.DOT_MATCHES_ALL))
+
+        for (pMatch in pRegex.findAll(xml)) {
+            val pAttrs = pMatch.groupValues[1]
+            val pBody = pMatch.groupValues[2]
+            val pStart = parseTtmlTimeMs(extractXmlAttr(pAttrs, "begin")) ?: 0L
+            val pEnd = parseTtmlTimeMs(extractXmlAttr(pAttrs, "end")) ?: 0L
+            val pAgent = extractXmlAttr(pAttrs, "agent")
+
+            val pWords = mutableListOf<LyricWord>()
+            val pPlainBuf = StringBuilder()
+            val stack = ArrayDeque<TtmlSpanFrame>()
+            var skipDepth = 0
+            var cursor = 0
+
+            fun appendTextSegment(rawSeg: String) {
+                if (rawSeg.isEmpty() || skipDepth > 0) return
+                val seg = decodeXmlEntities(rawSeg)
+                val activeTimed = stack.lastOrNull { it.startMs != null }
+                if (activeTimed != null) {
+                    activeTimed.buf.append(seg)
+                } else {
+                    if (seg.any { it.isWhitespace() } && pWords.isNotEmpty()) {
+                        val lastIdx = pWords.lastIndex
+                        val last = pWords[lastIdx]
+                        if (!last.text.endsWith(" ")) {
+                            pWords[lastIdx] = last.copy(text = last.text + " ")
+                        }
+                    }
+                    pPlainBuf.append(seg)
+                }
+            }
+
+            for (m in tagRegex.findAll(pBody)) {
+                if (m.range.first > cursor) {
+                    appendTextSegment(pBody.substring(cursor, m.range.first))
+                }
+                cursor = m.range.last + 1
+
+                val isClosing = m.groupValues[1] == "/"
+                val tagLocal = m.groupValues[2].substringAfterLast(':').lowercase()
+                val attrs = m.groupValues[3]
+                val selfClosing = attrs.trimEnd().endsWith("/")
+
+                if (tagLocal == "br") {
+                    appendTextSegment(" ")
+                    continue
+                }
+                if (tagLocal != "span") continue
+
+                if (!isClosing) {
+                    if (skipDepth > 0) {
+                        if (!selfClosing) skipDepth++
+                        continue
+                    }
+                    val role = extractXmlAttr(attrs, "role")
+                    if (role.equals("x-translation", true) || role.equals("x-roman", true)) {
+                        if (!selfClosing) skipDepth = 1
+                        continue
+                    }
+                    val frameIsBg = role.equals("x-bg", true) || (stack.lastOrNull()?.isBg == true)
+                    val ws = parseTtmlTimeMs(extractXmlAttr(attrs, "begin"))
+                    val we = parseTtmlTimeMs(extractXmlAttr(attrs, "end"))
+                    if (!selfClosing) {
+                        stack.addLast(TtmlSpanFrame(isBg = frameIsBg, startMs = ws, endMs = we))
+                    }
+                } else {
+                    if (skipDepth > 0) {
+                        skipDepth--
+                        continue
+                    }
+                    if (stack.isNotEmpty()) {
+                        val popped = stack.removeLast()
+                        val wTxt = popped.buf.toString()
+                        val ws = popped.startMs
+                        if (ws != null && wTxt.isNotEmpty()) {
+                            val we = popped.endMs
+                            val dur = if (we != null && we >= ws) we - ws else 250L
+                            pWords.add(LyricWord(startMs = ws, durMs = dur, text = wTxt, isBg = popped.isBg))
+                        } else if (wTxt.isNotEmpty()) {
+                            pPlainBuf.append(wTxt)
+                        }
+                    }
+                }
+            }
+            if (cursor < pBody.length) {
+                appendTextSegment(pBody.substring(cursor))
+            }
+
+            val mainWords = pWords.filter { !it.isBg }
+            val fullText = when {
+                mainWords.isNotEmpty() -> mainWords.joinToString("") { it.text }.trim()
+                pWords.isNotEmpty() -> pWords.joinToString("") { it.text }.trim()
+                else -> pPlainBuf.toString().trim()
+            }
+            if (fullText.isNotBlank()) {
+                val realStart = mainWords.firstOrNull()?.startMs?.takeIf { pStart == 0L }
+                    ?: pWords.firstOrNull()?.startMs?.takeIf { pStart == 0L }
+                    ?: pStart
+                val realEnd = pEnd.takeIf { it > realStart }
+                    ?: pWords.lastOrNull()?.let { it.startMs + it.durMs }
+                    ?: 0L
+                out.add(
+                    LyricLine(
+                        startMs = realStart,
+                        endMs = realEnd,
+                        text = fullText,
+                        words = pWords,
+                        agent = pAgent
+                    )
+                )
+            }
+        }
+        return finalizeLines(out.sortedBy { it.startMs }, songDurMs)
+    }
+
+    private fun extractXmlAttr(attrs: String, localName: String): String? {
+        val r = Regex("""(?:^|\s)(?:[A-Za-z0-9_-]+:)?$localName\s*=\s*(?:"([^"]*)"|'([^']*)')""", RegexOption.IGNORE_CASE)
+        val m = r.find(attrs) ?: return null
+        return (m.groupValues[1].ifEmpty { m.groupValues[2] }).let(::decodeXmlEntities)
+    }
+
+    private fun decodeXmlEntities(s: String): String =
+        s.replace("&amp;", "&")
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&quot;", "\"")
+            .replace("&apos;", "'")
+            .replace("&#39;", "'")
+
+    private fun parseTtmlTimeMs(raw: String?): Long? {
+        if (raw.isNullOrBlank()) return null
+        val t = raw.trim()
+        if (t.endsWith("ms")) return t.removeSuffix("ms").toDoubleOrNull()?.toLong()
+        if (t.endsWith("s")) return t.removeSuffix("s").toDoubleOrNull()?.times(1000.0)?.toLong()
+        val parts = t.split(":")
+        return when (parts.size) {
+            1 -> parts[0].toDoubleOrNull()?.times(1000.0)?.toLong()
+            2 -> {
+                val m = parts[0].toLongOrNull() ?: return null
+                val s = parts[1].toDoubleOrNull() ?: return null
+                m * 60_000L + (s * 1000.0).toLong()
+            }
+            3 -> {
+                val h = parts[0].toLongOrNull() ?: return null
+                val m = parts[1].toLongOrNull() ?: return null
+                val s = parts[2].toDoubleOrNull() ?: return null
+                h * 3_600_000L + m * 60_000L + (s * 1000.0).toLong()
+            }
+            else -> null
+        }
+    }
+
     fun parseLrc(lrc: String): List<LyricLine> {
         val regex = Regex("""\[(\d{1,2}):(\d{2})(?:\.(\d{1,3}))?\]""")
         val out = mutableListOf<LyricLine>()
