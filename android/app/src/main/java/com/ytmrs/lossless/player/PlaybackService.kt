@@ -145,6 +145,16 @@ object AutoMixDeckBridge {
             }
         }
 
+        override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+            if (!playWhenReady && reason == Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_BECOMING_NOISY &&
+                (preparedToken != null || mixingToken != null)
+            ) {
+                val speed = primary?.playbackParameters?.speed ?: 1.0f
+                cancelMix(speed)
+                onMixInterruptedCallback?.invoke()
+            }
+        }
+
         override fun onIsPlayingChanged(isPlaying: Boolean) {
             val active = primary ?: return
             val secondary = standby ?: return
@@ -193,7 +203,7 @@ object AutoMixDeckBridge {
         preparedReady = false
         onPreparedCallback = onReady
         onFailedCallback = onFailed
-        attrsFalse(sb)
+        configureStandby(sb)
         sb.playWhenReady = false
         sb.volume = 0f
         sb.setMediaItem(item)
@@ -219,7 +229,7 @@ object AutoMixDeckBridge {
         promoted = false
         anchorStandbyPosMs = sb.currentPosition.coerceAtLeast(0L)
 
-        attrsFalse(sb)
+        configureStandby(sb)
         sb.playbackParameters = PlaybackParameters((baseSpeed * plan.initialTempoRatio).coerceIn(0.5f, 2.0f), 1.0f)
         sb.volume = 0.001f
         sb.play()
@@ -269,11 +279,13 @@ object AutoMixDeckBridge {
         oldActive.clearMediaItems()
         oldActive.volume = 1f
         oldActive.playbackParameters = PlaybackParameters(baseSpeed, 1f)
-        attrsFalse(oldActive)
+        configureStandby(oldActive)
 
         if (attrs != null) {
             newActive.setAudioAttributes(attrs, true)
         }
+        // Headset-disconnect handling follows the active player, just like audio focus.
+        newActive.setHandleAudioBecomingNoisy(true)
         newActive.volume = 1f
         newActive.playbackParameters = PlaybackParameters(baseSpeed, 1f)
         newActive.addListener(primaryListener)
@@ -308,7 +320,7 @@ object AutoMixDeckBridge {
             sb.clearMediaItems()
             sb.volume = 1f
             sb.playbackParameters = PlaybackParameters(baseSpeed, 1f)
-            attrsFalse(sb)
+            configureStandby(sb)
         }
         if (hadActiveMix) {
             primary?.let { p ->
@@ -318,7 +330,8 @@ object AutoMixDeckBridge {
         }
     }
 
-    private fun attrsFalse(player: ExoPlayer) {
+    private fun configureStandby(player: ExoPlayer) {
+        player.setHandleAudioBecomingNoisy(false)
         audioAttrs?.let { attrs ->
             player.setAudioAttributes(attrs, false)
         }
