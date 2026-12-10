@@ -257,14 +257,11 @@ struct KaraokeLyricsView: View {
                         settings: settings
                     )
                 } else {
-                    Text(line.text)
-                        .font(.system(
-                            size: 21.0 * CGFloat(settings.lyricsTextScale),
-                            weight: settings.lyricsBold ? .bold : .semibold
-                        ))
-                        .foregroundColor(.white.opacity(activeIdx > idx ? 0.52 : 0.65))
-                        .multilineTextAlignment(textAlign)
-                        .lineSpacing(2)
+                    InactiveKaraokeWordsView(
+                        line: line,
+                        mainAlpha: activeIdx > idx ? 0.52 : 0.65,
+                        settings: settings
+                    )
                 }
 
                 if let tr = line.translation, !tr.isEmpty {
@@ -374,13 +371,26 @@ private struct ActiveKaraokeWordsView: View {
     let settings: AppSettings
 
     var body: some View {
-        let mainWords = line.words.filter { !$0.isBg }
-        let wordsToShow = mainWords.isEmpty
+        let allWords = line.words
+        let rawMain = allWords.filter { !$0.isBg }
+        let mainWords = rawMain.isEmpty
             ? [LyricWord(startMs: line.startMs, durMs: max(line.endMs - line.startMs, 1500), text: line.text)]
-            : mainWords
+            : rawMain
+        let bgWords = rawMain.count < allWords.count ? allWords.filter { $0.isBg } : []
+
+        VStack(alignment: settings.lyricsCentered ? .center : .leading, spacing: 2) {
+            renderFlow(wordsToShow: mainWords, isBgRow: false)
+            if !bgWords.isEmpty {
+                renderFlow(wordsToShow: bgWords, isBgRow: true)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func renderFlow(wordsToShow: [LyricWord], isBgRow: Bool) -> some View {
         let hasSpaces = wordsToShow.contains { $0.text.hasPrefix(" ") || $0.text.hasSuffix(" ") }
-        let baseFontSize = 21.0 * CGFloat(settings.lyricsTextScale)
-        let weight: Font.Weight = settings.lyricsBold ? .bold : .semibold
+        let baseFontSize = (isBgRow ? 15.5 : 21.0) * CGFloat(settings.lyricsTextScale)
+        let weight: Font.Weight = isBgRow ? .medium : (settings.lyricsBold ? .bold : .semibold)
 
         WordFlowLayout(horizontalSpacing: 0, verticalSpacing: 2, centered: settings.lyricsCentered) {
             ForEach(Array(wordsToShow.enumerated()), id: \.offset) { wIdx, w in
@@ -404,11 +414,11 @@ private struct ActiveKaraokeWordsView: View {
                 ZStack(alignment: .leading) {
                     Text(shownText)
                         .font(.system(size: baseFontSize, weight: weight))
-                        .foregroundColor(.white.opacity(0.40))
+                        .foregroundColor(.white.opacity(isBgRow ? 0.30 : 0.40))
 
                     Text(shownText)
                         .font(.system(size: baseFontSize, weight: weight))
-                        .foregroundColor(.white)
+                        .foregroundColor(.white.opacity(isBgRow ? 0.85 : 1.0))
                         .mask(
                             GeometryReader { g in
                                 Rectangle()
@@ -421,6 +431,45 @@ private struct ActiveKaraokeWordsView: View {
                         )
                 }
                 .offset(y: liftY)
+            }
+        }
+    }
+}
+
+private struct InactiveKaraokeWordsView: View {
+    let line: LyricLine
+    let mainAlpha: Double
+    let settings: AppSettings
+
+    var body: some View {
+        let allWords = line.words
+        let rawMain = allWords.filter { !$0.isBg }
+        let mainWords = rawMain.isEmpty
+            ? [LyricWord(startMs: line.startMs, durMs: max(line.endMs - line.startMs, 1500), text: line.text)]
+            : rawMain
+        let bgWords = rawMain.count < allWords.count ? allWords.filter { $0.isBg } : []
+
+        VStack(alignment: settings.lyricsCentered ? .center : .leading, spacing: 2) {
+            renderStaticFlow(wordsToShow: mainWords, isBgRow: false)
+            if !bgWords.isEmpty {
+                renderStaticFlow(wordsToShow: bgWords, isBgRow: true)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func renderStaticFlow(wordsToShow: [LyricWord], isBgRow: Bool) -> some View {
+        let hasSpaces = wordsToShow.contains { $0.text.hasPrefix(" ") || $0.text.hasSuffix(" ") }
+        let baseFontSize = (isBgRow ? 15.5 : 21.0) * CGFloat(settings.lyricsTextScale)
+        let weight: Font.Weight = isBgRow ? .medium : (settings.lyricsBold ? .bold : .semibold)
+        let opacity = isBgRow ? mainAlpha * 0.72 : mainAlpha
+
+        WordFlowLayout(horizontalSpacing: 0, verticalSpacing: 2, centered: settings.lyricsCentered) {
+            ForEach(Array(wordsToShow.enumerated()), id: \.offset) { wIdx, w in
+                let shownText = (!hasSpaces && wIdx < wordsToShow.count - 1) ? "\(w.text) " : w.text
+                Text(shownText)
+                    .font(.system(size: baseFontSize, weight: weight))
+                    .foregroundColor(.white.opacity(opacity))
             }
         }
     }

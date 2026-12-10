@@ -343,19 +343,12 @@ fun KaraokeLyricsView(
                                             arrangement = flowArrangement
                                         )
                                     } else {
-                                        // Match exact typography metrics of ActiveKaraokeWordsRow so transitions never jump height
                                         val pastOrUpcomingAlpha = if (activeIdx > idx) 0.50f else 0.62f
-                                        val style = TextStyle(
-                                            color = Color.White.copy(alpha = pastOrUpcomingAlpha),
-                                            fontSize = (21.5f * settings.lyricsTextScale).sp,
-                                            lineHeight = (30f * settings.lyricsTextScale).sp,
-                                            fontWeight = if (settings.lyricsBold) FontWeight.ExtraBold else FontWeight.Bold,
-                                            textAlign = textAlign
-                                        )
-                                        Text(
-                                            text = line.text,
-                                            style = style,
-                                            modifier = Modifier.fillMaxWidth()
+                                        InactiveKaraokeWordsRow(
+                                            line = line,
+                                            mainAlpha = pastOrUpcomingAlpha,
+                                            settings = settings,
+                                            arrangement = flowArrangement
                                         )
                                     }
 
@@ -586,6 +579,57 @@ private fun ActiveKaraokeWordsRow(
     if (bgWords.isNotEmpty()) {
         Spacer(Modifier.height(2.dp))
         RenderWordFlow(bgWords, isBgRow = true)
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun InactiveKaraokeWordsRow(
+    line: LyricLine,
+    mainAlpha: Float,
+    settings: AppSettings,
+    arrangement: Arrangement.Horizontal
+) {
+    val allWords: List<LyricWord> = remember(line) {
+        line.words.ifEmpty {
+            listOf(LyricWord(startMs = line.startMs, durMs = (line.endMs - line.startMs).coerceAtLeast(1500L), text = line.text))
+        }
+    }
+    val mainWords = remember(allWords) { allWords.filter { !it.isBg }.ifEmpty { allWords } }
+    val bgWords = remember(allWords, mainWords) {
+        if (mainWords.size < allWords.size) allWords.filter { it.isBg } else emptyList()
+    }
+    val mainStyle = TextStyle(
+        color = Color.White.copy(alpha = mainAlpha),
+        fontSize = (21.5f * settings.lyricsTextScale).sp,
+        lineHeight = (30f * settings.lyricsTextScale).sp,
+        fontWeight = if (settings.lyricsBold) FontWeight.ExtraBold else FontWeight.Bold
+    )
+    val bgStyle = TextStyle(
+        color = Color.White.copy(alpha = mainAlpha * 0.72f),
+        fontSize = (16.5f * settings.lyricsTextScale).sp,
+        lineHeight = (23f * settings.lyricsTextScale).sp,
+        fontWeight = FontWeight.Medium
+    )
+
+    @Composable
+    fun RenderStaticFlow(wordsToRender: List<LyricWord>, style: TextStyle) {
+        val hasExplicitSpaces = wordsToRender.any { it.text.endsWith(" ") || it.text.startsWith(" ") }
+        FlowRow(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = arrangement
+        ) {
+            wordsToRender.forEachIndexed { wIdx, word ->
+                val shown = if (!hasExplicitSpaces && wIdx < wordsToRender.lastIndex) "${word.text} " else word.text
+                Text(text = shown, style = style)
+            }
+        }
+    }
+
+    RenderStaticFlow(mainWords, mainStyle)
+    if (bgWords.isNotEmpty()) {
+        Spacer(Modifier.height(2.dp))
+        RenderStaticFlow(bgWords, bgStyle)
     }
 }
 
