@@ -1145,7 +1145,7 @@ impl Tail {
     /// How `shared`'s song (`length` long) ends. Only its tail is decoded off-thread
     /// over the same buffer, supporting FLAC/Opus/AAC cleanly.
     fn scan_analysis(shared: Arc<Shared>, length: Duration) -> Option<TailAnalysis> {
-        let mut d = stream::decoder(shared, true).ok()?;
+        let mut d = stream::decoder_passive(shared, true).ok()?;
         let from = length.saturating_sub(TAIL);
         if !from.is_zero() {
             rodio::Source::try_seek(&mut d, from).ok()?;
@@ -1271,7 +1271,7 @@ pub fn scan_head_async(status: Arc<AudioStatus>, key: String, shared: Arc<Shared
         let avail = shared.head_in_memory();
         let budget = avail.saturating_sub(LEAD_MARGIN).min(Duration::from_secs(12));
         if budget >= Duration::from_secs(2)
-            && let Ok(mut d) = stream::decoder(shared, false)
+            && let Ok(mut d) = stream::decoder_passive(shared, false)
         {
             let ch = rodio::Source::channels(&d).get() as usize;
             let rate = rodio::Source::sample_rate(&d).get();

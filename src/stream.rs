@@ -436,6 +436,11 @@ impl Shared {
         self.inner.lock().unwrap().error.clone()
     }
 
+    /// Whether workers were stopped because all active readers dropped or `cancel()` ran.
+    pub fn is_cancelled(&self) -> bool {
+        self.inner.lock().unwrap().cancelled
+    }
+
     /// The download failed on HTTP 403s that fresh URLs didn't get past.
     pub fn refused(&self) -> bool {
         self.inner.lock().unwrap().refused
@@ -1201,31 +1206,47 @@ pub struct StreamReader {
     id: u64,
     /// The block this reader last read.
     block: usize,
+    /// Only full playback/decode readers own worker lifetime; auxiliary analyzers leave it intact.
+    cancels_on_drop: bool,
 }
 
 impl StreamReader {
     pub fn new(shared: Arc<Shared>) -> Self {
+        Self::build(shared, true)
+    }
+
+    /// Passive reader for background analysis (head/tail scans, init inspection): reads buffered
+    /// head/cached blocks without expanding `limit`, incrementing `readers`, or cancelling on drop.
+    pub fn new_passive(shared: Arc<Shared>) -> Self {
+        Self::build(shared, false)
+    }
+
+    fn build(shared: Arc<Shared>, cancels_on_drop: bool) -> Self {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         {
             let mut inner = shared.inner.lock().unwrap();
-            inner.readers += 1;
-            inner.limit = inner.blocks.len();
+            if cancels_on_drop {
+                inner.readers += 1;
+                inner.limit = inner.blocks.len();
+            }
             inner.wants.push((id, 0));
         }
         shared.changed.notify_waiters();
-        Self { shared, pos: 0, id, block: 0 }
+        Self { shared, pos: 0, id, block: 0, cancels_on_drop }
     }
 }
 
 impl Drop for StreamReader {
     fn drop(&mut self) {
         let mut inner = self.shared.inner.lock().unwrap();
-        inner.readers -= 1;
         inner.wants.retain(|&(id, _)| id != self.id);
-        if inner.readers == 0 {
-            // Stops the workers once their current request finishes.
-            inner.cancelled = true;
+        if self.cancels_on_drop {
+            inner.readers -= 1;
+            if inner.readers == 0 {
+                // Stops the workers once their current request finishes.
+                inner.cancelled = true;
+            }
         }
         self.shared.changed.notify_waiters();
     }
@@ -1249,7 +1270,9 @@ impl StreamReader {
     /// Block `idx`, once it's here; an error if the download failed or stopped first.
     pub fn block_at(&mut self, idx: usize) -> io::Result<Bytes> {
         let mut inner = self.shared.inner.lock().unwrap();
-        inner.want = idx;
+        if self.cancels_on_drop || idx < inner.limit {
+            inner.want = idx;
+        }
         if idx != self.block {
             self.block = idx;
             if let Some(w) = inner.wants.iter_mut().find(|(id, _)| *id == self.id) {
@@ -1275,6 +1298,9 @@ impl StreamReader {
             })?;
             if let Some(b) = &inner.blocks[idx] {
                 return Ok(b.clone());
+            }
+            if !self.cancels_on_drop && idx >= inner.limit {
+                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "past prefetch head"));
             }
             if let Some(e) = &inner.error {
                 return Err(io::Error::other(e.clone()));
@@ -1326,20 +1352,36 @@ impl Seek for StreamReader {
 /// fragment; seekable ones index every fragment first (i.e. effectively wait for the
 /// download). Opus ones are always seekable: WebM's index is at the start.
 pub fn decoder(shared: Arc<Shared>, seekable: bool) -> anyhow::Result<TrackDecoder> {
+    decoder_inner(shared, seekable, false)
+}
+
+/// Passive variant of [`decoder`] for off-thread head/tail audio analysis; never lifts
+/// prefetch limits or cancels background downloads when dropped.
+pub fn decoder_passive(shared: Arc<Shared>, seekable: bool) -> anyhow::Result<TrackDecoder> {
+    decoder_inner(shared, seekable, true)
+}
+
+fn decoder_inner(shared: Arc<Shared>, seekable: bool, passive: bool) -> anyhow::Result<TrackDecoder> {
+    let mk_reader = |s: Arc<Shared>| if passive { StreamReader::new_passive(s) } else { StreamReader::new(s) };
     if shared.dash_flac && shared.segments.is_some() {
-        return Ok(TrackDecoder::DashFlac(Box::new(crate::dash_flac::DashFlacSource::open(shared)?)));
+        let src = if passive {
+            crate::dash_flac::DashFlacSource::open_passive(shared)?
+        } else {
+            crate::dash_flac::DashFlacSource::open(shared)?
+        };
+        return Ok(TrackDecoder::DashFlac(Box::new(src)));
     }
     if let Some(starts) = shared.segments.clone() {
         let duration_ms = shared.duration_ms;
-        return Ok(TrackDecoder::Hls(Box::new(crate::hls::HlsSource::new(StreamReader::new(shared), starts, duration_ms)?)));
+        return Ok(TrackDecoder::Hls(Box::new(crate::hls::HlsSource::new(mk_reader(shared), starts, duration_ms)?)));
     }
     let size = shared.total;
     if shared.opus {
         let duration_ms = shared.duration_ms;
-        return Ok(TrackDecoder::Opus(Box::new(crate::opus::OpusSource::new(StreamReader::new(shared), size, duration_ms)?)));
+        return Ok(TrackDecoder::Opus(Box::new(crate::opus::OpusSource::new(mk_reader(shared), size, duration_ms)?)));
     }
     if shared.ext_lossless {
-        let reader = StreamReader::new(shared);
+        let reader = mk_reader(shared);
         let dec = rodio::Decoder::builder()
             .with_data(reader)
             .with_byte_len(size)
@@ -1353,7 +1395,7 @@ pub fn decoder(shared: Arc<Shared>, seekable: bool) -> anyhow::Result<TrackDecod
     // follow the audio (only a seekable reader gets to it). Without a VBR header, an
     // MP3's length is guessed from its first frames, and gapless trimming would cut
     // whatever runs past the guess.
-    let mut reader = StreamReader::new(shared);
+    let mut reader = mk_reader(shared);
     // Symphonia's ISO-MP4 demuxer ignores the `elst` edit list, leaving ~36 ms of leading
     // AAC priming silence and ~5-20 ms of trailing padding on YouTube's fragmented MP4s
     // (itag 140/141, including uploads and downloads). Read `elst` from `moov` so `Mp4Trim`
@@ -2092,5 +2134,54 @@ mod tests {
         dfla[16] = 0x80;
         dfla[30..34].copy_from_slice(&v24.to_be_bytes());
         assert_eq!(super::parse_flac_streaminfo(&dfla), Some((96_000, 2, 24)));
+    }
+
+    #[test]
+    fn passive_reader_drop_keeps_prefetch_alive_and_within_head_limit() {
+        use super::{BLOCK, FIRST};
+        let head = super::head_blocks();
+        let total = FIRST + BLOCK * 19;
+        let shared = super::Shared::new(total, 200_000, None, false, true);
+        for idx in 0..head {
+            shared.put_block(idx, bytes::Bytes::from(vec![idx as u8; 64]));
+        }
+
+        let mut passive = super::StreamReader::new_passive(shared.clone());
+        assert_eq!(passive.block_at(0).unwrap().len(), 64);
+        let past_head = passive.block_at(head).unwrap_err();
+        assert_eq!(past_head.kind(), std::io::ErrorKind::UnexpectedEof);
+        drop(passive);
+
+        assert!(!shared.is_cancelled());
+        {
+            let inner = shared.inner.lock().unwrap();
+            assert_eq!(inner.readers, 0);
+            assert_eq!(inner.limit, head);
+            assert!(inner.wants.is_empty());
+        }
+
+        let mut active = super::StreamReader::new(shared.clone());
+        {
+            let inner = shared.inner.lock().unwrap();
+            assert_eq!(inner.readers, 1);
+            assert_eq!(inner.limit, 20);
+        }
+        shared.put_block(head, bytes::Bytes::from(vec![0xAA; 64]));
+        assert_eq!(active.block_at(head).unwrap()[0], 0xAA);
+        drop(active);
+        assert!(shared.is_cancelled());
+    }
+
+    #[test]
+    fn passive_init_read_does_not_cancel_dash_flac_stream_on_drop() {
+        let starts = vec![0.0, 4.0, 8.0, 12.0];
+        let shared = super::Shared::segmented_dash_flac(starts, 12_000, false);
+        shared.put_block(0, bytes::Bytes::from_static(b"init-ftyp-moov"));
+        {
+            let mut r = super::StreamReader::new_passive(shared.clone());
+            assert_eq!(r.block_at(0).unwrap(), b"init-ftyp-moov"[..]);
+        }
+        assert!(!shared.is_cancelled());
+        assert_eq!(shared.inner.lock().unwrap().readers, 0);
     }
 }

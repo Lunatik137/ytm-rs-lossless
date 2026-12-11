@@ -30,9 +30,14 @@ struct DashSegmentReader {
 }
 
 impl DashSegmentReader {
-    fn new(shared: Arc<Shared>, init: Bytes, start_seg: usize, total_segs: usize) -> Self {
+    fn new(shared: Arc<Shared>, init: Bytes, start_seg: usize, total_segs: usize, passive: bool) -> Self {
+        let reader = if passive {
+            StreamReader::new_passive(shared)
+        } else {
+            StreamReader::new(shared)
+        };
         Self {
-            reader: StreamReader::new(shared),
+            reader,
             cur: init,
             off: 0,
             next_seg: start_seg,
@@ -90,22 +95,31 @@ pub struct DashFlacSource {
     pos: usize,
     skip: usize,
     duration: Option<Duration>,
+    passive: bool,
 }
 
 impl DashFlacSource {
     pub fn open(shared: Arc<Shared>) -> anyhow::Result<Self> {
+        Self::open_with_mode(shared, false)
+    }
+
+    pub fn open_passive(shared: Arc<Shared>) -> anyhow::Result<Self> {
+        Self::open_with_mode(shared, true)
+    }
+
+    fn open_with_mode(shared: Arc<Shared>, passive: bool) -> anyhow::Result<Self> {
         let starts = shared
             .segments
             .clone()
             .ok_or_else(|| anyhow::anyhow!("not a segmented DASH stream"))?;
         anyhow::ensure!(starts.len() >= 2, "DASH stream needs init + at least 1 media segment");
 
-        let init = StreamReader::new(shared.clone())
+        let init = StreamReader::new_passive(shared.clone())
             .block_at(0)
             .map_err(|e| anyhow::anyhow!("DASH init segment failed: {e}"))?;
 
         let (format, decoder, track_id, mut rate, mut channels) =
-            open_pipeline(shared.clone(), init.clone(), 1, starts.len())?;
+            open_pipeline(shared.clone(), init.clone(), 1, starts.len(), passive)?;
 
         let duration = (shared.duration_ms > 0).then(|| Duration::from_millis(shared.duration_ms));
         let mut src = Self {
@@ -122,6 +136,7 @@ impl DashFlacSource {
             pos: 0,
             skip: 0,
             duration,
+            passive,
         };
         anyhow::ensure!(src.refill(), "DASH FLAC stream produced no audio");
         if src.rate == 0 || src.channels == 0 {
@@ -177,8 +192,9 @@ fn open_pipeline(
     init: Bytes,
     start_seg: usize,
     total_segs: usize,
+    passive: bool,
 ) -> anyhow::Result<(Box<dyn FormatReader>, Box<dyn Decoder>, u32, u32, u16)> {
-    let reader = DashSegmentReader::new(shared, init, start_seg, total_segs);
+    let reader = DashSegmentReader::new(shared, init, start_seg, total_segs, passive);
     let mss = MediaSourceStream::new(Box::new(reader), Default::default());
     let mut hint = Hint::new();
     hint.with_extension("mp4");
@@ -244,7 +260,7 @@ impl rodio::Source for DashFlacSource {
         let seg_start = self.starts[seg_idx];
 
         let (format, decoder, track_id, rate, channels) =
-            open_pipeline(self.shared.clone(), self.init.clone(), seg_idx, self.starts.len())
+            open_pipeline(self.shared.clone(), self.init.clone(), seg_idx, self.starts.len(), self.passive)
                 .map_err(|e| rodio::source::SeekError::Other(Arc::new(io::Error::other(e.to_string()))))?;
 
         self.format = format;

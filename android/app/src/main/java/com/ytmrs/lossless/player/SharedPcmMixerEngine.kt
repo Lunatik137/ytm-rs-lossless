@@ -243,15 +243,30 @@ internal class SharedPcmMixerEngine(
         protectHeadroomFlag = protect
     }
 
-    fun activateSlot(index: Int) {
+    fun activateSlot(index: Int, preserveRecovery: Boolean = false) {
         synchronized(controlLock) {
             activeSchedule = null
-            postMixRecoveryFrames = 0L
+            if (!(preserveRecovery && activeSlotIndex == index && slots[index].role == DeckRole.ACTIVE)) {
+                postMixRecoveryFrames = 0L
+            }
             activeSlotIndex = index
             slots[index].role = DeckRole.ACTIVE
             slots[1 - index].role = DeckRole.IDLE
         }
     }
+
+    @androidx.annotation.VisibleForTesting
+    internal fun seedPostMixRecoveryForTest(slotIndex: Int, recoveryFrames: Long) {
+        synchronized(controlLock) {
+            activeSlotIndex = slotIndex
+            slots[slotIndex].role = DeckRole.ACTIVE
+            slots[1 - slotIndex].role = DeckRole.IDLE
+            postMixRecoveryFrames = recoveryFrames
+        }
+    }
+
+    @androidx.annotation.VisibleForTesting
+    internal fun remainingPostMixRecoveryFrames(): Long = postMixRecoveryFrames
 
     fun scheduleMix(
         token: MixPrepareToken,

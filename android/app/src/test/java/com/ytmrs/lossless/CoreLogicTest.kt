@@ -896,4 +896,19 @@ class CoreLogicTest {
         engine.resetTelemetry()
         assertEquals(0L, engine.stabilityTelemetry().totalBlocksRendered)
     }
+
+    @Test
+    fun postSwapRecoveryAndMediaIdGuardPreventDoubleSkip() {
+        val engine = com.ytmrs.lossless.player.SharedPcmMixerEngine()
+        engine.seedPostMixRecoveryForTest(slotIndex = 1, recoveryFrames = 192_000L)
+        engine.activateSlot(1, preserveRecovery = true)
+        assertEquals(192_000L, engine.remainingPostMixRecoveryFrames())
+        engine.activateSlot(1, preserveRecovery = false)
+        assertEquals(0L, engine.remainingPostMixRecoveryFrames())
+
+        assertFalse(com.ytmrs.lossless.player.PlayerViewModel.shouldTickAutoMixForMedia("track-A", "track-B"))
+        assertFalse(com.ytmrs.lossless.player.PlayerViewModel.shouldTickAutoMixForMedia(null, "track-B"))
+        assertFalse(com.ytmrs.lossless.player.PlayerViewModel.shouldTickAutoMixForMedia("track-B", null))
+        assertTrue(com.ytmrs.lossless.player.PlayerViewModel.shouldTickAutoMixForMedia("track-B", "track-B"))
+    }
 }

@@ -648,7 +648,7 @@ object AutoMixDeckBridge {
         usePcmGain = protectHeadroom
         sharedMixerEnabled = sharedMixerSetting
         if (wasSharedMix) {
-            deckSlots[newActive]?.let { mixerEngine?.activateSlot(it) }
+            deckSlots[newActive]?.let { mixerEngine?.activateSlot(it, preserveRecovery = true) }
         }
         newActive.volume = AutoMixPlanner.playbackLevel(protectHeadroom)
         newActive.playbackParameters = PlaybackParameters(baseSpeed, 1f)

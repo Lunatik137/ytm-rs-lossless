@@ -285,6 +285,9 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
                 entries.filterNot { it.track == null && it.query.trim().equals(q, ignoreCase = true) }
             }
         }
+
+        internal fun shouldTickAutoMixForMedia(activeMediaId: String?, currentTrackId: String?): Boolean =
+            !activeMediaId.isNullOrBlank() && activeMediaId == currentTrackId
     }
 
     init {
@@ -502,31 +505,37 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
                     else -> 250L
                 }
                 if (mc != null && !st.isResolving) {
-                    val pos = mc.currentPosition.coerceAtLeast(0L)
-                    val playerDur = mc.duration.takeIf { it > 0L }
-                    if (manualSeek != null && mc.playbackState == Player.STATE_READY) finishSeekMeasurement(mc)
-
-                    // A-B Loop enforcement
-                    val abA = st.abLoopStartMs
-                    val abB = st.abLoopEndMs
-                    if (abA != null && abB != null && abB > abA + 500L && pos >= abB && mc.isPlaying) {
-                        mc.seekTo(abA)
-                    }
-
-                    val fallbackDur = st.currentTrack?.effectiveDurationSec?.toLong()?.times(1000L) ?: 0L
-                    val dur = playerDur ?: st.durationMs.takeIf { it > 0L } ?: fallbackDur
-                    _ui.update { cur ->
-                        cur.copy(
-                            positionMs = if (dur > 0L) pos.coerceIn(0L, dur) else pos,
-                            durationMs = dur
-                        )
-                    }
-
                     val active = AutoMixDeckBridge.currentPrimary() ?: mc
-                    if (active.playbackState == Player.STATE_ENDED && active.currentMediaItem?.mediaId == st.currentTrack?.id &&
-                        active.playWhenReady && !AutoMixDeckBridge.isMixing()) dispatchTrackEnded()
-                    if (mc.isPlaying || (awaitingRadioAtEnd && mc.playWhenReady)) extendRadioQueue()
-                    tickAutoMixCoordinator(_ui.value, pos, dur)
+                    val mediaMatches = shouldTickAutoMixForMedia(active.currentMediaItem?.mediaId, st.currentTrack?.id)
+                    if (mediaMatches) {
+                        val pos = active.currentPosition.coerceAtLeast(0L)
+                        val playerDur = active.duration.takeIf { it > 0L }
+                        if (manualSeek != null && active.playbackState == Player.STATE_READY) finishSeekMeasurement(active)
+
+                        // A-B Loop enforcement
+                        val abA = st.abLoopStartMs
+                        val abB = st.abLoopEndMs
+                        if (abA != null && abB != null && abB > abA + 500L && pos >= abB && active.isPlaying) {
+                            mc.seekTo(abA)
+                        }
+
+                        val fallbackDur = st.currentTrack?.effectiveDurationSec?.toLong()?.times(1000L) ?: 0L
+                        val dur = playerDur ?: st.durationMs.takeIf { it > 0L } ?: fallbackDur
+                        _ui.update { cur ->
+                            cur.copy(
+                                positionMs = if (dur > 0L) pos.coerceIn(0L, dur) else pos,
+                                durationMs = dur
+                            )
+                        }
+
+                        if (active.playbackState == Player.STATE_ENDED && active.playWhenReady &&
+                            !AutoMixDeckBridge.isMixing()
+                        ) dispatchTrackEnded()
+                        if (active.isPlaying || (awaitingRadioAtEnd && active.playWhenReady)) extendRadioQueue()
+                        tickAutoMixCoordinator(_ui.value, pos, dur)
+                    } else if (AutoMixDeckBridge.isMixing()) {
+                        tickAutoMixCoordinator(st, 0L, st.durationMs)
+                    }
                 }
 
                 // Sleep timer countdown
@@ -847,6 +856,10 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         preparedLocalPcm = null
 
         _ui.update { cur ->
+            val promotedPos = AutoMixDeckBridge.currentPrimary()
+                ?.takeIf { shouldTickAutoMixForMedia(it.currentMediaItem?.mediaId, nextTrack.id) }
+                ?.currentPosition?.coerceAtLeast(0L)
+                ?: 0L
             cur.copy(
                 queueIndex = preparedNextIdx,
                 queueVersion = cur.queueVersion + 1L,
@@ -854,7 +867,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
                 isResolving = false,
                 isBuffering = false,
                 durationMs = newDur,
-                positionMs = controller?.currentPosition?.coerceAtLeast(0L) ?: 0L,
+                positionMs = promotedPos,
                 activeAudio = stream,
                 qualityBadge = stream.qualityBadge(),
                 sourceLabel = stream.sourceLabel,
