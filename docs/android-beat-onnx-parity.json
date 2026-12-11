@@ -1,0 +1,1924 @@
+{
+  "summary": {
+    "rows": 24,
+    "all_equal": 24,
+    "held_out_rows": 12,
+    "onnx_median_ms": 525.9549000184052,
+    "torch_median_ms": 571.32529997034
+  },
+  "file_sizes": {
+    "beat_this.onnx": 81935641,
+    "logmel.onnx": 4469774,
+    "checkpoint": 81058141
+  },
+  "onnxruntime": "1.32.0",
+  "torch": "2.15.0+cpu",
+  "tracks": [
+    {
+      "file": "groove-00.wav",
+      "split": "train",
+      "meter": "6-8",
+      "onnx_ms": 510.78999997116625,
+      "torch_ms": 587.93959999457,
+      "onnx_cpu_ms": 2218.75,
+      "torch_cpu_ms": 2046.875,
+      "same_events": [
+        true,
+        true
+      ],
+      "max_logit_error": [
+        3.886222839355469e-05,
+        3.886222839355469e-05
+      ],
+      "truth_metrics": [
+        {
+          "f1": 0.4878048780487805,
+          "matched": 10,
+          "median_error_ms": 15.000000000001457,
+          "reference_count": 31
+        },
+        {
+          "f1": 0.75,
+          "matched": 3,
+          "median_error_ms": 29.99999999999936,
+          "reference_count": 5
+        }
+      ]
+    },
+    {
+      "file": "groove-01.wav",
+      "split": "train",
+      "meter": "6-8",
+      "onnx_ms": 456.7358000203967,
+      "torch_ms": 459.4924000557512,
+      "onnx_cpu_ms": 2218.75,
+      "torch_cpu_ms": 1765.625,
+      "same_events": [
+        true,
+        true
+      ],
+      "max_logit_error": [
+        4.6253204345703125e-05,
+        3.349781036376953e-05
+      ],
+      "truth_metrics": [
+        {
+          "f1": 0.5,
+          "matched": 9,
+          "median_error_ms": 28.56950000000147,
+          "reference_count": 27
+        },
+        {
+          "f1": 1.0,
+          "matched": 4,
+          "median_error_ms": 31.42750000000083,
+          "reference_count": 4
+        }
+      ]
+    },
+    {
+      "file": "groove-02.wav",
+      "split": "train",
+      "meter": "4-4",
+      "onnx_ms": 471.95839998312294,
+      "torch_ms": 424.23940007574856,
+      "onnx_cpu_ms": 2109.375,
+      "torch_cpu_ms": 1640.625,
+      "same_events": [
+        true,
+        true
+      ],
+      "max_logit_error": [
+        7.152557373046875e-05,
+        7.724761962890625e-05
+      ],
+      "truth_metrics": [
+        {
+          "f1": 1.0,
+          "matched": 23,
+          "median_error_ms": 17.974999999994523,
+          "reference_count": 23
+        },
+        {
+          "f1": 1.0,
+          "matched": 5,
+          "median_error_ms": 21.70000000000094,
+          "reference_count": 5
+        }
+      ]
+    },
+    {
+      "file": "groove-03.wav",
+      "split": "train",
+      "meter": "4-4",
+      "onnx_ms": 437.0952999452129,
+      "torch_ms": 451.4420999912545,
+      "onnx_cpu_ms": 2296.875,
+      "torch_cpu_ms": 1625.0,
+      "same_events": [
+        true,
+        true
+      ],
+      "max_logit_error": [
+        2.574920654296875e-05,
+        2.002716064453125e-05
+      ],
+      "truth_metrics": [
+        {
+          "f1": 1.0,
+          "matched": 26,
+          "median_error_ms": 8.889999999999787,
+          "reference_count": 26
+        },
+        {
+          "f1": 1.0,
+          "matched": 6,
+          "median_error_ms": 8.887999999998897,
+          "reference_count": 6
+        }
+      ]
+    },
+    {
+      "file": "groove-04.wav",
+      "split": "train",
+      "meter": "4-4",
+      "onnx_ms": 435.4601999511942,
+      "torch_ms": 427.7854999527335,
+      "onnx_cpu_ms": 2281.25,
+      "torch_cpu_ms": 1562.5,
+      "same_events": [
+        true,
+        true
+      ],
+      "max_logit_error": [
+        4.2438507080078125e-05,
+        4.0531158447265625e-05
+      ],
+      "truth_metrics": [
+        {
+          "f1": 1.0,
+          "matched": 17,
+          "median_error_ms": 13.336000000001569,
+          "reference_count": 17
+        },
+        {
+          "f1": 0.6666666666666666,
+          "matched": 4,
+          "median_error_ms": 16.67000000000174,
+          "reference_count": 4
+        }
+      ]
+    },
+    {
+      "file": "groove-05.wav",
+      "split": "train",
+      "meter": "4-4",
+      "onnx_ms": 454.4928000541404,
+      "torch_ms": 432.07870004698634,
+      "onnx_cpu_ms": 2015.625,
+      "torch_cpu_ms": 1593.75,
+      "same_events": [
+        true,
+        true
+      ],
+      "max_logit_error": [
+        3.3855438232421875e-05,
+        3.409385681152344e-05
+      ],
+      "truth_metrics": [
+        {
+          "f1": 1.0,
+          "matched": 18,
+          "median_error_ms": 17.093000000000025,
+          "reference_count": 18
+        },
+        {
+          "f1": 1.0,
+          "matched": 4,
+          "median_error_ms": 20.644000000006102,
+          "reference_count": 4
+        }
+      ]
+    },
+    {
+      "file": "groove-06.wav",
+      "split": "validation",
+      "meter": "4-4",
+      "onnx_ms": 463.8575999997556,
+      "torch_ms": 438.4252999443561,
+      "onnx_cpu_ms": 2359.375,
+      "torch_cpu_ms": 1703.125,
+      "same_events": [
+        true,
+        true
+      ],
+      "max_logit_error": [
+        3.4809112548828125e-05,
+        3.5762786865234375e-05
+      ],
+      "truth_metrics": [
+        {
+          "f1": 1.0,
+          "matched": 18,
+          "median_error_ms": 10.52600000000159,
+          "reference_count": 18
+        },
+        {
+          "f1": 1.0,
+          "matched": 4,
+          "median_error_ms": 9.474000000000427,
+          "reference_count": 4
+        }
+      ]
+    },
+    {
+      "file": "groove-07.wav",
+      "split": "validation",
+      "meter": "4-4",
+      "onnx_ms": 547.8289000457153,
+      "torch_ms": 473.53809990454465,
+      "onnx_cpu_ms": 2156.25,
+      "torch_cpu_ms": 1859.375,
+      "same_events": [
+        true,
+        true
+      ],
+      "max_logit_error": [
+        4.291534423828125e-05,
+        2.384185791015625e-05
+      ],
+      "truth_metrics": [
+        {
+          "f1": 1.0,
+          "matched": 20,
+          "median_error_ms": 18.56500000000061,
+          "reference_count": 20
+        },
+        {
+          "f1": 1.0,
+          "matched": 5,
+          "median_error_ms": 17.13600000000426,
+          "reference_count": 5
+        }
+      ]
+    },
+    {
+      "file": "groove-08.wav",
+      "split": "validation",
+      "meter": "4-4",
+      "onnx_ms": 574.7805000282824,
+      "torch_ms": 483.43570006545633,
+      "onnx_cpu_ms": 2468.75,
+      "torch_cpu_ms": 1859.375,
+      "same_events": [
+        true,
+        true
+      ],
+      "max_logit_error": [
+        3.24249267578125e-05,
+        2.6702880859375e-05
+      ],
+      "truth_metrics": [
+        {
+          "f1": 1.0,
+          "matched": 18,
+          "median_error_ms": 8.431000000002076,
+          "reference_count": 18
+        },
+        {
+          "f1": 1.0,
+          "matched": 4,
+          "median_error_ms": 10.531999999998654,
+          "reference_count": 4
+        }
+      ]
+    },
+    {
+      "file": "groove-09.wav",
+      "split": "validation",
+      "meter": "4-4",
+      "onnx_ms": 541.1216000793502,
+      "torch_ms": 488.6718000052497,
+      "onnx_cpu_ms": 2125.0,
+      "torch_cpu_ms": 1906.25,
+      "same_events": [
+        true,
+        true
+      ],
+      "max_logit_error": [
+        2.384185791015625e-05,
+        2.002716064453125e-05
+      ],
+      "truth_metrics": [
+        {
+          "f1": 1.0,
+          "matched": 26,
+          "median_error_ms": 15.550000000000619,
+          "reference_count": 26
+        },
+        {
+          "f1": 1.0,
+          "matched": 6,
+          "median_error_ms": 14.440000000000452,
+          "reference_count": 6
+        }
+      ]
+    },
+    {
+      "file": "groove-10.wav",
+      "split": "validation",
+      "meter": "4-4",
+      "onnx_ms": 448.8228999543935,
+      "torch_ms": 470.99040006287396,
+      "onnx_cpu_ms": 2203.125,
+      "torch_cpu_ms": 1859.375,
+      "same_events": [
+        true,
+        true
+      ],
+      "max_logit_error": [
+        3.147125244140625e-05,
+        1.9073486328125e-05
+      ],
+      "truth_metrics": [
+        {
+          "f1": 1.0,
+          "matched": 36,
+          "median_error_ms": 19.564000000002135,
+          "reference_count": 36
+        },
+        {
+          "f1": 1.0,
+          "matched": 9,
+          "median_error_ms": 25.21600000000568,
+          "reference_count": 9
+        }
+      ]
+    },
+    {
+      "file": "groove-11.wav",
+      "split": "validation",
+      "meter": "4-4",
+      "onnx_ms": 527.8107000049204,
+      "torch_ms": 463.3380000013858,
+      "onnx_cpu_ms": 2296.875,
+      "torch_cpu_ms": 1843.75,
+      "same_events": [
+        true,
+        true
+      ],
+      "max_logit_error": [
+        2.4318695068359375e-05,
+        1.811981201171875e-05
+      ],
+      "truth_metrics": [
+        {
+          "f1": 1.0,
+          "matched": 27,
+          "median_error_ms": 23.374999999994373,
+          "reference_count": 27
+        },
+        {
+          "f1": 1.0,
+          "matched": 6,
+          "median_error_ms": 25.629999999996933,
+          "reference_count": 6
+        }
+      ]
+    },
+    {
+      "file": "groove-12.wav",
+      "split": "test",
+      "meter": "4-4",
+      "onnx_ms": 511.64050004445016,
+      "torch_ms": 742.8631000220776,
+      "onnx_cpu_ms": 2531.25,
+      "torch_cpu_ms": 2281.25,
+      "same_events": [
+        true,
+        true
+      ],
+      "max_logit_error": [
+        2.574920654296875e-05,
+        1.430511474609375e-05
+      ],
+      "truth_metrics": [
+        {
+          "f1": 1.0,
+          "matched": 20,
+          "median_error_ms": 32.85199999999988,
+          "reference_count": 20
+        },
+        {
+          "f1": 1.0,
+          "matched": 5,
+          "median_error_ms": 28.568000000000815,
+          "reference_count": 5
+        }
+      ]
+    },
+    {
+      "file": "groove-13.wav",
+      "split": "test",
+      "meter": "4-4",
+      "onnx_ms": 574.8828999930993,
+      "torch_ms": 560.3483999148011,
+      "onnx_cpu_ms": 2687.5,
+      "torch_cpu_ms": 2187.5,
+      "same_events": [
+        true,
+        true
+      ],
+      "max_logit_error": [
+        3.814697265625e-05,
+        3.314018249511719e-05
+      ],
+      "truth_metrics": [
+        {
+          "f1": 1.0,
+          "matched": 20,
+          "median_error_ms": 7.147999999998156,
+          "reference_count": 20
+        },
+        {
+          "f1": 1.0,
+          "matched": 5,
+          "median_error_ms": 5.716000000000054,
+          "reference_count": 5
+        }
+      ]
+    },
+    {
+      "file": "groove-14.wav",
+      "split": "test",
+      "meter": "4-4",
+      "onnx_ms": 628.690900048241,
+      "torch_ms": 515.1314000831917,
+      "onnx_cpu_ms": 2750.0,
+      "torch_cpu_ms": 2015.625,
+      "same_events": [
+        true,
+        true
+      ],
+      "max_logit_error": [
+        2.193450927734375e-05,
+        1.2159347534179688e-05
+      ],
+      "truth_metrics": [
+        {
+          "f1": 1.0,
+          "matched": 20,
+          "median_error_ms": 12.355000000002336,
+          "reference_count": 20
+        },
+        {
+          "f1": 1.0,
+          "matched": 5,
+          "median_error_ms": 15.300000000010527,
+          "reference_count": 5
+        }
+      ]
+    },
+    {
+      "file": "groove-15.wav",
+      "split": "test",
+      "meter": "4-4",
+      "onnx_ms": 599.631299963221,
+      "torch_ms": 582.3022000258788,
+      "onnx_cpu_ms": 2640.625,
+      "torch_cpu_ms": 1890.625,
+      "same_events": [
+        true,
+        true
+      ],
+      "max_logit_error": [
+        5.626678466796875e-05,
+        2.002716064453125e-05
+      ],
+      "truth_metrics": [
+        {
+          "f1": 1.0,
+          "matched": 20,
+          "median_error_ms": 15.887500000002497,
+          "reference_count": 20
+        },
+        {
+          "f1": 1.0,
+          "matched": 5,
+          "median_error_ms": 15.300000000001646,
+          "reference_count": 5
+        }
+      ]
+    },
+    {
+      "file": "groove-16.wav",
+      "split": "test",
+      "meter": "4-4",
+      "onnx_ms": 673.0769999558106,
+      "torch_ms": 638.3148999884725,
+      "onnx_cpu_ms": 2984.375,
+      "torch_cpu_ms": 2421.875,
+      "same_events": [
+        true,
+        true
+      ],
+      "max_logit_error": [
+        3.24249267578125e-05,
+        3.743171691894531e-05
+      ],
+      "truth_metrics": [
+        {
+          "f1": 1.0,
+          "matched": 18,
+          "median_error_ms": 21.57949999999076,
+          "reference_count": 18
+        },
+        {
+          "f1": 1.0,
+          "matched": 4,
+          "median_error_ms": 15.789999999990645,
+          "reference_count": 4
+        }
+      ]
+    },
+    {
+      "file": "groove-17.wav",
+      "split": "test",
+      "meter": "4-4",
+      "onnx_ms": 504.57609992008656,
+      "torch_ms": 586.0129999928176,
+      "onnx_cpu_ms": 2484.375,
+      "torch_cpu_ms": 2234.375,
+      "same_events": [
+        true,
+        true
+      ],
+      "max_logit_error": [
+        6.580352783203125e-05,
+        3.719329833984375e-05
+      ],
+      "truth_metrics": [
+        {
+          "f1": 1.0,
+          "matched": 26,
+          "median_error_ms": 13.329999999999288,
+          "reference_count": 26
+        },
+        {
+          "f1": 1.0,
+          "matched": 6,
+          "median_error_ms": 12.216000000000005,
+          "reference_count": 6
+        }
+      ]
+    },
+    {
+      "file": "groove-18.wav",
+      "split": "test",
+      "meter": "4-4",
+      "onnx_ms": 523.8017999799922,
+      "torch_ms": 604.3562999693677,
+      "onnx_cpu_ms": 2609.375,
+      "torch_cpu_ms": 2062.5,
+      "same_events": [
+        true,
+        true
+      ],
+      "max_logit_error": [
+        4.76837158203125e-05,
+        2.47955322265625e-05
+      ],
+      "truth_metrics": [
+        {
+          "f1": 1.0,
+          "matched": 27,
+          "median_error_ms": 10.425000000003237,
+          "reference_count": 27
+        },
+        {
+          "f1": 1.0,
+          "matched": 6,
+          "median_error_ms": 3.9060000000015194,
+          "reference_count": 6
+        }
+      ]
+    },
+    {
+      "file": "groove-19.wav",
+      "split": "test",
+      "meter": "4-4",
+      "onnx_ms": 467.79979998245835,
+      "torch_ms": 628.3434999641031,
+      "onnx_cpu_ms": 2250.0,
+      "torch_cpu_ms": 2296.875,
+      "same_events": [
+        true,
+        true
+      ],
+      "max_logit_error": [
+        4.57763671875e-05,
+        2.47955322265625e-05
+      ],
+      "truth_metrics": [
+        {
+          "f1": 1.0,
+          "matched": 19,
+          "median_error_ms": 3.552713678800501e-12,
+          "reference_count": 19
+        },
+        {
+          "f1": 1.0,
+          "matched": 4,
+          "median_error_ms": 10.000000000001119,
+          "reference_count": 4
+        }
+      ]
+    },
+    {
+      "file": "groove-20.wav",
+      "split": "test",
+      "meter": "4-4",
+      "onnx_ms": 526.8247000640258,
+      "torch_ms": 554.4518999522552,
+      "onnx_cpu_ms": 2593.75,
+      "torch_cpu_ms": 1984.375,
+      "same_events": [
+        true,
+        true
+      ],
+      "max_logit_error": [
+        5.53131103515625e-05,
+        2.8133392333984375e-05
+      ],
+      "truth_metrics": [
+        {
+          "f1": 0.10256410256410256,
+          "matched": 2,
+          "median_error_ms": 12.49999999999929,
+          "reference_count": 18
+        },
+        {
+          "f1": 0.0,
+          "matched": 0,
+          "median_error_ms": null,
+          "reference_count": 4
+        }
+      ]
+    },
+    {
+      "file": "groove-21.wav",
+      "split": "test",
+      "meter": "4-4",
+      "onnx_ms": 502.54759995732456,
+      "torch_ms": 555.4664999945089,
+      "onnx_cpu_ms": 2468.75,
+      "torch_cpu_ms": 2125.0,
+      "same_events": [
+        true,
+        true
+      ],
+      "max_logit_error": [
+        3.4332275390625e-05,
+        1.4424324035644531e-05
+      ],
+      "truth_metrics": [
+        {
+          "f1": 1.0,
+          "matched": 20,
+          "median_error_ms": 9.9955000000006,
+          "reference_count": 20
+        },
+        {
+          "f1": 1.0,
+          "matched": 5,
+          "median_error_ms": 14.284000000000407,
+          "reference_count": 5
+        }
+      ]
+    },
+    {
+      "file": "groove-22.wav",
+      "split": "test",
+      "meter": "4-4",
+      "onnx_ms": 579.7498999163508,
+      "torch_ms": 524.2443999741226,
+      "onnx_cpu_ms": 2765.625,
+      "torch_cpu_ms": 2062.5,
+      "same_events": [
+        true,
+        true
+      ],
+      "max_logit_error": [
+        3.0517578125e-05,
+        2.4318695068359375e-05
+      ],
+      "truth_metrics": [
+        {
+          "f1": 1.0,
+          "matched": 20,
+          "median_error_ms": 14.702499999999397,
+          "reference_count": 20
+        },
+        {
+          "f1": 1.0,
+          "matched": 5,
+          "median_error_ms": 24.699999999999278,
+          "reference_count": 5
+        }
+      ]
+    },
+    {
+      "file": "groove-23.wav",
+      "split": "test",
+      "meter": "4-4",
+      "onnx_ms": 525.0850999727845,
+      "torch_ms": 497.4133000941947,
+      "onnx_cpu_ms": 2500.0,
+      "torch_cpu_ms": 1890.625,
+      "same_events": [
+        true,
+        true
+      ],
+      "max_logit_error": [
+        1.430511474609375e-05,
+        1.049041748046875e-05
+      ],
+      "truth_metrics": [
+        {
+          "f1": 1.0,
+          "matched": 20,
+          "median_error_ms": 18.566500000000374,
+          "reference_count": 20
+        },
+        {
+          "f1": 1.0,
+          "matched": 5,
+          "median_error_ms": 11.41999999999932,
+          "reference_count": 5
+        }
+      ]
+    }
+  ],
+  "gtzan": [
+    {
+      "track": "gtzan_blues_00009",
+      "genre": "blues",
+      "edge": "head",
+      "onnx_ms": 435.7619999209419,
+      "torch_ms": 471.67540004011244,
+      "same_events": [
+        true,
+        true
+      ],
+      "max_logit_error": [
+        1.4543533325195312e-05,
+        1.33514404296875e-05
+      ],
+      "truth_metrics": [
+        {
+          "f1": 0.8125,
+          "matched": 13,
+          "median_error_ms": 11.999999999998678,
+          "reference_count": 16
+        },
+        {
+          "f1": 0.0,
+          "matched": 0,
+          "median_error_ms": null,
+          "reference_count": 4
+        }
+      ]
+    },
+    {
+      "track": "gtzan_blues_00009",
+      "genre": "blues",
+      "edge": "tail",
+      "onnx_ms": 434.1272000456229,
+      "torch_ms": 477.02750004827976,
+      "same_events": [
+        true,
+        true
+      ],
+      "max_logit_error": [
+        1.4781951904296875e-05,
+        1.2159347534179688e-05
+      ],
+      "truth_metrics": [
+        {
+          "f1": 0.9032258064516129,
+          "matched": 14,
+          "median_error_ms": 15.999999999998238,
+          "reference_count": 15
+        },
+        {
+          "f1": 0.5,
+          "matched": 3,
+          "median_error_ms": 11.999999999999567,
+          "reference_count": 4
+        }
+      ]
+    },
+    {
+      "track": "gtzan_blues_00023",
+      "genre": "blues",
+      "edge": "head",
+      "onnx_ms": 410.5429999763146,
+      "torch_ms": 496.61310005467385,
+      "same_events": [
+        true,
+        true
+      ],
+      "max_logit_error": [
+        1.4781951904296875e-05,
+        1.4781951904296875e-05
+      ],
+      "truth_metrics": [
+        {
+          "f1": 0.972972972972973,
+          "matched": 18,
+          "median_error_ms": 10.499999999999954,
+          "reference_count": 18
+        },
+        {
+          "f1": 1.0,
+          "matched": 5,
+          "median_error_ms": 10.999999999999233,
+          "reference_count": 5
+        }
+      ]
+    },
+    {
+      "track": "gtzan_blues_00023",
+      "genre": "blues",
+      "edge": "tail",
+      "onnx_ms": 442.9187999339774,
+      "torch_ms": 470.5471000634134,
+      "same_events": [
+        true,
+        true
+      ],
+      "max_logit_error": [
+        1.2636184692382812e-05,
+        1.3828277587890625e-05
+      ],
+      "truth_metrics": [
+        {
+          "f1": 0.45,
+          "matched": 9,
+          "median_error_ms": 21.00000000000035,
+          "reference_count": 18
+        },
+        {
+          "f1": 0.0,
+          "matched": 0,
+          "median_error_ms": null,
+          "reference_count": 4
+        }
+      ]
+    },
+    {
+      "track": "gtzan_classical_00052",
+      "genre": "classical",
+      "edge": "head",
+      "onnx_ms": 432.13019997347146,
+      "torch_ms": 484.76170003414154,
+      "same_events": [
+        true,
+        true
+      ],
+      "max_logit_error": [
+        4.00543212890625e-05,
+        2.2411346435546875e-05
+      ],
+      "truth_metrics": [
+        {
+          "f1": 0.6666666666666666,
+          "matched": 30,
+          "median_error_ms": 31.999999999999808,
+          "reference_count": 30
+        },
+        {
+          "f1": 0.5853658536585366,
+          "matched": 12,
+          "median_error_ms": 33.500000000000306,
+          "reference_count": 15
+        }
+      ]
+    },
+    {
+      "track": "gtzan_classical_00052",
+      "genre": "classical",
+      "edge": "tail",
+      "onnx_ms": 443.77949996851385,
+      "torch_ms": 498.14619997050613,
+      "same_events": [
+        true,
+        true
+      ],
+      "max_logit_error": [
+        4.482269287109375e-05,
+        4.0650367736816406e-05
+      ],
+      "truth_metrics": [
+        {
+          "f1": 1.0,
+          "matched": 31,
+          "median_error_ms": 17.999999999998906,
+          "reference_count": 31
+        },
+        {
+          "f1": 0.7567567567567568,
+          "matched": 14,
+          "median_error_ms": 17.50000000000074,
+          "reference_count": 15
+        }
+      ]
+    },
+    {
+      "track": "gtzan_classical_00041",
+      "genre": "classical",
+      "edge": "head",
+      "onnx_ms": 402.15999993961304,
+      "torch_ms": 460.5893000261858,
+      "same_events": [
+        true,
+        true
+      ],
+      "max_logit_error": [
+        5.7220458984375e-06,
+        7.152557373046875e-06
+      ],
+      "truth_metrics": [
+        {
+          "f1": 0.2,
+          "matched": 2,
+          "median_error_ms": 43.499999999999204,
+          "reference_count": 10
+        },
+        {
+          "f1": 0.0,
+          "matched": 0,
+          "median_error_ms": null,
+          "reference_count": 2
+        }
+      ]
+    },
+    {
+      "track": "gtzan_classical_00041",
+      "genre": "classical",
+      "edge": "tail",
+      "onnx_ms": 511.3702000817284,
+      "torch_ms": 541.7844000039622,
+      "same_events": [
+        true,
+        true
+      ],
+      "max_logit_error": [
+        5.7220458984375e-06,
+        5.7220458984375e-06
+      ],
+      "truth_metrics": [
+        {
+          "f1": 0.125,
+          "matched": 1,
+          "median_error_ms": 1.000000000000334,
+          "reference_count": 11
+        },
+        {
+          "f1": 0.5,
+          "matched": 1,
+          "median_error_ms": 1.000000000000334,
+          "reference_count": 2
+        }
+      ]
+    },
+    {
+      "track": "gtzan_country_00024",
+      "genre": "country",
+      "edge": "head",
+      "onnx_ms": 521.869899937883,
+      "torch_ms": 552.8189000906423,
+      "same_events": [
+        true,
+        true
+      ],
+      "max_logit_error": [
+        7.867813110351562e-06,
+        8.58306884765625e-06
+      ],
+      "truth_metrics": [
+        {
+          "f1": 1.0,
+          "matched": 25,
+          "median_error_ms": 8.000000000000007,
+          "reference_count": 25
+        },
+        {
+          "f1": 0.9230769230769231,
+          "matched": 6,
+          "median_error_ms": 6.999999999999673,
+          "reference_count": 6
+        }
+      ]
+    },
+    {
+      "track": "gtzan_country_00024",
+      "genre": "country",
+      "edge": "tail",
+      "onnx_ms": 613.3133000694215,
+      "torch_ms": 603.2530000666156,
+      "same_events": [
+        true,
+        true
+      ],
+      "max_logit_error": [
+        2.574920654296875e-05,
+        1.621246337890625e-05
+      ],
+      "truth_metrics": [
+        {
+          "f1": 1.0,
+          "matched": 25,
+          "median_error_ms": 11.00000000000012,
+          "reference_count": 25
+        },
+        {
+          "f1": 1.0,
+          "matched": 6,
+          "median_error_ms": 11.500000000000288,
+          "reference_count": 6
+        }
+      ]
+    },
+    {
+      "track": "gtzan_country_00029",
+      "genre": "country",
+      "edge": "head",
+      "onnx_ms": 457.7824999578297,
+      "torch_ms": 1579.012700007297,
+      "same_events": [
+        true,
+        true
+      ],
+      "max_logit_error": [
+        1.430511474609375e-05,
+        1.1920928955078125e-05
+      ],
+      "truth_metrics": [
+        {
+          "f1": 0.9714285714285714,
+          "matched": 17,
+          "median_error_ms": 29.000000000000025,
+          "reference_count": 18
+        },
+        {
+          "f1": 0.6153846153846154,
+          "matched": 4,
+          "median_error_ms": 24.99999999999991,
+          "reference_count": 5
+        }
+      ]
+    },
+    {
+      "track": "gtzan_country_00029",
+      "genre": "country",
+      "edge": "tail",
+      "onnx_ms": 532.2793999221176,
+      "torch_ms": 1420.0491000665352,
+      "same_events": [
+        true,
+        true
+      ],
+      "max_logit_error": [
+        1.1444091796875e-05,
+        1.1444091796875e-05
+      ],
+      "truth_metrics": [
+        {
+          "f1": 0.7647058823529411,
+          "matched": 13,
+          "median_error_ms": 30.000000000001137,
+          "reference_count": 17
+        },
+        {
+          "f1": 0.5714285714285714,
+          "matched": 4,
+          "median_error_ms": 21.49999999999963,
+          "reference_count": 5
+        }
+      ]
+    },
+    {
+      "track": "gtzan_disco_00062",
+      "genre": "disco",
+      "edge": "head",
+      "onnx_ms": 459.3925999943167,
+      "torch_ms": 967.4666000064462,
+      "same_events": [
+        true,
+        true
+      ],
+      "max_logit_error": [
+        2.0265579223632812e-05,
+        1.9311904907226562e-05
+      ],
+      "truth_metrics": [
+        {
+          "f1": 1.0,
+          "matched": 21,
+          "median_error_ms": 9.999999999999787,
+          "reference_count": 21
+        },
+        {
+          "f1": 0.7142857142857143,
+          "matched": 5,
+          "median_error_ms": 4.000000000001336,
+          "reference_count": 5
+        }
+      ]
+    },
+    {
+      "track": "gtzan_disco_00062",
+      "genre": "disco",
+      "edge": "tail",
+      "onnx_ms": 1279.622899950482,
+      "torch_ms": 514.6052000345662,
+      "same_events": [
+        true,
+        true
+      ],
+      "max_logit_error": [
+        4.57763671875e-05,
+        2.193450927734375e-05
+      ],
+      "truth_metrics": [
+        {
+          "f1": 1.0,
+          "matched": 21,
+          "median_error_ms": 10.999999999999233,
+          "reference_count": 21
+        },
+        {
+          "f1": 1.0,
+          "matched": 6,
+          "median_error_ms": 11.000000000000343,
+          "reference_count": 6
+        }
+      ]
+    },
+    {
+      "track": "gtzan_disco_00044",
+      "genre": "disco",
+      "edge": "head",
+      "onnx_ms": 447.8729999391362,
+      "torch_ms": 1057.2841999819502,
+      "same_events": [
+        true,
+        true
+      ],
+      "max_logit_error": [
+        1.430511474609375e-05,
+        1.33514404296875e-05
+      ],
+      "truth_metrics": [
+        {
+          "f1": 1.0,
+          "matched": 24,
+          "median_error_ms": 13.99999999999979,
+          "reference_count": 24
+        },
+        {
+          "f1": 1.0,
+          "matched": 6,
+          "median_error_ms": 16.50000000000018,
+          "reference_count": 6
+        }
+      ]
+    },
+    {
+      "track": "gtzan_disco_00044",
+      "genre": "disco",
+      "edge": "tail",
+      "onnx_ms": 446.8233999796212,
+      "torch_ms": 547.1156000858173,
+      "same_events": [
+        true,
+        true
+      ],
+      "max_logit_error": [
+        1.71661376953125e-05,
+        1.1920928955078125e-05
+      ],
+      "truth_metrics": [
+        {
+          "f1": 1.0,
+          "matched": 24,
+          "median_error_ms": 4.500000000000837,
+          "reference_count": 24
+        },
+        {
+          "f1": 1.0,
+          "matched": 6,
+          "median_error_ms": 6.500000000001949,
+          "reference_count": 6
+        }
+      ]
+    },
+    {
+      "track": "gtzan_hiphop_00001",
+      "genre": "hiphop",
+      "edge": "head",
+      "onnx_ms": 720.4896999755874,
+      "torch_ms": 907.4496000539511,
+      "same_events": [
+        true,
+        true
+      ],
+      "max_logit_error": [
+        9.5367431640625e-06,
+        1.33514404296875e-05
+      ],
+      "truth_metrics": [
+        {
+          "f1": 0.9444444444444444,
+          "matched": 17,
+          "median_error_ms": 9.000000000000341,
+          "reference_count": 18
+        },
+        {
+          "f1": 1.0,
+          "matched": 4,
+          "median_error_ms": 15.500000000000291,
+          "reference_count": 4
+        }
+      ]
+    },
+    {
+      "track": "gtzan_hiphop_00001",
+      "genre": "hiphop",
+      "edge": "tail",
+      "onnx_ms": 734.6207000082359,
+      "torch_ms": 1199.5879999594763,
+      "same_events": [
+        true,
+        true
+      ],
+      "max_logit_error": [
+        1.52587890625e-05,
+        1.1920928955078125e-05
+      ],
+      "truth_metrics": [
+        {
+          "f1": 1.0,
+          "matched": 18,
+          "median_error_ms": 8.99999999999973,
+          "reference_count": 18
+        },
+        {
+          "f1": 1.0,
+          "matched": 5,
+          "median_error_ms": 7.999999999999119,
+          "reference_count": 5
+        }
+      ]
+    },
+    {
+      "track": "gtzan_hiphop_00051",
+      "genre": "hiphop",
+      "edge": "head",
+      "onnx_ms": 663.7057999614626,
+      "torch_ms": 909.0417999541387,
+      "same_events": [
+        true,
+        true
+      ],
+      "max_logit_error": [
+        8.58306884765625e-06,
+        1.049041748046875e-05
+      ],
+      "truth_metrics": [
+        {
+          "f1": 1.0,
+          "matched": 20,
+          "median_error_ms": 12.499999999999956,
+          "reference_count": 20
+        },
+        {
+          "f1": 1.0,
+          "matched": 5,
+          "median_error_ms": 19.999999999999574,
+          "reference_count": 5
+        }
+      ]
+    },
+    {
+      "track": "gtzan_hiphop_00051",
+      "genre": "hiphop",
+      "edge": "tail",
+      "onnx_ms": 667.2484000446275,
+      "torch_ms": 833.6460000136867,
+      "same_events": [
+        true,
+        true
+      ],
+      "max_logit_error": [
+        1.621246337890625e-05,
+        1.4781951904296875e-05
+      ],
+      "truth_metrics": [
+        {
+          "f1": 1.0,
+          "matched": 20,
+          "median_error_ms": 10.99999999999901,
+          "reference_count": 20
+        },
+        {
+          "f1": 1.0,
+          "matched": 5,
+          "median_error_ms": 16.99999999999946,
+          "reference_count": 5
+        }
+      ]
+    },
+    {
+      "track": "gtzan_jazz_00065",
+      "genre": "jazz",
+      "edge": "head",
+      "onnx_ms": 793.288700049743,
+      "torch_ms": 1083.3174999570474,
+      "same_events": [
+        true,
+        true
+      ],
+      "max_logit_error": [
+        3.814697265625e-05,
+        1.621246337890625e-05
+      ],
+      "truth_metrics": [
+        {
+          "f1": 1.0,
+          "matched": 38,
+          "median_error_ms": 6.49999999999995,
+          "reference_count": 38
+        },
+        {
+          "f1": 1.0,
+          "matched": 9,
+          "median_error_ms": 4.999999999999005,
+          "reference_count": 9
+        }
+      ]
+    },
+    {
+      "track": "gtzan_jazz_00065",
+      "genre": "jazz",
+      "edge": "tail",
+      "onnx_ms": 1283.7909000227228,
+      "torch_ms": 3293.9307999331504,
+      "same_events": [
+        true,
+        true
+      ],
+      "max_logit_error": [
+        8.58306884765625e-06,
+        1.1444091796875e-05
+      ],
+      "truth_metrics": [
+        {
+          "f1": 1.0,
+          "matched": 38,
+          "median_error_ms": 5.500000000000949,
+          "reference_count": 38
+        },
+        {
+          "f1": 0.9473684210526315,
+          "matched": 9,
+          "median_error_ms": 6.999999999998785,
+          "reference_count": 9
+        }
+      ]
+    },
+    {
+      "track": "gtzan_jazz_00041",
+      "genre": "jazz",
+      "edge": "head",
+      "onnx_ms": 1166.0650999983773,
+      "torch_ms": 2517.991700093262,
+      "same_events": [
+        true,
+        true
+      ],
+      "max_logit_error": [
+        1.430511474609375e-05,
+        1.049041748046875e-05
+      ],
+      "truth_metrics": [
+        {
+          "f1": 1.0,
+          "matched": 36,
+          "median_error_ms": 11.00000000000012,
+          "reference_count": 36
+        },
+        {
+          "f1": 0.0,
+          "matched": 0,
+          "median_error_ms": null,
+          "reference_count": 9
+        }
+      ]
+    },
+    {
+      "track": "gtzan_jazz_00041",
+      "genre": "jazz",
+      "edge": "tail",
+      "onnx_ms": 1436.1450000433251,
+      "torch_ms": 2528.165699914098,
+      "same_events": [
+        true,
+        true
+      ],
+      "max_logit_error": [
+        1.1444091796875e-05,
+        9.5367431640625e-06
+      ],
+      "truth_metrics": [
+        {
+          "f1": 0.9863013698630136,
+          "matched": 36,
+          "median_error_ms": 5.500000000000949,
+          "reference_count": 36
+        },
+        {
+          "f1": 0.0,
+          "matched": 0,
+          "median_error_ms": null,
+          "reference_count": 9
+        }
+      ]
+    },
+    {
+      "track": "gtzan_metal_00050",
+      "genre": "metal",
+      "edge": "head",
+      "onnx_ms": 917.9658000357449,
+      "torch_ms": 1067.2301999293268,
+      "same_events": [
+        true,
+        true
+      ],
+      "max_logit_error": [
+        3.814697265625e-05,
+        3.3855438232421875e-05
+      ],
+      "truth_metrics": [
+        {
+          "f1": 1.0,
+          "matched": 44,
+          "median_error_ms": 6.49999999999995,
+          "reference_count": 44
+        },
+        {
+          "f1": 1.0,
+          "matched": 11,
+          "median_error_ms": 4.999999999999893,
+          "reference_count": 11
+        }
+      ]
+    },
+    {
+      "track": "gtzan_metal_00050",
+      "genre": "metal",
+      "edge": "tail",
+      "onnx_ms": 761.3774000201374,
+      "torch_ms": 1040.0484999408945,
+      "same_events": [
+        true,
+        true
+      ],
+      "max_logit_error": [
+        2.765655517578125e-05,
+        2.0742416381835938e-05
+      ],
+      "truth_metrics": [
+        {
+          "f1": 0.9772727272727273,
+          "matched": 43,
+          "median_error_ms": 8.000000000000007,
+          "reference_count": 43
+        },
+        {
+          "f1": 0.5454545454545454,
+          "matched": 9,
+          "median_error_ms": 7.000000000000561,
+          "reference_count": 11
+        }
+      ]
+    },
+    {
+      "track": "gtzan_metal_00067",
+      "genre": "metal",
+      "edge": "head",
+      "onnx_ms": 1133.8008999591693,
+      "torch_ms": 1058.9228000026196,
+      "same_events": [
+        true,
+        true
+      ],
+      "max_logit_error": [
+        1.9073486328125e-05,
+        1.1444091796875e-05
+      ],
+      "truth_metrics": [
+        {
+          "f1": 1.0,
+          "matched": 25,
+          "median_error_ms": 12.00000000000001,
+          "reference_count": 25
+        },
+        {
+          "f1": 1.0,
+          "matched": 7,
+          "median_error_ms": 14.000000000000012,
+          "reference_count": 7
+        }
+      ]
+    },
+    {
+      "track": "gtzan_metal_00067",
+      "genre": "metal",
+      "edge": "tail",
+      "onnx_ms": 1331.7122000735253,
+      "torch_ms": 3216.8944000732154,
+      "same_events": [
+        true,
+        true
+      ],
+      "max_logit_error": [
+        2.956390380859375e-05,
+        2.7179718017578125e-05
+      ],
+      "truth_metrics": [
+        {
+          "f1": 1.0,
+          "matched": 25,
+          "median_error_ms": 11.999999999999122,
+          "reference_count": 25
+        },
+        {
+          "f1": 1.0,
+          "matched": 7,
+          "median_error_ms": 11.00000000000012,
+          "reference_count": 7
+        }
+      ]
+    },
+    {
+      "track": "gtzan_pop_00060",
+      "genre": "pop",
+      "edge": "head",
+      "onnx_ms": 1205.332199926488,
+      "torch_ms": 2799.3535000132397,
+      "same_events": [
+        true,
+        true
+      ],
+      "max_logit_error": [
+        2.193450927734375e-05,
+        1.430511474609375e-05
+      ],
+      "truth_metrics": [
+        {
+          "f1": 1.0,
+          "matched": 19,
+          "median_error_ms": 19.000000000000128,
+          "reference_count": 19
+        },
+        {
+          "f1": 1.0,
+          "matched": 5,
+          "median_error_ms": 24.00000000000002,
+          "reference_count": 5
+        }
+      ]
+    },
+    {
+      "track": "gtzan_pop_00060",
+      "genre": "pop",
+      "edge": "tail",
+      "onnx_ms": 719.2446000408381,
+      "torch_ms": 1568.035800009966,
+      "same_events": [
+        true,
+        true
+      ],
+      "max_logit_error": [
+        2.002716064453125e-05,
+        2.014636993408203e-05
+      ],
+      "truth_metrics": [
+        {
+          "f1": 0.8648648648648649,
+          "matched": 16,
+          "median_error_ms": 13.000000000000789,
+          "reference_count": 18
+        },
+        {
+          "f1": 1.0,
+          "matched": 4,
+          "median_error_ms": 18.00000000000179,
+          "reference_count": 4
+        }
+      ]
+    },
+    {
+      "track": "gtzan_pop_00017",
+      "genre": "pop",
+      "edge": "head",
+      "onnx_ms": 1266.486500040628,
+      "torch_ms": 1936.2105999607593,
+      "same_events": [
+        true,
+        true
+      ],
+      "max_logit_error": [
+        2.002716064453125e-05,
+        1.5735626220703125e-05
+      ],
+      "truth_metrics": [
+        {
+          "f1": 1.0,
+          "matched": 21,
+          "median_error_ms": 11.999999999999567,
+          "reference_count": 21
+        },
+        {
+          "f1": 1.0,
+          "matched": 5,
+          "median_error_ms": 12.9999999999999,
+          "reference_count": 5
+        }
+      ]
+    },
+    {
+      "track": "gtzan_pop_00017",
+      "genre": "pop",
+      "edge": "tail",
+      "onnx_ms": 1240.8621000358835,
+      "torch_ms": 4171.510800020769,
+      "same_events": [
+        true,
+        true
+      ],
+      "max_logit_error": [
+        2.3365020751953125e-05,
+        3.695487976074219e-05
+      ],
+      "truth_metrics": [
+        {
+          "f1": 1.0,
+          "matched": 21,
+          "median_error_ms": 12.000000000000899,
+          "reference_count": 21
+        },
+        {
+          "f1": 1.0,
+          "matched": 6,
+          "median_error_ms": 10.50000000000173,
+          "reference_count": 6
+        }
+      ]
+    },
+    {
+      "track": "gtzan_reggae_00054",
+      "genre": "reggae",
+      "edge": "head",
+      "onnx_ms": 1036.8455999996513,
+      "torch_ms": 3698.2887000776827,
+      "same_events": [
+        true,
+        true
+      ],
+      "max_logit_error": [
+        1.811981201171875e-05,
+        1.430511474609375e-05
+      ],
+      "truth_metrics": [
+        {
+          "f1": 0.6511627906976745,
+          "matched": 14,
+          "median_error_ms": 7.500000000000284,
+          "reference_count": 29
+        },
+        {
+          "f1": 1.0,
+          "matched": 7,
+          "median_error_ms": 5.000000000000004,
+          "reference_count": 7
+        }
+      ]
+    },
+    {
+      "track": "gtzan_reggae_00054",
+      "genre": "reggae",
+      "edge": "tail",
+      "onnx_ms": 1072.7193000493571,
+      "torch_ms": 1062.128100078553,
+      "same_events": [
+        true,
+        true
+      ],
+      "max_logit_error": [
+        2.2411346435546875e-05,
+        1.52587890625e-05
+      ],
+      "truth_metrics": [
+        {
+          "f1": 1.0,
+          "matched": 28,
+          "median_error_ms": 22.999999999999467,
+          "reference_count": 28
+        },
+        {
+          "f1": 0.0,
+          "matched": 0,
+          "median_error_ms": null,
+          "reference_count": 7
+        }
+      ]
+    },
+    {
+      "track": "gtzan_reggae_00066",
+      "genre": "reggae",
+      "edge": "head",
+      "onnx_ms": 1216.3115000585094,
+      "torch_ms": 3427.380600012839,
+      "same_events": [
+        true,
+        true
+      ],
+      "max_logit_error": [
+        8.58306884765625e-06,
+        1.049041748046875e-05
+      ],
+      "truth_metrics": [
+        {
+          "f1": 0.9696969696969697,
+          "matched": 16,
+          "median_error_ms": 16.000000000000014,
+          "reference_count": 16
+        },
+        {
+          "f1": 0.7272727272727273,
+          "matched": 4,
+          "median_error_ms": 12.000000000000108,
+          "reference_count": 4
+        }
+      ]
+    },
+    {
+      "track": "gtzan_reggae_00066",
+      "genre": "reggae",
+      "edge": "tail",
+      "onnx_ms": 1397.4238999653608,
+      "torch_ms": 3177.1120000630617,
+      "same_events": [
+        true,
+        true
+      ],
+      "max_logit_error": [
+        1.4543533325195312e-05,
+        1.4781951904296875e-05
+      ],
+      "truth_metrics": [
+        {
+          "f1": 1.0,
+          "matched": 16,
+          "median_error_ms": 4.999999999999893,
+          "reference_count": 16
+        },
+        {
+          "f1": 0.0,
+          "matched": 0,
+          "median_error_ms": null,
+          "reference_count": 4
+        }
+      ]
+    },
+    {
+      "track": "gtzan_rock_00066",
+      "genre": "rock",
+      "edge": "head",
+      "onnx_ms": 714.0624000458047,
+      "torch_ms": 2007.7576999319717,
+      "same_events": [
+        true,
+        true
+      ],
+      "max_logit_error": [
+        7.152557373046875e-06,
+        7.62939453125e-06
+      ],
+      "truth_metrics": [
+        {
+          "f1": 1.0,
+          "matched": 15,
+          "median_error_ms": 17.99999999999996,
+          "reference_count": 15
+        },
+        {
+          "f1": 0.0,
+          "matched": 0,
+          "median_error_ms": null,
+          "reference_count": 4
+        }
+      ]
+    },
+    {
+      "track": "gtzan_rock_00066",
+      "genre": "rock",
+      "edge": "tail",
+      "onnx_ms": 676.6580999828875,
+      "torch_ms": 753.0006000306457,
+      "same_events": [
+        true,
+        true
+      ],
+      "max_logit_error": [
+        1.52587890625e-05,
+        1.2874603271484375e-05
+      ],
+      "truth_metrics": [
+        {
+          "f1": 1.0,
+          "matched": 15,
+          "median_error_ms": 19.000000000000128,
+          "reference_count": 15
+        },
+        {
+          "f1": 0.0,
+          "matched": 0,
+          "median_error_ms": null,
+          "reference_count": 4
+        }
+      ]
+    },
+    {
+      "track": "gtzan_rock_00042",
+      "genre": "rock",
+      "edge": "head",
+      "onnx_ms": 1235.8726999955252,
+      "torch_ms": 855.8372999541461,
+      "same_events": [
+        true,
+        true
+      ],
+      "max_logit_error": [
+        3.337860107421875e-05,
+        1.9073486328125e-05
+      ],
+      "truth_metrics": [
+        {
+          "f1": 1.0,
+          "matched": 16,
+          "median_error_ms": 13.000000000000068,
+          "reference_count": 16
+        },
+        {
+          "f1": 1.0,
+          "matched": 4,
+          "median_error_ms": 10.000000000000064,
+          "reference_count": 4
+        }
+      ]
+    },
+    {
+      "track": "gtzan_rock_00042",
+      "genre": "rock",
+      "edge": "tail",
+      "onnx_ms": 1380.2141000051051,
+      "torch_ms": 3518.25900003314,
+      "same_events": [
+        true,
+        true
+      ],
+      "max_logit_error": [
+        5.626678466796875e-05,
+        4.410743713378906e-05
+      ],
+      "truth_metrics": [
+        {
+          "f1": 0.8,
+          "matched": 12,
+          "median_error_ms": 7.499999999999618,
+          "reference_count": 15
+        },
+        {
+          "f1": 0.8571428571428571,
+          "matched": 3,
+          "median_error_ms": 9.000000000000341,
+          "reference_count": 3
+        }
+      ]
+    }
+  ]
+}

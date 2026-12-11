@@ -44,7 +44,8 @@ data class TrackItem(
     val explicit: Boolean = false,
     val spotify: Boolean = false,
     val isrc: String? = null,
-    @SerialName("local_path") val localPath: String? = null
+    @SerialName("local_path") val localPath: String? = null,
+    val playlistEntryId: String? = null
 ) {
     val effectiveDurationSec: Int
         get() = durationSec ?: duration ?: 0

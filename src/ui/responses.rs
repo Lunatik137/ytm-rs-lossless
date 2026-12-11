@@ -999,6 +999,31 @@ impl App {
                     Err(e) => self.toast(e),
                 }
             }
+            Resp::SpotifyPlaylistMoved { playlist_id, shown, from, gap, result } => {
+                self.spotify_ui.playlist_move_pending = false;
+                match result {
+                    Ok(()) => {
+                        if let Some(collection) = self.spotify_ui.collection.as_mut()
+                            .filter(|col| col.is_playlist && col.id == playlist_id)
+                            && collection.tracks.iter().map(|track| &track.id).eq(shown.iter())
+                            && let Some(to) = crate::spotify::playlist_move_index(shown.len(), from, gap)
+                        {
+                            let track = collection.tracks.remove(from);
+                            collection.tracks.insert(to, track);
+                        }
+                        self.toast(crate::tr!("status-playlist-updated"));
+                    }
+                    Err(error) => {
+                        self.toast(error);
+                        if matches!(&self.page, super::Page::SpotifyPlaylist(id) if *id == playlist_id)
+                            && !self.spotify_ui.collection_loading
+                        {
+                            self.spotify_ui.collection_loading = true;
+                            self.backend.request(Req::SpotifyPlaylist(playlist_id));
+                        }
+                    }
+                }
+            }
             Resp::SpotifyAddedToPlaylist(res) => match res {
                 Ok(()) => self.toast(crate::tr!("status-playlist-added")),
                 Err(e) => self.toast(e),

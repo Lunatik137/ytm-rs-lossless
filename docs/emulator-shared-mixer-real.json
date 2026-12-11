@@ -1,0 +1,17 @@
+{
+  "mode": "emulator_live_audio_playback_capture",
+  "capture_file": "mix-capture-1796961861397.wav",
+  "sample_rate": 48000,
+  "duration_s": 40.0,
+  "max_abs": 0.864715576171875,
+  "full_scale_samples": 0,
+  "discontinuity_count": 357,
+  "max_step_jump": 0.904327392578125,
+  "integrated_lufs": -16.9,
+  "true_peak_dbtp": -1.0,
+  "shared_underruns_reported_in_logcat": 1,
+  "mix_planner_transitions_observed": [
+    "SHORT_EQUAL_POWER_FALLBACK (2200ms)",
+    "SHORT_EQUAL_POWER_FALLBACK (4200ms)"
+  ]
+}

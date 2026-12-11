@@ -1,0 +1,130 @@
+{
+  "batch_02": {
+    "pairs": 12,
+    "wins": {
+      "fixed crossfade": 5,
+      "tie": 2,
+      "SHORT_EQUAL_POWER_FALLBACK offline reference": 2,
+      "ADAPTIVE_FADE offline reference": 3
+    },
+    "metrics": {
+      "SHORT_EQUAL_POWER_FALLBACK offline reference": {
+        "count": 4,
+        "mos": 4.0,
+        "natural": 4.0,
+        "rhythm": 4.0,
+        "harmony": 4.0,
+        "vocals": 4.0,
+        "artifacts": 4.0
+      },
+      "fixed crossfade": {
+        "count": 12,
+        "mos": 3.917,
+        "natural": 3.917,
+        "rhythm": 3.917,
+        "harmony": 4.0,
+        "vocals": 4.0,
+        "artifacts": 4.0
+      },
+      "BEAT_MATCH offline reference": {
+        "count": 2,
+        "mos": 3.5,
+        "natural": 4.0,
+        "rhythm": 3.5,
+        "harmony": 3.5,
+        "vocals": 3.5,
+        "artifacts": 3.5
+      },
+      "ADAPTIVE_FADE offline reference": {
+        "count": 6,
+        "mos": 3.833,
+        "natural": 3.833,
+        "rhythm": 3.833,
+        "harmony": 3.833,
+        "vocals": 3.833,
+        "artifacts": 3.833
+      }
+    }
+  },
+  "batch_03": {
+    "triples": 12,
+    "wins": {
+      "legacy_hybrid": 6,
+      "tie": 2,
+      "production_hybrid_shared_mixer": 4
+    },
+    "metrics": {
+      "fixed_crossfade": {
+        "count": 12,
+        "mos": 3.5,
+        "natural": 3.5,
+        "rhythm": 3.5,
+        "harmony": 3.5,
+        "vocals": 3.5,
+        "artifacts": 3.5
+      },
+      "production_hybrid_shared_mixer": {
+        "count": 12,
+        "mos": 3.833,
+        "natural": 3.833,
+        "rhythm": 3.833,
+        "harmony": 3.917,
+        "vocals": 3.917,
+        "artifacts": 3.917
+      },
+      "legacy_hybrid": {
+        "count": 12,
+        "mos": 4.083,
+        "natural": 4.083,
+        "rhythm": 4.083,
+        "harmony": 4.083,
+        "vocals": 4.083,
+        "artifacts": 4.083
+      }
+    },
+    "legacy_outperformed_prod": [
+      {
+        "pair": "ia-b68797756cecbc3a45800a6155b33c3ec9ba4558-ia-037165e96d0f5488774204c2138fba2d61138675",
+        "prod_strat": "ADAPTIVE_FADE",
+        "prod_mos": 4,
+        "leg_strat": "SHORT_EQUAL_POWER_FALLBACK",
+        "leg_mos": 5
+      },
+      {
+        "pair": "ia-21b6134e0e218e522cb797dc6edf06cd25175eb9-ia-b68797756cecbc3a45800a6155b33c3ec9ba4558",
+        "prod_strat": "CROSSFADE",
+        "prod_mos": 4,
+        "leg_strat": "SHORT_EQUAL_POWER_FALLBACK",
+        "leg_mos": 5
+      },
+      {
+        "pair": "ia-31a71e7bd1599b4155f0b21958681edc6adeb625-ia-3d7b0bfbf7bb30c1c4668b64ba1c7b52449c50fc",
+        "prod_strat": "BEAT_MATCH",
+        "prod_mos": 4,
+        "leg_strat": "SHORT_EQUAL_POWER_FALLBACK",
+        "leg_mos": 5
+      },
+      {
+        "pair": "014022-ia-b6acf9b7ec2ebf4c1023329fb8ed9f38fdd4e845",
+        "prod_strat": "ADAPTIVE_FADE",
+        "prod_mos": 3,
+        "leg_strat": "SHORT_EQUAL_POWER_FALLBACK",
+        "leg_mos": 5
+      },
+      {
+        "pair": "ia-f9252a062535f04a2ff0068387dff71a4dfe6275-ia-e0acc86400f567ae75e30a5da149bb9c3273d5d7",
+        "prod_strat": "ADAPTIVE_FADE",
+        "prod_mos": 2,
+        "leg_strat": "SHORT_EQUAL_POWER_FALLBACK",
+        "leg_mos": 3
+      },
+      {
+        "pair": "ia-037165e96d0f5488774204c2138fba2d61138675-ia-31a71e7bd1599b4155f0b21958681edc6adeb625",
+        "prod_strat": "ADAPTIVE_FADE",
+        "prod_mos": 2,
+        "leg_strat": "SHORT_EQUAL_POWER_FALLBACK",
+        "leg_mos": 4
+      }
+    ]
+  }
+}

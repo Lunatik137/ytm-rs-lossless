@@ -1,0 +1,36 @@
+[
+  {
+    "listener": "c5aa8e17-3cd2-4cb6-b1a1-0de792b210f0",
+    "pair": "113927-082834",
+    "genre": "Hip-hop / Rap → R&B",
+    "quality": "MP3 → MP3",
+    "strategy": "fixed crossfade",
+    "position": "A",
+    "preference": "A",
+    "gain_db": -0.19999999999999574,
+    "measured_lufs": -32.2,
+    "mos": 4,
+    "natural": 4,
+    "rhythm": 4,
+    "harmony": 4,
+    "vocals": 4,
+    "artifacts": 4
+  },
+  {
+    "listener": "c5aa8e17-3cd2-4cb6-b1a1-0de792b210f0",
+    "pair": "113927-082834",
+    "genre": "Hip-hop / Rap → R&B",
+    "quality": "MP3 → MP3",
+    "strategy": "SHORT_EQUAL_POWER_FALLBACK offline reference",
+    "position": "B",
+    "preference": "A",
+    "gain_db": 0,
+    "measured_lufs": -32.4,
+    "mos": 2,
+    "natural": 2,
+    "rhythm": 2,
+    "harmony": 2,
+    "vocals": 2,
+    "artifacts": 2
+  }
+]

@@ -173,6 +173,7 @@ pub enum Req {
     SpotifySetLiked { track_id: String, like: bool },
     SpotifyCreatePlaylist { name: String, description: String, public: bool, tracks: Vec<String> },
     SpotifyAddToPlaylist { playlist_id: String, track_ids: Vec<String> },
+    SpotifyMoveInPlaylist { playlist_id: String, shown: Vec<String>, from: usize, gap: usize },
     StoreAddRepo(String),
     StoreRefreshAll,
     StoreInstall(crate::ext::store::StoreEntry),
@@ -236,7 +237,7 @@ impl Req {
             Req::Reachable => crate::tr!("settings-network"),
             Req::TestExt(_) => crate::tr!("settings-extensions"),
             Req::WarmTrack(_) => crate::tr!("settings-playback"),
-            Req::SpotifyHome | Req::SpotifyLibrary | Req::SpotifySearch(_) | Req::SpotifyPlaylist(_) | Req::SpotifyAlbum(_) | Req::SpotifyArtist(_) | Req::SpotifySetLiked { .. } | Req::SpotifyCreatePlaylist { .. } | Req::SpotifyAddToPlaylist { .. } => "Spotify",
+            Req::SpotifyHome | Req::SpotifyLibrary | Req::SpotifySearch(_) | Req::SpotifyPlaylist(_) | Req::SpotifyAlbum(_) | Req::SpotifyArtist(_) | Req::SpotifySetLiked { .. } | Req::SpotifyCreatePlaylist { .. } | Req::SpotifyAddToPlaylist { .. } | Req::SpotifyMoveInPlaylist { .. } => "Spotify",
             Req::StoreAddRepo(_) | Req::StoreRefreshAll | Req::StoreInstall(_) => crate::tr!("ext-store-title"),
         }
     }
@@ -649,6 +650,7 @@ pub enum Resp {
     SpotifyLiked { track_id: String, like: bool, ok: Result<(), String> },
     SpotifyPlaylistCreated(Result<crate::spotify::SpotifyCard, String>),
     SpotifyAddedToPlaylist(Result<(), String>),
+    SpotifyPlaylistMoved { playlist_id: String, shown: Vec<String>, from: usize, gap: usize, result: Result<(), String> },
     StoreRepoResult(Result<usize, String>),
     StoreInstalled(Result<String, String>),
 }
@@ -2373,6 +2375,11 @@ impl Backend {
                             .await
                             .map_err(|e| format!("{e:#}")),
                     )
+                }
+                Req::SpotifyMoveInPlaylist { playlist_id, shown, from, gap } => {
+                    let result = self.spotify.move_playlist_item(&playlist_id, &shown, from, gap)
+                        .await.map_err(|e| format!("{e:#}"));
+                    Resp::SpotifyPlaylistMoved { playlist_id, shown, from, gap, result }
                 }
                 Req::StoreAddRepo(url) => {
                     Resp::StoreRepoResult(self.ext.add_store_repo(&url).await.map_err(|e| format!("{e:#}")))

@@ -1,0 +1,119 @@
+{
+  "status": "GOLDEN_REGRESSION_CASE",
+  "artifacts": [
+    {
+      "sha256": "908d1d8ae5cbe334458efd9db671720f51f4a56db9940369b9750d1f8b799388",
+      "file": "render-0.flac"
+    },
+    {
+      "sha256": "c118e391658aed5209307e99b2f41d3f473acf4699751f717e27a06f9a783b4d",
+      "file": "render-1.flac"
+    }
+  ],
+  "base_commit": "f92fc4c7aa34ac1336ef035ada800f604e1d4cdf",
+  "source_sha256": [
+    {
+      "id": "82834",
+      "sha256": "3b9711eede1a95390551b782c0b67a5ee50df11a9828aa2964362c27ec515602"
+    },
+    {
+      "id": "113927",
+      "sha256": "ee90d53799da07b43b19235144a9a8c6de0ca5488448fa93b88dcd292f7d2cd8"
+    }
+  ],
+  "algorithm": "android-autocorrelation-tonality-local-rhythm-pilot-v1",
+  "directions": [
+    {
+      "from": "082834.mp3",
+      "to": "113927.mp3",
+      "strategy": "BEAT_MATCH",
+      "missing_analysis": "false",
+      "missing_tempo": "false",
+      "weak_tail": "false",
+      "weak_head": "false",
+      "stretch_rejected": "false",
+      "tonal_conflict": "false",
+      "tail_bpm": "80.0",
+      "head_bpm": "80.267555",
+      "tail_grid_conf": "0.6755238",
+      "head_grid_conf": "0.6685258",
+      "tail_key": "3M",
+      "head_key": "8M",
+      "tail_key_conf": "5.112077505671026E-4",
+      "head_key_conf": "0.014664152442219766",
+      "tail_phase_ms": "164",
+      "head_phase_ms": "470",
+      "overlap_ms": "9000",
+      "entry_ms": "470",
+      "stretch_ratio": "0.9966667",
+      "reason": "eligible",
+      "unstable_tempo": "false",
+      "tail_meter": "null",
+      "head_meter": "null",
+      "tail_meter_conf": "0.0",
+      "head_meter_conf": "0.0",
+      "tail_section_count": "0",
+      "head_section_count": "0",
+      "tail_local_drift_pct": "0.0",
+      "head_local_drift_pct": "0.0",
+      "playlist_sample": "",
+      "considered": "SAFE_FADE|ADAPTIVE_FADE|BEAT_MATCH|PHRASE_MIX",
+      "beat_grid_score": "0.6685258150100708",
+      "energy_match_score": "0.032375872135162354",
+      "phrase_status": "no_qualified_section_and_cue"
+    },
+    {
+      "from": "113927.mp3",
+      "to": "082834.mp3",
+      "strategy": "SHORT_EQUAL_POWER_FALLBACK",
+      "missing_analysis": "false",
+      "missing_tempo": "false",
+      "weak_tail": "false",
+      "weak_head": "true",
+      "stretch_rejected": "false",
+      "tonal_conflict": "false",
+      "tail_bpm": "80.267555",
+      "head_bpm": "80.80808",
+      "tail_grid_conf": "0.6502826",
+      "head_grid_conf": "0.38015524",
+      "tail_key": "8M",
+      "head_key": "7m",
+      "tail_key_conf": "0.00591945020774201",
+      "head_key_conf": "0.14660804246405065",
+      "tail_phase_ms": "689",
+      "head_phase_ms": "711",
+      "overlap_ms": "2200",
+      "entry_ms": "0",
+      "stretch_ratio": "1.0",
+      "reason": "weak_head",
+      "unstable_tempo": "false",
+      "tail_meter": "null",
+      "head_meter": "null",
+      "tail_meter_conf": "0.0",
+      "head_meter_conf": "0.0",
+      "tail_section_count": "0",
+      "head_section_count": "0",
+      "tail_local_drift_pct": "null",
+      "head_local_drift_pct": "null",
+      "playlist_sample": "",
+      "considered": "SAFE_FADE|ADAPTIVE_FADE|BEAT_MATCH|PHRASE_MIX",
+      "beat_grid_score": "0.3801552355289459",
+      "energy_match_score": "0.9388150572776794",
+      "phrase_status": "beat_prerequisite_rejected"
+    }
+  ],
+  "analysis_source_digests": [
+    {
+      "sha256": "87a1ac68b1523ee1fd4fe7156dc4e1d84195af4f0f06d8cf673c5475e6a47d55",
+      "file": "AutoMixEngine.kt"
+    },
+    {
+      "sha256": "7a9588bb6938328542aac72799450664657f7dffe2aeedda326ee0d51675a349",
+      "file": "RhythmEvidence.kt"
+    },
+    {
+      "sha256": "3b00cc8bda24fde211f27144f7df8e98efa7ee559727a2b641561e4ee27069c6",
+      "file": "Tonality.kt"
+    }
+  ]
+}

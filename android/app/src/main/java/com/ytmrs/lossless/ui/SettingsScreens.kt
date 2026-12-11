@@ -229,7 +229,7 @@ private fun SettingsDetailView(
                                     text = when (s.transitionMode) {
                                         TransitionMode.OFF -> "Phát nối tiếp tiêu chuẩn, ưu tiên gapless."
                                         TransitionMode.CROSSFADE -> "Mờ dần giữa bài trước và bài sau theo thời lượng bên dưới."
-                                        TransitionMode.AUTOMIX -> "Đồng bộ nhịp beat, giữ intro nhạc & chuyển mượt theo phong cách Apple Music."
+                                        TransitionMode.AUTOMIX -> "Chọn kiểu chuyển dựa trên tín hiệu ở cuối bài trước và đầu bài sau."
                                     },
                                     color = AppColors.TextSecondary,
                                     fontSize = 12.sp
@@ -246,6 +246,37 @@ private fun SettingsDetailView(
                                         steps = 10,
                                         colors = SliderDefaults.colors(thumbColor = accent, activeTrackColor = accent)
                                     )
+                                }
+                            }
+                        }
+                    }
+                    if (s.transitionMode != TransitionMode.OFF) {
+                        item {
+                            ToggleTile("Shared PCM Mixer", "Trộn hai deck trên cùng một AudioTrack và một đồng hồ frame chung", s.sharedPcmMixer, accent) { v ->
+                                vm.updateSettings { it.copy(sharedPcmMixer = v) }
+                            }
+                        }
+                        item {
+                            ToggleTile("Giữ dư địa âm lượng", "Giảm 2,5 dB khi bật chuyển bài và tạm tắt tăng âm hệ thống", s.protectMixHeadroom, accent) { v ->
+                                vm.updateSettings { it.copy(protectMixHeadroom = v) }
+                            }
+                        }
+                    }
+                    if (s.transitionMode == TransitionMode.AUTOMIX) {
+                        item {
+                            ToggleTile("Phân tích nhịp Beat This!", "Dùng mô hình ONNX cục bộ nếu bản cài có gói mô hình. Áp dụng cho các lần chuyển tiếp theo.", s.onnxRhythmAnalysis, accent) { v ->
+                                vm.updateSettings { it.copy(onnxRhythmAnalysis = v) }
+                            }
+                        }
+                        if (!s.sharedPcmMixer) {
+                            item {
+                                ToggleTile("Mixer PCM thử nghiệm", "Phối fade trên cùng clock cho hai tệp local cùng định dạng.", s.experimentalLocalPcmMixer, accent) { v ->
+                                    vm.updateSettings { it.copy(experimentalLocalPcmMixer = v) }
+                                }
+                            }
+                            item {
+                                ToggleTile("Đồng bộ nhịp thử nghiệm", "Hai trình phát có thể lệch nhịp. Áp dụng cho lần chuyển tiếp theo", s.experimentalDualClockBeatMix, accent) { v ->
+                                    vm.updateSettings { it.copy(experimentalDualClockBeatMix = v) }
                                 }
                             }
                         }

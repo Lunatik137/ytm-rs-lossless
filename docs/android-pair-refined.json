@@ -1,0 +1,90 @@
+{
+  "recordings": 240,
+  "directed_pairs": 57360,
+  "groups": {
+    "all": {
+      "ADAPTIVE_FADE": 42757,
+      "SHORT_EQUAL_POWER_FALLBACK": 14592,
+      "BEAT_MATCH": 11
+    },
+    "cross_genre": {
+      "ADAPTIVE_FADE": 39459,
+      "SHORT_EQUAL_POWER_FALLBACK": 13333,
+      "BEAT_MATCH": 8
+    },
+    "bpm_compatible": {
+      "SHORT_EQUAL_POWER_FALLBACK": 1771,
+      "ADAPTIVE_FADE": 4813,
+      "BEAT_MATCH": 11
+    },
+    "same_genre": {
+      "ADAPTIVE_FADE": 3298,
+      "SHORT_EQUAL_POWER_FALLBACK": 1259,
+      "BEAT_MATCH": 3
+    },
+    "random_1000": {
+      "SHORT_EQUAL_POWER_FALLBACK": 217,
+      "ADAPTIVE_FADE": 783
+    },
+    "playlist_original": {
+      "ADAPTIVE_FADE": 172,
+      "SHORT_EQUAL_POWER_FALLBACK": 53
+    },
+    "playlist_reordered": {
+      "SHORT_EQUAL_POWER_FALLBACK": 76,
+      "ADAPTIVE_FADE": 149
+    },
+    "harmonic_compatible": {
+      "SHORT_EQUAL_POWER_FALLBACK": 97,
+      "ADAPTIVE_FADE": 392
+    },
+    "hard_negative_estimated_key_conflict": {
+      "SHORT_EQUAL_POWER_FALLBACK": 18,
+      "ADAPTIVE_FADE": 106
+    },
+    "bpm_and_key_compatible": {
+      "SHORT_EQUAL_POWER_FALLBACK": 16,
+      "ADAPTIVE_FADE": 51
+    },
+    "section_boundary_proxy": {
+      "ADAPTIVE_FADE": 1
+    }
+  },
+  "splits": {
+    "validation": {
+      "ADAPTIVE_FADE": 911,
+      "SHORT_EQUAL_POWER_FALLBACK": 421
+    },
+    "cross_split": {
+      "SHORT_EQUAL_POWER_FALLBACK": 8105,
+      "ADAPTIVE_FADE": 22211,
+      "BEAT_MATCH": 6
+    },
+    "tuning": {
+      "ADAPTIVE_FADE": 17866,
+      "SHORT_EQUAL_POWER_FALLBACK": 5385,
+      "BEAT_MATCH": 5
+    },
+    "held-out": {
+      "ADAPTIVE_FADE": 1769,
+      "SHORT_EQUAL_POWER_FALLBACK": 681
+    }
+  },
+  "blocking_conditions": {
+    "weak_tail": 55687,
+    "weak_head": 54970,
+    "stretch_rejected": 47459,
+    "missing_tempo": 3306,
+    "tonal_conflict": 1094
+  },
+  "sole_blocking_condition": {
+    "weak_tail": 299,
+    "weak_head": 187,
+    "stretch_rejected": 56
+  },
+  "missing_groups": [
+    "annotated_phrase_compatible",
+    "vocal_collision",
+    "annotated_variable_tempo"
+  ]
+}

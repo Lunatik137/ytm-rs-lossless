@@ -62,3 +62,10 @@ portable.txt
 _tmp_*/
 target-bisect/
 result
+__pycache__/
+*.pyc
+
+# Large generated 57,360-row matrix CSVs (>35 MB each; JSON summaries remain tracked)
+docs/android-planner-onnx-v1.csv
+docs/android-planner-onnx-improved.csv
+docs/android-planner-onnx-hardened.csv

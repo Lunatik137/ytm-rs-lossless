@@ -17,7 +17,30 @@ pub const LOOKAHEAD_MS: u32 = 2;
 /// How quickly it lets go once the peaks have passed.
 const RELEASE_MS: f32 = 100.0;
 
+// Four polyphase FIRs from ITU-R BS.1770-5, Annex 2. Store the exact
+// coefficients as multiples of 1/8192. The second half mirrors the first.
+const TRUE_PEAK_HALF: [[i16; 4]; 6] = [
+    [14, -239, -155, -68],
+    [90, 240, 271, 122],
+    [-161, -424, -477, -218],
+    [272, 730, 832, 390],
+    [-487, -1364, -1641, -838],
+    [1125, 3810, 6388, 7964],
+];
+
+fn interpolated_peak(history: &[f32; 12]) -> f32 {
+    let mut phases = [0.0f32; 4];
+    for (i, coefficients) in TRUE_PEAK_HALF.iter().enumerate() {
+        for phase in 0..4 {
+            phases[phase] += history[i] * coefficients[phase] as f32
+                + history[11 - i] * coefficients[3 - phase] as f32;
+        }
+    }
+    phases.into_iter().map(f32::abs).fold(0.0, f32::max) / 8192.0
+}
+
 pub struct Limiter {
+    history: Vec<[f32; 12]>,
     /// Off, it passes everything through, the same lookahead behind.
     on: Arc<AtomicBool>,
     /// On as well before this frame: the stage before it turns peaks up (balance,
@@ -47,6 +70,7 @@ impl Limiter {
         let attack = 1.0 - (-6.0 / (lookahead - 1) as f32).exp();
         let release = 1.0 - (-1000.0 / (RELEASE_MS * sample_rate.max(1) as f32)).exp();
         Self {
+            history: vec![[0.0; 12]; channels],
             on,
             boost_until: 0,
             channels,
@@ -72,6 +96,12 @@ impl Limiter {
     pub fn process(&mut self, s: f32, channel: usize) -> f32 {
         let out = std::mem::replace(&mut self.delay[self.at], s);
         self.at = (self.at + 1) % self.delay.len();
+        if self.frame < self.boost_until || self.on.load(Ordering::Relaxed) {
+            let history = &mut self.history[channel];
+            history.copy_within(1.., 0);
+            history[11] = s;
+            self.peak = self.peak.max(interpolated_peak(history));
+        }
         self.peak = self.peak.max(s.abs());
         if channel + 1 >= self.channels {
             self.end_frame();
@@ -111,6 +141,22 @@ mod tests {
 
     fn sine(i: usize, amp: f32) -> f32 {
         amp * (i as f32 * 2.0 * std::f32::consts::PI * 440.0 / 48_000.0).sin()
+    }
+
+    #[test]
+    fn intersample_peaks_trigger_gain_reduction() {
+        // Quarter-rate sine at 45 degrees. The samples stay below the ceiling,
+        // but the reconstructed sinusoid reaches about +1 dBTP.
+        let mut limiter = limiter(true);
+        let out = run(&mut limiter, 24000, |i| if i % 4 < 2 { 0.8 } else { -0.8 });
+        let mut history = [0.0; 12];
+        let mut peak = 0.0f32;
+        for frame in out[24000..].chunks_exact(2) {
+            history.copy_within(1.., 0);
+            history[11] = frame[0];
+            peak = peak.max(interpolated_peak(&history));
+        }
+        assert!(peak < 0.94 && peak > 0.86, "interpolated peak {peak}");
     }
 
     #[test]

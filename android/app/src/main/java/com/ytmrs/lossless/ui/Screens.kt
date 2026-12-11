@@ -693,7 +693,9 @@ fun LibraryScreen(state: AppUiState, vm: PlayerViewModel) {
     val accent = rememberAnimatedPalette(state.artworkPalette).primary
     val signedIn = if (isSp) state.spotifySignedIn else state.ytmSignedIn
     val likedTracks = if (isSp) state.spotifyLibrary.likedTracks else state.ytmLibrary.liked
-    val playlists = if (isSp) state.spotifyLibrary.playlists else state.ytmLibrary.playlists
+    val playlists = state.devicePlaylists.filter { it.platform == state.platform }.map {
+        CardItem(id = it.id, title = it.title, kind = "playlist", thumb = it.thumb, subtitle = "Trên thiết bị · " + it.tracks.size + " bài")
+    } + (if (isSp) state.spotifyLibrary.playlists else state.ytmLibrary.playlists)
     val downloadedIds = remember(state.downloadedTracks) { state.downloadedTracks.map { it.id }.toSet() }
 
     LazyColumn(
@@ -974,6 +976,18 @@ fun CollectionDetailScreen(
                     highlight = state.currentTrack?.id == t.id,
                     accent = accent,
                     trailingIcon = {
+                        if (detail.id.startsWith("device:")) {
+                            QueueMoveHandle(idx, detail.tracks.lastIndex, detail.tracks) { from, to -> vm.movePlaylistTrack(detail.id, from, to) }
+                        } else if (detail.kind == "playlist" &&
+                            ((state.spotifySignedIn && detail.platform == PlatformMode.SPOTIFY) ||
+                            (state.ytmSignedIn && t.playlistEntryId != null))) {
+                            IconButton(enabled = idx > 0, onClick = { vm.movePlaylistTrack(detail.id, idx, idx - 1) }) {
+                                Icon(Icons.Rounded.KeyboardArrowUp, "Di chuyển lên")
+                            }
+                            IconButton(enabled = idx < detail.tracks.lastIndex, onClick = { vm.movePlaylistTrack(detail.id, idx, idx + 1) }) {
+                                Icon(Icons.Rounded.KeyboardArrowDown, "Di chuyển xuống")
+                            }
+                        }
                         TrackActionButtons(
                             track = t,
                             isDownloaded = isDl,

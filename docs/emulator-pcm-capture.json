@@ -1,0 +1,9 @@
+{
+  "environment": "Android emulator playback capture",
+  "rate": 48000,
+  "frames": 1920000,
+  "nonzero_samples": 2863747,
+  "full_scale_samples": 120,
+  "lufs": -13.4,
+  "true_peak_dbtp": 1.1
+}

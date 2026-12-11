@@ -63,6 +63,11 @@ android {
         compose = true
         buildConfig = true
     }
+
+    // Optional, checksum-pinned models. The default build uses app-private model files.
+    providers.gradleProperty("beatModelAssets").orNull?.let { path ->
+        sourceSets.getByName("main").assets.srcDir(file(path))
+    }
 }
 
 dependencies {
@@ -89,6 +94,7 @@ dependencies {
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.7.3")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
+    implementation("com.microsoft.onnxruntime:onnxruntime-android:1.23.2")
 
     // Artwork loading & Palette extraction
     implementation("io.coil-kt:coil-compose:2.7.0")

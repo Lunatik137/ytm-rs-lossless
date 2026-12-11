@@ -32,6 +32,7 @@ pub struct SpotifyUiState {
     pub collection: Option<SpotifyCollection>,
     pub collection_loading: bool,
     pub collection_error: Option<String>,
+    pub playlist_move_pending: bool,
     pub artist: Option<SpotifyArtistPage>,
     pub artist_loading: bool,
     pub artist_error: Option<String>,
@@ -431,7 +432,8 @@ pub fn render_collection(app: &mut App, ui: &mut Ui, id: &str, is_playlist: bool
         });
         return;
     }
-    let Some(col) = app.spotify_ui.collection.clone() else {
+    let Some(col) = app.spotify_ui.collection.as_ref()
+        .filter(|col| col.id == id && col.is_playlist == is_playlist).cloned() else {
         return;
     };
 
@@ -475,7 +477,20 @@ pub fn render_collection(app: &mut App, ui: &mut Ui, id: &str, is_playlist: bool
     });
 
     ui.add_space(18.0);
-    render_track_list(app, ui, &col.tracks, false);
+    let editable = col.can_reorder && col.tracks.len() >= 2 && app.backend.spotify().has_cookie();
+    let moving = app.spotify_ui.collection_loading || app.spotify_ui.playlist_move_pending;
+    let playlist = editable.then_some((col.id.as_str(), !moving));
+    if let Some(drop) = render_spotify_rows(app, ui, &col.tracks, false, playlist)
+        && col.tracks.get(drop.from).is_some_and(|track| track.ytm_track_id() == drop.id)
+    {
+        app.spotify_ui.playlist_move_pending = true;
+        app.backend.request(Req::SpotifyMoveInPlaylist {
+            playlist_id: col.id,
+            shown: col.tracks.into_iter().map(|track| track.id).collect(),
+            from: drop.from,
+            gap: drop.gap,
+        });
+    }
 }
 
 pub fn render_artist(app: &mut App, ui: &mut Ui, id: &str) {
@@ -737,19 +752,32 @@ fn render_platform_header(app: &mut App, ui: &mut Ui, heading: &str) {
 }
 
 fn render_track_list(app: &mut App, ui: &mut Ui, tracks: &[SpotifyTrack], single_radio: bool) {
+    render_spotify_rows(app, ui, tracks, single_radio, None);
+}
+
+fn render_spotify_rows(app: &mut App, ui: &mut Ui, tracks: &[SpotifyTrack], single_radio: bool,
+                       playlist: Option<(&str, bool)>) -> Option<super::row_drag::Dropped> {
     let svc = app.backend.spotify().clone();
     let playing_id = app.playing_id().map(str::to_owned);
     let mut play_idx: Option<usize> = None;
+    let top = ui.cursor().top();
+    let list_id = playlist.filter(|(_, can_drag)| *can_drag)
+        .map(|(id, _)| ui.make_persistent_id(("spotify-playlist", id)));
+    let row_height = if playlist.is_some() { widgets::row_height(ui) - ui.spacing().item_spacing.y } else { 56.0 };
 
-    for (idx, t) in tracks.iter().enumerate() {
+    let mut row = |ui: &mut Ui, idx: usize| {
+        let t = &tracks[idx];
         let sp_id = t.ytm_track_id();
         let ytm_t = t.to_track();
+        if let Some(list) = list_id {
+            super::row_drag::grip(ui, &mut app.row_drag, list, idx, &ytm_t);
+        }
         let is_playing = playing_id.as_deref() == Some(sp_id.as_str());
         let is_liked = svc.is_liked(&t.id);
         let saved_path = crate::downloads::file_for(&ytm_t);
 
         let w = ui.available_width();
-        let (rect, resp) = ui.allocate_exact_size(vec2(w, 56.0), Sense::click());
+        let (rect, resp) = ui.allocate_exact_size(vec2(w, row_height), Sense::click());
         let resp = named(resp, &t.title).on_hover_cursor(egui::CursorIcon::PointingHand);
         let h = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.12);
         ui.painter().rect_filled(
@@ -877,6 +905,13 @@ fn render_track_list(app: &mut App, ui: &mut Ui, tracks: &[SpotifyTrack], single
         if resp.clicked() && !heart_resp.hovered() && !add_resp.hovered() && !dl_resp.hovered() {
             play_idx = Some(idx);
         }
+    };
+    if playlist.is_some() {
+        widgets::visible_rows(ui, tracks.len(), row);
+    } else {
+        for idx in 0..tracks.len() {
+            row(ui, idx);
+        }
     }
 
     if let Some(i) = play_idx {
@@ -886,6 +921,8 @@ fn render_track_list(app: &mut App, ui: &mut Ui, tracks: &[SpotifyTrack], single
             play_spotify_slice(app, tracks, i, false);
         }
     }
+    list_id.and_then(|list| super::row_drag::feedback(ui, &mut app.row_drag, list,
+        super::row_drag::Rows { top, first: 0, lowest: 0, end: tracks.len(), accent: SPOTIFY_GREEN, spaced: None }))
 }
 
 fn render_card_shelf(app: &mut App, ui: &mut Ui, cards: &[SpotifyCard]) {

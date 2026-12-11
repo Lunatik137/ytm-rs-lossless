@@ -1,0 +1,1538 @@
+[
+  {
+    "file": "groove-00.wav",
+    "split": "train",
+    "meter": "6-8",
+    "model": "android",
+    "beat": {
+      "f1": 0.03333333333333333,
+      "matched": 1,
+      "median_error_ms": 65.00000000000128,
+      "reference_count": 31
+    },
+    "downbeat": {
+      "f1": 0.0,
+      "matched": 0,
+      "median_error_ms": null,
+      "reference_count": 5
+    },
+    "bpm": 160.64256,
+    "ref_bpm": 80.0,
+    "accurate": false,
+    "octave_tolerant": true,
+    "elapsed_ms": 413.39
+  },
+  {
+    "file": "groove-00.wav",
+    "split": "train",
+    "meter": "6-8",
+    "model": "librosa",
+    "beat": {
+      "f1": 0.0,
+      "matched": 0,
+      "median_error_ms": null,
+      "reference_count": 31
+    },
+    "downbeat": null,
+    "bpm": 151.99908088235293,
+    "ref_bpm": 80.0,
+    "accurate": false,
+    "octave_tolerant": false,
+    "elapsed_ms": 15036.811099969782
+  },
+  {
+    "file": "groove-00.wav",
+    "split": "train",
+    "meter": "6-8",
+    "model": "beat_this",
+    "beat": {
+      "f1": 0.4878048780487805,
+      "matched": 10,
+      "median_error_ms": 15.000000000001457,
+      "reference_count": 31
+    },
+    "downbeat": {
+      "f1": 0.75,
+      "matched": 3,
+      "median_error_ms": 29.99999999999936,
+      "reference_count": 5
+    },
+    "bpm": 53.57142857142857,
+    "ref_bpm": 80.0,
+    "accurate": false,
+    "octave_tolerant": false,
+    "elapsed_ms": 1458.5086000151932
+  },
+  {
+    "file": "groove-01.wav",
+    "split": "train",
+    "meter": "6-8",
+    "model": "android",
+    "beat": {
+      "f1": 0.2222222222222222,
+      "matched": 4,
+      "median_error_ms": 32.85674999999988,
+      "reference_count": 27
+    },
+    "downbeat": {
+      "f1": 0.0,
+      "matched": 0,
+      "median_error_ms": null,
+      "reference_count": 4
+    },
+    "bpm": 139.13043,
+    "ref_bpm": 70.0,
+    "accurate": false,
+    "octave_tolerant": true,
+    "elapsed_ms": 230.18
+  },
+  {
+    "file": "groove-01.wav",
+    "split": "train",
+    "meter": "6-8",
+    "model": "librosa",
+    "beat": {
+      "f1": 0.9629629629629629,
+      "matched": 26,
+      "median_error_ms": 40.81589795918372,
+      "reference_count": 27
+    },
+    "downbeat": null,
+    "bpm": 135.99917763157896,
+    "ref_bpm": 70.0,
+    "accurate": false,
+    "octave_tolerant": true,
+    "elapsed_ms": 68.13229992985725
+  },
+  {
+    "file": "groove-01.wav",
+    "split": "train",
+    "meter": "6-8",
+    "model": "beat_this",
+    "beat": {
+      "f1": 0.5,
+      "matched": 9,
+      "median_error_ms": 28.56950000000147,
+      "reference_count": 27
+    },
+    "downbeat": {
+      "f1": 1.0,
+      "matched": 4,
+      "median_error_ms": 31.42750000000083,
+      "reference_count": 4
+    },
+    "bpm": 46.875,
+    "ref_bpm": 70.0,
+    "accurate": false,
+    "octave_tolerant": false,
+    "elapsed_ms": 846.3320999871939
+  },
+  {
+    "file": "groove-02.wav",
+    "split": "train",
+    "meter": "4-4",
+    "model": "android",
+    "beat": {
+      "f1": 0.0,
+      "matched": 0,
+      "median_error_ms": null,
+      "reference_count": 23
+    },
+    "downbeat": {
+      "f1": 0.0,
+      "matched": 0,
+      "median_error_ms": null,
+      "reference_count": 5
+    },
+    "bpm": 119.402985,
+    "ref_bpm": 118.0,
+    "accurate": true,
+    "octave_tolerant": true,
+    "elapsed_ms": 205.35
+  },
+  {
+    "file": "groove-02.wav",
+    "split": "train",
+    "meter": "4-4",
+    "model": "librosa",
+    "beat": {
+      "f1": 0.9777777777777777,
+      "matched": 22,
+      "median_error_ms": 16.758049886620885,
+      "reference_count": 23
+    },
+    "downbeat": null,
+    "bpm": 117.45383522727273,
+    "ref_bpm": 118.0,
+    "accurate": true,
+    "octave_tolerant": true,
+    "elapsed_ms": 38.027900038287044
+  },
+  {
+    "file": "groove-02.wav",
+    "split": "train",
+    "meter": "4-4",
+    "model": "beat_this",
+    "beat": {
+      "f1": 1.0,
+      "matched": 23,
+      "median_error_ms": 17.974999999994523,
+      "reference_count": 23
+    },
+    "downbeat": {
+      "f1": 1.0,
+      "matched": 5,
+      "median_error_ms": 21.70000000000094,
+      "reference_count": 5
+    },
+    "bpm": 120.0,
+    "ref_bpm": 118.0,
+    "accurate": true,
+    "octave_tolerant": true,
+    "elapsed_ms": 624.3456999072805
+  },
+  {
+    "file": "groove-03.wav",
+    "split": "train",
+    "meter": "4-4",
+    "model": "android",
+    "beat": {
+      "f1": 0.96,
+      "matched": 24,
+      "median_error_ms": 8.328000000001445,
+      "reference_count": 26
+    },
+    "downbeat": {
+      "f1": 0.0,
+      "matched": 0,
+      "median_error_ms": null,
+      "reference_count": 6
+    },
+    "bpm": 135.13513,
+    "ref_bpm": 135.0,
+    "accurate": true,
+    "octave_tolerant": true,
+    "elapsed_ms": 236.15
+  },
+  {
+    "file": "groove-03.wav",
+    "split": "train",
+    "meter": "4-4",
+    "model": "librosa",
+    "beat": {
+      "f1": 0.9803921568627451,
+      "matched": 25,
+      "median_error_ms": 33.746385487527064,
+      "reference_count": 26
+    },
+    "downbeat": null,
+    "bpm": 135.99917763157896,
+    "ref_bpm": 135.0,
+    "accurate": true,
+    "octave_tolerant": true,
+    "elapsed_ms": 54.12979994434863
+  },
+  {
+    "file": "groove-03.wav",
+    "split": "train",
+    "meter": "4-4",
+    "model": "beat_this",
+    "beat": {
+      "f1": 1.0,
+      "matched": 26,
+      "median_error_ms": 9.997999999997731,
+      "reference_count": 26
+    },
+    "downbeat": {
+      "f1": 1.0,
+      "matched": 6,
+      "median_error_ms": 8.887999999998897,
+      "reference_count": 6
+    },
+    "bpm": 136.36363636363635,
+    "ref_bpm": 135.0,
+    "accurate": true,
+    "octave_tolerant": true,
+    "elapsed_ms": 634.5071999821812
+  },
+  {
+    "file": "groove-04.wav",
+    "split": "train",
+    "meter": "4-4",
+    "model": "android",
+    "beat": {
+      "f1": 0.34782608695652173,
+      "matched": 4,
+      "median_error_ms": 24.99899999999988,
+      "reference_count": 17
+    },
+    "downbeat": {
+      "f1": 0.0,
+      "matched": 0,
+      "median_error_ms": null,
+      "reference_count": 4
+    },
+    "bpm": 88.56088,
+    "ref_bpm": 90.0,
+    "accurate": true,
+    "octave_tolerant": true,
+    "elapsed_ms": 284.37
+  },
+  {
+    "file": "groove-04.wav",
+    "split": "train",
+    "meter": "4-4",
+    "model": "librosa",
+    "beat": {
+      "f1": 0.0,
+      "matched": 0,
+      "median_error_ms": null,
+      "reference_count": 17
+    },
+    "downbeat": null,
+    "bpm": 89.10290948275862,
+    "ref_bpm": 90.0,
+    "accurate": true,
+    "octave_tolerant": true,
+    "elapsed_ms": 58.86679992545396
+  },
+  {
+    "file": "groove-04.wav",
+    "split": "train",
+    "meter": "4-4",
+    "model": "beat_this",
+    "beat": {
+      "f1": 1.0,
+      "matched": 17,
+      "median_error_ms": 13.337000000002597,
+      "reference_count": 17
+    },
+    "downbeat": {
+      "f1": 0.6666666666666666,
+      "matched": 4,
+      "median_error_ms": 16.67000000000174,
+      "reference_count": 4
+    },
+    "bpm": 90.90909090909089,
+    "ref_bpm": 90.0,
+    "accurate": true,
+    "octave_tolerant": true,
+    "elapsed_ms": 667.3276000656188
+  },
+  {
+    "file": "groove-05.wav",
+    "split": "train",
+    "meter": "4-4",
+    "model": "android",
+    "beat": {
+      "f1": 0.38461538461538464,
+      "matched": 5,
+      "median_error_ms": 42.2540000000069,
+      "reference_count": 18
+    },
+    "downbeat": {
+      "f1": 0.0,
+      "matched": 0,
+      "median_error_ms": null,
+      "reference_count": 4
+    },
+    "bpm": 91.25475,
+    "ref_bpm": 93.0,
+    "accurate": true,
+    "octave_tolerant": true,
+    "elapsed_ms": 289.11
+  },
+  {
+    "file": "groove-05.wav",
+    "split": "train",
+    "meter": "4-4",
+    "model": "librosa",
+    "beat": {
+      "f1": 0.0,
+      "matched": 0,
+      "median_error_ms": null,
+      "reference_count": 18
+    },
+    "downbeat": null,
+    "bpm": 92.28515625,
+    "ref_bpm": 93.0,
+    "accurate": true,
+    "octave_tolerant": true,
+    "elapsed_ms": 35.132499993778765
+  },
+  {
+    "file": "groove-05.wav",
+    "split": "train",
+    "meter": "4-4",
+    "model": "beat_this",
+    "beat": {
+      "f1": 1.0,
+      "matched": 18,
+      "median_error_ms": 15.483000000005687,
+      "reference_count": 18
+    },
+    "downbeat": {
+      "f1": 1.0,
+      "matched": 4,
+      "median_error_ms": 19.033999999996887,
+      "reference_count": 4
+    },
+    "bpm": 93.74999999999999,
+    "ref_bpm": 93.0,
+    "accurate": true,
+    "octave_tolerant": true,
+    "elapsed_ms": 589.5115999737754
+  },
+  {
+    "file": "groove-06.wav",
+    "split": "validation",
+    "meter": "4-4",
+    "model": "android",
+    "beat": {
+      "f1": 0.8823529411764706,
+      "matched": 15,
+      "median_error_ms": 24.737000000000453,
+      "reference_count": 18
+    },
+    "downbeat": {
+      "f1": 0.0,
+      "matched": 0,
+      "median_error_ms": null,
+      "reference_count": 4
+    },
+    "bpm": 94.861664,
+    "ref_bpm": 95.0,
+    "accurate": true,
+    "octave_tolerant": true,
+    "elapsed_ms": 202.73
+  },
+  {
+    "file": "groove-06.wav",
+    "split": "validation",
+    "meter": "4-4",
+    "model": "librosa",
+    "beat": {
+      "f1": 1.0,
+      "matched": 18,
+      "median_error_ms": 13.958337868481884,
+      "reference_count": 18
+    },
+    "downbeat": null,
+    "bpm": 95.703125,
+    "ref_bpm": 95.0,
+    "accurate": true,
+    "octave_tolerant": true,
+    "elapsed_ms": 55.624599917791784
+  },
+  {
+    "file": "groove-06.wav",
+    "split": "validation",
+    "meter": "4-4",
+    "model": "beat_this",
+    "beat": {
+      "f1": 1.0,
+      "matched": 18,
+      "median_error_ms": 10.52600000000159,
+      "reference_count": 18
+    },
+    "downbeat": {
+      "f1": 1.0,
+      "matched": 4,
+      "median_error_ms": 9.474000000000427,
+      "reference_count": 4
+    },
+    "bpm": 96.77419354838695,
+    "ref_bpm": 95.0,
+    "accurate": true,
+    "octave_tolerant": true,
+    "elapsed_ms": 815.7335000578314
+  },
+  {
+    "file": "groove-07.wav",
+    "split": "validation",
+    "meter": "4-4",
+    "model": "android",
+    "beat": {
+      "f1": 1.0,
+      "matched": 20,
+      "median_error_ms": 15.713000000003863,
+      "reference_count": 20
+    },
+    "downbeat": {
+      "f1": 0.0,
+      "matched": 0,
+      "median_error_ms": null,
+      "reference_count": 5
+    },
+    "bpm": 105.170906,
+    "ref_bpm": 105.0,
+    "accurate": true,
+    "octave_tolerant": true,
+    "elapsed_ms": 179.28
+  },
+  {
+    "file": "groove-07.wav",
+    "split": "validation",
+    "meter": "4-4",
+    "model": "librosa",
+    "beat": {
+      "f1": 0.9,
+      "matched": 18,
+      "median_error_ms": 33.553019274378926,
+      "reference_count": 20
+    },
+    "downbeat": null,
+    "bpm": 103.359375,
+    "ref_bpm": 105.0,
+    "accurate": true,
+    "octave_tolerant": true,
+    "elapsed_ms": 69.82029997743666
+  },
+  {
+    "file": "groove-07.wav",
+    "split": "validation",
+    "meter": "4-4",
+    "model": "beat_this",
+    "beat": {
+      "f1": 1.0,
+      "matched": 20,
+      "median_error_ms": 18.56500000000061,
+      "reference_count": 20
+    },
+    "downbeat": {
+      "f1": 1.0,
+      "matched": 5,
+      "median_error_ms": 17.13600000000426,
+      "reference_count": 5
+    },
+    "bpm": 103.448275862069,
+    "ref_bpm": 105.0,
+    "accurate": true,
+    "octave_tolerant": true,
+    "elapsed_ms": 850.7839000085369
+  },
+  {
+    "file": "groove-08.wav",
+    "split": "validation",
+    "meter": "4-4",
+    "model": "android",
+    "beat": {
+      "f1": 0.30303030303030304,
+      "matched": 5,
+      "median_error_ms": 29.486000000005674,
+      "reference_count": 18
+    },
+    "downbeat": {
+      "f1": 0.0,
+      "matched": 0,
+      "median_error_ms": null,
+      "reference_count": 4
+    },
+    "bpm": 130.01083,
+    "ref_bpm": 95.0,
+    "accurate": false,
+    "octave_tolerant": false,
+    "elapsed_ms": 213.87
+  },
+  {
+    "file": "groove-08.wav",
+    "split": "validation",
+    "meter": "4-4",
+    "model": "librosa",
+    "beat": {
+      "f1": 0.0,
+      "matched": 0,
+      "median_error_ms": null,
+      "reference_count": 18
+    },
+    "downbeat": null,
+    "bpm": 92.28515625,
+    "ref_bpm": 95.0,
+    "accurate": true,
+    "octave_tolerant": true,
+    "elapsed_ms": 66.59179995767772
+  },
+  {
+    "file": "groove-08.wav",
+    "split": "validation",
+    "meter": "4-4",
+    "model": "beat_this",
+    "beat": {
+      "f1": 1.0,
+      "matched": 18,
+      "median_error_ms": 10.0090000000026,
+      "reference_count": 18
+    },
+    "downbeat": {
+      "f1": 1.0,
+      "matched": 4,
+      "median_error_ms": 10.531999999998654,
+      "reference_count": 4
+    },
+    "bpm": 93.75000000000017,
+    "ref_bpm": 95.0,
+    "accurate": true,
+    "octave_tolerant": true,
+    "elapsed_ms": 892.6141000119969
+  },
+  {
+    "file": "groove-09.wav",
+    "split": "validation",
+    "meter": "4-4",
+    "model": "android",
+    "beat": {
+      "f1": 0.6666666666666666,
+      "matched": 14,
+      "median_error_ms": 27.770000000003403,
+      "reference_count": 26
+    },
+    "downbeat": {
+      "f1": 0.0,
+      "matched": 0,
+      "median_error_ms": null,
+      "reference_count": 6
+    },
+    "bpm": 137.14285,
+    "ref_bpm": 135.0,
+    "accurate": true,
+    "octave_tolerant": true,
+    "elapsed_ms": 265.24
+  },
+  {
+    "file": "groove-09.wav",
+    "split": "validation",
+    "meter": "4-4",
+    "model": "librosa",
+    "beat": {
+      "f1": 1.0,
+      "matched": 26,
+      "median_error_ms": 7.0786077097495514,
+      "reference_count": 26
+    },
+    "downbeat": null,
+    "bpm": 135.99917763157896,
+    "ref_bpm": 135.0,
+    "accurate": true,
+    "octave_tolerant": true,
+    "elapsed_ms": 61.6165999090299
+  },
+  {
+    "file": "groove-09.wav",
+    "split": "validation",
+    "meter": "4-4",
+    "model": "beat_this",
+    "beat": {
+      "f1": 1.0,
+      "matched": 26,
+      "median_error_ms": 15.546000000003612,
+      "reference_count": 26
+    },
+    "downbeat": {
+      "f1": 1.0,
+      "matched": 6,
+      "median_error_ms": 14.440000000000452,
+      "reference_count": 6
+    },
+    "bpm": 136.36363636363637,
+    "ref_bpm": 135.0,
+    "accurate": true,
+    "octave_tolerant": true,
+    "elapsed_ms": 905.6773000629619
+  },
+  {
+    "file": "groove-10.wav",
+    "split": "validation",
+    "meter": "4-4",
+    "model": "android",
+    "beat": {
+      "f1": 0.36363636363636365,
+      "matched": 8,
+      "median_error_ms": 21.957000000000004,
+      "reference_count": 36
+    },
+    "downbeat": {
+      "f1": 0.0,
+      "matched": 0,
+      "median_error_ms": null,
+      "reference_count": 9
+    },
+    "bpm": 91.954025,
+    "ref_bpm": 184.0,
+    "accurate": false,
+    "octave_tolerant": true,
+    "elapsed_ms": 209.79
+  },
+  {
+    "file": "groove-10.wav",
+    "split": "validation",
+    "meter": "4-4",
+    "model": "librosa",
+    "beat": {
+      "f1": 0.6666666666666666,
+      "matched": 18,
+      "median_error_ms": 34.874283446713065,
+      "reference_count": 36
+    },
+    "downbeat": null,
+    "bpm": 92.28515625,
+    "ref_bpm": 184.0,
+    "accurate": false,
+    "octave_tolerant": true,
+    "elapsed_ms": 111.6179000819102
+  },
+  {
+    "file": "groove-10.wav",
+    "split": "validation",
+    "meter": "4-4",
+    "model": "beat_this",
+    "beat": {
+      "f1": 1.0,
+      "matched": 36,
+      "median_error_ms": 21.303500000001474,
+      "reference_count": 36
+    },
+    "downbeat": {
+      "f1": 1.0,
+      "matched": 9,
+      "median_error_ms": 25.21600000000568,
+      "reference_count": 9
+    },
+    "bpm": 187.49999999999983,
+    "ref_bpm": 184.0,
+    "accurate": true,
+    "octave_tolerant": true,
+    "elapsed_ms": 1087.0929999509826
+  },
+  {
+    "file": "groove-11.wav",
+    "split": "validation",
+    "meter": "4-4",
+    "model": "android",
+    "beat": {
+      "f1": 0.6976744186046512,
+      "matched": 15,
+      "median_error_ms": 40.279999999999646,
+      "reference_count": 27
+    },
+    "downbeat": {
+      "f1": 0.0,
+      "matched": 0,
+      "median_error_ms": null,
+      "reference_count": 6
+    },
+    "bpm": 142.77216,
+    "ref_bpm": 142.0,
+    "accurate": true,
+    "octave_tolerant": true,
+    "elapsed_ms": 226.81
+  },
+  {
+    "file": "groove-11.wav",
+    "split": "validation",
+    "meter": "4-4",
+    "model": "librosa",
+    "beat": {
+      "f1": 0.65,
+      "matched": 13,
+      "median_error_ms": 15.431814058960214,
+      "reference_count": 27
+    },
+    "downbeat": null,
+    "bpm": 71.77734375,
+    "ref_bpm": 142.0,
+    "accurate": false,
+    "octave_tolerant": true,
+    "elapsed_ms": 53.24279994238168
+  },
+  {
+    "file": "groove-11.wav",
+    "split": "validation",
+    "meter": "4-4",
+    "model": "beat_this",
+    "beat": {
+      "f1": 1.0,
+      "matched": 27,
+      "median_error_ms": 22.81499999999914,
+      "reference_count": 27
+    },
+    "downbeat": {
+      "f1": 1.0,
+      "matched": 6,
+      "median_error_ms": 25.629999999996933,
+      "reference_count": 6
+    },
+    "bpm": 142.8571428571429,
+    "ref_bpm": 142.0,
+    "accurate": true,
+    "octave_tolerant": true,
+    "elapsed_ms": 952.6602999540046
+  },
+  {
+    "file": "groove-12.wav",
+    "split": "test",
+    "meter": "4-4",
+    "model": "android",
+    "beat": {
+      "f1": 0.30303030303030304,
+      "matched": 5,
+      "median_error_ms": 27.138999999999136,
+      "reference_count": 20
+    },
+    "downbeat": {
+      "f1": 0.0,
+      "matched": 0,
+      "median_error_ms": null,
+      "reference_count": 5
+    },
+    "bpm": 140.76247,
+    "ref_bpm": 105.0,
+    "accurate": false,
+    "octave_tolerant": false,
+    "elapsed_ms": 228.93
+  },
+  {
+    "file": "groove-12.wav",
+    "split": "test",
+    "meter": "4-4",
+    "model": "librosa",
+    "beat": {
+      "f1": 0.9,
+      "matched": 18,
+      "median_error_ms": 50.78850793650691,
+      "reference_count": 20
+    },
+    "downbeat": null,
+    "bpm": 107.666015625,
+    "ref_bpm": 105.0,
+    "accurate": true,
+    "octave_tolerant": true,
+    "elapsed_ms": 70.32639998942614
+  },
+  {
+    "file": "groove-12.wav",
+    "split": "test",
+    "meter": "4-4",
+    "model": "beat_this",
+    "beat": {
+      "f1": 1.0,
+      "matched": 20,
+      "median_error_ms": 32.85199999999988,
+      "reference_count": 20
+    },
+    "downbeat": {
+      "f1": 1.0,
+      "matched": 5,
+      "median_error_ms": 28.568000000000815,
+      "reference_count": 5
+    },
+    "bpm": 107.14285714285705,
+    "ref_bpm": 105.0,
+    "accurate": true,
+    "octave_tolerant": true,
+    "elapsed_ms": 1035.8146999496967
+  },
+  {
+    "file": "groove-13.wav",
+    "split": "test",
+    "meter": "4-4",
+    "model": "android",
+    "beat": {
+      "f1": 1.0,
+      "matched": 20,
+      "median_error_ms": 15.001499999999002,
+      "reference_count": 20
+    },
+    "downbeat": {
+      "f1": 0.0,
+      "matched": 0,
+      "median_error_ms": null,
+      "reference_count": 5
+    },
+    "bpm": 104.98688,
+    "ref_bpm": 105.0,
+    "accurate": true,
+    "octave_tolerant": true,
+    "elapsed_ms": 185.74
+  },
+  {
+    "file": "groove-13.wav",
+    "split": "test",
+    "meter": "4-4",
+    "model": "librosa",
+    "beat": {
+      "f1": 1.0,
+      "matched": 20,
+      "median_error_ms": 13.96375396825622,
+      "reference_count": 20
+    },
+    "downbeat": null,
+    "bpm": 103.359375,
+    "ref_bpm": 105.0,
+    "accurate": true,
+    "octave_tolerant": true,
+    "elapsed_ms": 83.170700003393
+  },
+  {
+    "file": "groove-13.wav",
+    "split": "test",
+    "meter": "4-4",
+    "model": "beat_this",
+    "beat": {
+      "f1": 1.0,
+      "matched": 20,
+      "median_error_ms": 7.147999999998156,
+      "reference_count": 20
+    },
+    "downbeat": {
+      "f1": 1.0,
+      "matched": 5,
+      "median_error_ms": 5.716000000000054,
+      "reference_count": 5
+    },
+    "bpm": 107.14285714285705,
+    "ref_bpm": 105.0,
+    "accurate": true,
+    "octave_tolerant": true,
+    "elapsed_ms": 1477.2854999173433
+  },
+  {
+    "file": "groove-14.wav",
+    "split": "test",
+    "meter": "4-4",
+    "model": "android",
+    "beat": {
+      "f1": 0.0,
+      "matched": 0,
+      "median_error_ms": null,
+      "reference_count": 20
+    },
+    "downbeat": {
+      "f1": 0.0,
+      "matched": 0,
+      "median_error_ms": null,
+      "reference_count": 5
+    },
+    "bpm": null,
+    "ref_bpm": 102.0,
+    "accurate": false,
+    "octave_tolerant": false,
+    "elapsed_ms": 223.52
+  },
+  {
+    "file": "groove-14.wav",
+    "split": "test",
+    "meter": "4-4",
+    "model": "librosa",
+    "beat": {
+      "f1": 1.0,
+      "matched": 20,
+      "median_error_ms": 7.8054535147469295,
+      "reference_count": 20
+    },
+    "downbeat": null,
+    "bpm": 103.359375,
+    "ref_bpm": 102.0,
+    "accurate": true,
+    "octave_tolerant": true,
+    "elapsed_ms": 72.97139998991042
+  },
+  {
+    "file": "groove-14.wav",
+    "split": "test",
+    "meter": "4-4",
+    "model": "beat_this",
+    "beat": {
+      "f1": 1.0,
+      "matched": 20,
+      "median_error_ms": 12.355000000002336,
+      "reference_count": 20
+    },
+    "downbeat": {
+      "f1": 1.0,
+      "matched": 5,
+      "median_error_ms": 15.300000000010527,
+      "reference_count": 5
+    },
+    "bpm": 103.44827586206895,
+    "ref_bpm": 102.0,
+    "accurate": true,
+    "octave_tolerant": true,
+    "elapsed_ms": 962.0401000138372
+  },
+  {
+    "file": "groove-15.wav",
+    "split": "test",
+    "meter": "4-4",
+    "model": "android",
+    "beat": {
+      "f1": 0.3125,
+      "matched": 5,
+      "median_error_ms": 7.645000000000124,
+      "reference_count": 20
+    },
+    "downbeat": {
+      "f1": 0.0,
+      "matched": 0,
+      "median_error_ms": null,
+      "reference_count": 5
+    },
+    "bpm": 137.53581,
+    "ref_bpm": 102.0,
+    "accurate": false,
+    "octave_tolerant": false,
+    "elapsed_ms": 210.81
+  },
+  {
+    "file": "groove-15.wav",
+    "split": "test",
+    "meter": "4-4",
+    "model": "librosa",
+    "beat": {
+      "f1": 1.0,
+      "matched": 20,
+      "median_error_ms": 38.73265873016085,
+      "reference_count": 20
+    },
+    "downbeat": null,
+    "bpm": 99.38401442307692,
+    "ref_bpm": 102.0,
+    "accurate": true,
+    "octave_tolerant": true,
+    "elapsed_ms": 61.2039000261575
+  },
+  {
+    "file": "groove-15.wav",
+    "split": "test",
+    "meter": "4-4",
+    "model": "beat_this",
+    "beat": {
+      "f1": 1.0,
+      "matched": 20,
+      "median_error_ms": 15.887500000002497,
+      "reference_count": 20
+    },
+    "downbeat": {
+      "f1": 1.0,
+      "matched": 5,
+      "median_error_ms": 15.300000000001646,
+      "reference_count": 5
+    },
+    "bpm": 101.69491525423732,
+    "ref_bpm": 102.0,
+    "accurate": true,
+    "octave_tolerant": true,
+    "elapsed_ms": 895.4819000791758
+  },
+  {
+    "file": "groove-16.wav",
+    "split": "test",
+    "meter": "4-4",
+    "model": "android",
+    "beat": {
+      "f1": 0.0,
+      "matched": 0,
+      "median_error_ms": null,
+      "reference_count": 18
+    },
+    "downbeat": {
+      "f1": 0.0,
+      "matched": 0,
+      "median_error_ms": null,
+      "reference_count": 4
+    },
+    "bpm": 93.023254,
+    "ref_bpm": 95.0,
+    "accurate": true,
+    "octave_tolerant": true,
+    "elapsed_ms": 211.01
+  },
+  {
+    "file": "groove-16.wav",
+    "split": "test",
+    "meter": "4-4",
+    "model": "librosa",
+    "beat": {
+      "f1": 0.6545454545454545,
+      "matched": 18,
+      "median_error_ms": 16.24078571427834,
+      "reference_count": 18
+    },
+    "downbeat": null,
+    "bpm": 184.5703125,
+    "ref_bpm": 95.0,
+    "accurate": false,
+    "octave_tolerant": true,
+    "elapsed_ms": 77.57439999841154
+  },
+  {
+    "file": "groove-16.wav",
+    "split": "test",
+    "meter": "4-4",
+    "model": "beat_this",
+    "beat": {
+      "f1": 1.0,
+      "matched": 18,
+      "median_error_ms": 21.57949999999076,
+      "reference_count": 18
+    },
+    "downbeat": {
+      "f1": 1.0,
+      "matched": 4,
+      "median_error_ms": 15.789999999990645,
+      "reference_count": 4
+    },
+    "bpm": 96.77419354838695,
+    "ref_bpm": 95.0,
+    "accurate": true,
+    "octave_tolerant": true,
+    "elapsed_ms": 957.5541000813246
+  },
+  {
+    "file": "groove-17.wav",
+    "split": "test",
+    "meter": "4-4",
+    "model": "android",
+    "beat": {
+      "f1": 0.9387755102040817,
+      "matched": 23,
+      "median_error_ms": 22.219999999999906,
+      "reference_count": 26
+    },
+    "downbeat": {
+      "f1": 0.0,
+      "matched": 0,
+      "median_error_ms": null,
+      "reference_count": 6
+    },
+    "bpm": 135.44019,
+    "ref_bpm": 135.0,
+    "accurate": true,
+    "octave_tolerant": true,
+    "elapsed_ms": 275.32
+  },
+  {
+    "file": "groove-17.wav",
+    "split": "test",
+    "meter": "4-4",
+    "model": "librosa",
+    "beat": {
+      "f1": 1.0,
+      "matched": 26,
+      "median_error_ms": 13.05944671201864,
+      "reference_count": 26
+    },
+    "downbeat": null,
+    "bpm": 135.99917763157896,
+    "ref_bpm": 135.0,
+    "accurate": true,
+    "octave_tolerant": true,
+    "elapsed_ms": 61.79770000744611
+  },
+  {
+    "file": "groove-17.wav",
+    "split": "test",
+    "meter": "4-4",
+    "model": "beat_this",
+    "beat": {
+      "f1": 1.0,
+      "matched": 26,
+      "median_error_ms": 13.326000000000615,
+      "reference_count": 26
+    },
+    "downbeat": {
+      "f1": 1.0,
+      "matched": 6,
+      "median_error_ms": 12.216000000000005,
+      "reference_count": 6
+    },
+    "bpm": 136.36363636363637,
+    "ref_bpm": 135.0,
+    "accurate": true,
+    "octave_tolerant": true,
+    "elapsed_ms": 971.1515000090003
+  },
+  {
+    "file": "groove-18.wav",
+    "split": "test",
+    "meter": "4-4",
+    "model": "android",
+    "beat": {
+      "f1": 0.9811320754716981,
+      "matched": 26,
+      "median_error_ms": 8.693500000002352,
+      "reference_count": 27
+    },
+    "downbeat": {
+      "f1": 0.0,
+      "matched": 0,
+      "median_error_ms": null,
+      "reference_count": 6
+    },
+    "bpm": 137.77267,
+    "ref_bpm": 138.0,
+    "accurate": true,
+    "octave_tolerant": true,
+    "elapsed_ms": 185.44
+  },
+  {
+    "file": "groove-18.wav",
+    "split": "test",
+    "meter": "4-4",
+    "model": "librosa",
+    "beat": {
+      "f1": 0.6829268292682927,
+      "matched": 14,
+      "median_error_ms": 22.735312925171947,
+      "reference_count": 27
+    },
+    "downbeat": null,
+    "bpm": 69.83741554054055,
+    "ref_bpm": 138.0,
+    "accurate": false,
+    "octave_tolerant": true,
+    "elapsed_ms": 79.3975000269711
+  },
+  {
+    "file": "groove-18.wav",
+    "split": "test",
+    "meter": "4-4",
+    "model": "beat_this",
+    "beat": {
+      "f1": 1.0,
+      "matched": 27,
+      "median_error_ms": 10.425000000003237,
+      "reference_count": 27
+    },
+    "downbeat": {
+      "f1": 1.0,
+      "matched": 6,
+      "median_error_ms": 3.9060000000015194,
+      "reference_count": 6
+    },
+    "bpm": 136.36363636363652,
+    "ref_bpm": 138.0,
+    "accurate": true,
+    "octave_tolerant": true,
+    "elapsed_ms": 1382.7946999808773
+  },
+  {
+    "file": "groove-19.wav",
+    "split": "test",
+    "meter": "4-4",
+    "model": "android",
+    "beat": {
+      "f1": 0.3125,
+      "matched": 5,
+      "median_error_ms": 19.99999999999913,
+      "reference_count": 19
+    },
+    "downbeat": {
+      "f1": 0.0,
+      "matched": 0,
+      "median_error_ms": null,
+      "reference_count": 4
+    },
+    "bpm": 134.45378,
+    "ref_bpm": 100.0,
+    "accurate": false,
+    "octave_tolerant": false,
+    "elapsed_ms": 156.41
+  },
+  {
+    "file": "groove-19.wav",
+    "split": "test",
+    "meter": "4-4",
+    "model": "librosa",
+    "beat": {
+      "f1": 1.0,
+      "matched": 19,
+      "median_error_ms": 26.031746031747183,
+      "reference_count": 19
+    },
+    "downbeat": null,
+    "bpm": 99.38401442307692,
+    "ref_bpm": 100.0,
+    "accurate": true,
+    "octave_tolerant": true,
+    "elapsed_ms": 74.28479997906834
+  },
+  {
+    "file": "groove-19.wav",
+    "split": "test",
+    "meter": "4-4",
+    "model": "beat_this",
+    "beat": {
+      "f1": 1.0,
+      "matched": 19,
+      "median_error_ms": 3.552713678800501e-12,
+      "reference_count": 19
+    },
+    "downbeat": {
+      "f1": 1.0,
+      "matched": 4,
+      "median_error_ms": 10.000000000001119,
+      "reference_count": 4
+    },
+    "bpm": 100.00000000000004,
+    "ref_bpm": 100.0,
+    "accurate": true,
+    "octave_tolerant": true,
+    "elapsed_ms": 2464.458900038153
+  },
+  {
+    "file": "groove-20.wav",
+    "split": "test",
+    "meter": "4-4",
+    "model": "android",
+    "beat": {
+      "f1": 0.12903225806451613,
+      "matched": 2,
+      "median_error_ms": 25.00000000000213,
+      "reference_count": 18
+    },
+    "downbeat": {
+      "f1": 0.0,
+      "matched": 0,
+      "median_error_ms": null,
+      "reference_count": 4
+    },
+    "bpm": 132.59668,
+    "ref_bpm": 96.0,
+    "accurate": false,
+    "octave_tolerant": false,
+    "elapsed_ms": 201.86
+  },
+  {
+    "file": "groove-20.wav",
+    "split": "test",
+    "meter": "4-4",
+    "model": "librosa",
+    "beat": {
+      "f1": 0.23809523809523808,
+      "matched": 5,
+      "median_error_ms": 17.448979591835112,
+      "reference_count": 18
+    },
+    "downbeat": null,
+    "bpm": 129.19921875,
+    "ref_bpm": 96.0,
+    "accurate": false,
+    "octave_tolerant": false,
+    "elapsed_ms": 76.0778000112623
+  },
+  {
+    "file": "groove-20.wav",
+    "split": "test",
+    "meter": "4-4",
+    "model": "beat_this",
+    "beat": {
+      "f1": 0.1,
+      "matched": 2,
+      "median_error_ms": 12.49999999999929,
+      "reference_count": 18
+    },
+    "downbeat": {
+      "f1": 0.0,
+      "matched": 0,
+      "median_error_ms": null,
+      "reference_count": 4
+    },
+    "bpm": 98.36065573770493,
+    "ref_bpm": 96.0,
+    "accurate": true,
+    "octave_tolerant": true,
+    "elapsed_ms": 2729.6417000470683
+  },
+  {
+    "file": "groove-21.wav",
+    "split": "test",
+    "meter": "4-4",
+    "model": "android",
+    "beat": {
+      "f1": 0.8571428571428571,
+      "matched": 15,
+      "median_error_ms": 12.855000000001837,
+      "reference_count": 20
+    },
+    "downbeat": {
+      "f1": 0.0,
+      "matched": 0,
+      "median_error_ms": null,
+      "reference_count": 5
+    },
+    "bpm": 105.726875,
+    "ref_bpm": 105.0,
+    "accurate": true,
+    "octave_tolerant": true,
+    "elapsed_ms": 183.04
+  },
+  {
+    "file": "groove-21.wav",
+    "split": "test",
+    "meter": "4-4",
+    "model": "librosa",
+    "beat": {
+      "f1": 1.0,
+      "matched": 20,
+      "median_error_ms": 30.653953514743428,
+      "reference_count": 20
+    },
+    "downbeat": null,
+    "bpm": 103.359375,
+    "ref_bpm": 105.0,
+    "accurate": true,
+    "octave_tolerant": true,
+    "elapsed_ms": 142.33419997617602
+  },
+  {
+    "file": "groove-21.wav",
+    "split": "test",
+    "meter": "4-4",
+    "model": "beat_this",
+    "beat": {
+      "f1": 1.0,
+      "matched": 20,
+      "median_error_ms": 9.9955000000006,
+      "reference_count": 20
+    },
+    "downbeat": {
+      "f1": 1.0,
+      "matched": 5,
+      "median_error_ms": 14.284000000000407,
+      "reference_count": 5
+    },
+    "bpm": 103.44827586206897,
+    "ref_bpm": 105.0,
+    "accurate": true,
+    "octave_tolerant": true,
+    "elapsed_ms": 2970.3946999507025
+  },
+  {
+    "file": "groove-22.wav",
+    "split": "test",
+    "meter": "4-4",
+    "model": "android",
+    "beat": {
+      "f1": 0.2777777777777778,
+      "matched": 5,
+      "median_error_ms": 14.115000000000322,
+      "reference_count": 20
+    },
+    "downbeat": {
+      "f1": 0.0,
+      "matched": 0,
+      "median_error_ms": null,
+      "reference_count": 5
+    },
+    "bpm": 135.97734,
+    "ref_bpm": 102.0,
+    "accurate": false,
+    "octave_tolerant": false,
+    "elapsed_ms": 190.19
+  },
+  {
+    "file": "groove-22.wav",
+    "split": "test",
+    "meter": "4-4",
+    "model": "librosa",
+    "beat": {
+      "f1": 1.0,
+      "matched": 20,
+      "median_error_ms": 7.811230158733196,
+      "reference_count": 20
+    },
+    "downbeat": null,
+    "bpm": 99.38401442307692,
+    "ref_bpm": 102.0,
+    "accurate": true,
+    "octave_tolerant": true,
+    "elapsed_ms": 98.71559997554868
+  },
+  {
+    "file": "groove-22.wav",
+    "split": "test",
+    "meter": "4-4",
+    "model": "beat_this",
+    "beat": {
+      "f1": 1.0,
+      "matched": 20,
+      "median_error_ms": 12.350000000000527,
+      "reference_count": 20
+    },
+    "downbeat": {
+      "f1": 1.0,
+      "matched": 5,
+      "median_error_ms": 24.699999999999278,
+      "reference_count": 5
+    },
+    "bpm": 103.44827586206895,
+    "ref_bpm": 102.0,
+    "accurate": true,
+    "octave_tolerant": true,
+    "elapsed_ms": 1656.7757000448182
+  },
+  {
+    "file": "groove-23.wav",
+    "split": "test",
+    "meter": "4-4",
+    "model": "android",
+    "beat": {
+      "f1": 0.3125,
+      "matched": 5,
+      "median_error_ms": 8.565000000004375,
+      "reference_count": 20
+    },
+    "downbeat": {
+      "f1": 0.0,
+      "matched": 0,
+      "median_error_ms": null,
+      "reference_count": 5
+    },
+    "bpm": 142.43323,
+    "ref_bpm": 105.0,
+    "accurate": false,
+    "octave_tolerant": false,
+    "elapsed_ms": 163.41
+  },
+  {
+    "file": "groove-23.wav",
+    "split": "test",
+    "meter": "4-4",
+    "model": "librosa",
+    "beat": {
+      "f1": 0.95,
+      "matched": 19,
+      "median_error_ms": 44.2587528344669,
+      "reference_count": 20
+    },
+    "downbeat": null,
+    "bpm": 107.666015625,
+    "ref_bpm": 105.0,
+    "accurate": true,
+    "octave_tolerant": true,
+    "elapsed_ms": 101.70270001981407
+  },
+  {
+    "file": "groove-23.wav",
+    "split": "test",
+    "meter": "4-4",
+    "model": "beat_this",
+    "beat": {
+      "f1": 1.0,
+      "matched": 20,
+      "median_error_ms": 21.42299999999997,
+      "reference_count": 20
+    },
+    "downbeat": {
+      "f1": 1.0,
+      "matched": 5,
+      "median_error_ms": 22.85199999999943,
+      "reference_count": 5
+    },
+    "bpm": 103.44827586206911,
+    "ref_bpm": 105.0,
+    "accurate": true,
+    "octave_tolerant": true,
+    "elapsed_ms": 1832.1619000053033
+  }
+]

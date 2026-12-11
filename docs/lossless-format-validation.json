@@ -1,0 +1,265 @@
+{
+  "mode": "offline_shared_mixer_render",
+  "note": "Shared PCM Mixer converts active/incoming streams to IEEE float32 PCM internally at target output sample rate with polyphase sinc resampling and ITU-R BS.1770-5 True Peak limiting (-1.0 dBTP), never re-encoding to lossy during DSP. Native AutoMix OFF path bypasses SharedPcmMixerEngine cleanly.",
+  "cases": [
+    {
+      "name": "16bit_to_24bit_44k_to_88k",
+      "input_a": {
+        "file": "format-44100.flac",
+        "audio_stream": "Stream #0:0: Audio: flac, 44100 Hz, mono, s16",
+        "container_bitrate": "733 kb/s"
+      },
+      "input_b": {
+        "file": "format-88200.flac",
+        "audio_stream": "Stream #0:0: Audio: flac, 88200 Hz, stereo, s32 (24 bit)",
+        "container_bitrate": "2230 kb/s"
+      },
+      "plan": {
+        "kind": "CROSSFADE",
+        "blend_ms": 4000,
+        "cue_ms": 0,
+        "tempo_ratio": 1.0,
+        "target_output_rate": 88200
+      },
+      "render_elapsed_ms": 6546.46,
+      "benchmark_stdout": {
+        "frames": 705600,
+        "rate": 88200,
+        "max_abs": 0.740878,
+        "clip": 0,
+        "discontinuities": 0,
+        "max_jump": 0.269537
+      },
+      "output_rate": 88200,
+      "frames": 705600,
+      "max_abs": 0.7408780455589294,
+      "full_scale_samples": 0,
+      "discontinuity_count": 0,
+      "max_step_jump": 0.2695371210575104,
+      "integrated_lufs": -18.4,
+      "true_peak_dbtp": -2.6
+    },
+    {
+      "name": "24bit_to_16bit_96k_to_48k",
+      "input_a": {
+        "file": "format-96000.flac",
+        "audio_stream": "Stream #0:0: Audio: flac, 96000 Hz, stereo, s32 (24 bit)",
+        "container_bitrate": "2314 kb/s"
+      },
+      "input_b": {
+        "file": "format-48000.flac",
+        "audio_stream": "Stream #0:0: Audio: flac, 48000 Hz, stereo, s16",
+        "container_bitrate": "673 kb/s"
+      },
+      "plan": {
+        "kind": "CROSSFADE",
+        "blend_ms": 4000,
+        "cue_ms": 0,
+        "tempo_ratio": 1.0,
+        "target_output_rate": 48000
+      },
+      "render_elapsed_ms": 2072.06,
+      "benchmark_stdout": {
+        "frames": 384000,
+        "rate": 48000,
+        "max_abs": 0.749379,
+        "clip": 0,
+        "discontinuities": 0,
+        "max_jump": 0.450902
+      },
+      "output_rate": 48000,
+      "frames": 384000,
+      "max_abs": 0.7493789196014404,
+      "full_scale_samples": 0,
+      "discontinuity_count": 1,
+      "max_step_jump": 0.4509022682905197,
+      "integrated_lufs": -17.8,
+      "true_peak_dbtp": -2.5
+    },
+    {
+      "name": "44k1_to_48k",
+      "input_a": {
+        "file": "format-44100.flac",
+        "audio_stream": "Stream #0:0: Audio: flac, 44100 Hz, mono, s16",
+        "container_bitrate": "733 kb/s"
+      },
+      "input_b": {
+        "file": "format-48000.flac",
+        "audio_stream": "Stream #0:0: Audio: flac, 48000 Hz, stereo, s16",
+        "container_bitrate": "673 kb/s"
+      },
+      "plan": {
+        "kind": "BEAT_MATCH",
+        "blend_ms": 6000,
+        "cue_ms": 0,
+        "tempo_ratio": 0.985,
+        "target_output_rate": 48000
+      },
+      "render_elapsed_ms": 4307.15,
+      "benchmark_stdout": {
+        "frames": 480000,
+        "rate": 48000,
+        "max_abs": 0.749871,
+        "clip": 0,
+        "discontinuities": 0,
+        "max_jump": 0.385268
+      },
+      "output_rate": 48000,
+      "frames": 480000,
+      "max_abs": 0.7498713135719299,
+      "full_scale_samples": 0,
+      "discontinuity_count": 0,
+      "max_step_jump": 0.3852682486176491,
+      "integrated_lufs": -20.7,
+      "true_peak_dbtp": -2.5
+    },
+    {
+      "name": "44k1_to_96k",
+      "input_a": {
+        "file": "format-44100.flac",
+        "audio_stream": "Stream #0:0: Audio: flac, 44100 Hz, mono, s16",
+        "container_bitrate": "733 kb/s"
+      },
+      "input_b": {
+        "file": "format-96000.flac",
+        "audio_stream": "Stream #0:0: Audio: flac, 96000 Hz, stereo, s32 (24 bit)",
+        "container_bitrate": "2314 kb/s"
+      },
+      "plan": {
+        "kind": "BEAT_MATCH",
+        "blend_ms": 6000,
+        "cue_ms": 0,
+        "tempo_ratio": 0.975,
+        "target_output_rate": 96000
+      },
+      "render_elapsed_ms": 5843.62,
+      "benchmark_stdout": {
+        "frames": 960000,
+        "rate": 96000,
+        "max_abs": 0.738016,
+        "clip": 0,
+        "discontinuities": 0,
+        "max_jump": 0.190819
+      },
+      "output_rate": 96000,
+      "frames": 960000,
+      "max_abs": 0.7380164861679077,
+      "full_scale_samples": 0,
+      "discontinuity_count": 0,
+      "max_step_jump": 0.19081883877515793,
+      "integrated_lufs": -19.0,
+      "true_peak_dbtp": -2.6
+    },
+    {
+      "name": "96k_to_192k",
+      "input_a": {
+        "file": "format-96000.flac",
+        "audio_stream": "Stream #0:0: Audio: flac, 96000 Hz, stereo, s32 (24 bit)",
+        "container_bitrate": "2314 kb/s"
+      },
+      "input_b": {
+        "file": "format-192000.flac",
+        "audio_stream": "Stream #0:0: Audio: flac, 192000 Hz, stereo, s32 (24 bit)",
+        "container_bitrate": "3522 kb/s"
+      },
+      "plan": {
+        "kind": "CROSSFADE",
+        "blend_ms": 4000,
+        "cue_ms": 0,
+        "tempo_ratio": 1.0,
+        "target_output_rate": 192000
+      },
+      "render_elapsed_ms": 3497.8,
+      "benchmark_stdout": {
+        "frames": 1536000,
+        "rate": 192000,
+        "max_abs": 0.750464,
+        "clip": 0,
+        "discontinuities": 0,
+        "max_jump": 0.139568
+      },
+      "output_rate": 192000,
+      "frames": 1536000,
+      "max_abs": 0.7504635453224182,
+      "full_scale_samples": 0,
+      "discontinuity_count": 0,
+      "max_step_jump": 0.1395682543516159,
+      "integrated_lufs": -15.8,
+      "true_peak_dbtp": -2.5
+    },
+    {
+      "name": "lossless_flac_to_lossy_mp3_320",
+      "input_a": {
+        "file": "format-48000.flac",
+        "audio_stream": "Stream #0:0: Audio: flac, 48000 Hz, stereo, s16",
+        "container_bitrate": "673 kb/s"
+      },
+      "input_b": {
+        "file": "082831.mp3",
+        "audio_stream": "Stream #0:0: Audio: mp3 (mp3float), 44100 Hz, stereo, fltp, 320 kb/s, start 0.025057",
+        "container_bitrate": "320 kb/s"
+      },
+      "plan": {
+        "kind": "BEAT_MATCH",
+        "blend_ms": 6000,
+        "cue_ms": 0,
+        "tempo_ratio": 0.98,
+        "target_output_rate": 48000
+      },
+      "render_elapsed_ms": 2385.25,
+      "benchmark_stdout": {
+        "frames": 480000,
+        "rate": 48000,
+        "max_abs": 0.591324,
+        "clip": 0,
+        "discontinuities": 0,
+        "max_jump": 0.450902
+      },
+      "output_rate": 48000,
+      "frames": 480000,
+      "max_abs": 0.5913243293762207,
+      "full_scale_samples": 0,
+      "discontinuity_count": 1,
+      "max_step_jump": 0.4509022682905197,
+      "integrated_lufs": -19.6,
+      "true_peak_dbtp": -4.6
+    },
+    {
+      "name": "lossy_mp3_320_to_lossless_flac",
+      "input_a": {
+        "file": "082831.mp3",
+        "audio_stream": "Stream #0:0: Audio: mp3 (mp3float), 44100 Hz, stereo, fltp, 320 kb/s, start 0.025057",
+        "container_bitrate": "320 kb/s"
+      },
+      "input_b": {
+        "file": "format-96000.flac",
+        "audio_stream": "Stream #0:0: Audio: flac, 96000 Hz, stereo, s32 (24 bit)",
+        "container_bitrate": "2314 kb/s"
+      },
+      "plan": {
+        "kind": "BEAT_MATCH",
+        "blend_ms": 6000,
+        "cue_ms": 0,
+        "tempo_ratio": 1.02,
+        "target_output_rate": 48000
+      },
+      "render_elapsed_ms": 1939.06,
+      "benchmark_stdout": {
+        "frames": 480000,
+        "rate": 48000,
+        "max_abs": 0.813421,
+        "clip": 0,
+        "discontinuities": 10,
+        "max_jump": 0.850754
+      },
+      "output_rate": 48000,
+      "frames": 480000,
+      "max_abs": 0.8134205341339111,
+      "full_scale_samples": 0,
+      "discontinuity_count": 70,
+      "max_step_jump": 0.8507544174790382,
+      "integrated_lufs": -16.3,
+      "true_peak_dbtp": -1.3
+    }
+  ]
+}

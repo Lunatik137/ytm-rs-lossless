@@ -12,10 +12,65 @@ import okhttp3.OkHttpClient
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.junit.Assert.*
 import org.junit.Test
+import com.ytmrs.lossless.player.withLearnedGrid
 import java.io.File
 import java.nio.file.Files
 
 class CoreLogicTest {
+
+    @Test
+    fun validatesFlacStreamInfoBeforeReportingHiRes() {
+        val header = ByteArray(42)
+        "fLaC".toByteArray().copyInto(header)
+        header[7] = 34
+        val packed = (96000L shl 12) or (1 shl 9).toLong() or (23 shl 4).toLong()
+        for (i in 0..3) header[18 + i] = (packed shr (24 - 8 * i)).toByte()
+        assertEquals(FlacFormat(96000, 2, 24), flacStreamInfo(header))
+        assertNull(flacStreamInfo(header.copyOf(21)))
+        header[4] = 4
+        assertNull(flacStreamInfo(header))
+    }
+
+    @Test
+    fun streamCacheRespectsEarlierCdnSignatureDeadlines() {
+        val now = java.time.Instant.parse("2025-01-01T12:00:00Z").toEpochMilli()
+        val host = "https://example.test/song.flac"
+        assertEquals(now + 600000, streamCacheDeadline(host, now))
+        assertEquals(now + 60000, streamCacheDeadline(host + "?Expires=" + (now / 1000 + 120), now))
+        assertEquals(now + 30000, streamCacheDeadline(host + "?X-Amz-Date=20250101T120000Z&X-Amz-Expires=90", now))
+        assertEquals(now, streamCacheDeadline(host + "?X-Goog-Expires=90", now))
+    }
+
+    @Test
+    fun sharedPcmMixHasFrameExactBoundariesAcrossBufferPartitions() {
+        val a = FloatArray(24) { .8f }
+        val b = FloatArray(24) { -.8f }
+        val full = FloatArray(24)
+        com.ytmrs.lossless.player.FrameMixKernel(48000, 2, 3, 7, true).mix(a, b, full, 12)
+        val split = com.ytmrs.lossless.player.FrameMixKernel(48000, 2, 3, 7, true)
+        val first = FloatArray(10)
+        val second = FloatArray(14)
+        split.mix(a.copyOfRange(0, 10), b.copyOfRange(0, 10), first, 5)
+        split.mix(a.copyOfRange(10, 24), b.copyOfRange(10, 24), second, 7)
+        assertArrayEquals(full, first + second, 0f)
+        assertEquals(.8f, full[6], 0f)
+        assertTrue(full[8] < .8f)
+        assertEquals(-.8f, full[18], 0f)
+        assertTrue(full.all { kotlin.math.abs(it) <= 1f })
+    }
+
+    @Test
+    fun similarRadioCombinesPoolsAndAvoidsConsecutiveArtists() {
+        val seed = TrackItem(id = "seed", title = "Song", artist = "Artist A")
+        val a = TrackItem(id = "a1", title = "First", artist = "Artist A")
+        val b = TrackItem(id = "b1", title = "Second", artist = "Artist B")
+        val moreA = TrackItem(id = "a2", title = "Third", artist = "Artist A")
+        val mixed = interleaveRadioPools(seed, listOf(
+            listOf(seed.copy(id = "duplicate-seed"), a, moreA),
+            listOf(b, a.copy(id = "duplicate-track"))
+        ), limit = 30)
+        assertEquals(listOf("a1", "b1", "a2"), mixed.map { it.id })
+    }
 
     @Test
     fun appSettingsClampsOutOfRangeValues() {
@@ -305,6 +360,26 @@ class CoreLogicTest {
     }
 
     @Test
+    fun learnedBeatGridKeepsBeatConfidenceIndependentOfMeter() {
+        val logits = FloatArray(100) { -5f }
+        for (at in listOf(7, 8, 30, 55, 80)) logits[at] = 3f
+        val downbeat = FloatArray(100) { -5f }.also { it[29] = 5f }
+        val grid = com.ytmrs.lossless.player.BeatThisRuntime.postprocess(logits, downbeat)
+        assertEquals(listOf(150f, 600f, 1100f, 1600f), grid.beats)
+        assertEquals(listOf(600f), grid.downbeats)
+        val stable = com.ytmrs.lossless.player.BeatThisRuntime.Grid((0..16).map { 100f + it * 500 }, listOf(100f))
+        val learned = com.ytmrs.lossless.player.BeatAnalysis().withLearnedGrid(stable, false)
+        assertEquals(120f, learned.bpm ?: 0f, 0.001f)
+        assertEquals(100, learned.beatPhaseMs)
+        assertTrue(learned.confidence >= 0.65f)
+        assertEquals(0f, learned.rhythm?.downbeatConfidence ?: -1f, 0f)
+        assertEquals(null, learned.rhythm?.meter)
+        val planner = com.ytmrs.lossless.player.AutoMixPlanner
+        assertTrue(planner.beatEligibility(learned, learned).eligible)
+        assertEquals("missing_outgoing_meter", planner.phraseRejection(learned, learned, 16000, 8000))
+    }
+
+    @Test
     fun autoMixPlannerHandlesBpmMatchHalfTimeFallbackSequentialAlbumAndRepeatOne() {
         val tail122 = com.ytmrs.lossless.player.BeatAnalysis(
             bpm = 122f,
@@ -337,6 +412,22 @@ class CoreLogicTest {
         assertTrue(beatPlan.matched)
         assertEquals(616, beatPlan.entrySkipMs)
         assertEquals(122f / 126f, beatPlan.initialTempoRatio, 0.002f)
+
+        val fixed = com.ytmrs.lossless.player.AutoMixPlanner.planAutoMix(
+            TransitionMode.AUTOMIX, 6, false, false, tail122.copy(endRmsDb = -20f),
+            head126.copy(startRmsDb = -21f), 16_000L, allowBeatSync = false
+        )
+        assertEquals(com.ytmrs.lossless.player.MixPlanKind.CROSSFADE, fixed.kind)
+        assertEquals(4000, fixed.blendMs)
+        assertEquals(0, fixed.entrySkipMs)
+        val planner = com.ytmrs.lossless.player.AutoMixPlanner
+        val level = planner.playbackLevel(true)
+        assertEquals(level to 0f, planner.playbackGains(fixed, 0f, true))
+        assertEquals(0f to level, planner.playbackGains(fixed, 1f, true))
+        for (step in 0..100) {
+            val (outgoing, incoming) = planner.playbackGains(fixed, step / 100f, true)
+            assertTrue(outgoing + incoming <= level + 0.000001f)
+        }
 
         // Half-time / double-time match: 140 -> 71 BPM => 70 / 71
         val tail140 = tail122.copy(bpm = 140f)
@@ -385,8 +476,8 @@ class CoreLogicTest {
         // Overlap headroom & tempo glide curve
         val midGains = com.ytmrs.lossless.player.AutoMixPlanner.automixGains(0.5f)
         assertTrue(midGains.first + midGains.second < 1.25f)
-        assertEquals(1.05f, com.ytmrs.lossless.player.AutoMixPlanner.automixTempoAt(0.3f, 1.05f), 0.001f)
-        assertEquals(1.0f, com.ytmrs.lossless.player.AutoMixPlanner.automixTempoAt(1.0f, 1.05f), 0.001f)
+        assertEquals(1.03f, com.ytmrs.lossless.player.AutoMixPlanner.automixTempoAt(0.3f, 1.03f), 0.001f)
+        assertEquals(1.0f, com.ytmrs.lossless.player.AutoMixPlanner.automixTempoAt(1.0f, 1.03f), 0.001f)
     }
 
     @Test
@@ -403,6 +494,68 @@ class CoreLogicTest {
     }
 
     @Test
+    fun smartQueuePreservesLockedAndUnmeasuredOccurrences() {
+        fun edges(bpm: Float) = com.ytmrs.lossless.player.BeatAnalysis(bpm = bpm, confidence = 1f).let {
+            com.ytmrs.lossless.player.TrackEdges(it, it)
+        }
+        val input = listOf(edges(120f), edges(95f), edges(120f), null, edges(95f), edges(120f))
+        val order = com.ytmrs.lossless.player.SmartQueue.order(input, setOf(4))
+        assertEquals(input.indices.toList(), order.sorted())
+        assertEquals(0, order[0])
+        assertEquals(3, order[3])
+        assertEquals(4, order[4])
+        assertEquals(120f, input[order[1]]!!.head.bpm!!, 0f)
+        assertEquals(listOf(0, 1, 2), com.ytmrs.lossless.player.SmartQueue.order(List(3) { null }, emptySet()))
+    }
+
+    @Test
+    fun localKeySeparatesMajorTriadsFromSilence() {
+        val bank = com.ytmrs.lossless.player.Tonality(48000)
+        repeat(96000) { frame ->
+            val phase = 2 * Math.PI * frame / 48000
+            bank.sample(((kotlin.math.sin(261.63 * phase) + kotlin.math.sin(329.63 * phase) +
+                kotlin.math.sin(392.0 * phase)) / 3).toFloat())
+        }
+        val key = requireNotNull(bank.estimate())
+        assertEquals(0, key.root)
+        assertFalse(key.minor)
+        assertNull(com.ytmrs.lossless.player.Tonality(48000).estimate())
+    }
+
+    @Test
+    fun accentedTripleMeterHasDownbeatsAndUnaccentedPulseIsAmbiguous() {
+        val strong = FloatArray(2400)
+        val even = FloatArray(2400)
+        for (beat in 0 until 48) {
+            strong[beat * 50] = if (beat % 3 == 0) 8f else 1f
+            even[beat * 50] = 1f
+        }
+        val levels = FloatArray(2400) { -20f }
+        val rhythm = com.ytmrs.lossless.player.measureRhythm(levels, strong, 10, 500f, 0)
+        assertEquals(3, rhythm.meter)
+        assertEquals(listOf(0, 1500, 3000), rhythm.downbeatsMs.take(3))
+        assertNull(com.ytmrs.lossless.player.measureRhythm(levels, even, 10, 500f, 0).meter)
+    }
+
+    @Test
+    fun subBinPulseGridPreservesPhaseThroughSixteenSeconds() {
+        for (bpm in listOf(120, 124)) {
+            val period = 60000.0 / bpm
+            val flux = FloatArray(1600)
+            for (beat in 0..35) {
+                val bin = Math.round((170 + beat * period) / 10).toInt()
+                if (bin in flux.indices) flux[bin] = 1f
+            }
+            val result = com.ytmrs.lossless.player.AutoMixPlanner.estimateBpmWithConfidence(flux, 10)
+            val measuredPeriod = 60000.0 / requireNotNull(result.bpm)
+            for (beat in 0..31) {
+                val error = kotlin.math.abs(result.beatPhaseMs + beat * measuredPeriod - (170 + beat * period))
+                assertTrue("tempo=$bpm beat=$beat errorMs=$error", error < 20)
+            }
+        }
+    }
+
+    @Test
     fun autoMixTokenGuardsWideTempoGapFallbackAndRemainingCap() {
         val tok = com.ytmrs.lossless.player.MixPrepareToken("songA", "songB", 7L)
         assertEquals(tok, com.ytmrs.lossless.player.MixPrepareToken("songA", "songB", 7L))
@@ -411,7 +564,7 @@ class CoreLogicTest {
 
         val tail128 = com.ytmrs.lossless.player.BeatAnalysis(bpm = 128f, confidence = 0.8f, beatPeriodMs = 469)
         val head90 = com.ytmrs.lossless.player.BeatAnalysis(bpm = 90f, confidence = 0.8f, beatPeriodMs = 667, leadingSilenceMs = 200)
-        // Tempo delta > 8% falls back cleanly to short equal-power blend without stretching pitch/tempo.
+        // Tempo delta > 4% falls back cleanly to short equal-power blend without stretching pitch/tempo.
         val wide = com.ytmrs.lossless.player.AutoMixPlanner.planAutoMix(
             mode = TransitionMode.AUTOMIX,
             crossfadeSecs = 9,
@@ -425,8 +578,322 @@ class CoreLogicTest {
         assertEquals(1.0f, wide.initialTempoRatio, 0.001f)
         assertTrue(wide.blendMs <= 2_400)
 
-        // Tempo glide stays inside +/- 8% bounds across [0, 1].
-        assertEquals(0.92f, com.ytmrs.lossless.player.AutoMixPlanner.automixTempoAt(0.2f, 0.80f), 0.001f)
-        assertEquals(1.08f, com.ytmrs.lossless.player.AutoMixPlanner.automixTempoAt(0.2f, 1.25f), 0.001f)
+        // Tempo glide stays inside +/- 4% bounds across [0, 1].
+        assertEquals(0.96f, com.ytmrs.lossless.player.AutoMixPlanner.automixTempoAt(0.2f, 0.80f), 0.001f)
+        assertEquals(1.04f, com.ytmrs.lossless.player.AutoMixPlanner.automixTempoAt(0.2f, 1.25f), 0.001f)
+    }
+
+    @Test
+    fun pcmRingBufferHandlesWrapAroundBackpressureAndEos() {
+        val ring = com.ytmrs.lossless.player.PcmRingBuffer(1024, 2)
+        assertEquals(1024, ring.capacityFrames)
+        val first = FloatArray(700 * 2) { i -> (i / 2).toFloat() }
+        assertEquals(700, ring.write(first, 0, 700))
+        val out = FloatArray(500 * 2)
+        assertEquals(500, ring.read(out, 0, 500))
+        assertEquals(0f, out[0], 0f)
+        assertEquals(499f, out[499 * 2], 0f)
+
+        // Write past wrap boundary without overflowing capacity (200 remaining + 824 free = 824 max).
+        val second = FloatArray(900 * 2) { i -> 1000f + (i / 2) }
+        assertEquals(824, ring.write(second, 0, 900))
+        assertEquals(0, ring.availableToWrite())
+        ring.markEos()
+        assertTrue(ring.isEos())
+
+        val tail = FloatArray(1024 * 2)
+        assertEquals(1024, ring.read(tail, 0, 1024))
+        assertEquals(500f, tail[0], 0f)
+        assertEquals(1000f + 823f, tail[1023 * 2], 0f)
+    }
+
+    @Test
+    fun polyphaseResamplerPreservesRateRatiosAndSmoothContinuity() {
+        for ((inRate, outRate) in listOf(44_100 to 48_000, 44_100 to 96_000, 96_000 to 192_000)) {
+            val res = com.ytmrs.lossless.player.PolyphaseResampler(inRate, outRate, 2)
+            val totalIn = inRate / 2 // 0.5 s sine
+            val input = FloatArray(totalIn * 2) { i ->
+                val f = i / 2
+                (0.5 * kotlin.math.sin(2.0 * Math.PI * 440.0 * f / inRate)).toFloat()
+            }
+            val out = FloatArray(((totalIn.toLong() * outRate) / inRate + 128).toInt() * 2)
+            var inPos = 0
+            var outPos = 0
+            while (inPos < totalIn) {
+                val n = minOf(1024, totalIn - inPos)
+                res.pushInput(input, inPos, n)
+                inPos += n
+                while (res.availableOutputFrames() > 0) {
+                    outPos += res.pullOutput(out, outPos, res.availableOutputFrames())
+                }
+            }
+            val expectedOut = (totalIn.toDouble() * outRate) / inRate
+            assertTrue("in=$inRate out=$outRate got=$outPos exp=$expectedOut",
+                kotlin.math.abs(outPos - expectedOut) <= 64.0)
+            var maxJump = 0f
+            for (f in 1 until outPos) {
+                maxJump = maxOf(maxJump, kotlin.math.abs(out[f * 2] - out[(f - 1) * 2]))
+            }
+            assertTrue("Smooth resampled output ($inRate->$outRate): maxJump=$maxJump", maxJump < 0.08f)
+        }
+    }
+
+    @Test
+    fun wsolaTimeStretcherLocksTempoAndDynamicEqLimitsCorrelatedSines() {
+        val rate = 48_000
+        val frames = rate * 4
+        val pcmA = FloatArray(frames * 2)
+        val pcmB = FloatArray(frames * 2)
+        for (f in 0 until frames) {
+            val s = (0.7 * kotlin.math.sin(2.0 * Math.PI * 440.0 * f / rate) +
+                0.4 * kotlin.math.sin(2.0 * Math.PI * 1000.0 * f / rate)).toFloat() * 1.41f // +3 dB hot correlated
+            pcmA[f * 2] = s; pcmA[f * 2 + 1] = s
+            pcmB[f * 2] = s; pcmB[f * 2 + 1] = s
+        }
+        val plan = com.ytmrs.lossless.player.AutoMixPlan(
+            kind = com.ytmrs.lossless.player.MixPlanKind.BEAT_MATCH,
+            blendMs = 2000,
+            entrySkipMs = 0,
+            initialTempoRatio = 0.9677419f,
+            effectiveBBpm = 120f,
+            matched = true
+        )
+        val mixed = com.ytmrs.lossless.player.SharedPcmMixerEngine.renderOffline(
+            pcmA = pcmA, rateA = rate, pcmB = pcmB, rateB = rate, plan = plan,
+            outputRate = rate, contextFrames = rate / 2, protectHeadroom = true,
+            bassSwap = true, filterSweep = true, vocalDuckDb = -2.5f
+        )
+        assertTrue(mixed.size >= rate * 2)
+        var maxAbs = 0f
+        var maxJump = 0f
+        for (i in mixed.indices) {
+            val a = kotlin.math.abs(mixed[i])
+            if (a > maxAbs) maxAbs = a
+            if (i >= 2) maxJump = maxOf(maxJump, kotlin.math.abs(mixed[i] - mixed[i - 2]))
+        }
+        assertTrue("Limiter must enforce -1 dBTP ceiling (0.895): maxAbs=$maxAbs", maxAbs <= 0.895f)
+        assertTrue("Continuous overlap output without click: maxJump=$maxJump", maxJump < 0.25f)
+    }
+
+    @Test
+    fun lowDownbeatConfidenceNeverBlocksBeatMatchAndHalfTimeNormalizes() {
+        // 200 BPM (>190) half-time normalizes to 100 BPM; strong beat probs + weak/ambiguous downbeats.
+        val beats = (0 until 24).map { it * 300f } // 200 BPM
+        val grid = com.ytmrs.lossless.player.BeatThisRuntime.Grid(
+            beats = beats,
+            downbeats = listOf(0f, 2400f),
+            beatProbs = List(beats.size) { 0.95f },
+            downbeatProbs = List(beats.size) { 0.12f }
+        )
+        val base = com.ytmrs.lossless.player.BeatAnalysis(
+            startRmsDb = -14f, endRmsDb = -14f, lowEnergyRatio = 0.4f, midEnergyRatio = 0.4f, highEnergyRatio = 0.2f
+        )
+        val enriched = base.withLearnedGrid(grid, isTail = false, levelsDb = FloatArray(900) { -14f })
+        assertEquals(100f, requireNotNull(enriched.bpm), 0.1f)
+        assertTrue("Beat confidence stays strong: ${enriched.confidence}", enriched.confidence >= 0.65f)
+        val elig = com.ytmrs.lossless.player.AutoMixPlanner.beatEligibility(enriched, enriched)
+        assertTrue("Low downbeat confidence must NOT block BEAT_MATCH", elig.eligible)
+
+        // Phrase mix must still reject when downbeat/meter/phrase confidence is insufficient.
+        val headWithUnclearMeter = enriched.copy()
+        val plan = com.ytmrs.lossless.player.AutoMixPlanner.planAutoMix(
+            mode = TransitionMode.AUTOMIX, crossfadeSecs = 5, repeatOne = false, sequentialAlbum = false,
+            tailA = enriched, headB = headWithUnclearMeter, remainingAMs = 16_000L
+        )
+        assertEquals(com.ytmrs.lossless.player.MixPlanKind.BEAT_MATCH, plan.kind)
+
+        // Direct Viterbi test on clear 3/4 pattern picks meter = 3.
+        val b34 = (0 until 18).map { it * 500f }
+        val db34 = (0 until 18).map { i -> if (i % 3 == 0) 0.92f else 0.04f }
+        val decoded34 = com.ytmrs.lossless.player.decodeViterbiBars(b34, List(18) { 0.95f }, db34)
+        assertEquals(3, decoded34.meter)
+        assertTrue(decoded34.downbeatConfidence >= 0.45f)
+    }
+
+    @Test
+    fun generalizedFallbackSelectorBalancesFixedCrossfadeAndAdaptiveWithoutHardcodedIds() {
+        // Similar hot edges + clean match -> FIXED 4s CROSSFADE is a valid Beat-free candidate
+        val hotA = com.ytmrs.lossless.player.BeatAnalysis(
+            bpm = 135f, confidence = 0.35f, endRmsDb = -12f, startRmsDb = -12f,
+            vocalActivityMean = 0.10f, lowEnergyRatio = 0.4f, midEnergyRatio = 0.4f, highEnergyRatio = 0.2f
+        )
+        val hotB = hotA.copy(bpm = 92f)
+        val denseChoice = com.ytmrs.lossless.player.AutoMixPlanner.planAutoMix(
+            TransitionMode.AUTOMIX, 5, false, false, hotA, hotB, 16_000L
+        )
+        assertEquals(com.ytmrs.lossless.player.MixPlanKind.CROSSFADE, denseChoice.kind)
+        assertEquals(4000, denseChoice.blendMs)
+
+        // Large energy jump + sparse tail prefers ADAPTIVE_FADE / SHORT_EQUAL_POWER_FALLBACK
+        val sparseB = hotB.copy(startRmsDb = -34f)
+        val mismatched = com.ytmrs.lossless.player.AutoMixPlanner.planAutoMix(
+            TransitionMode.AUTOMIX, 5, false, false, hotA, sparseB, 16_000L
+        )
+        assertTrue(mismatched.kind == com.ytmrs.lossless.player.MixPlanKind.ADAPTIVE_FADE ||
+            mismatched.kind == com.ytmrs.lossless.player.MixPlanKind.SHORT_EQUAL_POWER_FALLBACK)
+
+        // Loudness trims bounded within +-3.5 dB and vocal ducking bounded in [-3.5, 0].
+        val (outTrim, inTrim) = com.ytmrs.lossless.player.AutoMixPlanner.loudnessMatchTrims(-8f, -20f)
+        assertTrue(outTrim < 1.0f && inTrim > 1.0f && inTrim <= 1.50f)
+        val duck = com.ytmrs.lossless.player.AutoMixPlanner.vocalDuckDb(
+            hotA.copy(vocalActivityMean = 0.85f), hotB.copy(vocalActivityMean = 0.75f)
+        )
+        assertTrue(duck in -3.5f..-0.5f)
+    }
+
+    @Test
+    fun queueAwareSessionPlayerForwardsDefaultPlaybackCallbacksAndActions() {
+        val registered = mutableListOf<androidx.media3.common.Player.Listener>()
+        val looperField = android.os.Looper::class.java
+        // Dynamic proxy implementing ExoPlayer avoids Robolectric Looper requirement for listener dispatch check.
+        val deck = java.lang.reflect.Proxy.newProxyInstance(
+            androidx.media3.exoplayer.ExoPlayer::class.java.classLoader,
+            arrayOf(androidx.media3.exoplayer.ExoPlayer::class.java)
+        ) { _, method, args ->
+            when (method.name) {
+                "addListener" -> { registered.add(args!![0] as androidx.media3.common.Player.Listener); null }
+                "removeListener" -> { registered.remove(args!![0] as androidx.media3.common.Player.Listener); null }
+                "getAvailableCommands" -> androidx.media3.common.Player.Commands.Builder().add(androidx.media3.common.Player.COMMAND_PLAY_PAUSE).build()
+                "getApplicationLooper" -> null
+                "getPlaybackState" -> androidx.media3.common.Player.STATE_READY
+                "isPlaying" -> true
+                "getPlayWhenReady" -> true
+                else -> when (method.returnType) {
+                    java.lang.Boolean.TYPE -> false
+                    java.lang.Integer.TYPE -> 0
+                    java.lang.Long.TYPE -> 0L
+                    java.lang.Float.TYPE -> 0f
+                    else -> null
+                }
+            }
+        } as androidx.media3.exoplayer.ExoPlayer
+
+        val wrapper = com.ytmrs.lossless.player.AutoMixDeckBridge.QueueAwareSessionPlayer(deck, { true }, { true })
+        var seenState = -1
+        var seenPlaying = false
+        var seenCmdCallbacks = 0
+
+        wrapper.addListener(object : androidx.media3.common.Player.Listener {
+            override fun onPlaybackStateChanged(playbackState: Int) { seenState = playbackState }
+            override fun onIsPlayingChanged(isPlaying: Boolean) { seenPlaying = isPlaying }
+            override fun onAvailableCommandsChanged(availableCommands: androidx.media3.common.Player.Commands) {
+                seenCmdCallbacks++
+            }
+        })
+
+        registered.toList().forEach {
+            it.onPlaybackStateChanged(androidx.media3.common.Player.STATE_READY)
+            it.onIsPlayingChanged(true)
+        }
+        assertEquals(androidx.media3.common.Player.STATE_READY, seenState)
+        assertTrue(seenPlaying)
+        assertEquals(0, seenCmdCallbacks)
+        assertTrue(wrapper.hasNextMediaItem())
+        assertTrue(wrapper.hasPreviousMediaItem())
+        assertEquals(1, wrapper.nextMediaItemIndex)
+        assertEquals(0, wrapper.previousMediaItemIndex)
+    }
+
+    @Test
+    fun footeSsmPhraseMixSupports34And44WhileRejectingCrossMeter() {
+        fun makeGrid(beatsCount: Int, meter: Int, lowA: Float, lowB: Float): com.ytmrs.lossless.player.BeatAnalysis {
+            val beats = (0 until beatsCount).map { it * 500f }
+            val dbs = (0 until beatsCount).filter { it % meter == 0 }.map { it * 500f }
+            val steps = beatsCount
+            val feats = FloatArray(steps * 16)
+            for (s in 0 until steps) {
+                val secB = s >= steps / 2
+                val base = s * 16
+                if (secB) { feats[base + 7] = 1f; feats[base + 11] = 0.8f } else { feats[base + 0] = 1f; feats[base + 4] = 0.8f }
+                val l = if (secB) lowB else lowA
+                feats[base + 12] = l; feats[base + 13] = 0.45f; feats[base + 14] = 0.55f - l; feats[base + 15] = -14f
+            }
+            val grid = com.ytmrs.lossless.player.BeatThisRuntime.Grid(
+                beats = beats,
+                downbeats = dbs,
+                beatProbs = List(beats.size) { 0.95f },
+                downbeatProbs = List(beats.size) { i -> if (i % meter == 0) 0.92f else 0.05f }
+            )
+            return com.ytmrs.lossless.player.BeatAnalysis(
+                startRmsDb = -14f, endRmsDb = -14f, structuralFeatures = feats, structuralStepMs = 500
+            ).withLearnedGrid(grid, false)
+        }
+
+        val tail34 = makeGrid(24, 3, 0.20f, 0.40f)
+        val head34 = makeGrid(24, 3, 0.18f, 0.42f)
+        assertEquals(3, tail34.rhythm?.meter)
+        assertTrue((tail34.rhythm?.phraseConfidence ?: 0f) >= 0.40f)
+        val phrasePlan = com.ytmrs.lossless.player.AutoMixPlanner.planAutoMix(
+            TransitionMode.AUTOMIX, 5, false, false, tail34, head34, 12_000L, 8000
+        )
+        assertEquals(com.ytmrs.lossless.player.MixPlanKind.PHRASE_MIX, phrasePlan.kind)
+        assertEquals(6000, phrasePlan.blendMs) // 4 bars of 3/4 @ 120 BPM = 6000 ms
+
+        val head44 = makeGrid(24, 4, 0.18f, 0.42f)
+        assertEquals("meter_mismatch", com.ytmrs.lossless.player.AutoMixPlanner.phraseRejection(tail34, head44, 12_000L, 8000))
+    }
+
+    @Test
+    fun vocalSvdModelLoadsJamendoWeightsAndEchoOutStaysBounded() {
+        val wFile = java.io.File("src/main/assets/vocal_svd_weights.json").takeIf { it.isFile }
+            ?: java.io.File("android/app/src/main/assets/vocal_svd_weights.json").takeIf { it.isFile }
+        if (wFile != null) {
+            val model = com.ytmrs.lossless.player.VocalSvdModel.fromFile(wFile)
+            assertNotNull(model)
+            val rate = 16_000
+            val pcm = FloatArray(rate * 4) { i -> (0.35 * kotlin.math.sin(2.0 * Math.PI * 300.0 * i / rate)).toFloat() }
+            val out = model!!.analyze(pcm, pcm.size, rate)
+            assertNotNull(out)
+            assertTrue(out!!.vocalMean in 0f..1f && out.vocalProfile.isNotEmpty())
+        }
+
+        val sr = 48_000
+        val pcm = FloatArray(sr * 6 * 2) { i -> (0.65 * kotlin.math.sin(2.0 * Math.PI * 440.0 * (i / 2) / sr)).toFloat() }
+        val plan = com.ytmrs.lossless.player.AutoMixPlan(
+            com.ytmrs.lossless.player.MixPlanKind.ADAPTIVE_FADE, 3000, 0, 1f, 120f, false
+        )
+        val rendered = com.ytmrs.lossless.player.SharedPcmMixerEngine.renderOffline(
+            pcm, sr, pcm, sr, plan, sr, sr, true, true, true, -2f, 1f, 1f, true
+        )
+        assertTrue(rendered.all { it.isFinite() })
+        val peak = rendered.maxOf { kotlin.math.abs(it) }
+        assertTrue("EchoOut peak exceeded -1 dBTP: $peak", peak <= 0.896f)
+    }
+
+    @Test
+    fun smartQueue5JourneysStudioPresetsAndStabilityTelemetryWork() {
+        fun mkEdge(rms: Float, artist: String) = com.ytmrs.lossless.player.TrackEdges(
+            head = com.ytmrs.lossless.player.BeatAnalysis(bpm = 120f, confidence = 0.9f, startRmsDb = rms, endRmsDb = rms),
+            tail = com.ytmrs.lossless.player.BeatAnalysis(bpm = 120f, confidence = 0.9f, startRmsDb = rms, endRmsDb = rms),
+            durationMs = 180_000L, artist = artist, genre = "House", album = artist
+        )
+        val list = listOf(mkEdge(-12f, "A"), mkEdge(-22f, "B"), mkEdge(-10f, "C"), mkEdge(-18f, "D"))
+        for (journey in com.ytmrs.lossless.player.EnergyJourney.entries) {
+            val ord = com.ytmrs.lossless.player.SmartQueue.order(list, setOf(0, 3), journey)
+            assertEquals(list.size, ord.size)
+            assertEquals(0, ord[0])
+            assertEquals(3, ord[3])
+        }
+
+        val cfg = com.ytmrs.lossless.player.StudioMixConfig()
+        val autoPlan = com.ytmrs.lossless.player.AutoMixPlan(
+            com.ytmrs.lossless.player.MixPlanKind.BEAT_MATCH, 6000, 200, 0.99f, 120f, true
+        )
+        for (preset in com.ytmrs.lossless.player.StudioPreset.entries) {
+            val p = cfg.appliedPreset(preset, autoPlan)
+            val roundtrip = com.ytmrs.lossless.player.StudioMixConfig.deserialize(p.serialize())
+            assertEquals(p, roundtrip)
+        }
+        val legacy = com.ytmrs.lossless.player.StudioMixConfig.deserialize("4200,350")
+        assertEquals(4200, legacy?.overlapMs)
+        assertEquals(350, legacy?.cueInMs)
+
+        val engine = com.ytmrs.lossless.player.SharedPcmMixerEngine()
+        val snap = engine.stabilityTelemetry()
+        assertEquals(0, snap.ringStarvationDeckA)
+        assertEquals(0, snap.dspDeadlineMisses)
+        assertEquals(0, snap.audioTrackUnderruns)
+        engine.resetTelemetry()
+        assertEquals(0L, engine.stabilityTelemetry().totalBlocksRendered)
     }
 }

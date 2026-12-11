@@ -19,6 +19,7 @@ import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonObject
 import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
@@ -31,6 +32,43 @@ import java.util.concurrent.TimeUnit
 import javax.crypto.Cipher
 import javax.crypto.spec.SecretKeySpec
 import kotlin.math.abs
+
+internal data class FlacFormat(val sampleRate: Int, val channels: Int, val bitDepth: Int)
+
+internal fun flacStreamInfo(head: ByteArray): FlacFormat? {
+    if (head.size < 42 || head[0] != 0x66.toByte() || head[1] != 0x4c.toByte() ||
+        head[2] != 0x61.toByte() || head[3] != 0x43.toByte() || head[4].toInt() and 127 != 0 ||
+        head[5].toInt() != 0 || head[6].toInt() != 0 || head[7].toInt() != 34) return null
+    fun byte(i: Int) = head[i].toInt() and 255
+    val rate = (byte(18) shl 12) or (byte(19) shl 4) or (byte(20) ushr 4)
+    val bits = (((byte(20) and 1) shl 4) or (byte(21) ushr 4)) + 1
+    if (rate == 0 || bits !in 4..32) return null
+    return FlacFormat(rate, ((byte(20) ushr 1) and 7) + 1, bits)
+}
+
+internal fun streamCacheDeadline(url: String, resolvedAt: Long): Long {
+    val parsed = url.toHttpUrlOrNull() ?: return resolvedAt
+    var deadline = resolvedAt + TimeUnit.MINUTES.toMillis(10)
+    fun cap(expiry: Long) { deadline = minOf(deadline, expiry - 60_000L) }
+    for (key in listOf("expire", "expires", "Expires", "exp")) {
+        val value = parsed.queryParameter(key)?.toLongOrNull() ?: continue
+        when (value) {
+            in 1_000_000_000L..9_999_999_999L -> cap(value * 1000L)
+            in 1_000_000_000_000L..9_999_999_999_999L -> cap(value)
+        }
+    }
+    for (prefix in listOf("X-Amz-", "X-Goog-")) {
+        val lifetime = parsed.queryParameter(prefix + "Expires") ?: continue
+        val seconds = lifetime.toLongOrNull()?.takeIf { it in 0..604800 } ?: return resolvedAt
+        val timestamp = parsed.queryParameter(prefix + "Date") ?: return resolvedAt
+        val signedAt = runCatching {
+            java.time.LocalDateTime.parse(timestamp, java.time.format.DateTimeFormatter.ofPattern("yyyyMMdd'T'HHmmss'Z'"))
+                .toInstant(java.time.ZoneOffset.UTC).toEpochMilli()
+        }.getOrNull() ?: return resolvedAt
+        cap(signedAt + seconds * 1000)
+    }
+    return deadline
+}
 
 class LosslessResolver(
     private val ytm: YtmEngine,
@@ -47,6 +85,18 @@ class LosslessResolver(
         isLenient = true
     }
 
+    private data class CacheKey(
+        val id: String, val source: AudioSourceId, val quality: AudioQualityMode, val sources: List<Boolean>
+    )
+    private data class Cached(val result: ResolveResult, val expires: Long)
+    private val cache = LinkedHashMap<CacheKey, Cached>(32, 0.75f, true)
+    private var cacheGeneration = 0L
+
+    fun clearCache() = synchronized(cache) {
+        cache.clear()
+        cacheGeneration++
+    }
+
     suspend fun resolve(
         track: TrackItem,
         settings: AppSettings,
@@ -57,23 +107,11 @@ class LosslessResolver(
         // 1. Offline local file check (0ms)
         if (preferredSource == AudioSourceId.OFFLINE || preferredSource == AudioSourceId.AUTO) {
             downloads.getLocalFile(track.id)?.let { file ->
-                val ext = file.extension.uppercase().ifBlank { "AUDIO" }
-                val audio = ResolvedAudio(
-                    url = Uri.fromFile(file).toString(),
-                    codec = ext,
-                    lossless = ext == "FLAC",
-                    sourceLabel = "Offline",
-                    sourceId = AudioSourceId.OFFLINE,
-                    durationMs = track.effectiveDurationSec * 1000L,
-                    isLocal = true,
-                    sizeBytes = file.length(),
-                    streamHost = "local",
-                    resolveMs = 0L
-                )
+                val audio = offlineAudio(track, file)
                 return@withContext ResolveResult(
                     selected = audio,
                     candidates = listOf(audio),
-                    trace = listOf(ResolveTraceEntry(AudioSourceId.OFFLINE, "Offline", 0L, true, "File cục bộ (${ext})")),
+                    trace = listOf(ResolveTraceEntry(AudioSourceId.OFFLINE, "Offline", 0L, true, "File cục bộ (${audio.codec})")),
                     totalMs = 0L
                 )
             }
@@ -82,11 +120,56 @@ class LosslessResolver(
             }
         }
 
+        val key = CacheKey(track.id, preferredSource, settings.qualityMode, listOf(settings.sourceQobuzHiRes,
+            settings.sourceMonochrome, settings.sourceNetease, settings.sourceQqMusic, settings.sourceJiosaavn))
+        val generation = synchronized(cache) {
+            cache[key]?.takeIf { it.expires > t0 }?.let { return@withContext it.result.copy(totalMs = 0L) }
+            cacheGeneration
+        }
+        val result = resolveNetwork(track, settings, preferredSource, t0)
+        val expires = result.candidates.fold(t0 + 600_000L) { limit, candidate ->
+            minOf(limit, streamCacheDeadline(candidate.url, t0))
+        }
+        synchronized(cache) {
+            if (generation == cacheGeneration && expires > System.currentTimeMillis()) {
+                cache[key] = Cached(result, expires)
+                while (cache.size > 48) cache.remove(cache.keys.first())
+            }
+        }
+        result
+    }
+
+    private fun offlineAudio(track: TrackItem, file: java.io.File): ResolvedAudio {
+        val ext = file.extension.uppercase().ifBlank { "AUDIO" }
+        val format = if (ext == "FLAC") file.inputStream().buffered().use { input ->
+            val head = ByteArray(42)
+            if (input.read(head) == head.size) flacStreamInfo(head) else null
+        } else null
+        return ResolvedAudio(
+            url = Uri.fromFile(file).toString(),
+            bitDepth = format?.bitDepth,
+            sampleRate = format?.sampleRate,
+            channels = format?.channels,
+            codec = ext,
+            lossless = format != null,
+            sourceLabel = "Offline",
+            sourceId = AudioSourceId.OFFLINE,
+            durationMs = track.effectiveDurationSec * 1000L,
+            isLocal = true,
+            sizeBytes = file.length(),
+            streamHost = "local",
+            resolveMs = 0L
+        )
+    }
+
+    private suspend fun resolveNetwork(
+        track: TrackItem, settings: AppSettings, preferredSource: AudioSourceId, t0: Long
+    ): ResolveResult = coroutineScope network@{
         // 2. Explicit pinned source selection (hot-switch from player/details)
         if (preferredSource != AudioSourceId.AUTO) {
             val res = probeSingleSource(track, preferredSource)
             val audio = res.first ?: error("Không tìm thấy luồng từ ${preferredSource.label}: ${res.second.outcome}")
-            return@withContext ResolveResult(
+            return@network ResolveResult(
                 selected = audio,
                 candidates = listOf(audio),
                 trace = listOf(res.second),
@@ -97,7 +180,7 @@ class LosslessResolver(
         if (settings.qualityMode == AudioQualityMode.YTM_ONLY) {
             val ytRes = probeSingleSource(track, AudioSourceId.YOUTUBE)
             val yt = ytRes.first ?: error(ytRes.second.outcome)
-            return@withContext ResolveResult(
+            return@network ResolveResult(
                 selected = yt,
                 candidates = listOf(yt),
                 trace = listOf(ytRes.second),
@@ -282,18 +365,7 @@ class LosslessResolver(
                     ytm.resolveAudioStream(videoId)
                 }
                 AudioSourceId.OFFLINE -> downloads.getLocalFile(track.id)?.let { file ->
-                    val ext = file.extension.uppercase().ifBlank { "FLAC" }
-                    ResolvedAudio(
-                        url = Uri.fromFile(file).toString(),
-                        codec = ext,
-                        lossless = ext == "FLAC",
-                        sourceLabel = "Offline",
-                        sourceId = AudioSourceId.OFFLINE,
-                        durationMs = track.effectiveDurationSec * 1000L,
-                        isLocal = true,
-                        sizeBytes = file.length(),
-                        streamHost = "local"
-                    )
+                    offlineAudio(track, file)
                 }
                 AudioSourceId.AUTO -> null
             }
@@ -336,7 +408,7 @@ class LosslessResolver(
         }.distinct()
         if (queries.isEmpty()) return null
 
-        val rankedAll = mutableListOf<Triple<String, Double, Triple<Int, Int, Int>>>()
+        val rankedAll = mutableListOf<Triple<String, Double, Int>>()
         val seenIds = HashSet<String>()
 
         for (q in queries) {
@@ -373,9 +445,7 @@ class LosslessResolver(
                 val sc = LosslessMatching.scoreMatch(track, fullTitle, artist, dur, candIsrc)
                 if (sc >= 0.56) {
                     val catBits = obj["maximum_bit_depth"]?.primOrNull?.intOrNull ?: 16
-                    val catRateKhz = obj["maximum_sampling_rate"]?.primOrNull?.contentOrNull?.toDoubleOrNull() ?: 44.1
-                    val catRateHz = if (catRateKhz < 1000.0) (catRateKhz * 1000.0).toInt() else catRateKhz.toInt()
-                    rankedAll.add(Triple(id, sc + (if (catBits >= 24) 0.05 else 0.0), Triple(dur, catBits, catRateHz)))
+                    rankedAll.add(Triple(id, sc + (if (catBits >= 24) 0.05 else 0.0), dur))
                 }
             }
             if (rankedAll.any { it.second >= 0.90 }) break
@@ -411,9 +481,7 @@ class LosslessResolver(
 
                 val probed = probeFlacHeader(
                     url = url,
-                    fallbackBits = meta.second,
-                    fallbackRate = meta.third,
-                    durSec = meta.first.takeIf { it > 0 } ?: track.effectiveDurationSec,
+                    durSec = meta.takeIf { it > 0 } ?: track.effectiveDurationSec,
                     sourceId = AudioSourceId.QOBUZ_HIRES,
                     sourceLabel = "Qobuz Hi-Res"
                 )
@@ -480,8 +548,6 @@ class LosslessResolver(
                 val trackUrl = "$base/track/$id"
                 val direct = probeFlacHeader(
                     url = trackUrl,
-                    fallbackBits = 16,
-                    fallbackRate = 44100,
                     durSec = if (durSec > 0) durSec else track.effectiveDurationSec,
                     sourceId = AudioSourceId.MONOCHROME,
                     sourceLabel = "Monochrome FLAC"
@@ -508,8 +574,6 @@ class LosslessResolver(
                 if (!jsonStreamUrl.isNullOrBlank() && jsonStreamUrl.startsWith("http")) {
                     val probed = probeFlacHeader(
                         url = jsonStreamUrl,
-                        fallbackBits = 16,
-                        fallbackRate = 44100,
                         durSec = if (durSec > 0) durSec else track.effectiveDurationSec,
                         sourceId = AudioSourceId.MONOCHROME,
                         sourceLabel = "Monochrome FLAC"
@@ -523,8 +587,6 @@ class LosslessResolver(
 
     private fun probeFlacHeader(
         url: String,
-        fallbackBits: Int,
-        fallbackRate: Int,
         durSec: Int,
         sourceId: AudioSourceId,
         sourceLabel: String
@@ -538,42 +600,19 @@ class LosslessResolver(
             fastHttp.newCall(probeReq).execute().use { resp ->
                 if (!resp.isSuccessful && resp.code != 206) return@use null
                 val finalUrl = resp.request.url.toString()
-                val ctype = resp.header("Content-Type").orEmpty()
                 val sizeBytes = parseTotalBytesFromHeaders(resp.header("Content-Range"), resp.header("Content-Length"))
-                val head = resp.body?.bytes() ?: ByteArray(0)
-                val hasFlacMagic = head.size >= 4 &&
-                    head[0] == 'f'.code.toByte() &&
-                    head[1] == 'L'.code.toByte() &&
-                    head[2] == 'a'.code.toByte() &&
-                    head[3] == 'C'.code.toByte()
-                if (!hasFlacMagic && !ctype.contains("flac", true)) return@use null
-
-                var sampleRate = fallbackRate.coerceIn(8000, 384000)
-                var bitDepth = fallbackBits.coerceIn(16, 32)
-                var channels = 2
-                if (hasFlacMagic && head.size >= 22) {
-                    val b18 = head[18].toInt() and 0xFF
-                    val b19 = head[19].toInt() and 0xFF
-                    val b20 = head[20].toInt() and 0xFF
-                    val b21 = head[21].toInt() and 0xFF
-                    val parsedSr = (b18 shl 12) or (b19 shl 4) or (b20 ushr 4)
-                    val parsedCh = ((b20 ushr 1) and 0x07) + 1
-                    val parsedBps = (((b20 and 0x01) shl 4) or (b21 ushr 4)) + 1
-                    if (parsedSr in 8000..384000) sampleRate = parsedSr
-                    if (parsedCh in 1..8) channels = parsedCh
-                    if (parsedBps in 8..32) bitDepth = parsedBps
-                }
+                val format = flacStreamInfo(resp.peekBody(42).bytes()) ?: return@use null
                 ResolvedAudio(
                     url = finalUrl,
                     codec = "FLAC",
                     lossless = true,
-                    bitDepth = bitDepth,
-                    sampleRate = sampleRate,
+                    bitDepth = format.bitDepth,
+                    sampleRate = format.sampleRate,
                     sourceLabel = sourceLabel,
                     sourceId = sourceId,
                     durationMs = durSec * 1000L,
                     sizeBytes = sizeBytes,
-                    channels = channels,
+                    channels = format.channels,
                     streamHost = hostOf(finalUrl)
                 )
             }
@@ -680,22 +719,9 @@ class LosslessResolver(
                         if (isFlac) {
                             probeFlacHeader(
                                 url = url,
-                                fallbackBits = 16,
-                                fallbackRate = 44100,
                                 durSec = durSec,
                                 sourceId = AudioSourceId.NETEASE,
                                 sourceLabel = "NetEase FLAC"
-                            ) ?: ResolvedAudio(
-                                url = url,
-                                codec = "FLAC",
-                                lossless = true,
-                                bitDepth = 16,
-                                sampleRate = 44100,
-                                sourceLabel = "NetEase FLAC",
-                                sourceId = AudioSourceId.NETEASE,
-                                durationMs = durSec * 1000L,
-                                sizeBytes = size.takeIf { it > 0L },
-                                streamHost = hostOf(url)
                             )
                         } else {
                             if (!probeDirectAudioUrl(url)) return@use null
@@ -845,8 +871,6 @@ class LosslessResolver(
             if (isFlacTier) {
                 val probed = probeFlacHeader(
                     url = fullUrl,
-                    fallbackBits = 16,
-                    fallbackRate = 44100,
                     durSec = effDur,
                     sourceId = AudioSourceId.QQ_MUSIC,
                     sourceLabel = "QQ Music FLAC"
@@ -1015,7 +1039,7 @@ class LosslessResolver(
                 if (ctype.contains("text/html", ignoreCase = true) || ctype.contains("json", ignoreCase = true)) {
                     return@use false
                 }
-                val head = resp.body?.bytes() ?: ByteArray(0)
+                val head = resp.peekBody(32).bytes()
                 head.isNotEmpty() && !(head.size >= 5 && head[0] == '<'.code.toByte())
             }
         }.getOrDefault(false)

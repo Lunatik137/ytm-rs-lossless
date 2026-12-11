@@ -21,6 +21,7 @@ import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
 import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
@@ -467,19 +468,98 @@ class SpotifyEngine(
         error("Spotify $operation unauthorized")
     }
 
-    private suspend fun webApiGet(url: String): JsonObject {
+    private class WebApiError(val code: Int) : java.io.IOException("Spotify Web API HTTP $code")
+
+    private suspend fun webApiGet(url: String): JsonObject =
+        webApiRequest(url) ?: error("Invalid Spotify Web API JSON")
+
+    private suspend fun webApiRequest(url: String, method: String = "GET", body: JsonObject? = null): JsonObject? {
         val session = ensureSession(force = false)
         val req = Request.Builder()
             .url(url)
+            .method(method, body?.let { jsonBody(it.toString()) })
             .header("Authorization", "Bearer ${session.accessToken}")
             .header("Client-Token", session.clientToken)
             .header("Spotify-App-Version", session.clientVersion)
             .header("User-Agent", UA)
             .build()
         http.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) throw WebApiError(resp.code)
             val raw = resp.body?.string().orEmpty()
-            if (!resp.isSuccessful) error("Spotify Web API HTTP ${resp.code}")
-            return json.parseToJsonElement(raw).objOrNull ?: error("Invalid Spotify Web API JSON")
+            return if (raw.isBlank()) null else json.parseToJsonElement(raw).objOrNull
+        }
+    }
+
+    suspend fun createPlaylist(name: String): CardItem = withContext(Dispatchers.IO) {
+        check(isSignedIn) { "Hãy đăng nhập Spotify" }
+        val title = name.trim()
+        require(title.isNotEmpty()) { "Nhập tên playlist" }
+        val body = buildJsonObject {
+            put("name", title)
+            put("public", false)
+        }
+        val result = try {
+            webApiRequest("https://api.spotify.com/v1/me/playlists", "POST", body)
+        } catch (error: WebApiError) {
+            if (error.code !in listOf(404, 405)) throw error
+            val owner = webApiGet("https://api.spotify.com/v1/me")["id"]?.primOrNull?.contentOrNull
+                ?.takeIf { it.isNotBlank() } ?: error("Spotify chưa trả về mã tài khoản")
+            val url = "https://api.spotify.com/v1/users".toHttpUrl().newBuilder()
+                .addPathSegment(owner).addPathSegment("playlists").build()
+            webApiRequest(url.toString(), "POST", body)
+        }
+        val id = result?.get("id")?.primOrNull?.contentOrNull
+            ?.takeIf { it.matches(Regex("[A-Za-z0-9]+")) } ?: error("Spotify chưa trả về mã playlist")
+        CardItem(title = title, kind = "playlist", id = id)
+    }
+
+    suspend fun firstPlaylistTrackMatches(id: String, track: TrackItem): Boolean = withContext(Dispatchers.IO) {
+        require(id.matches(Regex("[A-Za-z0-9]+")))
+        val url = "https://api.spotify.com/v1/playlists/$id"
+        val page = try {
+            webApiGet("$url/items?limit=1")
+        } catch (error: WebApiError) {
+            if (error.code !in listOf(404, 405)) throw error
+            webApiGet("$url/tracks?limit=1")
+        }
+        val row = page["items"]?.arrOrNull?.firstOrNull().objOrNull ?: return@withContext false
+        val item = (row["item"] ?: row["track"]).objOrNull
+        item?.get("id")?.primOrNull?.contentOrNull == track.spotifyTrackId
+    }
+
+    suspend fun editPlaylist(id: String, track: TrackItem? = null, from: Int = 0, to: Int = 0,
+                             rows: List<TrackItem> = emptyList()) = withContext(Dispatchers.IO) {
+        check(isSignedIn) { "Hãy đăng nhập Spotify" }
+        val clean = id.substringAfterLast(":")
+        require(clean.matches(Regex("[A-Za-z0-9]+")))
+        val url = "https://api.spotify.com/v1/playlists/$clean"
+        val body = if (track != null) buildJsonObject {
+            require(track.isSpotify && track.spotifyTrackId.matches(Regex("[A-Za-z0-9]{22}"))) { "Bài hát chưa có mã Spotify hợp lệ" }
+            put("uris", buildJsonArray { add(kotlinx.serialization.json.JsonPrimitive("spotify:track:" + track.spotifyTrackId)) })
+        } else {
+            require(kotlin.math.abs(from - to) == 1)
+            val offset = minOf(from, to)
+            val snapshot = webApiGet("$url?fields=snapshot_id")["snapshot_id"]?.primOrNull?.contentOrNull
+                ?: error("Thiếu phiên bản playlist")
+            val page = webApiGet("$url/items?offset=$offset&limit=2")["items"]?.arrOrNull.orEmpty()
+            check(page.size == 2 && page.indices.all { i ->
+                val row = page[i].objOrNull
+                val item = (row?.get("item") ?: row?.get("track")).objOrNull
+                item?.get("id")?.primOrNull?.contentOrNull == rows[offset + i].spotifyTrackId
+            }) { "Danh sách đã thay đổi. Hãy mở lại playlist." }
+            buildJsonObject {
+                put("range_start", offset + 1)
+                put("insert_before", offset)
+                put("range_length", 1)
+                put("snapshot_id", snapshot)
+            }
+        }
+        val method = if (track == null) "PUT" else "POST"
+        try {
+            webApiRequest("$url/items", method, body)
+        } catch (error: WebApiError) {
+            if (track == null || error.code !in listOf(404, 405)) throw error
+            webApiRequest("$url/tracks", method, body)
         }
     }
 
@@ -634,6 +714,60 @@ class SpotifyEngine(
             suggestions = terms.take(6).map { SuggestTerm(text = it) },
             hits = combinedHits
         )
+    }
+
+    private suspend fun radio(seed: TrackItem): List<TrackItem> = withContext(Dispatchers.IO) {
+        val id = seed.spotifyTrackId
+        if (!id.matches(Regex("[A-Za-z0-9]{22}"))) return@withContext emptyList()
+        val root = webApiGet("https://spclient.wg.spotify.com/inspiredby-mix/v2/seed_to_playlist/spotify:track:$id?response-format=json")
+        val playlist = (root["mediaItems"].arrOrNull.orEmpty().mapNotNull {
+            it.objOrNull?.get("uri").primOrNull?.contentOrNull
+        } + listOfNotNull(root["uri"].primOrNull?.contentOrNull)).firstOrNull { it.startsWith("spotify:playlist:") }
+            ?: return@withContext emptyList()
+        collection(playlist, "playlist", seed.title, seed.thumb).tracks.take(25)
+    }
+
+    suspend fun similarMix(seed: TrackItem): List<TrackItem> = coroutineScope {
+        suspend fun <T> fetch(block: suspend () -> T): T? = try {
+            block()
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            null
+        }
+        val station = async { fetch { radio(seed) }.orEmpty() }
+        val discovery = async { fetch { search(seed.artist.ifBlank { seed.title } + " radio") } }
+        val artistPage = async {
+            val card = fetch { search(seed.artist.ifBlank { seed.title }) }?.artists?.firstOrNull()
+                ?: return@async null
+            val url = "spotify:artist:" + card.id.substringAfterLast(":")
+            fetch {
+                pathfinder("queryArtistOverview", buildJsonObject {
+                    put("uri", url)
+                    put("locale", "")
+                    put("includePrerelease", true)
+                })
+            }?.get("data").objOrNull?.get("artistUnion").objOrNull
+        }
+        val fallback = discovery.await()
+        val playlist = async {
+            val card = fallback?.playlists?.firstOrNull() ?: return@async emptyList()
+            fetch { collection(card.id, "playlist", card.title, card.thumb).tracks.take(25) }.orEmpty()
+        }
+        val page = artistPage.await()
+        val artistTracks = page?.get("discography").objOrNull?.get("topTracks").objOrNull?.get("items").arrOrNull
+            .orEmpty().mapNotNull { item ->
+                val track = item.objOrNull?.get("track").objOrNull
+                parsePfTrack(track, track?.get("uri").primOrNull?.contentOrNull)
+            }
+        val related = page?.get("relatedContent").objOrNull?.get("relatedArtists").objOrNull?.get("items").arrOrNull
+            .orEmpty().mapNotNull { raw -> raw.objOrNull?.let { row ->
+                row["id"].primOrNull?.contentOrNull ?: row["uri"].primOrNull?.contentOrNull?.substringAfterLast(":")
+            } }.take(3).map { id ->
+                async { fetch { collection(id, "artist", "Spotify", null).tracks.take(5) }.orEmpty() }
+            }.awaitAll().flatten()
+        val pools = listOf(station.await(), related, playlist.await(), artistTracks, fallback?.tracks.orEmpty())
+        interleaveRadioPools(seed, pools, limit = 30)
     }
 
     suspend fun search(query: String): SearchResponse = withContext(Dispatchers.IO) {

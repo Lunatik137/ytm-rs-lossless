@@ -14,7 +14,7 @@ use std::future::Future;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::pin::Pin;
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 
@@ -23,6 +23,31 @@ const BLOCK: u64 = 256 * 1024;
 /// waits on this one alone, and it still holds seconds of audio while the next arrive.
 const FIRST: u64 = 64 * 1024;
 const WORKERS: usize = 4;
+const SEEK_READ_POLL: Duration = Duration::from_millis(60);
+
+struct SeekReadLimit {
+    epoch: Arc<std::sync::atomic::AtomicU64>,
+    expected: u64,
+    deadline: Instant,
+}
+
+thread_local! {
+    static SEEK_READ_LIMIT: std::cell::RefCell<Option<SeekReadLimit>> = const { std::cell::RefCell::new(None) };
+}
+
+/// A decoder created here can be handed to playback normally. The deadline applies
+/// only to reads made by this background seek, including media demuxer probes.
+pub(crate) fn with_seek_read_limit<T>(
+    epoch: Arc<std::sync::atomic::AtomicU64>, expected: u64, deadline: Instant, operation: impl FnOnce() -> T,
+) -> T {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) { SEEK_READ_LIMIT.with(|limit| { limit.take(); }); }
+    }
+    SEEK_READ_LIMIT.with(|limit| limit.replace(Some(SeekReadLimit { epoch, expected, deadline })));
+    let _reset = Reset;
+    operation()
+}
 /// Tries per block before the download gives up, waiting a little longer each time
 /// (about half a minute in all): long enough to ride out a dropped connection.
 const RETRIES: u32 = 6;
@@ -1235,6 +1260,19 @@ impl StreamReader {
             }
         }
         loop {
+            let seek_wait = SEEK_READ_LIMIT.with(|slot| {
+                let slot = slot.borrow();
+                let Some(limit) = slot.as_ref() else { return Ok(None); };
+                if limit.epoch.load(std::sync::atomic::Ordering::Acquire) != limit.expected {
+                    // Read consumers often retry ErrorKind::Interrupted automatically.
+                    return Err(io::Error::other("seek superseded"));
+                }
+                let wait = limit.deadline.saturating_duration_since(Instant::now());
+                if wait.is_zero() {
+                    return Err(io::Error::new(io::ErrorKind::TimedOut, "seek timed out waiting for audio data"));
+                }
+                Ok(Some(wait.min(SEEK_READ_POLL)))
+            })?;
             if let Some(b) = &inner.blocks[idx] {
                 return Ok(b.clone());
             }
@@ -1244,7 +1282,11 @@ impl StreamReader {
             if inner.cancelled {
                 return Err(io::Error::other("download cancelled"));
             }
-            inner = self.shared.ready.wait(inner).unwrap();
+            inner = if let Some(wait) = seek_wait {
+                self.shared.ready.wait_timeout(inner, wait).unwrap().0
+            } else {
+                self.shared.ready.wait(inner).unwrap()
+            };
         }
     }
 }
@@ -1563,6 +1605,43 @@ impl rodio::Source for TrackDecoder {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn seek_read_does_not_hold_new_requests_behind_missing_data() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let stream = super::Shared::new(2 * super::BLOCK, 90_000, None, true, false);
+        let epoch = std::sync::Arc::new(AtomicU64::new(1));
+        let (started, waiting) = std::sync::mpsc::channel();
+        let (done, result) = std::sync::mpsc::channel();
+        let worker = {
+            let stream = stream.clone();
+            let epoch = epoch.clone();
+            std::thread::spawn(move || {
+                let mut reader = super::StreamReader::new(stream);
+                super::with_seek_read_limit(epoch, 1, super::Instant::now() + super::Duration::from_secs(8), || {
+                    started.send(()).unwrap();
+                    done.send(reader.block_at(1)).unwrap();
+                });
+            })
+        };
+        waiting.recv_timeout(super::Duration::from_secs(1)).unwrap();
+        epoch.store(2, Ordering::Release);
+        let error = result.recv_timeout(super::Duration::from_secs(1)).unwrap().unwrap_err();
+        assert_eq!(error.to_string(), "seek superseded");
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn seek_read_limit_expires_without_cancelling_the_stream() {
+        let stream = super::Shared::new(100, 2000, None, true, false);
+        let mut reader = super::StreamReader::new(stream.clone());
+        let error = super::with_seek_read_limit(std::sync::Arc::default(), 0,
+            super::Instant::now() + super::Duration::from_millis(20), || reader.block_at(0)).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+        assert!(stream.is_alive());
+        stream.put_block(0, bytes::Bytes::from_static(b"audio"));
+        assert_eq!(reader.block_at(0).unwrap(), bytes::Bytes::from_static(b"audio"));
+    }
+
     use std::time::{Duration, Instant};
 
     use rodio::Source;

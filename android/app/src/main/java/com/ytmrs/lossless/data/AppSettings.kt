@@ -41,6 +41,12 @@ data class AppSettings(
     val playbackSpeed: Float = 1.0f,
     val transitionMode: TransitionMode = TransitionMode.AUTOMIX,
     val crossfadeDurationSec: Int = 5,
+    val experimentalDualClockBeatMix: Boolean = false,
+    val onnxRhythmAnalysis: Boolean = false,
+    val experimentalLocalPcmMixer: Boolean = false,
+    val sharedPcmMixer: Boolean = true,
+    val protectMixHeadroom: Boolean = true,
+    val advancedVocalProtection: Boolean = true,
 
     // 2. Listening - Sound & EQ
     val normalizeVolume: Boolean = true,

@@ -163,18 +163,49 @@ class YtmEngine(private val http: OkHttpClient) {
         )
     }
 
-    suspend fun radio(videoId: String): List<TrackItem> = withContext(Dispatchers.IO) {
+    suspend fun radio(videoId: String, limit: Int = 50): List<TrackItem> = withContext(Dispatchers.IO) {
+        if (isSignedIn) {
+            val signed = runCatching { radioPages(videoId, limit, true) }.getOrDefault(emptyList())
+            if (signed.isNotEmpty()) return@withContext signed
+        }
+        radioPages(videoId, limit, false)
+    }
+
+    private fun radioPages(videoId: String, limit: Int, signedIn: Boolean): List<TrackItem> {
         val root = callWebRemix("next", buildJsonObject {
             put("playlistId", "RDAMVM$videoId")
             put("params", "wAEB8gECeAE%3D")
             put("enablePersistentPlaylistPanel", true)
             put("isAudioOnly", true)
             put("tunerSettingValue", "AUTOMIX_SETTING_NORMAL")
-        })
+        }, signedIn = signedIn)
         val tabs = root["contents"].objOrNull?.get("singleColumnMusicWatchNextResultsRenderer").objOrNull
             ?.get("tabbedRenderer").objOrNull?.get("watchNextTabbedResultsRenderer").objOrNull?.get("tabs").arrOrNull
         val panel = tabs?.firstOrNull().objOrNull?.get("tabRenderer").objOrNull?.get("content").objOrNull
             ?.get("musicQueueRenderer").objOrNull?.get("content").objOrNull?.get("playlistPanelRenderer").objOrNull
+        val tracks = parseRadioPanel(panel).toMutableList()
+        val seen = hashSetOf<String>()
+        var page = panel
+        while (true) {
+            if (tracks.asSequence().map { it.id }.filter { it != videoId }.distinct().count() >= limit) break
+            val token = page?.get("continuations").arrOrNull?.firstOrNull().objOrNull
+                ?.get("nextRadioContinuationData").objOrNull?.get("continuation").primOrNull?.contentOrNull
+            if (token == null || !seen.add(token)) break
+            val next = runCatching { callWebRemix("next", buildJsonObject {
+                put("continuation", token)
+                put("enablePersistentPlaylistPanel", true)
+                put("isAudioOnly", true)
+            }, signedIn = signedIn) }.getOrNull() ?: break
+            page = next["continuationContents"].objOrNull?.get("playlistPanelContinuation").objOrNull
+            val added = parseRadioPanel(page)
+            val existingIds = tracks.mapTo(hashSetOf()) { it.id }
+            if (added.none { it.id !in existingIds }) break
+            tracks.addAll(added)
+        }
+        return tracks.distinctBy { it.id }.filter { it.id != videoId }.take(limit)
+    }
+
+    private fun parseRadioPanel(panel: JsonObject?): List<TrackItem> =
         panel?.get("contents").arrOrNull.orEmpty().mapNotNull { item ->
             val row = item.objOrNull ?: return@mapNotNull null
             val video = row["playlistPanelVideoRenderer"].objOrNull ?: row["playlistPanelVideoWrapperRenderer"].objOrNull
@@ -183,7 +214,6 @@ class YtmEngine(private val http: OkHttpClient) {
             TrackItem(id = id, title = runsText(video["title"]), artist = cleanArtistSub(runsText(video["longBylineText"])),
                 thumb = lastThumb(video["thumbnail"]), durationSec = parseDurationFromSub(runsText(video["lengthText"])))
         }
-    }
 
     suspend fun suggestions(query: String): SuggestResponse = withContext(Dispatchers.IO) {
         val q = query.trim()
@@ -201,12 +231,15 @@ class YtmEngine(private val http: OkHttpClient) {
         )
     }
 
-    suspend fun search(query: String): SearchResponse = withContext(Dispatchers.IO) {
+    suspend fun search(query: String, songsOnly: Boolean = false): SearchResponse = withContext(Dispatchers.IO) {
         val q = query.trim()
         if (q.isEmpty()) return@withContext SearchResponse()
         val root = callWebRemix(
             "search",
-            buildJsonObject { put("query", q) }
+            buildJsonObject {
+                put("query", q)
+                if (songsOnly) put("params", "EgWKAQIIAWoQEAMQBBAJEAoQBRAREBAQFQ%3D%3D")
+            }
         )
         val shelves = mutableListOf<ShelfItem>()
         collectShelves(root, shelves)
@@ -304,9 +337,38 @@ class YtmEngine(private val http: OkHttpClient) {
             title = headerTitle,
             subtitle = headerSubtitle,
             thumb = headerThumb,
-            tracks = tracks.distinctBy { it.id },
+            tracks = tracks.distinctBy { it.playlistEntryId ?: it.id },
             platform = PlatformMode.YOUTUBE
         )
+    }
+
+    suspend fun createPlaylist(name: String, track: TrackItem): CardItem = withContext(Dispatchers.IO) {
+        check(isSignedIn) { "Hãy đăng nhập YouTube Music" }
+        val title = name.trim()
+        val videoId = track.id.removePrefix("yt:")
+        require(title.isNotEmpty() && '<' !in title && '>' !in title) { "Nhập tên playlist không chứa < hoặc >" }
+        require(!track.isSpotify && videoId.matches(Regex("[A-Za-z0-9_-]{11}"))) { "Bài hát chưa có mã YouTube Music hợp lệ" }
+        val result = callWebRemix("playlist/create", buildJsonObject {
+            put("title", title)
+            put("description", "")
+            put("privacyStatus", "PRIVATE")
+            put("videoIds", buildJsonArray { add(kotlinx.serialization.json.JsonPrimitive(videoId)) })
+        })
+        val status = result["status"]?.primOrNull?.contentOrNull
+        check(status == null || status == "STATUS_SUCCEEDED") { "YouTube Music chưa tạo playlist" }
+        val playlistId = result["playlistId"]?.primOrNull?.contentOrNull?.takeIf { it.isNotBlank() }
+            ?: error("YouTube Music chưa trả về mã playlist")
+        val browseId = if (playlistId.startsWith("VL")) playlistId else "VL$playlistId"
+        CardItem(title = title, kind = "playlist", id = browseId)
+    }
+
+    suspend fun editPlaylist(id: String, action: JsonObject) = withContext(Dispatchers.IO) {
+        check(isSignedIn) { "Hãy đăng nhập YouTube Music" }
+        val result = callWebRemix("browse/edit_playlist", buildJsonObject {
+            put("playlistId", id.removePrefix("VL"))
+            put("actions", buildJsonArray { add(action) })
+        })
+        check(result["status"]?.primOrNull?.contentOrNull == "STATUS_SUCCEEDED") { "YouTube Music chưa lưu thay đổi" }
     }
 
     suspend fun setLiked(videoId: String, like: Boolean): Boolean = withContext(Dispatchers.IO) {
@@ -485,7 +547,7 @@ class YtmEngine(private val http: OkHttpClient) {
         return null
     }
 
-    private fun callWebRemix(endpoint: String, body: JsonObject): JsonObject {
+    private fun callWebRemix(endpoint: String, body: JsonObject, signedIn: Boolean = true): JsonObject {
         val fullBody = buildJsonObject {
             put("context", buildJsonObject {
                 put("client", buildJsonObject {
@@ -509,7 +571,7 @@ class YtmEngine(private val http: OkHttpClient) {
             .header("Referer", "$ORIGIN/")
             .header("User-Agent", VISIONOS_UA)
 
-        val ck = cookie?.takeIf { it.isNotBlank() }
+        val ck = cookie?.takeIf { signedIn && it.isNotBlank() }
         val sapisid = extractSapisid(ck)
         if (ck != null && sapisid != null) {
             builder.header("Cookie", ck)
@@ -740,6 +802,7 @@ class YtmEngine(private val http: OkHttpClient) {
             val artist = cleanArtistSub(subRaw)
             val tr = TrackItem(
                 id = videoId,
+                playlistEntryId = r["playlistItemData"]?.objOrNull?.get("playlistSetVideoId")?.primOrNull?.contentOrNull,
                 title = title,
                 artist = artist,
                 thumb = thumb,

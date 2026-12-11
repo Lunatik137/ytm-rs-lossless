@@ -1,0 +1,235 @@
+{
+  "tracks": {
+    "train": 61,
+    "valid": 16,
+    "test": 16
+  },
+  "models": {
+    "mean_spectral_bands": {
+      "threshold": 0.33999999999999997,
+      "validation": {
+        "f1": 0.7026271101788033,
+        "precision": 0.5529004873447572,
+        "recall": 0.9635616438356165,
+        "confusion": {
+          "tp": 3517,
+          "fp": 2844,
+          "tn": 569,
+          "fn": 133
+        }
+      },
+      "held_out": {
+        "f1": 0.6955248467099845,
+        "precision": 0.535437508806538,
+        "recall": 0.9921671018276762,
+        "confusion": {
+          "tp": 3800,
+          "fp": 3297,
+          "tn": 379,
+          "fn": 30
+        }
+      },
+      "collision_proxy": {
+        "pairs": 225,
+        "half_second_hop": 0.512,
+        "baseline_vocal_overlap_s": 0.0,
+        "adaptive_vocal_overlap_s": 0.0,
+        "reduction_pct": 100.0,
+        "baseline_overlap_fraction": 0.0,
+        "adaptive_overlap_fraction": 0.0
+      },
+      "interior_hard_cases": {
+        "pairs": 225,
+        "half_second_hop": 0.512,
+        "baseline_vocal_overlap_s": 174.592,
+        "adaptive_vocal_overlap_s": 131.072,
+        "reduction_pct": 24.93,
+        "baseline_overlap_fraction": 0.3788888888888889,
+        "adaptive_overlap_fraction": 0.3160493827160494
+      },
+      "interior_fixed_overlap": {
+        "pairs": 225,
+        "half_second_hop": 0.512,
+        "baseline_vocal_overlap_s": 174.592,
+        "adaptive_vocal_overlap_s": 158.72,
+        "reduction_pct": 9.09,
+        "baseline_overlap_fraction": 0.3788888888888889,
+        "adaptive_overlap_fraction": 0.34444444444444444
+      }
+    },
+    "spectral_bands_and_modulation": {
+      "threshold": 0.4,
+      "validation": {
+        "f1": 0.7057047341744851,
+        "precision": 0.5818957851680597,
+        "recall": 0.8964383561643836,
+        "confusion": {
+          "tp": 3272,
+          "fp": 2351,
+          "tn": 1062,
+          "fn": 378
+        }
+      },
+      "held_out": {
+        "f1": 0.7322184162804756,
+        "precision": 0.5961286089238845,
+        "recall": 0.9488250652741514,
+        "confusion": {
+          "tp": 3634,
+          "fp": 2462,
+          "tn": 1214,
+          "fn": 196
+        }
+      },
+      "collision_proxy": {
+        "pairs": 225,
+        "half_second_hop": 0.512,
+        "baseline_vocal_overlap_s": 0.0,
+        "adaptive_vocal_overlap_s": 0.0,
+        "reduction_pct": 100.0,
+        "baseline_overlap_fraction": 0.0,
+        "adaptive_overlap_fraction": 0.0
+      },
+      "interior_hard_cases": {
+        "pairs": 225,
+        "half_second_hop": 0.512,
+        "baseline_vocal_overlap_s": 174.592,
+        "adaptive_vocal_overlap_s": 122.36800000000001,
+        "reduction_pct": 29.91,
+        "baseline_overlap_fraction": 0.3788888888888889,
+        "adaptive_overlap_fraction": 0.34045584045584043
+      },
+      "interior_fixed_overlap": {
+        "pairs": 225,
+        "half_second_hop": 0.512,
+        "baseline_vocal_overlap_s": 174.592,
+        "adaptive_vocal_overlap_s": 168.96,
+        "reduction_pct": 3.23,
+        "baseline_overlap_fraction": 0.3788888888888889,
+        "adaptive_overlap_fraction": 0.36666666666666664
+      }
+    },
+    "spectral_contrast_deltas_hmm": {
+      "threshold": 0.25,
+      "validation": {
+        "f1": 0.727792436235708,
+        "precision": 0.6077855306647081,
+        "recall": 0.9068493150684932,
+        "confusion": {
+          "tp": 3310,
+          "fp": 2136,
+          "tn": 1277,
+          "fn": 340
+        }
+      },
+      "held_out": {
+        "f1": 0.7310833415330119,
+        "precision": 0.5866098215695563,
+        "recall": 0.9699738903394256,
+        "confusion": {
+          "tp": 3715,
+          "fp": 2618,
+          "tn": 1058,
+          "fn": 115
+        }
+      },
+      "collision_proxy": {
+        "pairs": 225,
+        "half_second_hop": 0.512,
+        "baseline_vocal_overlap_s": 0.0,
+        "adaptive_vocal_overlap_s": 0.0,
+        "reduction_pct": 100.0,
+        "baseline_overlap_fraction": 0.0,
+        "adaptive_overlap_fraction": 0.0
+      },
+      "interior_hard_cases": {
+        "pairs": 225,
+        "half_second_hop": 0.512,
+        "baseline_vocal_overlap_s": 174.592,
+        "adaptive_vocal_overlap_s": 108.032,
+        "reduction_pct": 38.12,
+        "baseline_overlap_fraction": 0.3788888888888889,
+        "adaptive_overlap_fraction": 0.32164634146341464
+      },
+      "interior_fixed_overlap": {
+        "pairs": 225,
+        "half_second_hop": 0.512,
+        "baseline_vocal_overlap_s": 174.592,
+        "adaptive_vocal_overlap_s": 164.352,
+        "reduction_pct": 5.87,
+        "baseline_overlap_fraction": 0.3788888888888889,
+        "adaptive_overlap_fraction": 0.3566666666666667
+      },
+      "interior_fixed_overlap_structural_cue": {
+        "pairs": 225,
+        "half_second_hop": 0.512,
+        "baseline_vocal_overlap_s": 174.592,
+        "adaptive_vocal_overlap_s": 93.184,
+        "reduction_pct": 46.63,
+        "baseline_overlap_fraction": 0.3788888888888889,
+        "adaptive_overlap_fraction": 0.20222222222222222
+      }
+    },
+    "temporal_mlp_harmonic_hmm": {
+      "threshold": 0.26,
+      "validation": {
+        "f1": 0.7051664182811723,
+        "precision": 0.6449341208541572,
+        "recall": 0.7778082191780822,
+        "confusion": {
+          "tp": 2839,
+          "fp": 1563,
+          "tn": 1850,
+          "fn": 811
+        }
+      },
+      "held_out": {
+        "f1": 0.7374855824682814,
+        "precision": 0.6605371900826447,
+        "recall": 0.8347258485639687,
+        "confusion": {
+          "tp": 3197,
+          "fp": 1643,
+          "tn": 2033,
+          "fn": 633
+        }
+      },
+      "collision_proxy": {
+        "pairs": 225,
+        "half_second_hop": 0.512,
+        "baseline_vocal_overlap_s": 0.0,
+        "adaptive_vocal_overlap_s": 0.0,
+        "reduction_pct": 100.0,
+        "baseline_overlap_fraction": 0.0,
+        "adaptive_overlap_fraction": 0.0
+      },
+      "interior_hard_cases": {
+        "pairs": 225,
+        "half_second_hop": 0.512,
+        "baseline_vocal_overlap_s": 174.592,
+        "adaptive_vocal_overlap_s": 93.696,
+        "reduction_pct": 46.33,
+        "baseline_overlap_fraction": 0.3788888888888889,
+        "adaptive_overlap_fraction": 0.26991150442477874
+      },
+      "interior_fixed_overlap": {
+        "pairs": 225,
+        "half_second_hop": 0.512,
+        "baseline_vocal_overlap_s": 174.592,
+        "adaptive_vocal_overlap_s": 163.328,
+        "reduction_pct": 6.45,
+        "baseline_overlap_fraction": 0.3788888888888889,
+        "adaptive_overlap_fraction": 0.35444444444444445
+      },
+      "interior_fixed_overlap_structural_cue": {
+        "pairs": 225,
+        "half_second_hop": 0.512,
+        "baseline_vocal_overlap_s": 174.592,
+        "adaptive_vocal_overlap_s": 79.36,
+        "reduction_pct": 54.55,
+        "baseline_overlap_fraction": 0.3788888888888889,
+        "adaptive_overlap_fraction": 0.17222222222222222
+      }
+    }
+  }
+}

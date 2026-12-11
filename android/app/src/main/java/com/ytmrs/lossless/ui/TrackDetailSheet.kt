@@ -14,6 +14,7 @@ import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -236,6 +237,93 @@ fun TrackDetailSheet(
     val isDownloaded = remember(state.downloadedTracks, track.id) {
         state.downloadedTracks.any { it.id == track.id }
     }
+    var pickingPlaylist by rememberSaveable(track.id) { mutableStateOf(false) }
+    var creatingAccountPlaylist by rememberSaveable(track.id) { mutableStateOf(false) }
+    var accountPlaylistName by rememberSaveable(track.id) { mutableStateOf("") }
+    var playlistName by rememberSaveable(track.id) { mutableStateOf("") }
+    val accountName = if (track.isSpotify) "Spotify" else "YouTube Music"
+    val accountSignedIn = if (track.isSpotify) state.spotifySignedIn else state.ytmSignedIn
+    val creation = state.accountPlaylistCreation?.takeIf { it.trackId == track.id }
+    LaunchedEffect(creation?.completed) {
+        if (creation?.completed == true) {
+            creatingAccountPlaylist = false
+            pickingPlaylist = false
+            vm.dismissAccountPlaylistCreation()
+        }
+    }
+    if (pickingPlaylist && creatingAccountPlaylist) {
+        val saving = creation?.saving == true
+        val created = creation?.created
+        fun backToPlaylists() {
+            if (saving) return
+            vm.dismissAccountPlaylistCreation()
+            creatingAccountPlaylist = false
+        }
+        AlertDialog(
+            onDismissRequest = ::backToPlaylists,
+            title = { Text("Tạo playlist $accountName") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    OutlinedTextField(
+                        value = created?.title ?: accountPlaylistName,
+                        onValueChange = { accountPlaylistName = it },
+                        label = { Text("Tên playlist") },
+                        singleLine = true,
+                        enabled = !saving && created == null,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    if (saving) LinearProgressIndicator(Modifier.fillMaxWidth())
+                    creation?.error?.let { error ->
+                        Text(
+                            if (created == null) error else "Playlist đã được tạo. Chưa xác nhận thêm bài. $error",
+                            color = MaterialTheme.colorScheme.error
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = accountSignedIn && !saving && accountPlaylistName.isNotBlank(),
+                    onClick = { vm.createAccountPlaylist(track, accountPlaylistName) }
+                ) { Text(if (created == null) "Tạo và thêm bài" else "Thử thêm bài lại") }
+            },
+            dismissButton = { TextButton(enabled = !saving, onClick = ::backToPlaylists) { Text("Quay lại") } }
+        )
+    } else if (pickingPlaylist) {
+        val choices = state.devicePlaylists.filter { (it.platform == PlatformMode.SPOTIFY) == track.isSpotify }
+        val accountLists = if (track.isSpotify && state.spotifySignedIn) state.spotifyLibrary.playlists
+            else if (!track.isSpotify && state.ytmSignedIn) state.ytmLibrary.playlists else emptyList()
+        AlertDialog(onDismissRequest = { pickingPlaylist = false }, title = { Text("Thêm vào playlist") },
+            text = {
+                Column {
+                    if (accountSignedIn) {
+                        TextButton(onClick = {
+                            vm.dismissAccountPlaylistCreation()
+                            accountPlaylistName = ""
+                            creatingAccountPlaylist = true
+                        }) { Text("Tạo playlist $accountName") }
+                    }
+                    OutlinedTextField(playlistName, { playlistName = it }, singleLine = true, label = { Text("Playlist mới trên thiết bị") })
+                    LazyColumn(Modifier.heightIn(max = 240.dp)) {
+                        items(accountLists.size) { index ->
+                            val list = accountLists[index]
+                            TextButton(onClick = { vm.addToAccountPlaylist(track, list); pickingPlaylist = false }) {
+                                Text(list.title + if (track.isSpotify) " · Spotify" else " · YouTube Music")
+                            }
+                        }
+                        items(choices.size) { index ->
+                            val list = choices[index]
+                            TextButton(onClick = { vm.addToDevicePlaylist(track, list.title); pickingPlaylist = false }) {
+                                Text(list.title)
+                            }
+                        }
+                    }
+                }
+            }, confirmButton = { TextButton(enabled = playlistName.isNotBlank(), onClick = {
+                vm.addToDevicePlaylist(track, playlistName)
+                pickingPlaylist = false
+            }) { Text("Thêm") } })
+    }
     var showTrace by remember { mutableStateOf(false) }
 
     LaunchedEffect(track.id, isCurrent) {
@@ -276,6 +364,7 @@ fun TrackDetailSheet(
             contentPadding = PaddingValues(16.dp, 8.dp, 16.dp, 36.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
+            item { TextButton(onClick = { pickingPlaylist = true }) { Text("Thêm vào playlist") } }
             // Hero card: artwork + title + artist + album
             item {
                 Surface(

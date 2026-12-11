@@ -1,0 +1,10 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
+    <application>
+        <activity android:name=".MixCaptureActivity" android:exported="true"
+            android:taskAffinity="${applicationId}.mixcapture" android:excludeFromRecents="true" />
+        <service android:name=".MixCaptureService" android:foregroundServiceType="mediaProjection"
+            android:exported="false" />
+    </application>
+</manifest>

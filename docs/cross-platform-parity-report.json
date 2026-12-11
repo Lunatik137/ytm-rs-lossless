@@ -1,0 +1,50 @@
+{
+  "benchmark": "cross_platform_kotlin_rust_parity_v1",
+  "tolerance_spec": {
+    "min_pearson_r": 0.99,
+    "max_rms_delta_db": 0.25,
+    "max_true_peak_dbtp": -0.98
+  },
+  "cases": [
+    {
+      "case_id": "markers_120_124_beat_match",
+      "kotlin_frames": 384000,
+      "rust_frames": 384000,
+      "waveform_pearson_r": 1.0,
+      "mean_abs_sample_diff": 0.0,
+      "kotlin_rms_db": -18.365,
+      "rust_rms_db": -18.365,
+      "rms_delta_db": 0.0,
+      "kotlin_true_peak_dbtp": -5.47,
+      "rust_true_peak_dbtp": -5.47,
+      "within_tolerance": true
+    },
+    {
+      "case_id": "correlated_0dbfs_crossfade",
+      "kotlin_frames": 384000,
+      "rust_frames": 384000,
+      "waveform_pearson_r": 1.0,
+      "mean_abs_sample_diff": 0.0,
+      "kotlin_rms_db": -7.736,
+      "rust_rms_db": -7.736,
+      "rms_delta_db": 0.0,
+      "kotlin_true_peak_dbtp": -2.105,
+      "rust_true_peak_dbtp": -2.105,
+      "within_tolerance": true
+    },
+    {
+      "case_id": "house_44k_to_48k_phrase_echo",
+      "kotlin_frames": 384000,
+      "rust_frames": 384000,
+      "waveform_pearson_r": 1.0,
+      "mean_abs_sample_diff": 0.0,
+      "kotlin_rms_db": -20.824,
+      "rust_rms_db": -20.824,
+      "rms_delta_db": 0.0,
+      "kotlin_true_peak_dbtp": -5.916,
+      "rust_true_peak_dbtp": -5.916,
+      "within_tolerance": true
+    }
+  ],
+  "all_passed": true
+}

@@ -1,0 +1,290 @@
+[
+  {
+    "pair": "113927-082834",
+    "cohort": "pilot_reverse",
+    "genre": "Hip-hop / Rap \u2192 R&B",
+    "quality": "MP3 \u2192 MP3",
+    "variants": [
+      {
+        "strategy": "fixed crossfade",
+        "overlap_s": 4.0,
+        "cue_s": 0.0,
+        "ratio": 1.0,
+        "dbtp": -15.0,
+        "lufs": -32.2
+      },
+      {
+        "strategy": "SHORT_EQUAL_POWER_FALLBACK offline reference",
+        "overlap_s": 2.2,
+        "cue_s": 0.0,
+        "ratio": 1.0,
+        "dbtp": -15.0,
+        "lufs": -32.4
+      }
+    ]
+  },
+  {
+    "pair": "052649-ia-db78fc30f0c3f08e572af5d09494575ac4c54bbc",
+    "cohort": "beat_match_1",
+    "genre": "Techno \u2192 House",
+    "quality": "MP3 \u2192 FLAC 16-bit",
+    "variants": [
+      {
+        "strategy": "fixed crossfade",
+        "overlap_s": 4.0,
+        "cue_s": 0.0,
+        "ratio": 1.0,
+        "dbtp": -9.3,
+        "lufs": -18.7
+      },
+      {
+        "strategy": "BEAT_MATCH offline reference",
+        "overlap_s": 7.68,
+        "cue_s": 0.912,
+        "ratio": 0.98229164,
+        "dbtp": -9.3,
+        "lufs": -20.1
+      }
+    ]
+  },
+  {
+    "pair": "ia-f340c2dce1eb6ff637bba61540068cf6f8fbff32-012267",
+    "cohort": "beat_match_2",
+    "genre": "House \u2192 Rock",
+    "quality": "FLAC 16-bit \u2192 MP3",
+    "variants": [
+      {
+        "strategy": "fixed crossfade",
+        "overlap_s": 4.0,
+        "cue_s": 0.0,
+        "ratio": 1.0,
+        "dbtp": -6.9,
+        "lufs": -18.2
+      },
+      {
+        "strategy": "BEAT_MATCH offline reference",
+        "overlap_s": 7.504,
+        "cue_s": 0.082,
+        "ratio": 0.9626866,
+        "dbtp": -5.7,
+        "lufs": -17.8
+      }
+    ]
+  },
+  {
+    "pair": "014021-014022",
+    "cohort": "adaptive_fade_1",
+    "genre": "Lo-fi \u2192 Lo-fi",
+    "quality": "MP3 \u2192 MP3",
+    "variants": [
+      {
+        "strategy": "fixed crossfade",
+        "overlap_s": 4.0,
+        "cue_s": 0.0,
+        "ratio": 1.0,
+        "dbtp": -5.9,
+        "lufs": -13.7
+      },
+      {
+        "strategy": "ADAPTIVE_FADE offline reference",
+        "overlap_s": 4.079,
+        "cue_s": 0.77,
+        "ratio": 1.0,
+        "dbtp": -6.0,
+        "lufs": -13.9
+      }
+    ]
+  },
+  {
+    "pair": "014024-014038",
+    "cohort": "adaptive_fade_2",
+    "genre": "Lo-fi \u2192 Lo-fi",
+    "quality": "MP3 \u2192 MP3",
+    "variants": [
+      {
+        "strategy": "fixed crossfade",
+        "overlap_s": 4.0,
+        "cue_s": 0.0,
+        "ratio": 1.0,
+        "dbtp": -5.8,
+        "lufs": -12.0
+      },
+      {
+        "strategy": "ADAPTIVE_FADE offline reference",
+        "overlap_s": 4.8,
+        "cue_s": 0.19,
+        "ratio": 1.0,
+        "dbtp": -5.8,
+        "lufs": -12.6
+      }
+    ]
+  },
+  {
+    "pair": "014026-014025",
+    "cohort": "tempo_mismatch",
+    "genre": "Lo-fi \u2192 Lo-fi",
+    "quality": "MP3 \u2192 MP3",
+    "variants": [
+      {
+        "strategy": "fixed crossfade",
+        "overlap_s": 4.0,
+        "cue_s": 0.0,
+        "ratio": 1.0,
+        "dbtp": -7.1,
+        "lufs": -15.4
+      },
+      {
+        "strategy": "SHORT_EQUAL_POWER_FALLBACK offline reference",
+        "overlap_s": 2.2,
+        "cue_s": 0.44,
+        "ratio": 1.0,
+        "dbtp": -8.1,
+        "lufs": -15.9
+      }
+    ]
+  },
+  {
+    "pair": "014040-033257",
+    "cohort": "key_conflict",
+    "genre": "Lo-fi \u2192 Hip-hop / Rap",
+    "quality": "MP3 \u2192 MP3",
+    "variants": [
+      {
+        "strategy": "fixed crossfade",
+        "overlap_s": 4.0,
+        "cue_s": 0.0,
+        "ratio": 1.0,
+        "dbtp": -7.3,
+        "lufs": -19.2
+      },
+      {
+        "strategy": "ADAPTIVE_FADE offline reference",
+        "overlap_s": 4.8,
+        "cue_s": 0.02,
+        "ratio": 1.0,
+        "dbtp": -6.9,
+        "lufs": -17.3
+      }
+    ]
+  },
+  {
+    "pair": "014027-015396",
+    "cohort": "cross_genre",
+    "genre": "Lo-fi \u2192 Rock",
+    "quality": "MP3 \u2192 MP3",
+    "variants": [
+      {
+        "strategy": "fixed crossfade",
+        "overlap_s": 4.0,
+        "cue_s": 0.0,
+        "ratio": 1.0,
+        "dbtp": -8.2,
+        "lufs": -21.6
+      },
+      {
+        "strategy": "ADAPTIVE_FADE offline reference",
+        "overlap_s": 4.8,
+        "cue_s": 0.06,
+        "ratio": 1.0,
+        "dbtp": -7.7,
+        "lufs": -21.5
+      }
+    ]
+  },
+  {
+    "pair": "ia-21b6134e0e218e522cb797dc6edf06cd25175eb9-ia-b68797756cecbc3a45800a6155b33c3ec9ba4558",
+    "cohort": "flac16_to_flac24",
+    "genre": "House \u2192 House",
+    "quality": "FLAC 16-bit \u2192 FLAC 24-bit",
+    "variants": [
+      {
+        "strategy": "fixed crossfade",
+        "overlap_s": 4.0,
+        "cue_s": 0.0,
+        "ratio": 1.0,
+        "dbtp": -8.1,
+        "lufs": -21.2
+      },
+      {
+        "strategy": "SHORT_EQUAL_POWER_FALLBACK offline reference",
+        "overlap_s": 2.2,
+        "cue_s": 0.0,
+        "ratio": 1.0,
+        "dbtp": -9.0,
+        "lufs": -21.3
+      }
+    ]
+  },
+  {
+    "pair": "ia-b68797756cecbc3a45800a6155b33c3ec9ba4558-ia-5411d5aa38336e4dfe7dd918513e1d2689c3f44b",
+    "cohort": "flac24_to_flac16",
+    "genre": "House \u2192 House",
+    "quality": "FLAC 24-bit \u2192 FLAC 16-bit",
+    "variants": [
+      {
+        "strategy": "fixed crossfade",
+        "overlap_s": 4.0,
+        "cue_s": 0.0,
+        "ratio": 1.0,
+        "dbtp": -13.5,
+        "lufs": -31.2
+      },
+      {
+        "strategy": "ADAPTIVE_FADE offline reference",
+        "overlap_s": 4.8,
+        "cue_s": 0.03,
+        "ratio": 1.0,
+        "dbtp": -13.5,
+        "lufs": -31.0
+      }
+    ]
+  },
+  {
+    "pair": "ia-037165e96d0f5488774204c2138fba2d61138675-014030",
+    "cohort": "lossless_to_lossy",
+    "genre": "House \u2192 Lo-fi",
+    "quality": "FLAC 16-bit \u2192 MP3",
+    "variants": [
+      {
+        "strategy": "fixed crossfade",
+        "overlap_s": 4.0,
+        "cue_s": 0.0,
+        "ratio": 1.0,
+        "dbtp": -7.5,
+        "lufs": -14.7
+      },
+      {
+        "strategy": "ADAPTIVE_FADE offline reference",
+        "overlap_s": 4.8,
+        "cue_s": 0.48,
+        "ratio": 1.0,
+        "dbtp": -7.5,
+        "lufs": -14.8
+      }
+    ]
+  },
+  {
+    "pair": "014034-ia-31a71e7bd1599b4155f0b21958681edc6adeb625",
+    "cohort": "lossy_to_lossless",
+    "genre": "Lo-fi \u2192 House",
+    "quality": "MP3 \u2192 FLAC 16-bit",
+    "variants": [
+      {
+        "strategy": "fixed crossfade",
+        "overlap_s": 4.0,
+        "cue_s": 0.0,
+        "ratio": 1.0,
+        "dbtp": -6.9,
+        "lufs": -14.3
+      },
+      {
+        "strategy": "SHORT_EQUAL_POWER_FALLBACK offline reference",
+        "overlap_s": 2.2,
+        "cue_s": 0.0,
+        "ratio": 1.0,
+        "dbtp": -6.1,
+        "lufs": -14.6
+      }
+    ]
+  }
+]

@@ -171,6 +171,7 @@ pub struct SpotifyCollection {
     pub tracks: Vec<SpotifyTrack>,
     pub is_playlist: bool,
     pub id: String,
+    pub can_reorder: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -969,6 +970,22 @@ impl SpotifyService {
             }
         }
 
+        let has_all_visible_entries = p["content"]["items"].as_array().is_some_and(|items| items.len() == tracks.len());
+        let owner_data = &p["ownerV2"]["data"];
+        let owner = [owner_data["uri"].as_str(), p["ownerV2"]["_uri"].as_str(), p["ownerV2"]["uri"].as_str()]
+            .into_iter().flatten().find_map(|uri| uri.strip_prefix("spotify:user:"))
+            .or_else(|| owner_data["username"].as_str());
+        let can_reorder = if has_all_visible_entries && tracks.len() >= 2 && self.has_cookie() {
+            if owner.is_some() {
+                self.owns_playlist(client, owner).await
+            } else {
+                let url = format!("https://api.spotify.com/v1/playlists/{id}?fields=owner(id)");
+                match self.web_get_raw(client, &url).await {
+                    Ok(metadata) => self.owns_playlist(client, metadata["owner"]["id"].as_str()).await,
+                    Err(_) => false,
+                }
+            }
+        } else { false };
         Ok(SpotifyCollection {
             id: id.to_owned(),
             title,
@@ -977,6 +994,7 @@ impl SpotifyService {
             art,
             tracks,
             is_playlist: true,
+            can_reorder,
         })
     }
 
@@ -999,12 +1017,14 @@ impl SpotifyService {
             let owner = v["owner"]["display_name"].as_str().unwrap_or("Spotify").to_owned();
             let description = clean_spotify_html(v["description"].as_str().unwrap_or_default());
             let art = pick_web_image(&v["images"]);
-            let tracks: Vec<SpotifyTrack> = v["tracks"]["items"]
-                .as_array()
+            let items = v["items"]["items"].as_array().or_else(|| v["tracks"]["items"].as_array());
+            let tracks: Vec<SpotifyTrack> = items
                 .into_iter()
                 .flatten()
-                .filter_map(|it| parse_web_track(&it["track"]))
+                .filter_map(|it| parse_web_track(it.get("item").unwrap_or(&it["track"])))
                 .collect();
+            let can_reorder = items.is_some_and(|items| items.len() == tracks.len()) &&
+                self.owns_playlist(&client, v["owner"]["id"].as_str()).await;
             self.remember_tracks(&tracks);
             self.refresh_contains(&tracks).await;
             return Ok(SpotifyCollection {
@@ -1015,6 +1035,7 @@ impl SpotifyService {
                 art,
                 tracks,
                 is_playlist: true,
+                can_reorder,
             });
         }
 
@@ -1068,6 +1089,7 @@ impl SpotifyService {
             art,
             tracks,
             is_playlist: false,
+            can_reorder: false,
         })
     }
 
@@ -1689,6 +1711,78 @@ impl SpotifyService {
             .context("Spotify add to playlist failed")?;
         Ok(())
     }
+
+    async fn owns_playlist(&self, client: &base::Client, owner: Option<&str>) -> bool {
+        if !self.has_cookie() {
+            return false;
+        }
+        let Some(owner) = owner else { return false };
+        self.resolve_profile(client, true).await.0.as_deref() == Some(owner)
+    }
+
+    pub async fn move_playlist_item(&self, id: &str, shown: &[String], from: usize, gap: usize) -> Result<()> {
+        ensure!(self.has_cookie(), crate::tr!("spotify-sign-in-required"));
+        ensure!(is_spotify_base62(id) && playlist_move_index(shown.len(), from, gap).is_some(),
+            "Invalid Spotify playlist move");
+        let (client, _) = self.connect(false).await?;
+        let url = format!("https://api.spotify.com/v1/playlists/{id}");
+        let metadata_url = format!("{url}?fields=snapshot_id,owner(id)");
+        let metadata = self.web_get_raw(&client, &metadata_url).await?;
+        ensure!(self.owns_playlist(&client, metadata["owner"]["id"].as_str()).await,
+            "This Spotify playlist is owned by another account");
+        let snapshot = metadata["snapshot_id"].as_str().context("Missing Spotify playlist snapshot")?;
+
+        // Spotify moves by position. Verify the actual server rows, including any
+        // hidden episodes or unavailable items, before sending a positional write.
+        let mut resource = "items";
+        let mut offset = 0;
+        while offset < shown.len() {
+            let length = (shown.len() - offset).min(50);
+            let response = match self.web_get_raw(&client, &format!("{url}/{resource}?offset={offset}&limit={length}")).await {
+                Err(error) if offset == 0 && resource == "items" &&
+                    error.downcast_ref::<reqwest::Error>().and_then(reqwest::Error::status)
+                        .is_some_and(|status| matches!(status.as_u16(), 404 | 405)) =>
+                {
+                    // Some existing Spotify clients still expose the previous resource.
+                    resource = "tracks";
+                    continue;
+                }
+                result => result?,
+            };
+            let page = response["items"].as_array().context("Missing Spotify playlist items")?;
+            ensure!(!page.is_empty() && page.len() <= length, "Spotify playlist changed; reload and retry");
+            ensure!(spotify_playlist_rows_match(page, &shown[offset..offset + page.len()]),
+                "Spotify playlist changed; reload and retry");
+            offset += page.len();
+        }
+        let latest = self.web_get_raw(&client, &metadata_url).await?;
+        ensure!(latest["snapshot_id"].as_str() == Some(snapshot), "Spotify playlist changed; reload and retry");
+
+        client.http.put(format!("{url}/{resource}"))
+            .bearer_auth(&client.access_token)
+            .header("Client-Token", &client.client_token)
+            .header("Spotify-App-Version", &client.client_version)
+            .json(&json!({ "range_start": from, "insert_before": gap, "range_length": 1, "snapshot_id": snapshot }))
+            .timeout(Duration::from_secs(12))
+            .send().await?.error_for_status().context("Spotify playlist reorder failed")?;
+        Ok(())
+    }
+}
+
+fn spotify_playlist_rows_match(rows: &[Value], shown: &[String]) -> bool {
+    rows.iter().map(|entry| entry.get("item").or_else(|| entry.get("track"))
+        .filter(|item| item["type"].as_str() == Some("track"))
+        .and_then(|item| item.get("linked_from").and_then(|original| original["id"].as_str())
+            .or_else(|| item["id"].as_str())))
+        .eq(shown.iter().map(|id| Some(id.as_str())))
+}
+
+/// Convert Spotify's pre-removal gap into an index in the list after removal.
+pub(crate) fn playlist_move_index(len: usize, from: usize, gap: usize) -> Option<usize> {
+    if from >= len || gap > len || gap == from || gap == from + 1 {
+        return None;
+    }
+    Some(if gap > from { gap - 1 } else { gap })
 }
 
 fn write_json_atomic(path: &std::path::Path, val: &impl Serialize) {
@@ -2090,6 +2184,7 @@ fn parse_pathfinder_album(id: &str, v: &Value) -> Option<SpotifyCollection> {
         art,
         tracks,
         is_playlist: false,
+        can_reorder: false,
     })
 }
 
@@ -2512,6 +2607,30 @@ fn parse_pathfinder_home_shelves(v: &Value, shortcuts_title: &str) -> Vec<Spotif
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn spotify_playlist_drop_uses_the_original_gap_and_retains_duplicate_rows() {
+        let mut rows = ["a", "b", "a", "c"];
+        let down = super::playlist_move_index(rows.len(), 0, 4).unwrap();
+        rows[..=down].rotate_left(1);
+        assert_eq!(rows, ["b", "a", "c", "a"]);
+        let up = super::playlist_move_index(rows.len(), 3, 0).unwrap();
+        rows[up..].rotate_right(1);
+        assert_eq!(rows, ["a", "b", "a", "c"]);
+        for (from, gap) in [(0, 0), (0, 1), (4, 0), (1, 5)] {
+            assert_eq!(super::playlist_move_index(4, from, gap), None);
+        }
+    }
+
+    #[test]
+    fn spotify_playlist_rows_reject_stale_order_and_hidden_items() {
+        let track = |id| serde_json::json!({"item": {"type": "track", "id": id}});
+        let shown = ["a".to_owned(), "a".to_owned(), "b".to_owned()];
+        assert!(super::spotify_playlist_rows_match(&[track("a"), track("a"), track("b")], &shown));
+        assert!(!super::spotify_playlist_rows_match(&[track("a"), track("b"), track("a")], &shown));
+        let episode = serde_json::json!({"item": {"type": "episode", "id": "a"}});
+        assert!(!super::spotify_playlist_rows_match(&[track("a"), episode, track("b")], &shown));
+    }
+
     use super::*;
 
     #[test]

@@ -21,6 +21,7 @@ pub use crate::stream::TrackDecoder;
 pub mod eq;
 pub mod limiter;
 pub mod reverb;
+pub mod shared_mixer;
 pub mod spectrum;
 pub mod stereo;
 pub mod tempo;
@@ -373,7 +374,7 @@ impl AudioStatus {
     }
 
     pub fn cached_beat(&self, key: &str) -> Option<crate::mix::BeatAnalysis> {
-        self.beat_cache.lock().unwrap().get(key).copied()
+        self.beat_cache.lock().unwrap().get(key).cloned()
     }
 
     pub fn cached_beat_for_gen(&self, generation: u64) -> Option<crate::mix::BeatAnalysis> {
@@ -546,6 +547,9 @@ struct Meter<S> {
     phase: usize,
     /// Per-deck tempo handle + initial beat-match ratio for AutoMix incoming glide.
     deck_speed: Option<(Arc<tempo::Speed>, f32)>,
+    /// Dynamic Mix EQ active during non-bit-perfect AutoMix overlaps.
+    mix_eq: shared_mixer::DynamicMixEq,
+    eq_tick: u32,
 }
 
 impl<S: rodio::Source> Meter<S> {
@@ -553,11 +557,15 @@ impl<S: rodio::Source> Meter<S> {
         // A decoder put in mid-fade (a seek's) carries on from there; while paused, from silence.
         let pause = 1.0 - f32::from_bits(status.faded.load(Ordering::Relaxed));
         let seen_silenced = status.silenced.load(Ordering::Relaxed);
+        let eq_rate = inner.sample_rate().get();
+        let eq_ch = inner.channels().get() as usize;
         let mut m = Self {
             inner, status, norm: Arc::new(AtomicU32::new(1f32.to_bits())), cur_norm: 1.0, norm_alpha: 1.0,
             fade_out, seen_out: 0, ramp: None, gate: None, aborted: false,
             pause, pause_step: 0.0, instant_step: 0.0, seen_silenced, acc: 0.0, n: 0, smooth: 0.0, spectrum: None, tail: None, phase: 0,
             deck_speed: None,
+            mix_eq: shared_mixer::DynamicMixEq::new(eq_rate, eq_ch),
+            eq_tick: 0,
         };
         m.pause_step = 1.0 / m.samples(PAUSE_FADE_MS) as f32;
         m.instant_step = 1.0 / m.samples(INSTANT_FADE_MS) as f32;
@@ -658,6 +666,23 @@ impl<S: rodio::Source> Iterator for Meter<S> {
         let mut s = if bit_perfect { raw_sample } else { raw_sample * self.cur_norm };
         if let Some(ramp) = &mut self.ramp {
             if !bit_perfect {
+                match *ramp {
+                    Ramp::In { at, len, automix: true } => {
+                        if (self.eq_tick & 127) == 0 {
+                            self.mix_eq.update(at as f32 / len.max(1) as f32, false, true, false, 0.0, 1.0);
+                        }
+                        self.eq_tick = self.eq_tick.wrapping_add(1);
+                        s = self.mix_eq.process_sample(self.phase, s);
+                    }
+                    Ramp::Out { at, len, automix: true, .. } => {
+                        if (self.eq_tick & 127) == 0 {
+                            self.mix_eq.update(at as f32 / len.max(1) as f32, true, true, false, 0.0, 1.0);
+                        }
+                        self.eq_tick = self.eq_tick.wrapping_add(1);
+                        s = self.mix_eq.process_sample(self.phase, s);
+                    }
+                    _ => {}
+                }
                 s *= ramp.gain();
             }
             match ramp {
@@ -964,26 +989,44 @@ type Prepared = Arc<std::sync::Mutex<Option<Receiver<anyhow::Result<TrackDecoder
 
 /// Build a decoder for `j` (it may wait for the download) and hand it to the audio thread.
 /// `pending`: the seek asked for since, if any.
-fn build_seek(mut j: SeekJob, pending: &std::sync::Mutex<Option<SeekJob>>, tx: &Sender<AudioCmd>) {
-    let seekable = !j.pos.is_zero();
-    let prepared = if seekable { j.prepared.lock().unwrap().take() } else { None };
-    let decoder = prepared.and_then(|rx| rx.recv().ok()).unwrap_or_else(|| stream::decoder(j.shared.clone(), seekable));
-    // That may have waited a long time (the download, the index). A seek in the same song
-    // asked for meanwhile takes this decoder, which can go anywhere, rather than have it
-    // dropped as stale and another built.
-    if seekable && decoder.is_ok() {
-        let mut next = pending.lock().unwrap();
-        if next.as_ref().is_some_and(|n| n.generation == j.generation && !n.pos.is_zero()) {
-            j = next.take().unwrap();
-        }
-    }
-    let SeekJob { shared, pos, live, generation, seek, .. } = j;
-    let res = decoder.map_err(|e| e.to_string()).and_then(|mut d| {
-        // Building it may have waited for the download: catch up.
+fn build_seek(j: SeekJob, epoch: &Arc<AtomicU64>, tx: &Sender<AudioCmd>) {
+    let SeekJob { shared, prepared, pos, live, generation, seek } = j;
+    let seekable = !pos.is_zero();
+    let started = Instant::now();
+    let deadline = started + Duration::from_secs(8);
+    let res: Result<_, String> = stream::with_seek_read_limit(epoch.clone(), seek, deadline, || {
+        let index = if seekable { prepared.lock().unwrap().as_ref().cloned() } else { None };
+        let next_decoder = if let Some(index) = index {
+            loop {
+                if epoch.load(Ordering::Acquire) != seek {
+                    return Err("seek superseded".into());
+                }
+                let wait = deadline.saturating_duration_since(Instant::now());
+                if wait.is_zero() {
+                    return Err("seek timed out waiting for audio index".into());
+                }
+                match index.recv_timeout(wait.min(Duration::from_millis(60))) {
+                    Ok(result) => {
+                        prepared.lock().unwrap().take();
+                        break Some(result);
+                    }
+                    Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
+                    Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break None,
+                }
+            }
+        } else { None };
+        let mut decoder = next_decoder.unwrap_or_else(|| stream::decoder(shared.clone(), seekable))
+            .map_err(|error| error.to_string())?;
         let pos = live.map_or(pos, |(p, at)| p + at.elapsed());
-        let pos = if seekable { seek_decoder(&mut d, pos)? } else { pos };
-        Ok((d, pos))
+        let pos = if seekable { seek_decoder(&mut decoder, pos)? } else { pos };
+        Ok((decoder, pos))
     });
+    if epoch.load(Ordering::Acquire) != seek {
+        return;
+    }
+    log::debug!("audio: seek preparation {:?} ({}, buffered: {}, success: {})", started.elapsed(),
+        if shared.ext_lossless { "FLAC" } else if shared.opus { "Opus" } else if shared.segments.is_some() { "segments" } else { "file" },
+        shared.is_complete(), res.is_ok());
     match res {
         Ok((decoder, pos)) => {
             let _ = tx.send(AudioCmd::Replace { generation, seek, decoder, at: pos, seekable });
@@ -1059,7 +1102,7 @@ impl Fading {
 }
 
 /// Tail scan result + BeatAnalysis summary for AutoMix planning.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 struct TailAnalysis {
     tail: Tail,
     beat: crate::mix::BeatAnalysis,
@@ -1108,9 +1151,44 @@ impl Tail {
             rodio::Source::try_seek(&mut d, from).ok()?;
         }
         let (ch, rate) = (rodio::Source::channels(&d).get() as usize, rodio::Source::sample_rate(&d).get());
-        let lvls = levels(&mut d, ch, rate);
+        let mut tonality = crate::mix::Tonality::new(rate);
+        let mut sv = crate::mix::SpectralVocalTracker::new(rate);
+        let n = ((TAIL_WINDOW.as_secs_f64() * rate as f64) as usize).max(1) * ch;
+        let mut lvls = Vec::new();
+        loop {
+            let mut sum = 0.0f32;
+            let mut cnt = 0usize;
+            let mut mono_acc = 0.0f32;
+            let mut ch_i = 0usize;
+            for _ in 0..n {
+                let Some(sample) = d.next() else { break };
+                sum += sample * sample;
+                cnt += 1;
+                mono_acc += sample;
+                ch_i += 1;
+                if ch_i == ch {
+                    let mono = mono_acc / ch as f32;
+                    tonality.sample(mono);
+                    sv.sample(mono);
+                    mono_acc = 0.0;
+                    ch_i = 0;
+                }
+            }
+            if cnt == 0 { break; }
+            lvls.push(10.0 * (sum / cnt as f32).max(1e-12).log10());
+        }
         let tail = Self::measure(&lvls, TAIL_WINDOW);
-        let beat = crate::mix::analyze_pcm_levels(&lvls, TAIL_WINDOW.as_millis() as u32, SILENT_DB);
+        let mut beat = crate::mix::analyze_pcm_levels(&lvls, TAIL_WINDOW.as_millis() as u32, SILENT_DB);
+        beat.key = tonality.estimate();
+        let spec = sv.finish();
+        beat.vocal_activity_mean = spec.vocal_mean;
+        beat.vocal_activity_profile = spec.vocal_profile;
+        beat.spectral_centroid_hz = spec.centroid_hz;
+        beat.low_energy_ratio = spec.low_ratio;
+        beat.mid_energy_ratio = spec.mid_ratio;
+        beat.high_energy_ratio = spec.high_ratio;
+        beat.structural_features = spec.structural_features;
+        beat.structural_step_ms = 500;
         Some(TailAnalysis { tail, beat })
     }
 
@@ -2205,7 +2283,7 @@ fn run(
     let mut fading: Vec<Fading> = Vec::new();
     // Next song queued right behind the current one in `player` for gapless playback.
     let mut queued: Option<Queued> = None;
-    // Whether `Ending` (crossfade/automix), `PrepareNext` (gapless), or `PrepareMix` (16s pre-prepare) went out.
+    // Whether `Ending` (crossfade/automix), `PrepareNext` (gapless), or `PrepareMix` (AutoMix lookahead) went out.
     let mut ending_sent = false;
     let mut prepare_sent = false;
     let mut prepare_mix_sent = false;
@@ -2214,7 +2292,7 @@ fn run(
     let mut length: Option<Duration> = None;
     // How the playing song ends, once its tail is scanned (None: not asked for yet).
     let mut tail: Option<Arc<std::sync::OnceLock<TailAnalysis>>> = None;
-    let tail_known = |t: &Option<Arc<std::sync::OnceLock<TailAnalysis>>>| t.as_ref().and_then(|t| t.get().copied());
+    let tail_known = |t: &Option<Arc<std::sync::OnceLock<TailAnalysis>>>| t.as_ref().and_then(|t| t.get().cloned());
 
     // Generation of the source currently in the player (0 = nothing loaded).
     let mut current: u64 = 0;
@@ -2261,6 +2339,7 @@ fn run(
     let mut prepared_seek = Prepared::default();
     // Latest seek; a slower, older seek's decoder must not land after a newer one.
     let mut seek_seq: u64 = 0;
+    let seek_epoch = Arc::new(AtomicU64::new(0));
     let mut pending_seek = None;
     let mut manual_outro = None;
     let seek_job: Arc<std::sync::Mutex<Option<SeekJob>>> = Default::default();
@@ -2298,6 +2377,7 @@ fn run(
         let timeout = [pause_at, sleep.map(|t| t.at)].into_iter().flatten().fold(timeout, |t, at| t.min(at.saturating_duration_since(Instant::now())));
         match rx.recv_timeout(timeout) {
             Ok(AudioCmd::Start { generation, mut decoder, shared: s, at }) => {
+                seek_epoch.fetch_add(1, Ordering::AcqRel);
                 if generation != status.wanted_gen.load(Ordering::Relaxed) {
                     log::debug!("audio: dropping stale generation {generation}");
                     continue;
@@ -2369,7 +2449,7 @@ fn run(
                     .find_map(|f| f.waiting)
                     .and_then(|(at, left)| left.map(|d| d.saturating_sub(at.elapsed()).as_millis() as u32))
                     .unwrap_or(0);
-                let tail_beat = tail_known(&tail).map(|a| a.beat);
+                let tail_beat = tail_known(&tail).map(|a| a.beat.clone());
                 let head_beat = status.cached_beat_for_gen(generation);
                 let budget_dur = if !bp && at.is_zero() && can_analyze_stream && has_waiting {
                     s.head_in_memory().saturating_sub(LEAD_MARGIN).min(MAX_LEAD)
@@ -2710,6 +2790,7 @@ fn run(
                 status.set_position(0);
             }
             Ok(cmd @ (AudioCmd::Stop | AudioCmd::Handoff)) => {
+                seek_epoch.fetch_add(1, Ordering::AcqRel);
                 clear_queued(&mut queued, &mut prepare_sent, true);
                 let cast = match &output.remote {
                     Some(destination::Stream::Chromecast(cast)) => Some(cast),
@@ -2767,7 +2848,7 @@ fn run(
                     AudioCmd::Seek(pos) => (pos, None),
                     _ => unreachable!(),
                 };
-                seek_seq += 1;
+                seek_seq = seek_epoch.fetch_add(1, Ordering::AcqRel) + 1;
                 pending_seek = None;
                 if current == 0 {
                     continue;
@@ -2800,9 +2881,6 @@ fn run(
                 // A Chromecast speaker's flush is a new stream it has to come and fetch, and
                 // the mixer isn't pulled until it does: it gets one, with the new decoder
                 // (`Replace`), and no seek in place, which would wait on the mixer.
-                if !output.casting() {
-                    output.flush();
-                }
                 // Seeking ends a crossfade: the new song alone from here.
                 for f in &fading {
                     f.out.store(QUICK_FADE_MS, Ordering::Relaxed);
@@ -2811,12 +2889,11 @@ fn run(
                 if !output.is_open() && output.open(tx.clone(), &status) {
                     idle_since = Some(Instant::now());
                 }
-                // A seekable decoder already indexed the (fully downloaded) file. Without a
-                // device to take the seek, a new decoder (below) instead. Likewise for a
-                // podcast feed's file not all in memory: its seek reads at the new spot,
-                // which would wait on the download inside the device's callback.
-                let in_place = seekable && shared.as_ref().is_none_or(|s| !s.feed || s.is_complete());
+                // Seeking on the output thread is safe only when every byte is already resident.
+                // FLAC and Opus can touch distant blocks even when the decoder has an index.
+                let in_place = seekable && shared.as_ref().is_none_or(|s| !s.is_windowed() && s.is_complete());
                 if in_place && output.pulled() && !output.casting() && player.try_seek(pos).is_ok() {
+                    output.flush();
                     log::debug!("audio: seek to {pos:?} in place");
                     position_start = pos;
                     status.set_position(pos.as_millis() as u64);
@@ -2833,12 +2910,12 @@ fn run(
                     pending_seek = Some((current, seek_seq));
                     *seek_job.lock().unwrap() = Some(SeekJob { shared: s, prepared: prepared_seek.clone(), pos, live, generation: current, seek: seek_seq });
                     if !seek_busy.swap(true, Ordering::AcqRel) {
-                        let (job, busy, tx) = (seek_job.clone(), seek_busy.clone(), tx.clone());
+                        let (job, busy, epoch, tx) = (seek_job.clone(), seek_busy.clone(), seek_epoch.clone(), tx.clone());
                         std::thread::spawn(move || {
                             loop {
                                 let next = job.lock().unwrap().take();
                                 match next {
-                                    Some(j) => build_seek(j, &job, &tx),
+                                    Some(j) => build_seek(j, &epoch, &tx),
                                     None => {
                                         busy.store(false, Ordering::Release);
                                         // A seek that came in just now finds `busy` already false, or is taken here.
@@ -3105,7 +3182,7 @@ fn run(
                 0
             } else if auto_on {
                 let b = tail_known(&tail).map(|a| a.beat);
-                crate::mix::automix_transition_ms(8_000, b.map_or(0, |x| x.natural_fade_ms), b.and_then(|x| x.bpm))
+                crate::mix::automix_transition_ms(8_000, b.as_ref().map_or(0, |x| x.natural_fade_ms), b.and_then(|x| x.bpm))
             } else {
                 base_ms
             };
@@ -3126,14 +3203,14 @@ fn run(
                     log::debug!("audio: song ends {found:?}");
                     if let Some(t) = found {
                         if let Some(key) = st.gen_keys.lock().unwrap().get(&gen_id).cloned() {
-                            st.cache_beat(key, t.beat);
+                            st.cache_beat(key, t.beat.clone());
                         }
                         let _ = slot.set(t);
                     }
                 });
             }
-            // Prepare track B ~16s before expected transition when AutoMix is eligible.
-            let prepare_lead = Duration::from_secs(16).mul_f32(status.speed());
+            // Give source resolution and decoding a head start, including on short tracks.
+            let prepare_lead = Duration::from_secs(45).mul_f32(status.speed());
             let seeking = pending_seek == Some((current, seek_seq));
             if !seeking && !prepare_mix_sent
                 && auto_on
@@ -3141,7 +3218,6 @@ fn run(
                 && !status.hushed.load(Ordering::Relaxed)
                 && !status.stop_at_end.load(Ordering::Relaxed)
                 && let Some(end) = music_end(length, tail_known(&tail).map(|a| a.tail)).or(length)
-                && end > prepare_lead
                 && pos + prepare_lead >= end
             {
                 prepare_mix_sent = true;

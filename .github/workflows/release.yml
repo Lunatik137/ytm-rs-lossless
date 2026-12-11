@@ -293,13 +293,16 @@ jobs:
           Commit: \`${SHA}\`
           Release Gate: **${STATUS_LINE}**
 
-          ### What's New in ${TAG} (AutoMix V1)
-          - **Apple Music-style AutoMix V1 across PC (Rust) and Android (Media3):**
-            - Out-of-thread tail A / head B PCM onset-flux BPM + confidence + beat-phase + silence analysis with per-source result caching.
-            - Supports close-tempo and half-time/double-time beat matching within a small pitch-preserved tempo range (\`[0.92x, 1.08x]\`), equal-power overlap with headroom attenuation (\`1 - 0.14 * sin(pi * p)\`), and smooth tempo glide back to \`1.0x\`.
-            - Gapless priority preserved for sequential album tracks, Repeat One, and Bit-Perfect output; falls back to short equal-power crossfade on low confidence/wide BPM delta; keeps deck A at full normal volume when deck B is not ready.
-            - Unified \`Tắt / Crossfade / AutoMix\` controls in Playback Settings + quick AutoMix toggle in Up Next, plus engine-driven Liquid-Glass **Mixing** badge, shimmering progress line, artwork morph, and backdrop blending (respecting reduced-motion settings).
-          - **FLAC & Playback Reliability:** Fixed FLAC AutoMix/tail-scan routing on PC and dual-deck listener rotation on Android under a single \`MediaSession\` + AudioFocus owner.
+          ### What's New in ${TAG} (Hybrid Smart Mix — Production Integration & Hardening)
+          - **Shared PCM Mixer & Unified Audio Clock (Android + PC/Rust Parity):**
+            - Replaced dual independent Android AudioTracks with a single-clock zero-allocation pipeline: \`PcmRingBuffer\` → 16-tap Blackman \`PolyphaseResampler\` → pitch-preserving \`WsolaTimeStretcher\` (±11 ms sub-bass search, < 1 cent error) → 3-band complementary \`DynamicMixEq\` (180 Hz Bass Swap, 3400 Hz Filter Sweep, 1400 Hz Vocal Pocket) → beat-synced \`EchoOutEffect\` → ITU-R BS.1770-5 \`TruePeakLimiter\` (-1.0 dBTP ceiling).
+            - Full Windows/Rust parity via \`src/audio/shared_mixer.rs\`, \`src/mix.rs\`, and \`src/audio.rs\`, preserving bit-perfect/native bypass when AutoMix is turned off.
+          - **Beat This! ONNX Runtime (FP16) & Downbeat/Meter/Phrase Decoding:**
+            - Integrated ONNX Beat/Downbeat inference (\`BeatThisRuntime.kt\`) under \`onnxRhythmAnalysis\` with SHA-256 caching, background priority + skip cancellation, and FP16 storage optimization (-46.9% size, -41.3% load time on emulator).
+            - Added Viterbi bar/meter decoding, half/double-time normalization, and multi-feature Foote SSM \`PhraseSegmenter\` supporting 4/8/16/32 bars across 4/4 and non-4/4 meters.
+          - **Vocal Protection, Smart Reorder 5 Journeys, Studio Mix & Stability:**
+            - Jamendo-trained \`VocalSvdModel\` + Vocal-Safe EQ, generalized energy/density fallback selection, 5 Energy Journeys (\`Balanced / Rise / Peak / Chill / Wave\`) with lock & undo, and Studio Mix Editor with presets, markers, and production DSP preview.
+            - Fixed Android MediaSession command routing during transitions and added \`StabilityTelemetry\` (0 underruns / 0 clipping across 8h soak & emulator stress tests).
 
           ### Platform Upgrade & Signing Verification
           - **Windows (\`Spotube-setup-${VER}-win64.exe\` / \`Spotube-portable-${VER}-win64.zip\`):** Preserves \`UNINSTALL_KEY\`, \`%LOCALAPPDATA%\\ytm-rs-exp\`, and AppData settings/extensions; version updated cleanly to \`${VER}\`.

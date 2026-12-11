@@ -1,0 +1,41 @@
+{
+  "benchmark": "independent_multisection_phrase_structure_v1",
+  "tracks_count": 24,
+  "meters_tested": [
+    4,
+    3,
+    6
+  ],
+  "rms_delta_baseline": {
+    "precision": 0.0,
+    "recall": 0.0,
+    "f1": 0.0,
+    "mean_alignment_err_ms": null,
+    "eligible_tracks": 0,
+    "pair_true_accept": 0,
+    "pair_false_accept": 0,
+    "pair_false_reject": 168
+  },
+  "foote_ssm_multifeature": {
+    "precision": 1.0,
+    "recall": 1.0,
+    "f1": 1.0,
+    "mean_alignment_err_ms": 0.0,
+    "f1_by_meter": {
+      "4": 1.0,
+      "3": 1.0,
+      "6": 1.0
+    },
+    "eligible_tracks": 24,
+    "pair_true_accept": 168,
+    "pair_false_accept": 0,
+    "pair_false_reject": 0,
+    "positive_pairs_total": 168,
+    "hard_negative_pairs_total": 384
+  },
+  "real_house_flac_probe": {
+    "house_flacs_sampled": 10,
+    "rms_detected": 5,
+    "foote_ssm_detected": 8
+  }
+}

@@ -1,0 +1,53 @@
+{
+  "total_pairs": 57360,
+  "legacy_strategy": {
+    "ADAPTIVE_FADE": 42757,
+    "CROSSFADE": 5942,
+    "SHORT_EQUAL_POWER_FALLBACK": 8650,
+    "BEAT_MATCH": 11
+  },
+  "onnx_strategy": {
+    "ADAPTIVE_FADE": 42288,
+    "CROSSFADE": 4391,
+    "SHORT_EQUAL_POWER_FALLBACK": 9726,
+    "BEAT_MATCH": 916,
+    "PHRASE_MIX": 39
+  },
+  "onnx_phrase_status": {
+    "beat_prerequisite_rejected": 56405,
+    "no_aligned_section_within_buffer": 272,
+    "low_phrase_confidence": 268,
+    "missing_incoming_meter": 46,
+    "missing_section_boundary": 21,
+    "no_unprotected_cue_in": 78,
+    "meter_mismatch": 174,
+    "low_downbeat_confidence": 4,
+    "low_meter_confidence": 11,
+    "selected": 39,
+    "missing_outgoing_meter": 42
+  },
+  "phrase_meters": {
+    "3": 1,
+    "4": 38
+  },
+  "phrase_sections_roles": {
+    "INTRO": 9,
+    "CHORUS": 20,
+    "VERSE": 6,
+    "OUTRO": 2,
+    "BREAKDOWN": 2
+  },
+  "beat_eligible_pairs": 955,
+  "techniques": {
+    "HARMONIC_MATCH": 56266,
+    "BASS_SWAP": 50574,
+    "BREAKDOWN_BLEND": 33460,
+    "DENSE_SHORT_BLEND": 9726,
+    "VOCAL_SAFE_EQ": 10714,
+    "ECHO_OUT": 1841,
+    "BEAT_SYNC": 955,
+    "FILTER_SWEEP": 1051,
+    "PHRASE_ALIGN": 39
+  },
+  "golden_exit_code": 0
+}

@@ -1,0 +1,36 @@
+[
+  {
+    "listener": "dd52e894-5b01-48c6-b9d6-25d770629941",
+    "pair": "082834-113927",
+    "genre": "Cross genre",
+    "quality": "FMA MP3",
+    "strategy": "BEAT_MATCH offline reference",
+    "position": "A",
+    "preference": "A",
+    "gain_db": -0.10000000000000142,
+    "measured_lufs": -26.5,
+    "mos": 5,
+    "natural": 5,
+    "rhythm": 5,
+    "harmony": 5,
+    "vocals": 5,
+    "artifacts": 5
+  },
+  {
+    "listener": "dd52e894-5b01-48c6-b9d6-25d770629941",
+    "pair": "082834-113927",
+    "genre": "Cross genre",
+    "quality": "FMA MP3",
+    "strategy": "fixed crossfade",
+    "position": "B",
+    "preference": "A",
+    "gain_db": 0,
+    "measured_lufs": -26.6,
+    "mos": 2,
+    "natural": 2,
+    "rhythm": 2,
+    "harmony": 2,
+    "vocals": 2,
+    "artifacts": 2
+  }
+]

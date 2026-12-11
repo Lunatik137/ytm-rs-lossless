@@ -1,0 +1,5 @@
+[
+  {"target_minutes":30,"transitions":15,"rendered_frames":4060800,"max_abs":0.445992,"max_dbtp":-7.013,"clips":0,"nan_or_inf":0,"discontinuities":0,"max_us_per_512_block":1133.98,"heap_delta_kb":57753},
+  {"target_minutes":120,"transitions":60,"rendered_frames":16243200,"max_abs":0.445992,"max_dbtp":-7.013,"clips":0,"nan_or_inf":0,"discontinuities":0,"max_us_per_512_block":1576.74,"heap_delta_kb":-19904},
+  {"target_minutes":480,"transitions":240,"rendered_frames":64972800,"max_abs":0.445992,"max_dbtp":-7.013,"clips":0,"nan_or_inf":0,"discontinuities":0,"max_us_per_512_block":1413.11,"heap_delta_kb":-4}
+]

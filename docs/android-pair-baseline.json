@@ -1,0 +1,68 @@
+{
+  "recordings": 240,
+  "directed_pairs": 57360,
+  "groups": {
+    "all": {
+      "SHORT_EQUAL_POWER_FALLBACK": 57349,
+      "BEAT_MATCH": 11
+    },
+    "cross_genre": {
+      "SHORT_EQUAL_POWER_FALLBACK": 52792,
+      "BEAT_MATCH": 8
+    },
+    "bpm_compatible": {
+      "SHORT_EQUAL_POWER_FALLBACK": 6584,
+      "BEAT_MATCH": 11
+    },
+    "same_genre": {
+      "SHORT_EQUAL_POWER_FALLBACK": 4557,
+      "BEAT_MATCH": 3
+    },
+    "random_1000": {
+      "SHORT_EQUAL_POWER_FALLBACK": 1000
+    },
+    "harmonic_compatible": {
+      "SHORT_EQUAL_POWER_FALLBACK": 489
+    },
+    "hard_negative_estimated_key_conflict": {
+      "SHORT_EQUAL_POWER_FALLBACK": 124
+    },
+    "bpm_and_key_compatible": {
+      "SHORT_EQUAL_POWER_FALLBACK": 67
+    }
+  },
+  "splits": {
+    "validation": {
+      "SHORT_EQUAL_POWER_FALLBACK": 1332
+    },
+    "cross_split": {
+      "SHORT_EQUAL_POWER_FALLBACK": 30316,
+      "BEAT_MATCH": 6
+    },
+    "tuning": {
+      "SHORT_EQUAL_POWER_FALLBACK": 23251,
+      "BEAT_MATCH": 5
+    },
+    "held-out": {
+      "SHORT_EQUAL_POWER_FALLBACK": 2450
+    }
+  },
+  "blocking_conditions": {
+    "weak_tail": 55687,
+    "weak_head": 54970,
+    "stretch_rejected": 47459,
+    "missing_tempo": 3306,
+    "tonal_conflict": 1094
+  },
+  "sole_blocking_condition": {
+    "weak_tail": 299,
+    "weak_head": 187,
+    "stretch_rejected": 56
+  },
+  "missing_groups": [
+    "phrase_compatible",
+    "vocal_collision",
+    "variable_tempo",
+    "smart_reordered"
+  ]
+}

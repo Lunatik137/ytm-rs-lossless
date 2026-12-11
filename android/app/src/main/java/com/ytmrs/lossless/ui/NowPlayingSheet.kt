@@ -3,8 +3,8 @@ package com.ytmrs.lossless.ui
 import android.app.Activity
 import android.provider.Settings
 import android.view.WindowManager
-import androidx.compose.animation.core.*
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -22,12 +22,17 @@ import androidx.compose.runtime.*
 import kotlinx.coroutines.launch
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
@@ -35,7 +40,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.unit.LayoutDirection
 import coil.compose.AsyncImage
+import coil.request.ImageRequest
 import com.ytmrs.lossless.data.ThemePreset
 import com.ytmrs.lossless.data.TransitionMode
 import com.ytmrs.lossless.data.YtmEngine
@@ -43,11 +50,93 @@ import com.ytmrs.lossless.player.AppUiState
 import com.ytmrs.lossless.player.QueueRepeat
 import com.ytmrs.lossless.player.PlayerViewModel
 import kotlin.math.PI
-import kotlin.math.cos
 import kotlin.math.roundToInt
 import kotlin.math.sin
 
 private enum class NpTab { PLAYER, UP_NEXT, LYRICS }
+
+@Composable
+private fun MixingArtwork(
+    current: String?,
+    incoming: String?,
+    title: String,
+    progress: Float?,
+    outgoingColor: Color,
+    incomingColor: Color,
+    reduceMotion: Boolean,
+    modifier: Modifier
+) {
+    val context = LocalContext.current
+    val shape = RoundedCornerShape(18.dp)
+    val currentRequest = remember(context, current) { ImageRequest.Builder(context).data(current).size(720).build() }
+    val incomingRequest = remember(context, incoming) { ImageRequest.Builder(context).data(incoming).size(720).build() }
+    val p = progress ?: 0f
+    val glow = if (reduceMotion) 0f else sin(PI.toFloat() * p).coerceAtLeast(0f)
+    val tint = lerp(outgoingColor, incomingColor, p)
+    Box(modifier.shadow(24.dp + 12.dp * glow, shape, ambientColor = tint, spotColor = tint)) {
+        Box(Modifier.matchParentSize().clip(shape).background(Color(0xFF1A1B22))) {
+            AsyncImage(currentRequest, title, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+            if (incoming != null && incoming != current) {
+                AsyncImage(
+                    incomingRequest,
+                    contentDescription = null,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize().graphicsLayer {
+                        alpha = p * p * (3f - 2f * p)
+                        val scale = if (reduceMotion) 1f else 1f + 0.045f * (1f - p)
+                        scaleX = scale
+                        scaleY = scale
+                    }
+                )
+            }
+            if (glow > 0.01f) Canvas(Modifier.matchParentSize()) {
+                val center = size.width * (1.35f * p - .16f)
+                val halfWidth = size.width * .24f
+                drawRect(Brush.linearGradient(
+                    listOf(Color.Transparent, tint.copy(alpha = .20f * glow), Color.Transparent),
+                    start = Offset(center - halfWidth, 0f),
+                    end = Offset(center + halfWidth, size.height * .34f)
+                ))
+                drawRoundRect(
+                    Brush.linearGradient(listOf(outgoingColor.copy(alpha = .65f * glow),
+                        Color.White.copy(alpha = .50f * glow), incomingColor.copy(alpha = .65f * glow))),
+                    cornerRadius = CornerRadius(18.dp.toPx()),
+                    style = Stroke(2.dp.toPx())
+                )
+            }
+        }
+    }
+}
+
+private fun Modifier.mixProgressSheen(
+    played: Float,
+    progress: Float?,
+    outgoing: Color,
+    incoming: Color
+): Modifier {
+    val p = progress ?: return this
+    return drawWithContent {
+        drawContent()
+        val inset = 12.dp.toPx()
+        val width = (size.width - 2 * inset).coerceAtLeast(0f) * played.coerceIn(0f, 1f)
+        if (width <= 1f) return@drawWithContent
+        val left = if (layoutDirection == LayoutDirection.Ltr) inset else size.width - inset - width
+        val height = 3.dp.toPx()
+        val envelope = sin(PI.toFloat() * p).coerceAtLeast(0f)
+        val center = left + width * if (layoutDirection == LayoutDirection.Ltr) p else 1f - p
+        val span = 24.dp.toPx()
+        val accent = lerp(outgoing, incoming, p)
+        drawRoundRect(
+            Brush.horizontalGradient(
+                listOf(Color.Transparent, lerp(accent, Color.White, .64f).copy(alpha = envelope), Color.Transparent),
+                startX = center - span, endX = center + span
+            ),
+            topLeft = Offset(left, (size.height - height) / 2),
+            size = Size(width, height),
+            cornerRadius = CornerRadius(height / 2)
+        )
+    }
+}
 
 @Composable
 fun NowPlayingSheet(
@@ -56,19 +145,31 @@ fun NowPlayingSheet(
     onDismiss: () -> Unit
 ) {
     val track = state.currentTrack ?: return
+    val context = LocalContext.current
     val targetPalette = rememberAnimatedPalette(state.artworkPalette)
     val mixP = if (state.isMixing) state.mixProgress?.coerceIn(0f, 1f) else null
-    val palette = if (mixP != null && state.previousTrackPalette != null) {
+    val nextIndex = if (state.queueIndex == state.queue.lastIndex && state.repeat == QueueRepeat.PLAYLIST) 0
+        else state.queueIndex + 1
+    val upcoming = state.mixIncomingTrack ?: state.queue.getOrNull(nextIndex)?.takeIf {
+        nextIndex != state.queueIndex && !state.shuffleEnabled && !state.repeatOne && state.settings.transitionMode != TransitionMode.OFF
+    }
+    val nextArt = YtmEngine.upscaleThumb(upcoming?.thumb, 720)
+    val incomingPalette by produceState<ArtworkPalette?>(null, nextArt, state.settings.dynamicColor) {
+        value = null
+        if (state.settings.dynamicColor && nextArt != null) value = extractArtworkPalette(context, nextArt)
+    }
+    val oldPalette = state.previousTrackPalette ?: targetPalette
+    val nextPalette = incomingPalette ?: targetPalette
+    val palette = if (mixP != null) {
         ArtworkPalette(
-            primary = lerp(state.previousTrackPalette.primary, targetPalette.primary, mixP),
-            secondary = lerp(state.previousTrackPalette.secondary, targetPalette.secondary, mixP),
-            deep = lerp(state.previousTrackPalette.deep, targetPalette.deep, mixP),
-            glow = lerp(state.previousTrackPalette.glow, targetPalette.glow, mixP)
+            primary = lerp(oldPalette.primary, nextPalette.primary, mixP),
+            secondary = lerp(oldPalette.secondary, nextPalette.secondary, mixP),
+            deep = lerp(oldPalette.deep, nextPalette.deep, mixP),
+            glow = lerp(oldPalette.glow, nextPalette.glow, mixP)
         )
     } else targetPalette
     val accent = palette.primary
     val amoled = state.settings.themePreset == ThemePreset.AMOLED
-    val context = LocalContext.current
     val reduceMotion = remember(context) {
         runCatching {
             Settings.Global.getFloat(context.contentResolver, Settings.Global.ANIMATOR_DURATION_SCALE, 1f) == 0f
@@ -79,6 +180,55 @@ fun NowPlayingSheet(
     val pagerScope = rememberCoroutineScope()
     val tab = tabs[pagerState.currentPage]
     var draggingFraction by remember { mutableStateOf<Float?>(null) }
+    var showStudio by remember(state.queueVersion) { mutableStateOf(false) }
+    if (showStudio && state.queueIndex < state.queue.lastIndex) StudioDialog(vm, state.queueIndex.coerceAtLeast(0), state.queue.lastIndex - 1) { showStudio = false }
+    var showSmartQueue by remember(state.queueVersion) { mutableStateOf(false) }
+    var queueLocks by remember(state.queueVersion) { mutableStateOf(emptySet<Int>()) }
+    var journey by remember { mutableStateOf(com.ytmrs.lossless.player.EnergyJourney.BALANCED) }
+    if (showSmartQueue) {
+        val initial = (state.queueIndex + 1..minOf(state.queue.lastIndex, state.queueIndex + 16)).toList()
+        val proposal = state.smartQueuePreview?.takeIf { state.smartQueueRevision == state.queueVersion }
+        val close = { vm.dismissSmartPreview(); showSmartQueue = false }
+        AlertDialog(onDismissRequest = close, title = { Text("Xếp thứ tự theo nhạc") },
+            text = {
+                Column {
+                    Text(if (proposal != null && proposal == initial) "Thứ tự hiện tại phù hợp với dữ liệu đo được."
+                        else "Đánh dấu bài cần giữ vị trí. Ứng dụng phân tích các bài đã tải trên máy.")
+                    com.ytmrs.lossless.player.EnergyJourney.entries.forEach { profile ->
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            RadioButton(selected = journey == profile, enabled = !state.smartQueueBusy, onClick = {
+                                vm.dismissSmartPreview()
+                                journey = profile
+                            })
+                            Text(profile.label)
+                        }
+                    }
+                    LazyColumn(modifier = Modifier.heightIn(max = 360.dp)) {
+                        items((proposal ?: initial).size) { i ->
+                            val index = (proposal ?: initial)[i]
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Checkbox(checked = index in queueLocks || index == initial.first(),
+                                    enabled = index != initial.first() && !state.smartQueueBusy,
+                                    onCheckedChange = { checked ->
+                                        vm.dismissSmartPreview()
+                                        queueLocks = if (checked) queueLocks + index else queueLocks - index
+                                    })
+                                Text(state.queue[index].title, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            }
+                        }
+                    }
+                }
+            }, dismissButton = { TextButton(onClick = close) { Text("Đóng") } },
+            confirmButton = {
+                if (proposal != null) TextButton(enabled = proposal != initial && !state.isMixing, onClick = {
+                    vm.applySmartQueue()
+                    showSmartQueue = false
+                }) { Text("Áp dụng") }
+                else TextButton(enabled = !state.smartQueueBusy, onClick = { vm.previewSmartQueue(queueLocks, journey) }) {
+                    Text(if (state.smartQueueBusy) "Đang phân tích…" else "Xem trước")
+                }
+            })
+    }
     var showSleepSheet by remember { mutableStateOf(false) }
 
     val liked = track.id in state.likedIds
@@ -244,40 +394,19 @@ fun NowPlayingSheet(
                                 .padding(horizontal = 20.dp)
                         ) {
                             Spacer(Modifier.height(10.dp))
-                            Box(
+                            MixingArtwork(
+                                current = YtmEngine.upscaleThumb(track.thumb, 720),
+                                incoming = nextArt,
+                                title = track.title,
+                                progress = mixP,
+                                outgoingColor = oldPalette.primary,
+                                incomingColor = nextPalette.primary,
+                                reduceMotion = reduceMotion,
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .weight(1f, fill = false)
                                     .aspectRatio(1f)
-                                    .shadow(
-                                        elevation = 24.dp,
-                                        shape = RoundedCornerShape(18.dp),
-                                        ambientColor = accent,
-                                        spotColor = accent
-                                    )
-                                    .clip(RoundedCornerShape(18.dp))
-                                    .background(Color(0xFF1A1B22))
-                            ) {
-                                AsyncImage(
-                                    model = YtmEngine.upscaleThumb(track.thumb, 720),
-                                    contentDescription = track.title,
-                                    contentScale = ContentScale.Crop,
-                                    modifier = Modifier.fillMaxSize()
-                                )
-                                if (mixP != null && !state.previousTrackThumb.isNullOrBlank()) {
-                                    val fadeOut = cos(mixP * (PI.toFloat() / 2f)).coerceIn(0f, 1f)
-                                    if (fadeOut > 0.01f) {
-                                        AsyncImage(
-                                            model = YtmEngine.upscaleThumb(state.previousTrackThumb, 720),
-                                            contentDescription = null,
-                                            contentScale = ContentScale.Crop,
-                                            modifier = Modifier
-                                                .fillMaxSize()
-                                                .alpha(fadeOut)
-                                        )
-                                    }
-                                }
-                            }
+                            )
 
                             Spacer(Modifier.height(18.dp))
                             Row(
@@ -328,7 +457,10 @@ fun NowPlayingSheet(
                                     activeTrackColor = sliderTrackColor,
                                     inactiveTrackColor = Color.White.copy(alpha = 0.22f)
                                 ),
-                                modifier = Modifier.fillMaxWidth()
+                                modifier = Modifier.fillMaxWidth().mixProgressSheen(
+                                    sliderVal, mixP.takeUnless { reduceMotion || draggingFraction != null },
+                                    oldPalette.primary, nextPalette.primary
+                                )
                             )
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
@@ -543,12 +675,31 @@ fun NowPlayingSheet(
                                     vm.updateSettings { it.copy(autoplay = enabled) }
                                 })
                             }
+                            if (state.queueIndex in 0 until state.queue.lastIndex && !state.shuffleEnabled &&
+                                state.settings.transitionMode == TransitionMode.AUTOMIX) {
+                                TextButton(enabled = !state.isMixing, onClick = { showStudio = true }) { Text("Chỉnh chuyển tiếp") }
+                            }
+                            if (!state.shuffleEnabled && state.queue.lastIndex - state.queueIndex >= 3) {
+                                Row {
+                                    TextButton(enabled = !state.isMixing, onClick = { showSmartQueue = true }) { Text("Xếp thứ tự theo nhạc") }
+                                    if (state.smartUndoRevision == state.queueVersion) {
+                                        TextButton(enabled = !state.isMixing, onClick = { vm.applySmartQueue(undo = true) }) { Text("Hoàn tác") }
+                                    }
+                                }
+                            }
                             LazyColumn(modifier = Modifier.weight(1f)) {
+                                if (state.loadingRecommendations) item {
+                                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                                    Text("Đang tìm bài tiếp theo", modifier = Modifier.padding(12.dp))
+                                }
                                 itemsIndexed(state.queue) { idx, item ->
                                     TrackRow(
                                         track = item,
                                         highlight = idx == state.queueIndex,
                                         accent = accent,
+                                        trailingIcon = {
+                                            QueueMoveHandle(idx, state.queue.lastIndex, state.queueVersion, vm::moveQueueTrack)
+                                        },
                                         onClick = { vm.playQueue(state.queue, idx) }
                                     )
                                 }
@@ -631,30 +782,20 @@ private fun MixingGlassBadge(
     prevAccent: Color,
     reduceMotion: Boolean
 ) {
-    val inf = rememberInfiniteTransition(label = "mixShimmer")
-    val shimmerPhase by inf.animateFloat(
-        initialValue = 0f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 1600, easing = LinearEasing),
-            repeatMode = RepeatMode.Restart
-        ),
-        label = "shimmerX"
-    )
-    val t = if (reduceMotion) 0.5f else shimmerPhase
+    val shine = if (reduceMotion) .5f else sin(PI.toFloat() * progress).coerceIn(0f, 1f)
     val rimStart = lerp(prevAccent, accent, progress)
     val rimEnd = lerp(Color.White.copy(alpha = 0.85f), accent, 0.45f)
     val brush = Brush.horizontalGradient(
         colors = listOf(
             rimStart.copy(alpha = 0.55f),
-            rimEnd.copy(alpha = 0.92f),
+            rimEnd.copy(alpha = 0.55f + 0.37f * shine),
             rimStart.copy(alpha = 0.55f)
         )
     )
     val label = if (bpm != null && bpm in 40f..220f) {
-        "Mixing · ${bpm.roundToInt()} BPM"
+        "Đang phối · ${bpm.roundToInt()} BPM"
     } else {
-        "Mixing"
+        "Đang phối"
     }
     Surface(
         shape = RoundedCornerShape(50),
@@ -666,12 +807,8 @@ private fun MixingGlassBadge(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(5.dp)
         ) {
-            Box(
-                modifier = Modifier
-                    .size(7.dp)
-                    .clip(CircleShape)
-                    .background(if (t > 0.5f) rimEnd else rimStart)
-            )
+            Icon(Icons.Rounded.GraphicEq, contentDescription = null,
+                tint = lerp(rimStart, rimEnd, shine), modifier = Modifier.size(13.dp))
             Text(
                 text = label,
                 color = Color.White,

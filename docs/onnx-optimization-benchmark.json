@@ -1,0 +1,98 @@
+{
+  "benchmark": "beat_this_onnx_optimization_v1",
+  "license_verification": {
+    "beat_this_repo": "CPJKU/beat_this (MIT License, code & pretrained checkpoint final0)",
+    "onnxruntime_android": "Microsoft ONNX Runtime (MIT License)",
+    "notice": "Pretrained weights & code distributed cleanly under MIT License."
+  },
+  "variants": [
+    {
+      "label": "baseline_fp32_12s",
+      "model_file": "beat_this.onnx",
+      "model_bytes": 81935641,
+      "total_package_bytes_with_logmel": 86405415,
+      "load_wall_ms": 484.96,
+      "load_cpu_ms": 484.38,
+      "infer_mean_wall_ms": 1217.66,
+      "infer_p95_wall_ms": 1664.31,
+      "infer_mean_cpu_ms": 1176.17,
+      "gtzan_40_beat_f1": 0.9015,
+      "gtzan_40_downbeat_f1": 0.6811
+    },
+    {
+      "label": "ort_extended_preopt_12s",
+      "model_file": "beat_this.ext_opt.onnx",
+      "model_bytes": 81428416,
+      "total_package_bytes_with_logmel": 85898190,
+      "load_wall_ms": 225.2,
+      "load_cpu_ms": 187.5,
+      "infer_mean_wall_ms": 1164.8,
+      "infer_p95_wall_ms": 1428.46,
+      "infer_mean_cpu_ms": 1135.55,
+      "gtzan_40_beat_f1": 0.9015,
+      "gtzan_40_downbeat_f1": 0.6811,
+      "timestamp_parity_40": "40/40",
+      "max_logit_error": 3.2e-05
+    },
+    {
+      "label": "fp16_storage_cast_12s",
+      "model_file": "beat_this.fp16.onnx",
+      "model_bytes": 41449669,
+      "total_package_bytes_with_logmel": 45919443,
+      "load_wall_ms": 541.13,
+      "load_cpu_ms": 484.38,
+      "infer_mean_wall_ms": 1076.9,
+      "infer_p95_wall_ms": 1181.82,
+      "infer_mean_cpu_ms": 1055.08,
+      "gtzan_40_beat_f1": 0.9015,
+      "gtzan_40_downbeat_f1": 0.6811,
+      "timestamp_parity_40": "40/40",
+      "max_logit_error": 0.026879
+    },
+    {
+      "label": "adaptive_window_8s_orig",
+      "model_file": "beat_this.onnx",
+      "model_bytes": 81935641,
+      "total_package_bytes_with_logmel": 86405415,
+      "load_wall_ms": 842.09,
+      "load_cpu_ms": 812.5,
+      "infer_mean_wall_ms": 723.47,
+      "infer_p95_wall_ms": 923.88,
+      "infer_mean_cpu_ms": 709.38,
+      "gtzan_40_beat_f1": 0.8959,
+      "gtzan_40_downbeat_f1": 0.6988
+    }
+  ],
+  "fp16_conversion_stats": {
+    "converted_tensors": 93,
+    "saved_bytes": 40497408,
+    "out_bytes": 41449669
+  },
+  "tiered_analysis_note": {
+    "fast_path_rule": "Skip redundant beat inference on subsequent plays via persistent SHA-256 cache; for live playback under low-memory/legacy fallback only use legacy when legacy grid confidence >= 0.85f AND meter unavailable not required. Phrase Mix & Meter still invoke ONNX cached or lazy background worker."
+  },
+  "selection_decision": "Ship beat_this.fp16.onnx",
+  "android_emulator_live_comparison": {
+    "device": "emulator-5582 (API 35)",
+    "before_fp32": {
+      "model_bytes": 86405415,
+      "model_load_wall_ms": 4416,
+      "model_load_cpu_ms": 3303,
+      "load_native_heap_delta_kb": 101712
+    },
+    "after_fp16_storage_extended_opt": {
+      "model_bytes": 45919443,
+      "model_load_wall_ms": 2591,
+      "model_load_cpu_ms": 1836,
+      "load_native_heap_delta_kb": 101866,
+      "infer_wall_ms_first": 6435,
+      "infer_cpu_ms": 2092,
+      "infer_native_heap_delta_kb": 0,
+      "beats": 25,
+      "downbeats": 11,
+      "shared_underruns": 0,
+      "size_reduction_pct": 46.86,
+      "load_speedup_pct": 41.33
+    }
+  }
+}

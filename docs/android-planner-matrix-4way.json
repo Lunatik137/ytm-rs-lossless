@@ -1,0 +1,1780 @@
+{
+  "1_legacy_analyzer_legacy_planner": {
+    "directed_pairs": 57360,
+    "beatgrid_available_pairs": 57360,
+    "downbeat_available_pairs": 0,
+    "meter_available_pairs": 0,
+    "phrase_available_pairs": 0,
+    "beat_match_eligible": 11,
+    "phrase_mix_eligible": 0,
+    "strategy_distribution": {
+      "SHORT_EQUAL_POWER_FALLBACK": 57349,
+      "BEAT_MATCH": 11
+    },
+    "gate_reasons": {
+      "weak_tail": 55687,
+      "weak_head": 54970,
+      "stretch_rejected": 47459,
+      "missing_tempo": 3306,
+      "tonal_conflict": 1094,
+      "eligible": 11
+    },
+    "phrase_rejection_reasons": {},
+    "confidence_min_pair": {
+      "beat": {
+        "mean": 0.2035,
+        "p10": 0.1342,
+        "median": 0.1937,
+        "p90": 0.2818
+      },
+      "downbeat": null,
+      "meter": null,
+      "phrase": null
+    },
+    "smart_reorder_15_playlists": {
+      "original": {},
+      "reordered": {}
+    }
+  },
+  "2_legacy_analyzer_current_planner": {
+    "directed_pairs": 57360,
+    "beatgrid_available_pairs": 57360,
+    "downbeat_available_pairs": 0,
+    "meter_available_pairs": 1,
+    "phrase_available_pairs": 1,
+    "beat_match_eligible": 11,
+    "phrase_mix_eligible": 0,
+    "strategy_distribution": {
+      "ADAPTIVE_FADE": 42757,
+      "SHORT_EQUAL_POWER_FALLBACK": 14592,
+      "BEAT_MATCH": 11
+    },
+    "gate_reasons": {
+      "weak_tail": 55687,
+      "weak_head": 54970,
+      "stretch_rejected": 47459,
+      "missing_tempo": 3306,
+      "tonal_conflict": 1094,
+      "eligible": 11
+    },
+    "phrase_rejection_reasons": {
+      "beat_prerequisite_rejected": 57349,
+      "no_qualified_section_and_cue": 11
+    },
+    "confidence_min_pair": {
+      "beat": {
+        "mean": 0.2035,
+        "p10": 0.1342,
+        "median": 0.1937,
+        "p90": 0.2818
+      },
+      "downbeat": null,
+      "meter": {
+        "mean": 0.0,
+        "p10": 0.0,
+        "median": 0.0,
+        "p90": 0.0
+      },
+      "phrase": null
+    },
+    "smart_reorder_15_playlists": {
+      "original": {
+        "ADAPTIVE_FADE": 172,
+        "SHORT_EQUAL_POWER_FALLBACK": 53
+      },
+      "reordered": {
+        "SHORT_EQUAL_POWER_FALLBACK": 76,
+        "ADAPTIVE_FADE": 149
+      }
+    }
+  },
+  "3_onnx_v1_current_planner": {
+    "directed_pairs": 57360,
+    "beatgrid_available_pairs": 57360,
+    "downbeat_available_pairs": 38346,
+    "meter_available_pairs": 26408,
+    "phrase_available_pairs": 10869,
+    "beat_match_eligible": 855,
+    "phrase_mix_eligible": 0,
+    "strategy_distribution": {
+      "ADAPTIVE_FADE": 42326,
+      "CROSSFADE": 6197,
+      "SHORT_EQUAL_POWER_FALLBACK": 7982,
+      "BEAT_MATCH": 855
+    },
+    "gate_reasons": {
+      "weak_tail": 39196,
+      "weak_head": 33938,
+      "unstable_tempo": 33145,
+      "stretch_limit": 49553,
+      "missing_tempo": 1191,
+      "eligible": 855,
+      "tonal_conflict": 1094
+    },
+    "phrase_rejection_reasons": {
+      "beat_prerequisite_rejected": 56505,
+      "no_unprotected_cue_in": 170,
+      "low_phrase_confidence": 403,
+      "missing_incoming_meter": 43,
+      "meter_mismatch": 176,
+      "missing_section_boundary": 12,
+      "low_downbeat_confidence": 23,
+      "low_meter_confidence": 3,
+      "missing_outgoing_meter": 25
+    },
+    "confidence_min_pair": {
+      "beat": {
+        "mean": 0.1884,
+        "p10": 0.0,
+        "median": 0.0,
+        "p90": 0.7024
+      },
+      "downbeat": {
+        "mean": 0.295,
+        "p10": 0.0,
+        "median": 0.3814,
+        "p90": 0.6784
+      },
+      "meter": {
+        "mean": 0.3217,
+        "p10": 0.0,
+        "median": 0.0,
+        "p90": 0.8929
+      },
+      "phrase": {
+        "mean": 0.0581,
+        "p10": 0.0,
+        "median": 0.0,
+        "p90": 0.3204
+      }
+    },
+    "smart_reorder_15_playlists": {
+      "original": {
+        "ADAPTIVE_FADE": 171,
+        "CROSSFADE": 24,
+        "SHORT_EQUAL_POWER_FALLBACK": 27,
+        "BEAT_MATCH": 3
+      },
+      "reordered": {
+        "SHORT_EQUAL_POWER_FALLBACK": 13,
+        "CROSSFADE": 47,
+        "ADAPTIVE_FADE": 137,
+        "BEAT_MATCH": 28
+      }
+    }
+  },
+  "4_onnx_v2_improved_planner": {
+    "directed_pairs": 57360,
+    "beatgrid_available_pairs": 57360,
+    "downbeat_available_pairs": 38346,
+    "meter_available_pairs": 25309,
+    "phrase_available_pairs": 11175,
+    "beat_match_eligible": 955,
+    "phrase_mix_eligible": 0,
+    "strategy_distribution": {
+      "ADAPTIVE_FADE": 42288,
+      "CROSSFADE": 6175,
+      "SHORT_EQUAL_POWER_FALLBACK": 7942,
+      "BEAT_MATCH": 955
+    },
+    "gate_reasons": {
+      "weak_tail": 38479,
+      "weak_head": 32743,
+      "unstable_tempo": 33145,
+      "stretch_limit": 49553,
+      "missing_tempo": 1191,
+      "eligible": 955,
+      "tonal_conflict": 1094
+    },
+    "phrase_rejection_reasons": {
+      "beat_prerequisite_rejected": 56405,
+      "no_unprotected_cue_in": 200,
+      "low_phrase_confidence": 464,
+      "missing_incoming_meter": 46,
+      "meter_mismatch": 174,
+      "low_downbeat_confidence": 4,
+      "low_meter_confidence": 11,
+      "missing_section_boundary": 14,
+      "missing_outgoing_meter": 42
+    },
+    "confidence_min_pair": {
+      "beat": {
+        "mean": 0.2665,
+        "p10": 0.0999,
+        "median": 0.1358,
+        "p90": 0.738
+      },
+      "downbeat": {
+        "mean": 0.2933,
+        "p10": 0.0,
+        "median": 0.2722,
+        "p90": 0.7367
+      },
+      "meter": {
+        "mean": 0.3132,
+        "p10": 0.0,
+        "median": 0.0,
+        "p90": 0.9414
+      },
+      "phrase": {
+        "mean": 0.0567,
+        "p10": 0.0,
+        "median": 0.0,
+        "p90": 0.3128
+      }
+    },
+    "smart_reorder_15_playlists": {
+      "original": {
+        "ADAPTIVE_FADE": 171,
+        "CROSSFADE": 24,
+        "SHORT_EQUAL_POWER_FALLBACK": 27,
+        "BEAT_MATCH": 3
+      },
+      "reordered": {
+        "SHORT_EQUAL_POWER_FALLBACK": 16,
+        "CROSSFADE": 40,
+        "ADAPTIVE_FADE": 138,
+        "BEAT_MATCH": 31
+      }
+    }
+  },
+  "legacy_analyzer_with_improved_planner": {
+    "directed_pairs": 57360,
+    "beatgrid_available_pairs": 57360,
+    "downbeat_available_pairs": 0,
+    "meter_available_pairs": 1,
+    "phrase_available_pairs": 1,
+    "beat_match_eligible": 11,
+    "phrase_mix_eligible": 0,
+    "strategy_distribution": {
+      "ADAPTIVE_FADE": 42757,
+      "CROSSFADE": 6396,
+      "SHORT_EQUAL_POWER_FALLBACK": 8196,
+      "BEAT_MATCH": 11
+    },
+    "gate_reasons": {
+      "weak_tail": 55687,
+      "weak_head": 54970,
+      "stretch_rejected": 47459,
+      "missing_tempo": 3306,
+      "tonal_conflict": 1094,
+      "eligible": 11
+    },
+    "phrase_rejection_reasons": {
+      "beat_prerequisite_rejected": 57349,
+      "missing_outgoing_meter": 11
+    },
+    "confidence_min_pair": {
+      "beat": {
+        "mean": 0.2035,
+        "p10": 0.1342,
+        "median": 0.1937,
+        "p90": 0.2818
+      },
+      "downbeat": null,
+      "meter": {
+        "mean": 0.0,
+        "p10": 0.0,
+        "median": 0.0,
+        "p90": 0.0
+      },
+      "phrase": null
+    },
+    "smart_reorder_15_playlists": {
+      "original": {
+        "ADAPTIVE_FADE": 172,
+        "CROSSFADE": 25,
+        "SHORT_EQUAL_POWER_FALLBACK": 28
+      },
+      "reordered": {
+        "SHORT_EQUAL_POWER_FALLBACK": 13,
+        "CROSSFADE": 59,
+        "ADAPTIVE_FADE": 153
+      }
+    }
+  },
+  "independent_labels_benchmark": {
+    "groove_all_24": {
+      "count": 24,
+      "beat_f1_mean": 0.9204320408588701,
+      "raw_downbeat_f1_mean": 0.9340277777777777,
+      "viterbi_downbeat_f1_mean": 0.9340277777777777,
+      "meter_accuracy": 0.875,
+      "db_conf_brier_at_0_7": 0.08196628086378309,
+      "db_conf_ece_at_0_7": 0.11424352439106826
+    },
+    "groove_non_4_4": {
+      "count": 2,
+      "beat_f1_mean": 0.49390243902439024,
+      "raw_downbeat_f1_mean": 0.875,
+      "viterbi_downbeat_f1_mean": 0.875,
+      "meter_accuracy": 0.0,
+      "db_conf_brier_at_0_7": 0.06988795718684071,
+      "db_conf_ece_at_0_7": 0.26362690546845724
+    },
+    "gtzan_seed137_40": {
+      "count": 40,
+      "beat_f1_mean": 0.9015060766678115,
+      "raw_downbeat_f1_mean": 0.6810884246378469,
+      "viterbi_downbeat_f1_mean": 0.6616341991341991,
+      "meter_accuracy": 0.85,
+      "db_conf_brier_at_0_7": 0.21840622821775174,
+      "db_conf_ece_at_0_7": 0.15498163580926064
+    },
+    "gtzan_non_4_4_all": {
+      "count": 60,
+      "beat_f1_mean": 0.7640136561354572,
+      "raw_downbeat_f1_mean": 0.6493241425459051,
+      "viterbi_downbeat_f1_mean": 0.6636563681416622,
+      "meter_accuracy": 0.6333333333333333,
+      "db_conf_brier_at_0_7": 0.2264183854236537,
+      "db_conf_ece_at_0_7": 0.14966108007194795
+    },
+    "groove_tracks": [
+      {
+        "file": "groove-00.wav",
+        "true_meter": 6,
+        "est_meter": 4,
+        "beat_f1": 0.4878048780487805,
+        "raw_db_f1": 0.75,
+        "viterbi_db_f1": 0.75,
+        "db_conf": 0.7560914083531112,
+        "meter_conf": 0.8206467370951345
+      },
+      {
+        "file": "groove-01.wav",
+        "true_meter": 6,
+        "est_meter": 2,
+        "beat_f1": 0.5,
+        "raw_db_f1": 1.0,
+        "viterbi_db_f1": 1.0,
+        "db_conf": 0.7166547807099745,
+        "meter_conf": 0.2617400610621775
+      },
+      {
+        "file": "groove-02.wav",
+        "true_meter": 4,
+        "est_meter": 4,
+        "beat_f1": 1.0,
+        "raw_db_f1": 1.0,
+        "viterbi_db_f1": 1.0,
+        "db_conf": 0.8390104942974519,
+        "meter_conf": 0.9852079280894352
+      },
+      {
+        "file": "groove-03.wav",
+        "true_meter": 4,
+        "est_meter": 4,
+        "beat_f1": 1.0,
+        "raw_db_f1": 1.0,
+        "viterbi_db_f1": 1.0,
+        "db_conf": 0.8373017150349122,
+        "meter_conf": 0.9750547536239599
+      },
+      {
+        "file": "groove-04.wav",
+        "true_meter": 4,
+        "est_meter": 2,
+        "beat_f1": 1.0,
+        "raw_db_f1": 0.6666666666666666,
+        "viterbi_db_f1": 0.6666666666666666,
+        "db_conf": 0.7975308549455918,
+        "meter_conf": 0.7598442638220388
+      },
+      {
+        "file": "groove-05.wav",
+        "true_meter": 4,
+        "est_meter": 4,
+        "beat_f1": 1.0,
+        "raw_db_f1": 1.0,
+        "viterbi_db_f1": 1.0,
+        "db_conf": 0.8373077693169658,
+        "meter_conf": 0.9750907267793585
+      },
+      {
+        "file": "groove-06.wav",
+        "true_meter": 4,
+        "est_meter": 4,
+        "beat_f1": 1.0,
+        "raw_db_f1": 1.0,
+        "viterbi_db_f1": 1.0,
+        "db_conf": 0.8367745016415351,
+        "meter_conf": 0.9719221725581431
+      },
+      {
+        "file": "groove-07.wav",
+        "true_meter": 4,
+        "est_meter": 4,
+        "beat_f1": 1.0,
+        "raw_db_f1": 1.0,
+        "viterbi_db_f1": 1.0,
+        "db_conf": 0.833245639271763,
+        "meter_conf": 0.9829969647215726
+      },
+      {
+        "file": "groove-08.wav",
+        "true_meter": 4,
+        "est_meter": 4,
+        "beat_f1": 1.0,
+        "raw_db_f1": 1.0,
+        "viterbi_db_f1": 1.0,
+        "db_conf": 0.8363925326772407,
+        "meter_conf": 0.9719221725581431
+      },
+      {
+        "file": "groove-09.wav",
+        "true_meter": 4,
+        "est_meter": 4,
+        "beat_f1": 1.0,
+        "raw_db_f1": 1.0,
+        "viterbi_db_f1": 1.0,
+        "db_conf": 0.8373017150349122,
+        "meter_conf": 0.9750547536239599
+      },
+      {
+        "file": "groove-10.wav",
+        "true_meter": 4,
+        "est_meter": 4,
+        "beat_f1": 1.0,
+        "raw_db_f1": 1.0,
+        "viterbi_db_f1": 1.0,
+        "db_conf": 0.8388089360370842,
+        "meter_conf": 0.9840103151341886
+      },
+      {
+        "file": "groove-11.wav",
+        "true_meter": 4,
+        "est_meter": 4,
+        "beat_f1": 1.0,
+        "raw_db_f1": 1.0,
+        "viterbi_db_f1": 1.0,
+        "db_conf": 0.8388935526836458,
+        "meter_conf": 0.9846542101562792
+      },
+      {
+        "file": "groove-12.wav",
+        "true_meter": 4,
+        "est_meter": 4,
+        "beat_f1": 1.0,
+        "raw_db_f1": 1.0,
+        "viterbi_db_f1": 1.0,
+        "db_conf": 0.820942359459596,
+        "meter_conf": 0.9829969647215726
+      },
+      {
+        "file": "groove-13.wav",
+        "true_meter": 4,
+        "est_meter": 4,
+        "beat_f1": 1.0,
+        "raw_db_f1": 1.0,
+        "viterbi_db_f1": 1.0,
+        "db_conf": 0.8386383891626402,
+        "meter_conf": 0.9829969647215726
+      },
+      {
+        "file": "groove-14.wav",
+        "true_meter": 4,
+        "est_meter": 4,
+        "beat_f1": 1.0,
+        "raw_db_f1": 1.0,
+        "viterbi_db_f1": 1.0,
+        "db_conf": 0.8390977278703896,
+        "meter_conf": 0.9857262499726078
+      },
+      {
+        "file": "groove-15.wav",
+        "true_meter": 4,
+        "est_meter": 4,
+        "beat_f1": 1.0,
+        "raw_db_f1": 1.0,
+        "viterbi_db_f1": 1.0,
+        "db_conf": 0.8390977278703896,
+        "meter_conf": 0.9857262499726078
+      },
+      {
+        "file": "groove-16.wav",
+        "true_meter": 4,
+        "est_meter": 4,
+        "beat_f1": 1.0,
+        "raw_db_f1": 1.0,
+        "viterbi_db_f1": 1.0,
+        "db_conf": 0.8245433387558105,
+        "meter_conf": 0.9625976383114379
+      },
+      {
+        "file": "groove-17.wav",
+        "true_meter": 4,
+        "est_meter": 4,
+        "beat_f1": 1.0,
+        "raw_db_f1": 1.0,
+        "viterbi_db_f1": 1.0,
+        "db_conf": 0.8373017150349122,
+        "meter_conf": 0.9750547536239599
+      },
+      {
+        "file": "groove-18.wav",
+        "true_meter": 4,
+        "est_meter": 4,
+        "beat_f1": 1.0,
+        "raw_db_f1": 1.0,
+        "viterbi_db_f1": 1.0,
+        "db_conf": 0.8373017150349122,
+        "meter_conf": 0.9750547536239599
+      },
+      {
+        "file": "groove-19.wav",
+        "true_meter": 4,
+        "est_meter": 4,
+        "beat_f1": 1.0,
+        "raw_db_f1": 1.0,
+        "viterbi_db_f1": 1.0,
+        "db_conf": 0.833343981074325,
+        "meter_conf": 0.9843010812671966
+      },
+      {
+        "file": "groove-20.wav",
+        "true_meter": 4,
+        "est_meter": 4,
+        "beat_f1": 0.10256410256410256,
+        "raw_db_f1": 0.0,
+        "viterbi_db_f1": 0.0,
+        "db_conf": 0.8081370070152454,
+        "meter_conf": 0.9590767185150798
+      },
+      {
+        "file": "groove-21.wav",
+        "true_meter": 4,
+        "est_meter": 4,
+        "beat_f1": 1.0,
+        "raw_db_f1": 1.0,
+        "viterbi_db_f1": 1.0,
+        "db_conf": 0.8383477067488487,
+        "meter_conf": 0.9829969647215726
+      },
+      {
+        "file": "groove-22.wav",
+        "true_meter": 4,
+        "est_meter": 4,
+        "beat_f1": 1.0,
+        "raw_db_f1": 1.0,
+        "viterbi_db_f1": 1.0,
+        "db_conf": 0.8390977278703896,
+        "meter_conf": 0.9857262499726078
+      },
+      {
+        "file": "groove-23.wav",
+        "true_meter": 4,
+        "est_meter": 4,
+        "beat_f1": 1.0,
+        "raw_db_f1": 1.0,
+        "viterbi_db_f1": 1.0,
+        "db_conf": 0.837546206730067,
+        "meter_conf": 0.9829969647215726
+      }
+    ],
+    "gtzan_seed137_tracks": [
+      {
+        "track": "gtzan_blues_00009",
+        "genre": "blues",
+        "edge": "head",
+        "true_meter": 4,
+        "est_meter": 4,
+        "beat_f1": 0.8125,
+        "raw_db_f1": 0.0,
+        "viterbi_db_f1": 0.0,
+        "db_conf": 0.695010231621111,
+        "meter_conf": 0.9397305473672972
+      },
+      {
+        "track": "gtzan_blues_00009",
+        "genre": "blues",
+        "edge": "tail",
+        "true_meter": 4,
+        "est_meter": 4,
+        "beat_f1": 0.9032258064516129,
+        "raw_db_f1": 0.5,
+        "viterbi_db_f1": 0.0,
+        "db_conf": 0.6394226502106388,
+        "meter_conf": 0.8930527344660649
+      },
+      {
+        "track": "gtzan_blues_00023",
+        "genre": "blues",
+        "edge": "head",
+        "true_meter": 4,
+        "est_meter": 4,
+        "beat_f1": 0.972972972972973,
+        "raw_db_f1": 1.0,
+        "viterbi_db_f1": 1.0,
+        "db_conf": 0.8362011119392196,
+        "meter_conf": 0.9685152224552583
+      },
+      {
+        "track": "gtzan_blues_00023",
+        "genre": "blues",
+        "edge": "tail",
+        "true_meter": 4,
+        "est_meter": 6,
+        "beat_f1": 0.45,
+        "raw_db_f1": 0.0,
+        "viterbi_db_f1": 0.0,
+        "db_conf": 0.5910355899494758,
+        "meter_conf": 0.35783921595370116
+      },
+      {
+        "track": "gtzan_classical_00041",
+        "genre": "classical",
+        "edge": "head",
+        "true_meter": 4,
+        "est_meter": 4,
+        "beat_f1": 0.2,
+        "raw_db_f1": 0.0,
+        "viterbi_db_f1": 0.0,
+        "db_conf": 0.2546878899746468,
+        "meter_conf": 0.006344726491055108
+      },
+      {
+        "track": "gtzan_classical_00041",
+        "genre": "classical",
+        "edge": "tail",
+        "true_meter": 4,
+        "est_meter": 3,
+        "beat_f1": 0.125,
+        "raw_db_f1": 0.5,
+        "viterbi_db_f1": 0.5,
+        "db_conf": 0.4091656693705264,
+        "meter_conf": 0.5473679259618855
+      },
+      {
+        "track": "gtzan_classical_00052",
+        "genre": "classical",
+        "edge": "head",
+        "true_meter": 2,
+        "est_meter": 2,
+        "beat_f1": 0.6666666666666666,
+        "raw_db_f1": 0.5853658536585366,
+        "viterbi_db_f1": 0.6666666666666666,
+        "db_conf": 0.7080452928581004,
+        "meter_conf": 0.48829273831313325
+      },
+      {
+        "track": "gtzan_classical_00052",
+        "genre": "classical",
+        "edge": "tail",
+        "true_meter": 2,
+        "est_meter": 3,
+        "beat_f1": 1.0,
+        "raw_db_f1": 0.7567567567567568,
+        "viterbi_db_f1": 0.38461538461538464,
+        "db_conf": 0.475519121895684,
+        "meter_conf": 0.33703442458054733
+      },
+      {
+        "track": "gtzan_country_00024",
+        "genre": "country",
+        "edge": "head",
+        "true_meter": 4,
+        "est_meter": 4,
+        "beat_f1": 1.0,
+        "raw_db_f1": 0.9230769230769231,
+        "viterbi_db_f1": 1.0,
+        "db_conf": 0.7992419168013245,
+        "meter_conf": 0.9638559979157872
+      },
+      {
+        "track": "gtzan_country_00024",
+        "genre": "country",
+        "edge": "tail",
+        "true_meter": 4,
+        "est_meter": 4,
+        "beat_f1": 1.0,
+        "raw_db_f1": 1.0,
+        "viterbi_db_f1": 1.0,
+        "db_conf": 0.8382406860919982,
+        "meter_conf": 0.9806339042899486
+      },
+      {
+        "track": "gtzan_country_00029",
+        "genre": "country",
+        "edge": "head",
+        "true_meter": 4,
+        "est_meter": 2,
+        "beat_f1": 0.9714285714285714,
+        "raw_db_f1": 0.6153846153846154,
+        "viterbi_db_f1": 0.6153846153846154,
+        "db_conf": 0.771569315850331,
+        "meter_conf": 0.5944145718879379
+      },
+      {
+        "track": "gtzan_country_00029",
+        "genre": "country",
+        "edge": "tail",
+        "true_meter": 4,
+        "est_meter": 2,
+        "beat_f1": 0.7647058823529411,
+        "raw_db_f1": 0.5714285714285714,
+        "viterbi_db_f1": 0.5714285714285714,
+        "db_conf": 0.7701269663155619,
+        "meter_conf": 0.6347994103553878
+      },
+      {
+        "track": "gtzan_disco_00044",
+        "genre": "disco",
+        "edge": "head",
+        "true_meter": 4,
+        "est_meter": 4,
+        "beat_f1": 1.0,
+        "raw_db_f1": 1.0,
+        "viterbi_db_f1": 1.0,
+        "db_conf": 0.8389156114808713,
+        "meter_conf": 0.98464415615491
+      },
+      {
+        "track": "gtzan_disco_00044",
+        "genre": "disco",
+        "edge": "tail",
+        "true_meter": 4,
+        "est_meter": 4,
+        "beat_f1": 1.0,
+        "raw_db_f1": 1.0,
+        "viterbi_db_f1": 1.0,
+        "db_conf": 0.8373202887301735,
+        "meter_conf": 0.98464415615491
+      },
+      {
+        "track": "gtzan_disco_00062",
+        "genre": "disco",
+        "edge": "head",
+        "true_meter": 4,
+        "est_meter": 4,
+        "beat_f1": 1.0,
+        "raw_db_f1": 0.7142857142857143,
+        "viterbi_db_f1": 1.0,
+        "db_conf": 0.6957290664703166,
+        "meter_conf": 0.7901125458723528
+      },
+      {
+        "track": "gtzan_disco_00062",
+        "genre": "disco",
+        "edge": "tail",
+        "true_meter": 4,
+        "est_meter": 4,
+        "beat_f1": 1.0,
+        "raw_db_f1": 1.0,
+        "viterbi_db_f1": 1.0,
+        "db_conf": 0.8390977278703896,
+        "meter_conf": 0.9857262499726078
+      },
+      {
+        "track": "gtzan_hiphop_00001",
+        "genre": "hiphop",
+        "edge": "head",
+        "true_meter": 4,
+        "est_meter": 4,
+        "beat_f1": 0.9444444444444444,
+        "raw_db_f1": 1.0,
+        "viterbi_db_f1": 1.0,
+        "db_conf": 0.8309311859158539,
+        "meter_conf": 0.9457033257135916
+      },
+      {
+        "track": "gtzan_hiphop_00001",
+        "genre": "hiphop",
+        "edge": "tail",
+        "true_meter": 4,
+        "est_meter": 4,
+        "beat_f1": 1.0,
+        "raw_db_f1": 1.0,
+        "viterbi_db_f1": 1.0,
+        "db_conf": 0.8225410619537374,
+        "meter_conf": 0.9802638961300891
+      },
+      {
+        "track": "gtzan_hiphop_00051",
+        "genre": "hiphop",
+        "edge": "head",
+        "true_meter": 4,
+        "est_meter": 4,
+        "beat_f1": 1.0,
+        "raw_db_f1": 1.0,
+        "viterbi_db_f1": 1.0,
+        "db_conf": 0.8180155558663189,
+        "meter_conf": 0.9786207388687199
+      },
+      {
+        "track": "gtzan_hiphop_00051",
+        "genre": "hiphop",
+        "edge": "tail",
+        "true_meter": 4,
+        "est_meter": 4,
+        "beat_f1": 1.0,
+        "raw_db_f1": 1.0,
+        "viterbi_db_f1": 1.0,
+        "db_conf": 0.8363493124830804,
+        "meter_conf": 0.9786207388687199
+      },
+      {
+        "track": "gtzan_jazz_00041",
+        "genre": "jazz",
+        "edge": "head",
+        "true_meter": 4,
+        "est_meter": 2,
+        "beat_f1": 1.0,
+        "raw_db_f1": 0.0,
+        "viterbi_db_f1": 0.0,
+        "db_conf": 0.7717397499524526,
+        "meter_conf": 0.585500593894548
+      },
+      {
+        "track": "gtzan_jazz_00041",
+        "genre": "jazz",
+        "edge": "tail",
+        "true_meter": 4,
+        "est_meter": 4,
+        "beat_f1": 0.9863013698630136,
+        "raw_db_f1": 0.0,
+        "viterbi_db_f1": 0.0,
+        "db_conf": 0.8383365240813496,
+        "meter_conf": 0.9816386249537817
+      },
+      {
+        "track": "gtzan_jazz_00065",
+        "genre": "jazz",
+        "edge": "head",
+        "true_meter": 4,
+        "est_meter": 4,
+        "beat_f1": 1.0,
+        "raw_db_f1": 1.0,
+        "viterbi_db_f1": 1.0,
+        "db_conf": 0.8379387112057677,
+        "meter_conf": 0.9788396387746148
+      },
+      {
+        "track": "gtzan_jazz_00065",
+        "genre": "jazz",
+        "edge": "tail",
+        "true_meter": 4,
+        "est_meter": 4,
+        "beat_f1": 1.0,
+        "raw_db_f1": 0.9473684210526315,
+        "viterbi_db_f1": 1.0,
+        "db_conf": 0.8381460121364946,
+        "meter_conf": 0.9803225224456218
+      },
+      {
+        "track": "gtzan_metal_00050",
+        "genre": "metal",
+        "edge": "head",
+        "true_meter": 4,
+        "est_meter": 4,
+        "beat_f1": 1.0,
+        "raw_db_f1": 1.0,
+        "viterbi_db_f1": 1.0,
+        "db_conf": 0.8216787593392725,
+        "meter_conf": 0.973558779668079
+      },
+      {
+        "track": "gtzan_metal_00050",
+        "genre": "metal",
+        "edge": "tail",
+        "true_meter": 4,
+        "est_meter": 4,
+        "beat_f1": 0.9772727272727273,
+        "raw_db_f1": 0.5454545454545454,
+        "viterbi_db_f1": 0.0,
+        "db_conf": 0.5810401533838246,
+        "meter_conf": 0.5742661326157404
+      },
+      {
+        "track": "gtzan_metal_00067",
+        "genre": "metal",
+        "edge": "head",
+        "true_meter": 4,
+        "est_meter": 4,
+        "beat_f1": 1.0,
+        "raw_db_f1": 1.0,
+        "viterbi_db_f1": 1.0,
+        "db_conf": 0.8146035331402668,
+        "meter_conf": 0.9714373626872667
+      },
+      {
+        "track": "gtzan_metal_00067",
+        "genre": "metal",
+        "edge": "tail",
+        "true_meter": 4,
+        "est_meter": 4,
+        "beat_f1": 1.0,
+        "raw_db_f1": 1.0,
+        "viterbi_db_f1": 1.0,
+        "db_conf": 0.837413304758239,
+        "meter_conf": 0.9757177941666031
+      },
+      {
+        "track": "gtzan_pop_00017",
+        "genre": "pop",
+        "edge": "head",
+        "true_meter": 4,
+        "est_meter": 4,
+        "beat_f1": 1.0,
+        "raw_db_f1": 1.0,
+        "viterbi_db_f1": 1.0,
+        "db_conf": 0.8304297225158578,
+        "meter_conf": 0.9824351753609826
+      },
+      {
+        "track": "gtzan_pop_00017",
+        "genre": "pop",
+        "edge": "tail",
+        "true_meter": 4,
+        "est_meter": 4,
+        "beat_f1": 1.0,
+        "raw_db_f1": 1.0,
+        "viterbi_db_f1": 1.0,
+        "db_conf": 0.8315602258076831,
+        "meter_conf": 0.9800516425908729
+      },
+      {
+        "track": "gtzan_pop_00060",
+        "genre": "pop",
+        "edge": "head",
+        "true_meter": 4,
+        "est_meter": 4,
+        "beat_f1": 1.0,
+        "raw_db_f1": 1.0,
+        "viterbi_db_f1": 1.0,
+        "db_conf": 0.8292044087660396,
+        "meter_conf": 0.9706331669800089
+      },
+      {
+        "track": "gtzan_pop_00060",
+        "genre": "pop",
+        "edge": "tail",
+        "true_meter": 4,
+        "est_meter": 4,
+        "beat_f1": 0.8648648648648649,
+        "raw_db_f1": 1.0,
+        "viterbi_db_f1": 1.0,
+        "db_conf": 0.8367745016415351,
+        "meter_conf": 0.9719221725581431
+      },
+      {
+        "track": "gtzan_reggae_00054",
+        "genre": "reggae",
+        "edge": "head",
+        "true_meter": 4,
+        "est_meter": 4,
+        "beat_f1": 0.6511627906976745,
+        "raw_db_f1": 1.0,
+        "viterbi_db_f1": 0.7272727272727273,
+        "db_conf": 0.6455599805062169,
+        "meter_conf": 0.5523496736633708
+      },
+      {
+        "track": "gtzan_reggae_00054",
+        "genre": "reggae",
+        "edge": "tail",
+        "true_meter": 4,
+        "est_meter": 4,
+        "beat_f1": 1.0,
+        "raw_db_f1": 0.0,
+        "viterbi_db_f1": 0.0,
+        "db_conf": 0.8223835931911663,
+        "meter_conf": 0.9679966941183216
+      },
+      {
+        "track": "gtzan_reggae_00066",
+        "genre": "reggae",
+        "edge": "head",
+        "true_meter": 4,
+        "est_meter": 4,
+        "beat_f1": 0.9696969696969697,
+        "raw_db_f1": 0.7272727272727273,
+        "viterbi_db_f1": 1.0,
+        "db_conf": 0.6354801295473435,
+        "meter_conf": 0.5163111628488692
+      },
+      {
+        "track": "gtzan_reggae_00066",
+        "genre": "reggae",
+        "edge": "tail",
+        "true_meter": 4,
+        "est_meter": 4,
+        "beat_f1": 1.0,
+        "raw_db_f1": 0.0,
+        "viterbi_db_f1": 0.0,
+        "db_conf": 0.8347995999790189,
+        "meter_conf": 0.9601877598278009
+      },
+      {
+        "track": "gtzan_rock_00042",
+        "genre": "rock",
+        "edge": "head",
+        "true_meter": 4,
+        "est_meter": 4,
+        "beat_f1": 1.0,
+        "raw_db_f1": 1.0,
+        "viterbi_db_f1": 1.0,
+        "db_conf": 0.8351651882316262,
+        "meter_conf": 0.9623600013762699
+      },
+      {
+        "track": "gtzan_rock_00042",
+        "genre": "rock",
+        "edge": "tail",
+        "true_meter": 4,
+        "est_meter": 4,
+        "beat_f1": 0.8,
+        "raw_db_f1": 0.8571428571428571,
+        "viterbi_db_f1": 1.0,
+        "db_conf": 0.7957763705139635,
+        "meter_conf": 0.9623600013762699
+      },
+      {
+        "track": "gtzan_rock_00066",
+        "genre": "rock",
+        "edge": "head",
+        "true_meter": 4,
+        "est_meter": 4,
+        "beat_f1": 1.0,
+        "raw_db_f1": 0.0,
+        "viterbi_db_f1": 0.0,
+        "db_conf": 0.8180183689501133,
+        "meter_conf": 0.9385594523510479
+      },
+      {
+        "track": "gtzan_rock_00066",
+        "genre": "rock",
+        "edge": "tail",
+        "true_meter": 4,
+        "est_meter": 4,
+        "beat_f1": 1.0,
+        "raw_db_f1": 0.0,
+        "viterbi_db_f1": 0.0,
+        "db_conf": 0.8360503410728309,
+        "meter_conf": 0.9676193765468262
+      }
+    ],
+    "gtzan_non44_tracks": [
+      {
+        "track": "gtzan_blues_00011",
+        "genre": "blues",
+        "edge": "head",
+        "true_meter": 2,
+        "est_meter": 3,
+        "beat_f1": 0.5116279069767442,
+        "raw_db_f1": 0.7058823529411765,
+        "viterbi_db_f1": 0.7058823529411765,
+        "db_conf": 0.7970462428935576,
+        "meter_conf": 0.7443538016764506
+      },
+      {
+        "track": "gtzan_blues_00024",
+        "genre": "blues",
+        "edge": "head",
+        "true_meter": 2,
+        "est_meter": 4,
+        "beat_f1": 0.5172413793103449,
+        "raw_db_f1": 0.56,
+        "viterbi_db_f1": 0.7777777777777778,
+        "db_conf": 0.7003029685084199,
+        "meter_conf": 0.792139552800274
+      },
+      {
+        "track": "gtzan_blues_00028",
+        "genre": "blues",
+        "edge": "head",
+        "true_meter": 2,
+        "est_meter": 4,
+        "beat_f1": 0.6206896551724138,
+        "raw_db_f1": 0.6666666666666666,
+        "viterbi_db_f1": 1.0,
+        "db_conf": 0.6566471368633008,
+        "meter_conf": 0.6891466836797429
+      },
+      {
+        "track": "gtzan_blues_00039",
+        "genre": "blues",
+        "edge": "head",
+        "true_meter": 3,
+        "est_meter": 3,
+        "beat_f1": 1.0,
+        "raw_db_f1": 1.0,
+        "viterbi_db_f1": 1.0,
+        "db_conf": 0.8058176550480751,
+        "meter_conf": 0.7879836901252255
+      },
+      {
+        "track": "gtzan_blues_00047",
+        "genre": "blues",
+        "edge": "head",
+        "true_meter": 3,
+        "est_meter": 3,
+        "beat_f1": 1.0,
+        "raw_db_f1": 1.0,
+        "viterbi_db_f1": 1.0,
+        "db_conf": 0.8030581810366005,
+        "meter_conf": 0.7715875284408846
+      },
+      {
+        "track": "gtzan_blues_00076",
+        "genre": "blues",
+        "edge": "head",
+        "true_meter": 3,
+        "est_meter": 3,
+        "beat_f1": 1.0,
+        "raw_db_f1": 1.0,
+        "viterbi_db_f1": 1.0,
+        "db_conf": 0.7924242288580179,
+        "meter_conf": 0.7084030235176362
+      },
+      {
+        "track": "gtzan_blues_00092",
+        "genre": "blues",
+        "edge": "head",
+        "true_meter": 3,
+        "est_meter": 3,
+        "beat_f1": 0.4,
+        "raw_db_f1": 0.46153846153846156,
+        "viterbi_db_f1": 0.46153846153846156,
+        "db_conf": 0.7324918195394932,
+        "meter_conf": 0.6922799444703759
+      },
+      {
+        "track": "gtzan_blues_00099",
+        "genre": "blues",
+        "edge": "head",
+        "true_meter": 3,
+        "est_meter": 3,
+        "beat_f1": 1.0,
+        "raw_db_f1": 1.0,
+        "viterbi_db_f1": 1.0,
+        "db_conf": 0.8010174091614457,
+        "meter_conf": 0.7653655159913143
+      },
+      {
+        "track": "gtzan_classical_00001",
+        "genre": "classical",
+        "edge": "head",
+        "true_meter": 3,
+        "est_meter": 4,
+        "beat_f1": 0.8636363636363636,
+        "raw_db_f1": 0.4,
+        "viterbi_db_f1": 0.3333333333333333,
+        "db_conf": 0.5370068049386855,
+        "meter_conf": 0.8904853571729197
+      },
+      {
+        "track": "gtzan_classical_00005",
+        "genre": "classical",
+        "edge": "head",
+        "true_meter": 3,
+        "est_meter": 3,
+        "beat_f1": 0.8727272727272727,
+        "raw_db_f1": 0.8888888888888888,
+        "viterbi_db_f1": 0.8888888888888888,
+        "db_conf": 0.7674275994753346,
+        "meter_conf": 0.735709077798919
+      },
+      {
+        "track": "gtzan_classical_00007",
+        "genre": "classical",
+        "edge": "head",
+        "true_meter": 2,
+        "est_meter": 2,
+        "beat_f1": 0.18181818181818182,
+        "raw_db_f1": 0.17391304347826086,
+        "viterbi_db_f1": 0.125,
+        "db_conf": 0.4481175150123127,
+        "meter_conf": 0.5336923451675807
+      },
+      {
+        "track": "gtzan_classical_00013",
+        "genre": "classical",
+        "edge": "head",
+        "true_meter": 3,
+        "est_meter": 3,
+        "beat_f1": 0.84,
+        "raw_db_f1": 0.7777777777777778,
+        "viterbi_db_f1": 0.875,
+        "db_conf": 0.708634128822407,
+        "meter_conf": 0.7556583034077806
+      },
+      {
+        "track": "gtzan_classical_00016",
+        "genre": "classical",
+        "edge": "head",
+        "true_meter": 3,
+        "est_meter": 3,
+        "beat_f1": 0.5945945945945946,
+        "raw_db_f1": 0.3333333333333333,
+        "viterbi_db_f1": 0.6153846153846154,
+        "db_conf": 0.4600546674053028,
+        "meter_conf": 0.5256625191966398
+      },
+      {
+        "track": "gtzan_classical_00020",
+        "genre": "classical",
+        "edge": "head",
+        "true_meter": 3,
+        "est_meter": 3,
+        "beat_f1": 0.41509433962264153,
+        "raw_db_f1": 0.47058823529411764,
+        "viterbi_db_f1": 0.47058823529411764,
+        "db_conf": 0.7694517204637553,
+        "meter_conf": 0.7465484910031761
+      },
+      {
+        "track": "gtzan_classical_00023",
+        "genre": "classical",
+        "edge": "head",
+        "true_meter": 3,
+        "est_meter": 3,
+        "beat_f1": 0.8823529411764706,
+        "raw_db_f1": 0.8333333333333334,
+        "viterbi_db_f1": 0.9090909090909091,
+        "db_conf": 0.6689256786212094,
+        "meter_conf": 0.30226835753262005
+      },
+      {
+        "track": "gtzan_classical_00024",
+        "genre": "classical",
+        "edge": "head",
+        "true_meter": 3,
+        "est_meter": 3,
+        "beat_f1": 0.8620689655172413,
+        "raw_db_f1": 0.8421052631578947,
+        "viterbi_db_f1": 0.8888888888888888,
+        "db_conf": 0.7816714875708612,
+        "meter_conf": 0.7811033558942297
+      },
+      {
+        "track": "gtzan_classical_00028",
+        "genre": "classical",
+        "edge": "head",
+        "true_meter": 3,
+        "est_meter": 3,
+        "beat_f1": 0.6382978723404256,
+        "raw_db_f1": 0.6666666666666666,
+        "viterbi_db_f1": 0.6666666666666666,
+        "db_conf": 0.7996689507733017,
+        "meter_conf": 0.7622910802215694
+      },
+      {
+        "track": "gtzan_classical_00032",
+        "genre": "classical",
+        "edge": "head",
+        "true_meter": 3,
+        "est_meter": 4,
+        "beat_f1": 0.08695652173913043,
+        "raw_db_f1": 0.0,
+        "viterbi_db_f1": 0.0,
+        "db_conf": 0.39547645238766665,
+        "meter_conf": 0.3342612386916456
+      },
+      {
+        "track": "gtzan_classical_00035",
+        "genre": "classical",
+        "edge": "head",
+        "true_meter": 3,
+        "est_meter": 3,
+        "beat_f1": 0.5777777777777777,
+        "raw_db_f1": 0.47058823529411764,
+        "viterbi_db_f1": 0.4,
+        "db_conf": 0.6587588523312728,
+        "meter_conf": 0.46105743731198945
+      },
+      {
+        "track": "gtzan_classical_00042",
+        "genre": "classical",
+        "edge": "head",
+        "true_meter": 3,
+        "est_meter": 3,
+        "beat_f1": 0.576271186440678,
+        "raw_db_f1": 0.5714285714285714,
+        "viterbi_db_f1": 0.6,
+        "db_conf": 0.7456943136114539,
+        "meter_conf": 0.7454507894702809
+      },
+      {
+        "track": "gtzan_classical_00050",
+        "genre": "classical",
+        "edge": "head",
+        "true_meter": 3,
+        "est_meter": null,
+        "beat_f1": 0.0,
+        "raw_db_f1": 0.0,
+        "viterbi_db_f1": 0.0,
+        "db_conf": 0.0,
+        "meter_conf": 0.0
+      },
+      {
+        "track": "gtzan_classical_00052",
+        "genre": "classical",
+        "edge": "head",
+        "true_meter": 2,
+        "est_meter": 2,
+        "beat_f1": 0.6666666666666666,
+        "raw_db_f1": 0.5853658536585366,
+        "viterbi_db_f1": 0.6666666666666666,
+        "db_conf": 0.7080452928581004,
+        "meter_conf": 0.48829273831313325
+      },
+      {
+        "track": "gtzan_classical_00053",
+        "genre": "classical",
+        "edge": "head",
+        "true_meter": 3,
+        "est_meter": 3,
+        "beat_f1": 0.9047619047619048,
+        "raw_db_f1": 0.9285714285714286,
+        "viterbi_db_f1": 0.9285714285714286,
+        "db_conf": 0.7353175940642324,
+        "meter_conf": 0.7633860933414658
+      },
+      {
+        "track": "gtzan_classical_00055",
+        "genre": "classical",
+        "edge": "head",
+        "true_meter": 2,
+        "est_meter": 2,
+        "beat_f1": 0.35294117647058826,
+        "raw_db_f1": 0.4,
+        "viterbi_db_f1": 0.4444444444444444,
+        "db_conf": 0.5131853890373488,
+        "meter_conf": 0.6140636148798663
+      },
+      {
+        "track": "gtzan_classical_00058",
+        "genre": "classical",
+        "edge": "head",
+        "true_meter": 3,
+        "est_meter": null,
+        "beat_f1": 0.26666666666666666,
+        "raw_db_f1": 0.5714285714285714,
+        "viterbi_db_f1": 0.4,
+        "db_conf": 0.0,
+        "meter_conf": 0.0
+      },
+      {
+        "track": "gtzan_classical_00064",
+        "genre": "classical",
+        "edge": "head",
+        "true_meter": 3,
+        "est_meter": 4,
+        "beat_f1": 0.75,
+        "raw_db_f1": 0.6153846153846154,
+        "viterbi_db_f1": 0.6666666666666666,
+        "db_conf": 0.5675810305437858,
+        "meter_conf": 0.902070467359498
+      },
+      {
+        "track": "gtzan_classical_00065",
+        "genre": "classical",
+        "edge": "head",
+        "true_meter": 3,
+        "est_meter": 2,
+        "beat_f1": 0.9696969696969697,
+        "raw_db_f1": 0.4444444444444444,
+        "viterbi_db_f1": 0.46153846153846156,
+        "db_conf": 0.4373070447059295,
+        "meter_conf": 0.07583063153891423
+      },
+      {
+        "track": "gtzan_classical_00070",
+        "genre": "classical",
+        "edge": "head",
+        "true_meter": 3,
+        "est_meter": 3,
+        "beat_f1": 0.8709677419354839,
+        "raw_db_f1": 0.8181818181818182,
+        "viterbi_db_f1": 0.9,
+        "db_conf": 0.6862580764049246,
+        "meter_conf": 0.7532136677741805
+      },
+      {
+        "track": "gtzan_classical_00071",
+        "genre": "classical",
+        "edge": "head",
+        "true_meter": 3,
+        "est_meter": 3,
+        "beat_f1": 1.0,
+        "raw_db_f1": 1.0,
+        "viterbi_db_f1": 1.0,
+        "db_conf": 0.7938842955114384,
+        "meter_conf": 0.7908374816873993
+      },
+      {
+        "track": "gtzan_classical_00073",
+        "genre": "classical",
+        "edge": "head",
+        "true_meter": 3,
+        "est_meter": 3,
+        "beat_f1": 1.0,
+        "raw_db_f1": 1.0,
+        "viterbi_db_f1": 1.0,
+        "db_conf": 0.797380329326541,
+        "meter_conf": 0.7577250636767479
+      },
+      {
+        "track": "gtzan_classical_00080",
+        "genre": "classical",
+        "edge": "head",
+        "true_meter": 3,
+        "est_meter": null,
+        "beat_f1": 0.0,
+        "raw_db_f1": 0.0,
+        "viterbi_db_f1": 0.0,
+        "db_conf": 0.0,
+        "meter_conf": 0.0
+      },
+      {
+        "track": "gtzan_classical_00081",
+        "genre": "classical",
+        "edge": "head",
+        "true_meter": 5,
+        "est_meter": 3,
+        "beat_f1": 1.0,
+        "raw_db_f1": 0.3333333333333333,
+        "viterbi_db_f1": 0.26666666666666666,
+        "db_conf": 0.5581108159429535,
+        "meter_conf": 0.2059213909327282
+      },
+      {
+        "track": "gtzan_classical_00087",
+        "genre": "classical",
+        "edge": "head",
+        "true_meter": 3,
+        "est_meter": 3,
+        "beat_f1": 0.8695652173913043,
+        "raw_db_f1": 0.6153846153846154,
+        "viterbi_db_f1": 1.0,
+        "db_conf": 0.4419310453787429,
+        "meter_conf": 0.5741686174552708
+      },
+      {
+        "track": "gtzan_classical_00090",
+        "genre": "classical",
+        "edge": "head",
+        "true_meter": 3,
+        "est_meter": 3,
+        "beat_f1": 0.56,
+        "raw_db_f1": 0.3333333333333333,
+        "viterbi_db_f1": 0.2857142857142857,
+        "db_conf": 0.48199369615034776,
+        "meter_conf": 0.42692001598784446
+      },
+      {
+        "track": "gtzan_classical_00094",
+        "genre": "classical",
+        "edge": "head",
+        "true_meter": 3,
+        "est_meter": 4,
+        "beat_f1": 0.8,
+        "raw_db_f1": 0.46153846153846156,
+        "viterbi_db_f1": 0.36363636363636365,
+        "db_conf": 0.7087546286579672,
+        "meter_conf": 0.9506294258863001
+      },
+      {
+        "track": "gtzan_classical_00096",
+        "genre": "classical",
+        "edge": "head",
+        "true_meter": 3,
+        "est_meter": 3,
+        "beat_f1": 1.0,
+        "raw_db_f1": 1.0,
+        "viterbi_db_f1": 1.0,
+        "db_conf": 0.7893687860449782,
+        "meter_conf": 0.7465484910031761
+      },
+      {
+        "track": "gtzan_classical_00097",
+        "genre": "classical",
+        "edge": "head",
+        "true_meter": 2,
+        "est_meter": 2,
+        "beat_f1": 1.0,
+        "raw_db_f1": 0.6896551724137931,
+        "viterbi_db_f1": 1.0,
+        "db_conf": 0.4918184051315708,
+        "meter_conf": 0.7186645459818768
+      },
+      {
+        "track": "gtzan_country_00032",
+        "genre": "country",
+        "edge": "head",
+        "true_meter": 3,
+        "est_meter": 3,
+        "beat_f1": 1.0,
+        "raw_db_f1": 1.0,
+        "viterbi_db_f1": 1.0,
+        "db_conf": 0.7977185131290957,
+        "meter_conf": 0.7502363091556142
+      },
+      {
+        "track": "gtzan_country_00037",
+        "genre": "country",
+        "edge": "head",
+        "true_meter": 3,
+        "est_meter": 3,
+        "beat_f1": 1.0,
+        "raw_db_f1": 1.0,
+        "viterbi_db_f1": 1.0,
+        "db_conf": 0.802011016341338,
+        "meter_conf": 0.7653655159913143
+      },
+      {
+        "track": "gtzan_country_00052",
+        "genre": "country",
+        "edge": "head",
+        "true_meter": 3,
+        "est_meter": 4,
+        "beat_f1": 0.896551724137931,
+        "raw_db_f1": 0.7142857142857143,
+        "viterbi_db_f1": 0.4444444444444444,
+        "db_conf": 0.5365273709651224,
+        "meter_conf": 0.5026091003407198
+      },
+      {
+        "track": "gtzan_country_00056",
+        "genre": "country",
+        "edge": "head",
+        "true_meter": 3,
+        "est_meter": 3,
+        "beat_f1": 1.0,
+        "raw_db_f1": 1.0,
+        "viterbi_db_f1": 1.0,
+        "db_conf": 0.7902671259533309,
+        "meter_conf": 0.6955860127945985
+      },
+      {
+        "track": "gtzan_country_00060",
+        "genre": "country",
+        "edge": "head",
+        "true_meter": 3,
+        "est_meter": 3,
+        "beat_f1": 1.0,
+        "raw_db_f1": 0.8888888888888888,
+        "viterbi_db_f1": 1.0,
+        "db_conf": 0.7050458306110339,
+        "meter_conf": 0.7150166393868186
+      },
+      {
+        "track": "gtzan_country_00069",
+        "genre": "country",
+        "edge": "head",
+        "true_meter": 3,
+        "est_meter": 3,
+        "beat_f1": 1.0,
+        "raw_db_f1": 1.0,
+        "viterbi_db_f1": 1.0,
+        "db_conf": 0.785066412699887,
+        "meter_conf": 0.708403023517636
+      },
+      {
+        "track": "gtzan_country_00079",
+        "genre": "country",
+        "edge": "head",
+        "true_meter": 3,
+        "est_meter": 3,
+        "beat_f1": 1.0,
+        "raw_db_f1": 1.0,
+        "viterbi_db_f1": 1.0,
+        "db_conf": 0.7846043563735527,
+        "meter_conf": 0.6773440399401918
+      },
+      {
+        "track": "gtzan_country_00093",
+        "genre": "country",
+        "edge": "head",
+        "true_meter": 3,
+        "est_meter": 3,
+        "beat_f1": 1.0,
+        "raw_db_f1": 1.0,
+        "viterbi_db_f1": 1.0,
+        "db_conf": 0.7884385373225531,
+        "meter_conf": 0.7811033558942297
+      },
+      {
+        "track": "gtzan_jazz_00004",
+        "genre": "jazz",
+        "edge": "head",
+        "true_meter": 3,
+        "est_meter": 3,
+        "beat_f1": 0.9166666666666666,
+        "raw_db_f1": 0.8,
+        "viterbi_db_f1": 1.0,
+        "db_conf": 0.6686097110745642,
+        "meter_conf": 0.7607304167692633
+      },
+      {
+        "track": "gtzan_jazz_00005",
+        "genre": "jazz",
+        "edge": "head",
+        "true_meter": 3,
+        "est_meter": 4,
+        "beat_f1": 0.5757575757575758,
+        "raw_db_f1": 0.0,
+        "viterbi_db_f1": 0.0,
+        "db_conf": 0.8257149491350745,
+        "meter_conf": 0.9862805561635046
+      },
+      {
+        "track": "gtzan_jazz_00013",
+        "genre": "jazz",
+        "edge": "head",
+        "true_meter": 3,
+        "est_meter": 4,
+        "beat_f1": 0.6436781609195402,
+        "raw_db_f1": 0.0,
+        "viterbi_db_f1": 0.0,
+        "db_conf": 0.7953714467405147,
+        "meter_conf": 0.9541755857893086
+      },
+      {
+        "track": "gtzan_jazz_00015",
+        "genre": "jazz",
+        "edge": "head",
+        "true_meter": 3,
+        "est_meter": 4,
+        "beat_f1": 0.34782608695652173,
+        "raw_db_f1": 0.0,
+        "viterbi_db_f1": 0.0,
+        "db_conf": 0.838036371570623,
+        "meter_conf": 0.9842123863990503
+      },
+      {
+        "track": "gtzan_jazz_00019",
+        "genre": "jazz",
+        "edge": "head",
+        "true_meter": 3,
+        "est_meter": 3,
+        "beat_f1": 0.20512820512820512,
+        "raw_db_f1": 0.46153846153846156,
+        "viterbi_db_f1": 0.3333333333333333,
+        "db_conf": 0.7322070755740756,
+        "meter_conf": 0.7930288111976191
+      },
+      {
+        "track": "gtzan_jazz_00050",
+        "genre": "jazz",
+        "edge": "head",
+        "true_meter": 3,
+        "est_meter": 4,
+        "beat_f1": 1.0,
+        "raw_db_f1": 0.23529411764705882,
+        "viterbi_db_f1": 0.23529411764705882,
+        "db_conf": 0.8026404743466183,
+        "meter_conf": 0.9781341325326146
+      },
+      {
+        "track": "gtzan_jazz_00061",
+        "genre": "jazz",
+        "edge": "head",
+        "true_meter": 3,
+        "est_meter": 6,
+        "beat_f1": 1.0,
+        "raw_db_f1": 1.0,
+        "viterbi_db_f1": 0.625,
+        "db_conf": 0.6756853726869477,
+        "meter_conf": 0.5403137414196377
+      },
+      {
+        "track": "gtzan_jazz_00083",
+        "genre": "jazz",
+        "edge": "head",
+        "true_meter": 5,
+        "est_meter": 4,
+        "beat_f1": 0.975609756097561,
+        "raw_db_f1": 1.0,
+        "viterbi_db_f1": 1.0,
+        "db_conf": 0.8374601196646787,
+        "meter_conf": 0.9759959576035592
+      },
+      {
+        "track": "gtzan_jazz_00090",
+        "genre": "jazz",
+        "edge": "head",
+        "true_meter": 3,
+        "est_meter": 3,
+        "beat_f1": 1.0,
+        "raw_db_f1": 1.0,
+        "viterbi_db_f1": 1.0,
+        "db_conf": 0.7970198377935578,
+        "meter_conf": 0.735709077798919
+      },
+      {
+        "track": "gtzan_jazz_00099",
+        "genre": "jazz",
+        "edge": "head",
+        "true_meter": 3,
+        "est_meter": 3,
+        "beat_f1": 1.0,
+        "raw_db_f1": 1.0,
+        "viterbi_db_f1": 1.0,
+        "db_conf": 0.7880857279319774,
+        "meter_conf": 0.735709077798919
+      },
+      {
+        "track": "gtzan_metal_00010",
+        "genre": "metal",
+        "edge": "head",
+        "true_meter": 5,
+        "est_meter": 4,
+        "beat_f1": 0.8421052631578947,
+        "raw_db_f1": 0.5263157894736842,
+        "viterbi_db_f1": 0.5555555555555556,
+        "db_conf": 0.8320553524495564,
+        "meter_conf": 0.980187313802637
+      },
+      {
+        "track": "gtzan_rock_00059",
+        "genre": "rock",
+        "edge": "head",
+        "true_meter": 3,
+        "est_meter": 3,
+        "beat_f1": 1.0,
+        "raw_db_f1": 1.0,
+        "viterbi_db_f1": 1.0,
+        "db_conf": 0.7941834356155361,
+        "meter_conf": 0.7188558265926093
+      },
+      {
+        "track": "gtzan_rock_00064",
+        "genre": "rock",
+        "edge": "head",
+        "true_meter": 5,
+        "est_meter": 4,
+        "beat_f1": 1.0,
+        "raw_db_f1": 0.3,
+        "viterbi_db_f1": 0.16666666666666666,
+        "db_conf": 0.6499092424507973,
+        "meter_conf": 0.8922729381021431
+      },
+      {
+        "track": "gtzan_rock_00069",
+        "genre": "rock",
+        "edge": "head",
+        "true_meter": 3,
+        "est_meter": 3,
+        "beat_f1": 1.0,
+        "raw_db_f1": 1.0,
+        "viterbi_db_f1": 1.0,
+        "db_conf": 0.8057156747336264,
+        "meter_conf": 0.7892000638988028
+      },
+      {
+        "track": "gtzan_rock_00070",
+        "genre": "rock",
+        "edge": "head",
+        "true_meter": 3,
+        "est_meter": 2,
+        "beat_f1": 0.9850746268656716,
+        "raw_db_f1": 0.41379310344827586,
+        "viterbi_db_f1": 0.35714285714285715,
+        "db_conf": 0.6066606060714804,
+        "meter_conf": 0.44778066921187787
+      }
+    ]
+  }
+}

@@ -1,0 +1,20 @@
+{
+  "counts": {
+    "estimated_tempo_compatible": 6595,
+    "additional_if_removed:grid_confidence_both": 6460,
+    "additional_if_removed:weak_tail": 299,
+    "additional_if_removed:weak_head": 187,
+    "normal_eligible": 11,
+    "phrase:missing_outgoing_meter": 11
+  },
+  "blocker_combinations": {
+    "weak_head+weak_tail": 5974,
+    "weak_tail": 299,
+    "tonal_conflict+weak_head+weak_tail": 121,
+    "weak_head": 187,
+    "eligible": 11,
+    "tonal_conflict+weak_tail": 3
+  },
+  "phrase_diagnostics": "First failing stage after beat prerequisites, where sufficient evidence exists.",
+  "scope": "Within estimated compatible tempos; no listening-quality inference."
+}

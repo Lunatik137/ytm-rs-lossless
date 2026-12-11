@@ -1,0 +1,3 @@
+from,to,kind,tail_bpm_est,head_bpm_est,tail_confidence,head_confidence,overlap_ms,entry_ms,tempo_ratio,decode_analysis_plan_ms
+082834.mp3,113927.mp3,BEAT_MATCH,80.0,80.267555,0.6755,0.6685,9000,470,0.99667,308.31
+113927.mp3,082834.mp3,SHORT_EQUAL_POWER_FALLBACK,80.267555,80.80808,0.6503,0.3802,3976,0,1.00000,208.83

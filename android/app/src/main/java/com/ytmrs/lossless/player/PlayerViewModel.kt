@@ -24,12 +24,16 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import androidx.annotation.OptIn
 import androidx.media3.common.util.UnstableApi
 import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 import kotlinx.serialization.json.Json
 import okhttp3.OkHttpClient
 import java.util.concurrent.TimeUnit
@@ -39,6 +43,14 @@ import kotlin.random.Random
 enum class QueueRepeat(val label: String) {
     OFF("Mặc định"), TRACK("Lặp một bài"), PLAYLIST("Lặp danh sách")
 }
+
+data class AccountPlaylistCreation(
+    val trackId: String,
+    val created: CardItem? = null,
+    val saving: Boolean = false,
+    val completed: Boolean = false,
+    val error: String? = null
+)
 
 data class AppUiState(
     val platform: PlatformMode = PlatformMode.YOUTUBE,
@@ -68,6 +80,8 @@ data class AppUiState(
     val ytmLibrary: YtmLibraryResponse = YtmLibraryResponse(),
     val spotifyLibrary: SpotifyLibraryResponse = SpotifyLibraryResponse(),
     val collectionDetail: CollectionDetail? = null,
+    val devicePlaylists: List<CollectionDetail> = emptyList(),
+    val accountPlaylistCreation: AccountPlaylistCreation? = null,
     val downloadedTracks: List<TrackItem> = emptyList(),
     val downloadProgress: Map<String, Float> = emptyMap(),
 
@@ -94,6 +108,11 @@ data class AppUiState(
     val queue: List<TrackItem> = emptyList(),
     val queueIndex: Int = -1,
     val queueVersion: Long = 0L,
+    val smartQueuePreview: List<Int>? = null,
+    val smartQueueRevision: Long = -1L,
+    val loadingRecommendations: Boolean = false,
+    val smartQueueBusy: Boolean = false,
+    val smartUndoRevision: Long = -1L,
     val isPlaying: Boolean = false,
     val isResolving: Boolean = false,
     val isBuffering: Boolean = false,
@@ -112,7 +131,7 @@ data class AppUiState(
     val mixState: MixLifecycleState = MixLifecycleState.IDLE,
     val mixProgress: Float? = null,
     val mixBpm: Float? = null,
-    val previousTrackThumb: String? = null,
+    val mixIncomingTrack: TrackItem? = null,
     val previousTrackPalette: ArtworkPalette? = null,
 
     // Timers & A-B Loop
@@ -163,8 +182,41 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     private var collectionJob: Job? = null
     private var searchSubmitted = false
     private var playJob: Job? = null
+    private var retriedStreamVersion = -1L
+    private var handledEndVersion = -1L
+    private var awaitingRadioAtEnd = false
+    private val connectivity = getApplication<Application>().getSystemService(android.net.ConnectivityManager::class.java)
+    private val radioNetworkCallback = object : android.net.ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: android.net.Network) {
+            viewModelScope.launch {
+                if (awaitingRadioAtEnd && _ui.value.settings.autoplay && controller?.playWhenReady == true) {
+                    radioVersion = -1L
+                    extendRadioQueue()
+                }
+            }
+        }
+    }
+    private var smartQueueJob: Job? = null
+    private var undoQueue: List<TrackItem>? = null
+    private var preparedEdit: StudioMixConfig? = null
+    private var playlistWrite: Job? = null
+    private var pendingPlaylistAuth: String? = null
+    private var manualSeek: Triple<Long, Long, Long>? = null
+    private var manualOutroVersion: Long? = null
+    private var suggestionsStart: Int? = null
+    private var radioAttempts = 0
+    private var radioJob: Job? = null
+    private var radioVersion = -1L
+    private var radioRetryAt = 0L
+    private var prefetchJob: Job? = null
+    private var prefetchedToken: MixPrepareToken? = null
+    private var prepareRetryAt = 0L
     private var prepareJob: Job? = null
     private var tailScanJob: Job? = null
+    private var headScanJob: Job? = null
+    private var localPcmJob: Job? = null
+    private var preparedLocalPcm: LocalPcmHead? = null
+    private var headScanUrl: String? = null
     private var probeJob: Job? = null
     private var paletteJob: Job? = null
     private var translateJob: Job? = null
@@ -237,6 +289,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
 
     init {
         restorePreferencesAndCaches()
+        connectivity.registerDefaultNetworkCallback(radioNetworkCallback)
         connectController()
         startTicker()
         refreshDownloads()
@@ -249,8 +302,16 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         ytm.cookie = ytmCookie
         spotify.spDc = spDc
 
+        prefs.getString("device_playlists", null)?.let { saved ->
+            runCatching { cacheJson.decodeFromString<List<CollectionDetail>>(saved) }.onSuccess { lists ->
+                _ui.update { it.copy(devicePlaylists = lists) }
+            }
+        }
+        AudioPcmAnalyzer.initialize(getApplication()) { AutoMixDeckBridge.isMixing() }
         val loadedSettings = AppSettings.load(prefs)
+        AudioPcmAnalyzer.setAdvancedVocalEnabled(loadedSettings.advancedVocalProtection)
         AudioFxBridge.apply(loadedSettings)
+        AutoMixDeckBridge.configureHeadroom(loadedSettings)
 
         val recentYt = prefs.getString("recent_entries_yt", null)?.let {
             runCatching { cacheJson.decodeFromString<List<RecentSearchEntry>>(it) }.getOrNull()
@@ -314,6 +375,32 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
 
     private fun connectController() {
         val ctx = getApplication<Application>()
+        AutoMixDeckBridge.setOnPrimaryEnded { ended ->
+            viewModelScope.launch {
+                val st = _ui.value
+                if (com.ytmrs.lossless.BuildConfig.DEBUG) android.util.Log.d("MixQueue",
+                    "ended index=" + st.queueIndex + " version=" + st.queueVersion + " handled=" + handledEndVersion +
+                        " primary=" + (ended === AutoMixDeckBridge.currentPrimary()) + " sameItem=" +
+                        (ended.currentMediaItem?.mediaId == st.currentTrack?.id) + " mixing=" + AutoMixDeckBridge.isMixing())
+                if (ended !== AutoMixDeckBridge.currentPrimary() || ended.playbackState != Player.STATE_ENDED ||
+                    st.isResolving || ended.currentMediaItem?.mediaId != st.currentTrack?.id) return@launch
+                if (AutoMixDeckBridge.isMixing()) tickAutoMixCoordinator(st, ended.currentPosition, st.durationMs)
+                else dispatchTrackEnded()
+            }
+        }
+        AutoMixDeckBridge.setQueueNavigation { forward ->
+            if (forward) nextTrack() else prevTrack()
+        }
+        viewModelScope.launch {
+            _ui.map { Triple(it.queue.size, it.queueIndex, it.repeat) to (it.positionMs > 3_000L) }
+                .distinctUntilChanged()
+                .collect { (qInfo, pastThreeSec) ->
+                    val (size, idx, rep) = qInfo
+                    val hasNext = size > 0 && (idx < size - 1 || (rep == QueueRepeat.PLAYLIST && size > 1))
+                    val hasPrev = size > 0 && (idx > 0 || pastThreeSec)
+                    AutoMixDeckBridge.updateQueueCapabilities(hasNext, hasPrev)
+                }
+        }
         AutoMixDeckBridge.setOnMixInterrupted {
             viewModelScope.launch { cancelMixState() }
         }
@@ -333,6 +420,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
                     mc.setPlaybackSpeed(_ui.value.settings.playbackSpeed)
                     mc.addListener(object : Player.Listener {
                         override fun onIsPlayingChanged(isPlaying: Boolean) {
+                            if (isPlaying) handledEndVersion = -1L
                             if (_ui.value.isResolving && isPlaying) return
                             _ui.update { it.copy(isPlaying = isPlaying) }
                         }
@@ -353,8 +441,9 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
                                     durationMs = dur ?: st.durationMs
                                 )
                             }
+                            if (playbackState == Player.STATE_READY) finishSeekMeasurement(mc)
                             if (playbackState == Player.STATE_ENDED) {
-                                handleTrackEnded()
+                                dispatchTrackEnded()
                             }
                         }
 
@@ -363,12 +452,28 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
                             newPosition: Player.PositionInfo,
                             reason: Int
                         ) {
-                            if (reason == Player.DISCONTINUITY_REASON_SEEK && AutoMixDeckBridge.isMixing()) {
-                                cancelMixState()
+                            if (reason == Player.DISCONTINUITY_REASON_SEEK && oldPosition.mediaItem == newPosition.mediaItem) {
+                                if (AutoMixDeckBridge.isMixing()) cancelMixState()
+                                val st = _ui.value
+                                val dur = mc.duration.takeIf { it > 0 } ?: st.durationMs
+                                if (manualSeek?.first != st.queueVersion) {
+                                    markSeekOutro(st.queueVersion, newPosition.positionMs, dur)
+                                }
+                                if (mc.playbackState == Player.STATE_READY) finishSeekMeasurement(mc)
                             }
                         }
 
                         override fun onPlayerError(error: PlaybackException) {
+                            val st = _ui.value
+                            if (mc.currentMediaItem?.mediaId != st.currentTrack?.id || st.isResolving) return
+                            manualSeek = null
+                            losslessResolver.clearCache()
+                            if (error.errorCode == PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS &&
+                                retriedStreamVersion != st.queueVersion && st.activeAudio?.isLocal == false && mc.playWhenReady) {
+                                retriedStreamVersion = st.queueVersion
+                                playCurrent(sourceOverride = st.activeSourceOverride, seekToMsOnReady = mc.currentPosition.coerceAtLeast(0L))
+                                return
+                            }
                             cancelMixState()
                             _ui.update {
                                 it.copy(
@@ -391,10 +496,15 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
             while (isActive) {
                 val st = _ui.value
                 val mc = controller
-                val tickMs = if (AutoMixDeckBridge.isMixing()) 50L else 250L
+                val tickMs = when {
+                    AutoMixDeckBridge.isMixing() -> 25L
+                    st.mixState == MixLifecycleState.READY && st.durationMs - st.positionMs <= 12_000L -> 15L
+                    else -> 250L
+                }
                 if (mc != null && !st.isResolving) {
                     val pos = mc.currentPosition.coerceAtLeast(0L)
                     val playerDur = mc.duration.takeIf { it > 0L }
+                    if (manualSeek != null && mc.playbackState == Player.STATE_READY) finishSeekMeasurement(mc)
 
                     // A-B Loop enforcement
                     val abA = st.abLoopStartMs
@@ -412,6 +522,10 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
                         )
                     }
 
+                    val active = AutoMixDeckBridge.currentPrimary() ?: mc
+                    if (active.playbackState == Player.STATE_ENDED && active.currentMediaItem?.mediaId == st.currentTrack?.id &&
+                        active.playWhenReady && !AutoMixDeckBridge.isMixing()) dispatchTrackEnded()
+                    if (mc.isPlaying || (awaitingRadioAtEnd && mc.playWhenReady)) extendRadioQueue()
                     tickAutoMixCoordinator(_ui.value, pos, dur)
                 }
 
@@ -452,6 +566,12 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
             return
         }
         val remMs = (durMs - posMs).coerceAtLeast(0L)
+        val pending = manualSeek
+        if (pending != null && pending.first == st.queueVersion) {
+            if (android.os.SystemClock.elapsedRealtime() - pending.third < 8_000L) return
+            manualSeek = null
+        }
+        if (manualOutroVersion == st.queueVersion && remMs <= 12_000L) return
 
         // Tail PCM scan (~30s before end) off main & UI threads.
         val tailKey = st.activeAudio?.url?.takeIf { it.isNotBlank() } ?: curr.id
@@ -461,7 +581,10 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
             if (stream != null && !stream.isHls) {
                 tailScanJob?.cancel()
                 tailScanJob = viewModelScope.launch {
-                    val scanned = AudioPcmAnalyzer.analyzeTail(tailKey, stream.url, durMs, stream.isHls)
+                    val scanned = AudioPcmAnalyzer.analyzeTail(tailKey, stream.url, durMs, stream.isHls,
+                        st.settings.onnxRhythmAnalysis) { legacy ->
+                        if (tailScanTrackKey == tailKey) tailBeatAnalysis = legacy
+                    }
                     if (tailScanTrackKey == tailKey) {
                         tailBeatAnalysis = scanned
                     }
@@ -472,40 +595,119 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         val nextIdx = if (st.repeat == QueueRepeat.PLAYLIST && st.queueIndex == st.queue.lastIndex && st.queue.size > 1) 0 else st.queueIndex + 1
         if (st.shuffleEnabled || nextIdx !in st.queue.indices) return
         val nextTrack = st.queue[nextIdx]
-        if (mode == TransitionMode.AUTOMIX && AutoMixPlanner.isSequentialAlbumPair(curr, nextTrack, st.shuffleEnabled)) {
-            return
-        }
-
+        val sequentialAlbum = AutoMixPlanner.isSequentialAlbumPair(curr, nextTrack, st.shuffleEnabled)
         val tok = MixPrepareToken(curr.id, nextTrack.id, st.queueVersion)
 
-        // Start preparing track B ~16s before expected transition.
-        if (remMs <= AutoMixPlanner.PREPARE_LEAD_MS && activePrepareToken != tok && st.abLoopStartMs == null) {
+        if (mode == TransitionMode.AUTOMIX && (sequentialAlbum || remMs > AutoMixPlanner.PREPARE_LEAD_MS) && prefetchedToken != tok) {
+            prefetchJob?.cancel()
+            prefetchedToken = tok
+            prefetchJob = viewModelScope.launch {
+                val resolved = runCatching { losslessResolver.resolve(nextTrack, st.settings) }.getOrNull()
+                if (prefetchedToken == tok && _ui.value.queueVersion == tok.queueVersion && !sequentialAlbum) {
+                    resolved?.selected?.let { scanUpcomingHead(it, st.settings.onnxRhythmAnalysis) }
+                }
+            }
+        }
+
+        if (sequentialAlbum && mode == TransitionMode.AUTOMIX) return
+        if (remMs <= AutoMixPlanner.PREPARE_LEAD_MS && activePrepareToken != tok && android.os.SystemClock.elapsedRealtime() >= prepareRetryAt && st.abLoopStartMs == null) {
             prepareUpcomingTrackB(tok, nextIdx, nextTrack, st)
         }
 
-        // Launch overlap blend ONLY when standby deck B is genuinely ready (if B is slow, keep A at 1.0 volume!).
+        // Keep the outgoing level until deck B is genuinely ready.
         if (activePrepareToken == tok && AutoMixDeckBridge.isStandbyReadyFor(tok)) {
             val headKey = preparedStream?.url ?: nextTrack.id
-            val headBeat = AudioPcmAnalyzer.cachedHead(headKey)
-            val plan = AutoMixPlanner.planAutoMix(
+            val headBeat = AudioPcmAnalyzer.cachedHead(headKey, st.settings.onnxRhythmAnalysis)
+            val allowBeatSync = st.settings.sharedPcmMixer || st.settings.experimentalDualClockBeatMix
+            val proposed = AutoMixPlanner.planAutoMix(
                 mode = mode,
                 crossfadeSecs = st.settings.crossfadeDurationSec,
                 repeatOne = st.repeatOne,
                 sequentialAlbum = AutoMixPlanner.isSequentialAlbumPair(curr, nextTrack, st.shuffleEnabled),
                 tailA = tailBeatAnalysis,
                 headB = headBeat,
-                remainingAMs = remMs
+                remainingAMs = durMs,
+                allowBeatSync = allowBeatSync
             )
+            val beat = tailBeatAnalysis
+            val edit = preparedEdit?.takeIf { mode == TransitionMode.AUTOMIX }
+            val plan = if (edit != null) {
+                edit.toPlan(proposed, 16000, 8000)
+            } else if (proposed.kind == MixPlanKind.BEAT_MATCH && beat != null && beat.beatPeriodMs > 0) {
+                val firstBeat = beat.sliceStartMs + beat.beatPhaseMs
+                val nominalStart = durMs - proposed.blendMs
+                val phase = Math.floorMod(nominalStart - firstBeat, beat.beatPeriodMs.toLong())
+                proposed.copy(blendMs = (proposed.blendMs + phase).coerceAtMost(durMs).toInt())
+            } else proposed
+            if (!AutoMixDeckBridge.alignStandbyCue(tok, plan.entrySkipMs.toLong())) return
             activePlan = plan
-            if (plan.blendMs > 0 && remMs <= plan.blendMs.toLong()) {
-                val started = AutoMixDeckBridge.beginMix(tok, plan, st.settings.playbackSpeed)
+            if (st.settings.sharedPcmMixer && plan.blendMs > 0 && remMs <= plan.blendMs.toLong() + 3500L) {
+                AutoMixDeckBridge.prerollStandbyPcm(tok, plan.entrySkipMs.toLong())
+            }
+            if (plan.blendMs > 0 && remMs <= plan.blendMs.toLong() + 1800L) {
+                if (mode == TransitionMode.AUTOMIX && tailBeatAnalysis == null && tailScanJob?.isActive == true && remMs > 5500L) {
+                    return
+                }
+                val (outTrim, inTrim) = AutoMixPlanner.loudnessMatchTrims(tailBeatAnalysis?.endRmsDb, headBeat?.startRmsDb)
+                val techProfile = AutoMixPlanner.profileFor(plan, tailBeatAnalysis, headBeat)
+                val vocalDuckDb = if (edit != null && edit.vocalDuckDb < -0.1f) edit.vocalDuckDb
+                    else if (st.settings.advancedVocalProtection) techProfile.vocalDuckDb else 0f
+                val targetActivePosUs = (durMs - plan.blendMs).coerceAtLeast(0L) * 1000L
+                val useSharedEngine = st.settings.sharedPcmMixer && remMs <= plan.blendMs.toLong() + 1200L &&
+                    AutoMixDeckBridge.beginSharedMix(
+                        token = tok,
+                        plan = plan,
+                        leadMs = (remMs - plan.blendMs).coerceAtLeast(0L),
+                        bassSwap = edit?.bassSwap ?: (techProfile.bassSwap || plan.matched || plan.kind == MixPlanKind.CROSSFADE),
+                        filterSweep = edit?.filterSweep ?: (techProfile.filterSweep || plan.kind == MixPlanKind.PHRASE_MIX),
+                        vocalDuckDb = vocalDuckDb,
+                        outgoingTrimGain = outTrim,
+                        incomingTrimGain = inTrim,
+                        targetActivePosUs = targetActivePosUs,
+                        echoOut = edit?.echoOut ?: techProfile.echoOut
+                    )
+                val local = preparedLocalPcm
+                val sharedLocal = !st.settings.sharedPcmMixer && local != null && st.settings.experimentalLocalPcmMixer &&
+                    st.settings.playbackSpeed == 1f && !plan.matched && remMs >= plan.blendMs + 350L &&
+                    AutoMixDeckBridge.beginLocalPcmMix(tok, plan, local, durMs)
+                val started = useSharedEngine || sharedLocal ||
+                    (!st.settings.sharedPcmMixer && remMs <= plan.blendMs && AutoMixDeckBridge.beginMix(tok, plan, st.settings.playbackSpeed))
                 if (started) {
+                    if (com.ytmrs.lossless.BuildConfig.DEBUG) {
+                        val gate = AutoMixPlanner.beatEligibility(tailBeatAnalysis, headBeat)
+                        val (outRate, underruns) = AutoMixDeckBridge.mixerDiagnostics()
+                        android.util.Log.d("MixPlanner", org.json.JSONObject()
+                            .put("revision", tok.queueVersion)
+                            .put("strategy", plan.kind.name)
+                            .put("sharedMixerEngine", useSharedEngine)
+                            .put("sharedPcm", useSharedEngine || sharedLocal)
+                            .put("sharedRate", outRate)
+                            .put("sharedUnderruns", underruns)
+                            .put("beatEligible", gate.eligible)
+                            .put("dualClockBeatEnabled", st.settings.experimentalDualClockBeatMix)
+                            .put("fixedFadeRejection", AutoMixPlanner.fixedFadeRejection(tailBeatAnalysis, headBeat))
+                            .put("outgoingRmsDb", tailBeatAnalysis?.endRmsDb)
+                            .put("incomingRmsDb", headBeat?.startRmsDb)
+                            .put("naturalFadeMs", tailBeatAnalysis?.naturalFadeMs)
+                            .put("pitchLockedRatio", plan.initialTempoRatio)
+                            .put("missingAnalysis", gate.missingAnalysis)
+                            .put("missingTempo", gate.missingTempo)
+                            .put("weakTailGrid", gate.weakOutgoingGrid)
+                            .put("weakHeadGrid", gate.weakIncomingGrid)
+                            .put("outsideStretchLimit", gate.stretchOutsideLimit)
+                            .put("tonalConflict", gate.tonalConflict)
+                            .put("unstableTempo", gate.unstableTempo)
+                            .put("tailConfidence", tailBeatAnalysis?.confidence)
+                            .put("headConfidence", headBeat?.confidence)
+                            .put("cueMs", plan.entrySkipMs)
+                            .put("overlapMs", plan.blendMs).toString())
+                    }
                     _ui.update { cur ->
                         cur.copy(
                             mixState = MixLifecycleState.MIXING,
                             mixProgress = 0.001f,
                             mixBpm = plan.effectiveBBpm ?: tailBeatAnalysis?.bpm,
-                            previousTrackThumb = curr.thumb,
+                            mixIncomingTrack = nextTrack,
                             previousTrackPalette = cur.artworkPalette
                         )
                     }
@@ -515,6 +717,17 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     @OptIn(UnstableApi::class)
+    private fun scanUpcomingHead(stream: ResolvedAudio, learned: Boolean) {
+        if (stream.isHls || AudioPcmAnalyzer.hasHeadAnalysis(stream.url, learned) ||
+            (headScanUrl == stream.url && headScanJob?.isActive == true)
+        ) return
+        headScanJob?.cancel()
+        headScanUrl = stream.url
+        headScanJob = viewModelScope.launch {
+            AudioPcmAnalyzer.analyzeHead(stream.url, stream.url, isHls = false, learned = learned)
+        }
+    }
+
     private fun prepareUpcomingTrackB(
         tok: MixPrepareToken,
         nextIdx: Int,
@@ -526,10 +739,14 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         preparedNextIdx = nextIdx
         preparedStream = null
         preparedLyrics = null
+        preparedLocalPcm = null
+        localPcmJob?.cancel()
         promotedToken = null
         _ui.update { it.copy(mixState = MixLifecycleState.PREPARING) }
 
+        prepareRetryAt = android.os.SystemClock.elapsedRealtime() + 15_000L
         prepareJob = viewModelScope.launch {
+            prefetchJob?.join()
             val lyricsDeferred = launch {
                 runCatching { lyricsEngine.fetch(nextTrack) }.onSuccess { lyr ->
                     if (activePrepareToken == tok && _ui.value.queueVersion == tok.queueVersion) {
@@ -547,11 +764,24 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
                 return@launch
             }
             val stream = resolved.selected
-            preparedStream = stream
-            val headBeat = if (st.settings.transitionMode == TransitionMode.AUTOMIX && !stream.isHls) {
-                AudioPcmAnalyzer.analyzeHead(stream.url, stream.url, stream.isHls)
+            preparedEdit = if (st.activeAudio?.isLocal == true && stream.isLocal) {
+                val a = Uri.parse(st.activeAudio.url).path?.let { java.io.File(it) }
+                val b = Uri.parse(stream.url).path?.let { java.io.File(it) }
+                if (a != null && b != null) readStudioEdit(studioKey(a, b)) else null
             } else null
-            if (activePrepareToken != tok || _ui.value.queueVersion != tok.queueVersion) return@launch
+            preparedStream = stream
+            if (!st.settings.sharedPcmMixer && st.settings.experimentalLocalPcmMixer && st.settings.protectMixHeadroom &&
+                st.activeAudio?.isLocal == true && stream.isLocal
+            ) {
+                localPcmJob = viewModelScope.launch {
+                    val pcm = AudioPcmAnalyzer.prepareLocalPcmHead(stream.url)
+                    if (activePrepareToken == tok && _ui.value.queueVersion == tok.queueVersion) preparedLocalPcm = pcm
+                }
+            }
+            val headBeat = if (st.settings.transitionMode == TransitionMode.AUTOMIX) {
+                scanUpcomingHead(stream, st.settings.onnxRhythmAnalysis)
+                AudioPcmAnalyzer.cachedHead(stream.url, st.settings.onnxRhythmAnalysis)
+            } else null
 
             val planHint = AutoMixPlanner.planAutoMix(
                 mode = st.settings.transitionMode,
@@ -560,7 +790,8 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
                 sequentialAlbum = false,
                 tailA = tailBeatAnalysis,
                 headB = headBeat,
-                remainingAMs = 16_000L
+                remainingAMs = 16_000L,
+                allowBeatSync = st.settings.sharedPcmMixer || st.settings.experimentalDualClockBeatMix
             )
             val meta = MediaMetadata.Builder()
                 .setTitle(nextTrack.title)
@@ -613,6 +844,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         preparedLyrics = null
         tailScanTrackKey = null
         tailBeatAnalysis = null
+        preparedLocalPcm = null
 
         _ui.update { cur ->
             cur.copy(
@@ -630,7 +862,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
                 mixState = MixLifecycleState.COMPLETED,
                 mixProgress = null,
                 mixBpm = null,
-                previousTrackThumb = null,
+                mixIncomingTrack = null,
                 previousTrackPalette = null
             )
         }
@@ -652,8 +884,16 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
 
     @OptIn(UnstableApi::class)
     fun cancelMixState() {
+        prefetchJob?.cancel()
+        prefetchedToken = null
+        preparedEdit = null
+        prepareRetryAt = 0L
         prepareJob?.cancel()
         tailScanJob?.cancel()
+        headScanJob?.cancel()
+        headScanUrl = null
+        localPcmJob?.cancel()
+        preparedLocalPcm = null
         activePrepareToken = null
         activePlan = null
         preparedNextIdx = -1
@@ -666,7 +906,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
                 mixState = if (it.isMixing) MixLifecycleState.CANCELLED else MixLifecycleState.IDLE,
                 mixProgress = null,
                 mixBpm = null,
-                previousTrackThumb = null,
+                mixIncomingTrack = null,
                 previousTrackPalette = null
             )
         }
@@ -689,10 +929,20 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         setTransitionMode(nextMode)
     }
 
+    private fun dispatchTrackEnded() {
+        val st = _ui.value
+        if (handledEndVersion == st.queueVersion || st.currentTrack == null || st.isResolving) return
+        handledEndVersion = st.queueVersion
+        handleTrackEnded()
+    }
+
     private fun handleTrackEnded() {
         val st = _ui.value
         if (st.sleepAfterCurrentTrack) {
-            _ui.update { it.copy(sleepAfterCurrentTrack = false, isPlaying = false) }
+            radioJob?.cancel()
+            awaitingRadioAtEnd = false
+            controller?.pause()
+            _ui.update { it.copy(sleepAfterCurrentTrack = false, isPlaying = false, loadingRecommendations = false) }
             return
         }
         if (st.repeatOne) {
@@ -701,22 +951,102 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
             return
         }
         if (st.queueIndex < st.queue.lastIndex || st.repeat == QueueRepeat.PLAYLIST) {
-            nextTrack()
+            nextTrack(afterEnd = true)
             return
         }
         _ui.update { it.copy(isPlaying = false) }
+        awaitingRadioAtEnd = st.settings.autoplay
+        if (radioJob?.isActive != true) {
+            radioAttempts = 0
+            radioRetryAt = 0L
+        }
+        extendRadioQueue()
+    }
+
+    private suspend fun recommendations(seed: TrackItem, queued: Set<String>): List<TrackItem> {
+        val identity = LosslessMatching.norm(seed.title)
+        val seedArtist = LosslessMatching.norm(seed.artist)
+        val candidates = linkedMapOf<String, TrackItem>()
+        fun add(tracks: List<TrackItem>) {
+            for (track in tracks) {
+                if (track.id.isBlank() || track.title.isBlank() || track.id in queued) continue
+                if (LosslessMatching.norm(track.title) == identity && LosslessMatching.norm(track.artist) == seedArtist) continue
+                candidates.putIfAbsent(track.id, track)
+                if (candidates.size == 50) return
+            }
+        }
+        suspend fun <T> request(action: suspend () -> T): T? = try {
+            action()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            null
+        }
+        if (seed.isSpotify) {
+            add(request { spotify.similarMix(seed) }.orEmpty())
+        } else {
+            val videoId = seed.id.removePrefix("yt:").takeIf { it.matches(Regex("[A-Za-z0-9_-]{11}")) }
+                ?: request { ytm.search(seed.title + " " + seed.artist, songsOnly = true).tracks }
+                    ?.firstOrNull {
+                        LosslessMatching.norm(it.title) == identity && LosslessMatching.norm(it.artist) == seedArtist
+                    }?.id
+            if (videoId != null) add(request { ytm.radio(videoId) }.orEmpty())
+            if (candidates.size < 8 && seed.artist.isNotBlank()) {
+                val results = request { ytm.search(seed.artist, songsOnly = true) }
+                add(results?.tracks.orEmpty())
+                if (candidates.size < 8) {
+                    val artistResults = request { ytm.search(seed.artist) }
+                    add(artistResults?.tracks.orEmpty())
+                    val artist = artistResults?.artists?.firstOrNull {
+                        LosslessMatching.norm(it.title) == seedArtist && it.id.startsWith("UC")
+                    }
+                    if (artist != null) add(request { ytm.collection(artist.id, "artist", artist.title, artist.thumb).tracks }.orEmpty())
+                }
+                if (candidates.size < 8 && videoId == null) {
+                    val radioSeed = candidates.values.firstOrNull {
+                        LosslessMatching.norm(it.artist) == seedArtist ||
+                            LosslessMatching.norm(it.title).startsWith("$seedArtist ")
+                    }
+                    if (radioSeed != null) add(request { ytm.radio(radioSeed.id) }.orEmpty())
+                }
+            }
+        }
+        return candidates.values.toList()
+    }
+
+    private fun extendRadioQueue() {
+        val st = _ui.value
         val seed = st.currentTrack ?: return
-        if (!st.settings.autoplay) return
-        viewModelScope.launch {
-            val results = runCatching {
-                if (seed.isSpotify) spotify.search(seed.artist).tracks else ytm.radio(seed.id)
-            }.getOrNull() ?: return@launch
+        if (!st.settings.autoplay || st.sleepAfterCurrentTrack || st.repeat != QueueRepeat.OFF ||
+            st.queueIndex != st.queue.lastIndex) return
+        val time = android.os.SystemClock.elapsedRealtime()
+        if (radioVersion != st.queueVersion) radioAttempts = 0
+        if (radioVersion == st.queueVersion && (radioJob?.isActive == true || time < radioRetryAt || radioAttempts >= 4)) return
+        radioJob?.cancel()
+        radioVersion = st.queueVersion
+        radioAttempts++
+        _ui.update { it.copy(loadingRecommendations = true) }
+        radioRetryAt = time + 30_000L
+        radioJob = viewModelScope.launch {
+            val queued = st.queue.mapTo(HashSet()) { it.id }
+            val results = recommendations(seed, queued)
             val now = _ui.value
-            if (now.queueVersion != st.queueVersion || !now.settings.autoplay || now.repeat != QueueRepeat.OFF ||
-                controller?.playbackState != Player.STATE_ENDED) return@launch
+            if (isActive && radioVersion == st.queueVersion) _ui.update { it.copy(loadingRecommendations = false) }
+            if (!isActive || now.queueVersion != st.queueVersion || !now.settings.autoplay || now.repeat != QueueRepeat.OFF ||
+                now.sleepAfterCurrentTrack || now.currentTrack?.id != seed.id) return@launch
             val queuedIds = now.queue.mapTo(HashSet()) { it.id }
-            val related = results.filter { queuedIds.add(it.id) }
-            if (related.isNotEmpty()) playQueue(now.queue + related, now.queue.size)
+            val related = results.filter { it.id.isNotBlank() && it.title.isNotBlank() && queuedIds.add(it.id) }
+            if (related.isEmpty()) {
+                if (awaitingRadioAtEnd && radioAttempts >= 4) {
+                    _ui.update { it.copy(statusMessage = "Chưa tìm được bài tiếp theo. Kiểm tra kết nối hoặc chọn bài khác.") }
+                }
+                return@launch
+            }
+            if (com.ytmrs.lossless.BuildConfig.DEBUG) android.util.Log.d("MixQueue",
+                "radio_appended count=" + related.size + " whileResolving=" + now.isResolving + " positionMs=" + now.positionMs)
+            if (suggestionsStart == null) suggestionsStart = now.queue.size
+            if (awaitingRadioAtEnd && controller?.playWhenReady == true && controller?.playbackState == Player.STATE_ENDED) playQueue(now.queue + related, now.queue.size, keepSuggestions = true, afterEnd = true)
+            else _ui.update { it.copy(queue = it.queue + related, queueVersion = it.queueVersion + 1L) }
         }
     }
 
@@ -725,6 +1055,28 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         val next = transform(prev).clamped()
         AppSettings.save(prefs, next)
         AudioFxBridge.apply(next)
+        AutoMixDeckBridge.configureHeadroom(next)
+        if (prev.onnxRhythmAnalysis != next.onnxRhythmAnalysis) {
+            tailScanJob?.cancel()
+            tailScanTrackKey = null
+            tailBeatAnalysis = null
+            headScanJob?.cancel()
+            headScanUrl = null
+            prefetchJob?.cancel()
+            prefetchedToken = null
+        }
+        if (prev.autoplay != next.autoplay) {
+            radioJob?.cancel()
+            radioVersion = -1L
+            awaitingRadioAtEnd = false
+            if (!next.autoplay) {
+                suggestionsStart?.let { first ->
+                    cancelMixState()
+                    _ui.update { st -> st.copy(queue = st.queue.take(maxOf(first, st.queueIndex + 1)), queueVersion = st.queueVersion + 1L) }
+                }
+                suggestionsStart = null
+            }
+        }
         if (prev.playbackSpeed != next.playbackSpeed) {
             controller?.setPlaybackSpeed(next.playbackSpeed)
         }
@@ -734,8 +1086,10 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
             } else {
                 st.artworkPalette
             }
-            st.copy(settings = next, artworkPalette = updatedPalette)
+            st.copy(settings = next, artworkPalette = updatedPalette,
+                loadingRecommendations = next.autoplay && st.loadingRecommendations)
         }
+        if (!prev.autoplay && next.autoplay && _ui.value.queue.size == 1) extendRadioQueue()
         if ((prev.dynamicColor != next.dynamicColor && next.dynamicColor) ||
             (prev.themePreset != next.themePreset && next.dynamicColor)
         ) {
@@ -829,6 +1183,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun onGoogleSignedIn(cookie: String) {
+        losslessResolver.clearCache()
         ytm.cookie = cookie
         prefs.edit().putString("ytm_cookie", cookie).apply()
         _ui.update { it.copy(ytmSignedIn = ytm.isSignedIn, activeLogin = null, error = null) }
@@ -837,6 +1192,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun signOutGoogle() {
+        losslessResolver.clearCache()
         ytm.cookie = null
         prefs.edit().remove("ytm_cookie").apply()
         val fallbackLib = YtmLibraryResponse(liked = localLikedYt.filter { it.id !in localUnlikedIds })
@@ -851,6 +1207,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun onSpotifySignedIn(spDc: String) {
+        losslessResolver.clearCache()
         spotify.spDc = spDc
         spotify.invalidateSession()
         prefs.edit().putString("spotify_sp_dc", spDc).apply()
@@ -860,6 +1217,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun signOutSpotify() {
+        losslessResolver.clearCache()
         spotify.spDc = null
         spotify.invalidateSession()
         prefs.edit().remove("spotify_sp_dc").apply()
@@ -929,6 +1287,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun clearAppCache() {
+        losslessResolver.clearCache()
         prefs.edit()
             .remove("cache_ytm_home")
             .remove("cache_sp_home")
@@ -1044,7 +1403,141 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    private fun saveDevicePlaylist(playlist: CollectionDetail) {
+        val lists = _ui.value.devicePlaylists.filterNot { it.id == playlist.id } + playlist
+        prefs.edit().putString("device_playlists", cacheJson.encodeToString(lists)).apply()
+        _ui.update { st -> st.copy(devicePlaylists = lists,
+            collectionDetail = if (st.collectionDetail?.id == playlist.id) playlist else st.collectionDetail) }
+    }
+
+    fun addToDevicePlaylist(track: TrackItem, name: String) {
+        val title = name.trim()
+        if (title.isEmpty()) return
+        val platform = if (track.isSpotify) PlatformMode.SPOTIFY else PlatformMode.YOUTUBE
+        val playlist = _ui.value.devicePlaylists.firstOrNull { it.platform == platform && it.title == title }
+            ?: CollectionDetail(id = "device:" + java.util.UUID.randomUUID(), kind = "playlist", title = title,
+                platform = platform, thumb = track.thumb)
+        saveDevicePlaylist(playlist.copy(tracks = playlist.tracks + track))
+        _ui.update { it.copy(statusMessage = "Đã thêm vào " + title) }
+    }
+
+    fun addToAccountPlaylist(track: TrackItem, card: CardItem) {
+        if (playlistWrite?.isActive == true) return
+        playlistWrite = viewModelScope.launch {
+            runCatching {
+                if (track.isSpotify) spotify.editPlaylist(card.id, track)
+                else ytm.editPlaylist(card.id, buildJsonObject {
+                    put("action", "ACTION_ADD_VIDEO")
+                    put("addedVideoId", track.id.removePrefix("yt:"))
+                })
+            }.onSuccess {
+                _ui.update { it.copy(statusMessage = "Đã thêm vào " + card.title) }
+            }.onFailure { err -> _ui.update { it.copy(statusMessage = err.message) } }
+        }
+    }
+
+    fun dismissAccountPlaylistCreation() {
+        if (_ui.value.accountPlaylistCreation?.saving == true) return
+        pendingPlaylistAuth = null
+        _ui.update { it.copy(accountPlaylistCreation = null) }
+    }
+
+    fun createAccountPlaylist(track: TrackItem, name: String) {
+        val title = name.trim()
+        if (title.isEmpty() || _ui.value.accountPlaylistCreation?.saving == true) return
+        val saved = _ui.value.accountPlaylistCreation?.takeIf { it.trackId == track.id }
+        val initial = AccountPlaylistCreation(track.id, created = saved?.created)
+        if (playlistWrite?.isActive == true) {
+            _ui.update { it.copy(accountPlaylistCreation = initial.copy(error = "Đang lưu một thay đổi playlist. Hãy thử lại.")) }
+            return
+        }
+        fun auth() = if (track.isSpotify) spotify.spDc else ytm.cookie
+        val authAtStart = auth()
+        if (authAtStart.isNullOrBlank() || (initial.created != null && pendingPlaylistAuth != authAtStart)) {
+            _ui.update { it.copy(accountPlaylistCreation = initial.copy(error = "Phiên đăng nhập đã thay đổi. Hãy mở lại hộp thêm bài.")) }
+            return
+        }
+        pendingPlaylistAuth = authAtStart
+        _ui.update { it.copy(accountPlaylistCreation = initial.copy(saving = true)) }
+        playlistWrite = viewModelScope.launch {
+            var created = initial.created
+            try {
+                if (track.isSpotify) {
+                    require(track.spotifyTrackId.matches(Regex("[A-Za-z0-9]{22}"))) { "Bài hát chưa có mã Spotify hợp lệ" }
+                }
+                val card = created ?: if (track.isSpotify) spotify.createPlaylist(title) else ytm.createPlaylist(title, track)
+                created = card
+                check(auth() == authAtStart) { "Phiên đăng nhập đã thay đổi" }
+                if (initial.created == null) rememberAccountPlaylist(card, track.isSpotify)
+                if (track.isSpotify && (initial.created == null || !spotify.firstPlaylistTrackMatches(card.id, track))) {
+                    check(auth() == authAtStart) { "Phiên đăng nhập đã thay đổi" }
+                    spotify.editPlaylist(card.id, track)
+                }
+                check(auth() == authAtStart) { "Phiên đăng nhập đã thay đổi" }
+                _ui.update {
+                    it.copy(accountPlaylistCreation = initial.copy(created = card, completed = true),
+                        statusMessage = "Đã tạo và thêm bài vào " + card.title)
+                }
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                _ui.update { it.copy(accountPlaylistCreation = initial.copy(created = created,
+                    error = error.message ?: "Chưa lưu được playlist. Hãy thử lại.")) }
+            }
+        }
+    }
+
+    private fun rememberAccountPlaylist(card: CardItem, isSpotify: Boolean) {
+        val current = _ui.value
+        if (isSpotify) {
+            val library = current.spotifyLibrary.copy(
+                playlists = listOf(card) + current.spotifyLibrary.playlists.filterNot { it.id == card.id }
+            )
+            prefs.edit().putString("cache_sp_lib", cacheJson.encodeToString(library)).apply()
+            _ui.update { it.copy(spotifyLibrary = library) }
+        } else {
+            val library = current.ytmLibrary.copy(
+                playlists = listOf(card) + current.ytmLibrary.playlists.filterNot { it.id == card.id }
+            )
+            prefs.edit().putString("cache_ytm_lib", cacheJson.encodeToString(library)).apply()
+            _ui.update { it.copy(ytmLibrary = library) }
+        }
+    }
+
+    fun movePlaylistTrack(id: String, from: Int, to: Int) {
+        val playlist = _ui.value.collectionDetail?.takeIf { it.id == id } ?: return
+        if (from !in playlist.tracks.indices || to !in playlist.tracks.indices) return
+        val tracks = playlist.tracks.toMutableList()
+        tracks.add(to, tracks.removeAt(from))
+        val changed = playlist.copy(tracks = tracks)
+        if (id.startsWith("device:")) {
+            saveDevicePlaylist(changed)
+            return
+        }
+        if (playlistWrite?.isActive == true || kotlin.math.abs(from - to) != 1) return
+        playlistWrite = viewModelScope.launch {
+            runCatching {
+                if (playlist.platform == PlatformMode.SPOTIFY) spotify.editPlaylist(id, from = from, to = to, rows = playlist.tracks)
+                else {
+                    val later = requireNotNull(playlist.tracks[maxOf(from, to)].playlistEntryId)
+                    val earlier = requireNotNull(playlist.tracks[minOf(from, to)].playlistEntryId)
+                    ytm.editPlaylist(id, buildJsonObject {
+                        put("action", "ACTION_MOVE_VIDEO_BEFORE")
+                        put("setVideoId", later)
+                        put("movedSetVideoIdSuccessor", earlier)
+                    })
+                }
+            }.onSuccess { _ui.update { if (it.collectionDetail == playlist) it.copy(collectionDetail = changed) else it } }
+                .onFailure { err -> _ui.update { it.copy(statusMessage = err.message) } }
+        }
+    }
+
     fun openCard(card: CardItem) {
+        _ui.value.devicePlaylists.firstOrNull { it.id == card.id && it.platform == _ui.value.platform }?.let { playlist ->
+            collectionJob?.cancel()
+            _ui.update { it.copy(collectionDetail = playlist, loadingCollection = false) }
+            return
+        }
         card.track?.let {
             playTrack(it)
             return
@@ -1207,12 +1700,175 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         openCard(card)
     }
 
-    fun playQueue(tracks: List<TrackItem>, startIndex: Int = 0) {
+    fun playQueue(tracks: List<TrackItem>, startIndex: Int = 0, keepSuggestions: Boolean = false, afterEnd: Boolean = false) {
         if (tracks.isEmpty()) return
+        awaitingRadioAtEnd = false
+        if (!keepSuggestions) suggestionsStart = null
         cancelMixState()
         val idx = startIndex.coerceIn(0, tracks.lastIndex)
-        _ui.update { it.copy(queue = tracks, queueIndex = idx, queueVersion = it.queueVersion + 1L) }
-        playCurrent()
+        _ui.update { it.copy(queue = tracks, queueIndex = idx, queueVersion = it.queueVersion + 1L, loadingRecommendations = false) }
+        if (tracks.size == 1) extendRadioQueue()
+        playCurrent(retryResolution = afterEnd)
+    }
+
+    private fun readStudioEdit(key: String): StudioMixConfig? =
+        StudioMixConfig.deserialize(prefs.getString(key, null))
+
+    suspend fun loadStudioPair(index: Int): StudioPair {
+        val snapshot = _ui.value
+        val first = snapshot.queue.getOrNull(index) ?: error("Không còn bài đang chọn")
+        val next = snapshot.queue.getOrNull(index + 1) ?: error("Chưa có bài kế tiếp")
+        require(!AutoMixPlanner.isSequentialAlbumPair(first, next, false)) { "Ứng dụng giữ chuyển tiếp gốc của album này" }
+        return kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            val a = downloadManager.getLocalFile(first.id) ?: error("Cần tải bài đầu về thiết bị để chỉnh chuyển tiếp")
+            val b = downloadManager.getLocalFile(next.id) ?: error("Cần tải bài kế tiếp về thiết bị để chỉnh chuyển tiếp")
+            fun duration(file: java.io.File): Long {
+                val reader = android.media.MediaMetadataRetriever()
+                try {
+                    reader.setDataSource(file.path)
+                    return reader.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull()
+                        ?: error("Không đọc được thời lượng")
+                } finally { reader.release() }
+            }
+            val dur = duration(a)
+            val durB = duration(b)
+            require(minOf(dur, durB) > 8000L) { "Cần hai bài dài hơn 8 giây" }
+            val asset = studioKey(a, b)
+            val tail = AudioPcmAnalyzer.analyzeTail(asset + "A", Uri.fromFile(a).toString(), dur, false, _ui.value.settings.onnxRhythmAnalysis)
+                ?: error("Chưa giải mã được đoạn cuối")
+            val head = AudioPcmAnalyzer.analyzeHead(asset + "B", Uri.fromFile(b).toString(), false, _ui.value.settings.onnxRhythmAnalysis)
+                ?: error("Chưa giải mã được đoạn đầu")
+            val maxCue = minOf(8000L, durB / 3).toInt()
+            val maxOverlap = minOf(12000L, dur - 1500L, ((durB - maxCue - 1500L) / 1.04).toLong()).toInt()
+            val auto = AutoMixPlanner.planAutoMix(
+                TransitionMode.AUTOMIX, 5, false, false, tail, head, dur,
+                allowBeatSync = _ui.value.settings.sharedPcmMixer || _ui.value.settings.experimentalDualClockBeatMix
+            )
+            val plan = auto.copy(blendMs = auto.blendMs.coerceIn(500, maxOverlap), entrySkipMs = auto.entrySkipMs.coerceIn(0, maxCue))
+            val savedCfg = readStudioEdit(asset)
+            val saved = savedCfg?.toPlan(plan, maxOverlap, maxCue)
+            val baseCfg = StudioMixConfig(
+                overlapMs = plan.blendMs,
+                cueInMs = plan.entrySkipMs,
+                beatSync = plan.matched,
+                bassSwap = plan.matched || plan.kind == MixPlanKind.CROSSFADE,
+                filterSweep = plan.kind == MixPlanKind.PHRASE_MIX
+            )
+            StudioPair(asset, a, b, first.title, next.title, dur, maxOverlap, maxCue, tail, head, plan, saved, baseCfg, savedCfg)
+        }
+    }
+
+    fun saveStudio(pair: StudioPair, plan: AutoMixPlan?, config: StudioMixConfig? = null) {
+        val key = studioKey(pair.first, pair.second)
+        if (key != pair.assetKey) {
+            _ui.update { it.copy(statusMessage = "Tệp nguồn đã thay đổi. Hãy mở lại phần chỉnh chuyển tiếp.") }
+            return
+        }
+        if (plan == null) prefs.edit().remove(key).apply()
+        else {
+            val eff = (config ?: StudioMixConfig(overlapMs = plan.blendMs, cueInMs = plan.entrySkipMs, beatSync = plan.matched))
+            prefs.edit().putString(key, eff.serialize()).apply()
+        }
+        if (!_ui.value.isMixing) cancelMixState()
+    }
+
+    suspend fun listenStudio(pair: StudioPair, plan: AutoMixPlan, config: StudioMixConfig? = null) {
+        val st = _ui.value
+        check(!st.isMixing && !st.isResolving) { "Đợi chuyển bài xong để nghe thử" }
+        val wasPlaying = controller?.isPlaying == true
+        controller?.pause()
+        try {
+            previewStudio(getApplication(), pair, plan, st.settings.protectMixHeadroom, config)
+        } finally {
+            if (wasPlaying && _ui.value.queueVersion == st.queueVersion && _ui.value.currentTrack?.id == st.currentTrack?.id) controller?.play()
+        }
+    }
+
+    fun dismissSmartPreview() {
+        smartQueueJob?.cancel()
+        _ui.update { it.copy(smartQueuePreview = null, smartQueueBusy = false) }
+    }
+
+    fun previewSmartQueue(userLocks: Set<Int>, journey: EnergyJourney) {
+        dismissSmartPreview()
+        val st = _ui.value
+        if (st.queueIndex < 0 || st.shuffleEnabled || st.isMixing) return
+        // Keep the playing and immediately following occurrences fixed while the deck is preparing.
+        val first = st.queueIndex + 1
+        val last = minOf(st.queue.lastIndex, first + 15)
+        if (last - first < 2) return
+        _ui.update { it.copy(smartQueueBusy = true, smartQueueRevision = st.queueVersion) }
+        smartQueueJob = viewModelScope.launch {
+            try {
+                val proposal = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    val subset = st.queue.subList(first, last + 1)
+                    val edges = subset.map { track ->
+                        val file = downloadManager.getLocalFile(track.id)
+                        if (file == null) null else {
+                            val url = Uri.fromFile(file).toString()
+                            val key = url + "#" + file.length() + "-" + file.lastModified()
+                            val head = AudioPcmAnalyzer.analyzeHead(key, url, false)
+                            val tail = AudioPcmAnalyzer.analyzeTail(key, url, track.effectiveDurationSec * 1000L, false)
+                            if (head == null || tail == null) null else TrackEdges(
+                                head = head, tail = tail, durationMs = track.effectiveDurationSec * 1000L,
+                                artist = track.artist, genre = "", album = track.album.orEmpty()
+                            )
+                        }
+                    }
+                    val locked = userLocks.mapTo(mutableSetOf()) { it - first }
+                    for (i in 1 until subset.size) {
+                        if (AutoMixPlanner.isSequentialAlbumPair(subset[i-1], subset[i], false)) {
+                            locked.add(i - 1)
+                            locked.add(i)
+                        }
+                    }
+                    if (last < st.queue.lastIndex && AutoMixPlanner.isSequentialAlbumPair(st.queue[last], st.queue[last + 1], false)) {
+                        locked.add(last - first)
+                    }
+                    SmartQueue.order(edges, locked, journey).map { it + first }
+                }
+                if (_ui.value.queueVersion == st.queueVersion) _ui.update { it.copy(smartQueuePreview = proposal) }
+            } finally {
+                if (isActive) _ui.update { it.copy(smartQueueBusy = false) }
+            }
+        }
+    }
+
+    fun applySmartQueue(undo: Boolean = false) {
+        val st = _ui.value
+        if (st.isMixing || st.shuffleEnabled) return
+        val tracks = if (undo) {
+            if (st.smartUndoRevision != st.queueVersion) return
+            undoQueue ?: return
+        } else {
+            if (st.smartQueueRevision != st.queueVersion) return
+            val indices = st.smartQueuePreview ?: return
+            if (indices == indices.sorted()) return
+            st.queue.toMutableList().apply {
+                for ((offset, source) in indices.withIndex()) this[st.queueIndex + 1 + offset] = st.queue[source]
+            }
+        }
+        undoQueue = if (undo) null else st.queue
+        cancelMixState()
+        suggestionsStart = null
+        _ui.update { it.copy(queue = tracks, queueVersion = st.queueVersion + 1, smartQueuePreview = null,
+            smartUndoRevision = if (undo) -1 else st.queueVersion + 1) }
+    }
+
+    fun moveQueueTrack(from: Int, to: Int) {
+        val st = _ui.value
+        if (from !in st.queue.indices || to !in st.queue.indices || from == to) return
+        suggestionsStart = null
+        val tracks = st.queue.toMutableList()
+        tracks.add(to, tracks.removeAt(from))
+        val index = when {
+            st.queueIndex == from -> to
+            from < st.queueIndex && to >= st.queueIndex -> st.queueIndex - 1
+            from > st.queueIndex && to <= st.queueIndex -> st.queueIndex + 1
+            else -> st.queueIndex
+        }
+        cancelMixState()
+        _ui.update { it.copy(queue = tracks, queueIndex = index, queueVersion = it.queueVersion + 1L) }
     }
 
     fun playTrack(track: TrackItem) {
@@ -1267,7 +1923,8 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
 
     private fun playCurrent(
         sourceOverride: AudioSourceId = AudioSourceId.AUTO,
-        seekToMsOnReady: Long = 0L
+        seekToMsOnReady: Long = 0L,
+        retryResolution: Boolean = false
     ) {
         val track = _ui.value.currentTrack ?: return
         val mySeq = playSeq.incrementAndGet()
@@ -1328,6 +1985,11 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
 
             val settings = _ui.value.settings
             runCatching { losslessResolver.resolve(track, settings, sourceOverride) }
+                .recoverCatching { failure ->
+                    if (failure is CancellationException || !retryResolution || !isActive || mySeq != activePlaySeq) throw failure
+                    delay(1000)
+                    losslessResolver.resolve(track, settings, sourceOverride)
+                }
                 .onSuccess { res ->
                     if (activePlaySeq != mySeq || _ui.value.currentTrack?.id != track.id) return@onSuccess
                     val stream = res.selected
@@ -1421,23 +2083,42 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun seekToFraction(frac: Float) {
-        cancelMixState()
         val dur = _ui.value.durationMs
-        if (dur <= 0L) return
-        val target = (frac.coerceIn(0f, 1f) * dur).toLong()
-        controller?.seekTo(target)
-        _ui.update { it.copy(positionMs = target) }
+        if (dur > 0L) seekToMs((frac.coerceIn(0f, 1f) * dur).toLong())
     }
 
     fun seekToMs(targetMs: Long) {
+        val player = controller ?: return
+        val st = _ui.value
+        val duration = player.duration.takeIf { it > 0L } ?: st.durationMs
+        val target = if (duration > 0L) targetMs.coerceIn(0L, duration) else targetMs.coerceAtLeast(0L)
         cancelMixState()
-        val dur = _ui.value.durationMs
-        val clamped = if (dur > 0L) targetMs.coerceIn(0L, dur) else targetMs.coerceAtLeast(0L)
-        controller?.seekTo(clamped)
-        _ui.update { it.copy(positionMs = clamped) }
+        markSeekOutro(st.queueVersion, target, duration)
+        manualSeek = if (target != player.currentPosition)
+            Triple(st.queueVersion, target, android.os.SystemClock.elapsedRealtime()) else null
+        player.seekTo(target)
+        _ui.update { it.copy(positionMs = target) }
     }
 
-    fun nextTrack() {
+    private fun markSeekOutro(revision: Long, target: Long, duration: Long) {
+        manualOutroVersion = revision.takeIf { duration > 0L && duration - target <= 12_000L }
+    }
+
+    private fun finishSeekMeasurement(player: Player) {
+        val (revision, target, start) = manualSeek ?: return
+        if (_ui.value.queueVersion != revision) {
+            manualSeek = null
+            return
+        }
+        if (kotlin.math.abs(player.currentPosition - target) > 1_000L) return
+        manualSeek = null
+        if (com.ytmrs.lossless.BuildConfig.DEBUG) {
+            android.util.Log.d("MixAudio", "event=seek_ready targetMs=$target positionMs=${player.currentPosition} " +
+                "elapsedMs=${android.os.SystemClock.elapsedRealtime() - start} local=${_ui.value.activeAudio?.isLocal == true}")
+        }
+    }
+
+    fun nextTrack(afterEnd: Boolean = false) {
         cancelMixState()
         val st = _ui.value
         if (st.queue.isEmpty()) return
@@ -1446,7 +2127,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         val queue = if (st.shuffleEnabled) st.queue.toMutableList().apply {
             java.util.Collections.swap(this, next, Random.nextInt(next, size))
         } else st.queue
-        playQueue(queue, next)
+        playQueue(queue, next, keepSuggestions = !st.shuffleEnabled, afterEnd = afterEnd)
     }
 
     fun prevTrack() {
@@ -1658,6 +2339,9 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     override fun onCleared() {
+        AutoMixDeckBridge.setOnPrimaryEnded(null)
+        AutoMixDeckBridge.setQueueNavigation(null)
+        connectivity.unregisterNetworkCallback(radioNetworkCallback)
         controller?.release()
         super.onCleared()
     }

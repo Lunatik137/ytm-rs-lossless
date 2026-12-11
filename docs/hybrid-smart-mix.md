@@ -1,0 +1,48 @@
+# Hybrid Smart Mix — kế hoạch triển khai và nghiệm thu
+
+## Kiến trúc ở f92fc4c
+
+Windows đưa kết quả lấy nguồn từ backend vào bộ đệm luồng, decoder và rodio. `src/audio.rs` quản lý thế hệ của bài đang phát, phát liền mạch và chuyển deck. `src/mix.rs` lập kế hoạch dựa trên onset, BPM và khoảng lặng. `src/audio/tempo.rs` xử lý tempo. Thư viện và hàng chờ trong `src/ui` đã có nhiều thao tác playlist riêng cho YouTube Music và Spotify.
+
+Android lấy nguồn qua `LosslessResolver`, ưu tiên bản tải trên máy, sau đó dò các nguồn được bật. Hai ExoPlayer dùng chung MediaSession theo lượt. MediaExtractor/MediaCodec cấp PCM cho bộ phân tích riêng. Ticker của ViewModel đang điều khiển overlap qua vị trí của deck B. Hai AudioTrack độc lập và ticker 50 ms chưa cung cấp lịch trộn chính xác theo sample frame. Hàng chờ đơn bài chỉ gọi radio khi nhận STATE_ENDED. Khi đó đã quá muộn để hiển thị gợi ý và chuẩn bị bài kế tiếp.
+
+iOS có bộ lấy nguồn riêng, hai AVPlayer và bộ quan sát thời gian trong AudioPlayerEngine.swift. Trang web trong site là trang giới thiệu. Quy trình phát hành hiện tại build Windows và Android.
+
+## Thứ tự thực hiện
+
+1. **P0 — nguồn, hàng chờ và độ tin cậy.** Tách TTL của kết quả lấy nguồn khỏi thời hạn tải xuống chủ động. Ưu tiên tệp offline, giới hạn mục trong RAM, bỏ nguồn khi tài khoản đổi hoặc URL lỗi. Lấy radio ở cuối hàng ngay khi bắt đầu phát, chống kết quả cũ bằng revision. Chuẩn bị bài kế tiếp khi đã biết danh tính, hủy khi đổi hàng. Kiểm tra di chuyển qua bài đang phát và các bài trùng ID. Dùng thao tác playlist theo tài khoản của chính nguồn bài hát.
+2. **P1 — kế hoạch và DSP.** Giữ chế độ Off, Crossfade và AutoMix cũ. Kiểm chứng PCM decoder, định dạng mẫu, cue và sai số clock trước khi cho phép beat mix. Đo click 120/124 BPM, độ trễ stretcher, peak liên mẫu và underrun trên đầu ra. Bắt đầu ở giới hạn stretch ±4%. Chọn fade an toàn khi thiếu bằng chứng về nhịp. Muốn công bố đạt <20 ms trên Android cần clock đầu ra và mixer chung hoặc bằng chứng đo tương đương.
+3. **P2 — Smart Mix.** Cache đặc trưng theo phiên bản nội dung, bộ phân tích và cấu hình. Đo key, phrase, năng lượng, xác suất vocal theo đoạn. Chấm cạnh có hướng, phạt dữ liệu thiếu, bảo toàn bài đang phát, bài đã commit, nhóm album, bài trùng và khóa vị trí. Chỉ áp dụng sau preview và xác nhận, có undo theo revision. Đối chiếu với thứ tự gốc trên nhạc có quyền sử dụng.
+4. **P3 — Studio.** Dùng waveform đa độ phân giải lấy từ PCM thật. Lưu cue, gain, EQ và beatgrid theo phiên bản hai bài. Phát preview bằng chính mixer phát nhạc. So sánh A/B với kế hoạch tự động và đánh dấu override cũ khi nguồn thay đổi.
+5. **P4 — sau nghiệm thu P0–P3.** Chỉ thử stem separation hoặc cá nhân hóa sau khi có số liệu chất lượng, CPU/RAM và quyền sử dụng model.
+
+Không cần di trú file nhạc. Thay đổi kiểu dữ liệu lưu trữ phải có giá trị mặc định cho bản cũ. Giữ thông tin đăng nhập và URL ký ngoài log và tài liệu benchmark.
+
+## Lựa chọn công nghệ
+
+Apple mô tả AutoMix chọn cách chuyển theo cặp bài, có thể bỏ khoảng lặng, fade đơn giản hoặc giữ cách nối gốc của album. Spotify Mixed Playlists hiển thị BPM, key và cho chỉnh volume, EQ cùng filter tại từng điểm nối. Hai tài liệu mô tả hành vi sản phẩm. Các công thức chấm điểm và ngưỡng trong repo đến từ đặc tả và thử nghiệm của dự án. [Apple Music](https://support.apple.com/guide/iphone/transition-songs-iphadf2fe1f4/ios) · [Spotify Mixed Playlists](https://support.spotify.com/bj-en/article/mixed-playlists/)
+
+Giữ decoder và stretcher bản địa để có baseline trên phần cứng hiện tại. Đánh giá Beat This! như bộ tham chiếu beat/downbeat ngoài đường phát, đo sai số theo từng thể loại trước khi cân nhắc đóng gói trọng số. Rubber Band có thể dùng để so sánh chất lượng pitch-lock. Essentia và model đi kèm có các điều khoản phân phối riêng. Chưa có phép đo cho thấy thay backend hoặc mang runtime Python vào Android cải thiện kết quả. [Beat This!](https://github.com/CPJKU/beat_this) · [Rubber Band](https://breakfastquay.com/rubberband/) · [Essentia](https://essentia.upf.edu/licensing_information.html)
+
+## Điều kiện nghiệm thu
+
+### Số đo đợt triển khai Android và Windows
+
+- Kho thử bên ngoài Git có 240 bản thu của 12 nhóm thể loại. 220 MP3 từ Free Music Archive và 20 FLAC gốc do netlabel đăng lên Internet Archive. 20 bản House khác của ccMixter chỉ có metadata vì endpoint tải trả HTTP 403. Dữ liệu FMA do Michaël Defferrard và cộng sự biên soạn, metadata theo CC BY 4.0. Tác giả và giấy phép từng bản nằm trong manifest. [FMA](https://github.com/mdeff/fma) · [Giấy phép metadata](https://creativecommons.org/licenses/by/4.0/)
+- Các tệp CSV ghi hash SHA-256, codec, sample rate, số kênh, LUFS tích hợp và dBTP đo bằng FFmpeg. Tổng cộng có 19 FLAC 16-bit và một FLAC 24-bit. Có 123 trong 220 MP3 vượt 0 dBTP khi giải mã. Những số này đo nguồn. Cần capture sau mixer để đánh giá clipping tại đầu ra. Chưa kiểm tra bản gần trùng bằng vân tay âm thanh và chưa xác nhận độ phủ theo quốc gia, bản live hoặc K/J/C-Pop.
+- Hai lần đo cùng 220 cặp MP3 cho thấy nhánh fallback trước đây thường chọn 4,2 giây. Sau thay đổi, khoảng chồng dựa trên mức năng lượng phần đầu và cuối nằm trong 1,8–4,8 giây. Phiên bản có phân tích tonality chạy trên 240 cặp định trước theo ID. Cả 240 chọn fallback. Trung vị giải mã hai đoạn và lập kế hoạch trên máy Windows là 250 ms, p95 là 522 ms. Phương pháp dùng hai tiến trình FFmpeg cho mỗi cặp, PCM float stereo 48 kHz và gọi trực tiếp mã Kotlin được build cho Android. Phép đo này chưa gồm mạng, MediaCodec, thiết bị phát hoặc sai số clock của hai deck.
+- Một cặp chọn riêng theo tempo và confidence là FMA 82834 → 113927. Android chọn beat match với tỷ lệ 0,99667 và chọn fade theo chiều ngược lại. Mẫu này được chọn có chủ đích để kiểm tra hai nhánh. Các nhãn tempo, key, confidence và mức năng lượng là ước lượng từ tín hiệu.
+- Máy ảo đã phát ba trích đoạn MP3 thật và ba FLAC kiểm thử liên tiếp với AutoMix. Ca một bài, bật tự động phát và ngắt mạng ghi nhận bài cuối dừng ở giây 19,74, bài radio kế tiếp buffering ở giây 35,35 và PLAYING ở giây 37,57. Mạng được bật lại sau khi bài đầu kết thúc. Thời gian là thời điểm quan sát qua MediaSession. [Sáu bài](android-transition-run.csv) · [Khôi phục radio](android-radio-network-run.csv)
+- Smart Reorder trên Android hiện đọc PCM của bài đã tải, cho xem trước, giữ bài kế tiếp, giữ vị trí người dùng chọn và hoàn tác khi hàng chờ còn cùng revision. Nhạc thiếu dữ liệu giữ nguyên vị trí. Studio hiện chỉnh cue đầu bài sau và thời gian chồng giữa hai tệp local, có envelope hai đoạn và nghe thử bằng ExoPlayer. Các phần phrase/downbeat, vocal collision, automation EQ và mixer Android dùng chung clock frame vẫn cần triển khai hoặc kiểm chứng.
+- Phiên A/B mẫu so sánh chuyển liền bài và crossfade 4 giây cho hai trích đoạn của Jahzzar. Công cụ cân LUFS, hoán đổi A/B, nhận sáu điểm và sở thích, xuất JSON/CSV và tổng hợp theo thể loại, nguồn và chiến lược. Kết quả nghe người thật giữ trạng thái `PENDING_HUMAN_VALIDATION`.
+
+Manifest FMA và số đo dùng chung trường `id`. Manifest House lossless chứa trực tiếp URL xuất bản, giấy phép và số đo. [FMA](fma-track-manifest.csv) · [Số đo MP3](mix-source-measurements.csv) · [Số đo House FLAC](house-lossless-measurements.csv) · [240 cặp](android-planner-240.csv) · [Cặp tempo tương thích](android-planner-compatible.csv)
+
+Lưu số liệu theo thiết bị, sample rate, số kênh, track pair, phương pháp capture và cấu hình. Đo 16/24-bit ở 44,1/48/96 kHz, mono/stereo, nhịp đều và biến thiên, mất mạng, đổi output, pause, seek và skip. Đánh giá lệch phách dưới 20 ms, true peak tối đa −1 dBTP, underrun, CPU và RAM trên đường phát thật. Đối chiếu nhạc pop có vocal, EDM, rock live, classical và album gapless. MOS mục tiêu 4/5 cần người nghe chấm mù. Tách số liệu mô phỏng, kiểm thử thuật toán, đo trên thiết bị và đánh giá của người nghe.
+
+## Trạng thái Production Integration & Production Hardening
+
+- **P0 — Beat This! ONNX Runtime & Optimization**: Đã tích hợp `BeatThisRuntime.kt` (cờ `onnxRhythmAnalysis`, cache `beat-this-v2`, fallback an toàn) kèm đóng gói FP16 + `EXTENDED_OPT` giảm từ `86,4 MB` xuống **`45,9 MB` (-46,86%)**, thời gian nạp trên emulator giảm **-41,33%** (`4.416 → 2.591 ms`), giữ nguyên `40/40` parity timestamp GTZAN (`Beat F1 = 0,9015`, `Downbeat F1 = 0,6811`).
+- **P0 — Shared PCM Mixer, Stability & Soak**: Đã tích hợp `PcmRingBuffer` → `PolyphaseResampler` → `WsolaTimeStretcher` (±11 ms search cho sub-bass `<= 55 Hz`, `< 1 cent` trên cả 5 lớp âm thanh) → `DynamicMixEq` → `EchoOutEffect` → `SharedPcmMixerEngine` (`TruePeakLimiter −1 dBTP`). Bổ sung `StabilityTelemetry`, soak tăng tốc 30m/2h/8h đạt `0 clip / 0 discontinuity / -4 KB heap delta`, stress test sống emulator đạt `0 sharedUnderruns`.
+- **P0 — Phrase Mixing & Cross-Platform Rust Parity**: Nâng cấp `PhraseSegmenter` SSM + Foote novelty (F1=`1,0` trên tập đa nhịp 4/4·3/4·6/8), đưa `PHRASE_MIX` trên ma trận 57.360 cặp từ `0 → 39` với gate nghiêm ngặt. Bên Windows/Rust (`src/audio/shared_mixer.rs`, `src/mix.rs`, `src/audio.rs`) đạt parity **`r = 1,0`, `mean_abs_sample_diff = 0,0`** trước Kotlin.
+- **P1/P2 — Vocal SVD, Smart Reorder 5 Journeys, Studio Mix & Batch 04**: Tích hợp `VocalSvdModel` (`F1 = 0,7375`, giảm chồng giọng `54,55%`, còn dưới mục tiêu 80% nên gắn cờ `PARTIALLY_VALIDATED`), `SmartQueue` 5 Energy Journeys (`45/45` locks), `StudioDialog`/`StudioTransition` (5 presets, markers, Undo/Redo, preview chung DSP), và **Listening Batch 04** (`target/mix-benchmark/listening-batch-04/`, 14 mẫu tách bạch `production_dsp_offline_render` và `emulator_live_capture`). Chi tiết và ma trận Definition of Done xem [báo cáo đối chiếu](hybrid-mix-validation.md).

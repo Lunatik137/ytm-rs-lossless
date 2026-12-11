@@ -1,0 +1,44 @@
+{
+  "capture": "Android emulator MediaProjection app capture",
+  "rate": 48000,
+  "frames": 1920000,
+  "channels": 2,
+  "windows": [
+    {
+      "label": "whole_capture",
+      "start_s": 0,
+      "stop_s": 40,
+      "nonzero_samples": 3460242,
+      "full_scale_samples": 0,
+      "integrated_lufs": -16.5,
+      "true_peak_dbtp": -1.0
+    },
+    {
+      "label": "first_solo",
+      "start_s": 5,
+      "stop_s": 19,
+      "nonzero_samples": 1343848,
+      "full_scale_samples": 0,
+      "integrated_lufs": -14.3,
+      "true_peak_dbtp": -1.0
+    },
+    {
+      "label": "first_overlap_window",
+      "start_s": 19.9,
+      "stop_s": 22.4,
+      "nonzero_samples": 239951,
+      "full_scale_samples": 0,
+      "integrated_lufs": -16.6,
+      "true_peak_dbtp": -1.7
+    },
+    {
+      "label": "second_overlap_window",
+      "start_s": 33.5,
+      "stop_s": 38.5,
+      "nonzero_samples": 471568,
+      "full_scale_samples": 0,
+      "integrated_lufs": -22.7,
+      "true_peak_dbtp": -5.1
+    }
+  ]
+}

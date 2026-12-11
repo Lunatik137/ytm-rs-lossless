@@ -1,0 +1,19 @@
+{
+  "status": "HUMAN_CONFIRMED_FAILURE_CASE",
+  "from": "113927.mp3",
+  "to": "082834.mp3",
+  "ballot": "113927-082834-ballot.json",
+  "previous_strategy": "SHORT_EQUAL_POWER_FALLBACK",
+  "expected": {
+    "strategy": "CROSSFADE",
+    "overlap_ms": "4000",
+    "entry_ms": "0",
+    "stretch_ratio": "1.0"
+  },
+  "render_environment": "FFmpeg offline reference",
+  "human_result": {
+    "preferred": "fixed crossfade",
+    "fixed_crossfade_mos": 4,
+    "short_equal_power_fallback_mos": 2
+  }
+}

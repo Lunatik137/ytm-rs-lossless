@@ -1,0 +1,84 @@
+{
+  "engine_hardening": {
+    "cold_start_prebuffer_ms": 150,
+    "audiotrack_buffer_multiplier": "16x block (8192 frames / ~170ms @ 48kHz)",
+    "analysis_thread_priority": "THREAD_PRIORITY_BACKGROUND",
+    "telemetry_counters": [
+      "ringStarvationDeckA",
+      "ringStarvationDeckB",
+      "dspDeadlineMisses",
+      "audioTrackUnderruns",
+      "halWriteStallMsMax",
+      "maxDspCallbackUs",
+      "minRingOccupancyFrames",
+      "gcOrSchedulerJitterEvents",
+      "onnxConcurrentFrames",
+      "totalBlocksRendered"
+    ]
+  },
+  "accelerated_soak_multi_rate_simulations": [
+    {
+      "target_minutes": 30,
+      "transitions": 15,
+      "rendered_frames": 4060800,
+      "max_abs": 0.445992,
+      "max_dbtp": -7.013,
+      "clips": 0,
+      "nan_or_inf": 0,
+      "discontinuities": 0,
+      "max_us_per_512_block": 1133.98,
+      "heap_delta_kb": 57753
+    },
+    {
+      "target_minutes": 120,
+      "transitions": 60,
+      "rendered_frames": 16243200,
+      "max_abs": 0.445992,
+      "max_dbtp": -7.013,
+      "clips": 0,
+      "nan_or_inf": 0,
+      "discontinuities": 0,
+      "max_us_per_512_block": 1576.74,
+      "heap_delta_kb": -19904
+    },
+    {
+      "target_minutes": 480,
+      "transitions": 240,
+      "rendered_frames": 64972800,
+      "max_abs": 0.445992,
+      "max_dbtp": -7.013,
+      "clips": 0,
+      "nan_or_inf": 0,
+      "discontinuities": 0,
+      "max_us_per_512_block": 1413.11,
+      "heap_delta_kb": -4
+    }
+  ],
+  "live_emulator_stress_test": {
+    "device": "emulator-5582 (YtmPlayback045 AVD API 35)",
+    "scenario": "Play Mix test 1 -> Beat Match transition to Mix test 2 (with concurrent BeatThis ONNX model_load 4.4s / 101.7MB heap) -> Pause -> Resume -> 2x rapid KEYCODE_MEDIA_NEXT skip during transition/ONNX",
+    "shared_underruns": 0,
+    "ring_starvation_events": 0,
+    "mix_transition_1": {
+      "strategy": "BEAT_MATCH",
+      "overlap_ms": 8175,
+      "pitchLockedRatio": 0.9785933,
+      "sharedRate": 22050,
+      "handoff_frame": 397312
+    },
+    "mix_transition_2": {
+      "strategy": "BEAT_MATCH",
+      "overlap_ms": 7849,
+      "pitchLockedRatio": 0.984456,
+      "sharedRate": 22050,
+      "handoff_interrupted_by_skip": true
+    },
+    "onnx_concurrent_load_during_playback": {
+      "model_load_wall_ms": 4416,
+      "worker_cpu_ms": 3303,
+      "native_heap_delta_kb": 101712,
+      "cancellation_on_skip": "clean (OrtException caught cleanly)"
+    },
+    "root_cause_of_prior_40s_single_underrun": "Prior 85ms AudioTrack buffer + 100ms cold pre-buffer left minimal slack against emulator virtual audio HAL jitter (Android AudioTrack log: getTimestamp_l device stall time corrected using current time). Raising cold pre-buffer to 150ms, AudioTrack buffer to ~170ms, and pinning analysis workers eliminated starvation under both concurrent ONNX load and rapid skip/pause/resume stress (0 underruns observed)."
+  }
+}

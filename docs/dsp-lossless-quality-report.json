@@ -1,0 +1,273 @@
+{
+  "benchmark": "lossless_dsp_quality_audit_v1",
+  "bit_perfect_preservation_policy": "When TransitionMode == OFF (Android) or bit_perfect == true (Rust/Windows), SharedPcmMixer & DynamicMixEq are bypassed cleanly (direct Media3 native sink on Android; untouched source samples + Limiter bypassed on Rust/Windows).",
+  "polyphase_resampler": {
+    "44100->48000": {
+      "kotlin": {
+        "passband_ripple_1k_to_high_db": -0.0011,
+        "aliasing_plus_noise_floor_db": -57.01,
+        "channel_balance_db": 0.0,
+        "impulse_symmetry_err": 0.18343
+      },
+      "rust": {
+        "passband_ripple_1k_to_high_db": -0.0011,
+        "aliasing_plus_noise_floor_db": -57.01,
+        "channel_balance_db": 0.0,
+        "impulse_symmetry_err": 0.18343
+      }
+    },
+    "44100->96000": {
+      "kotlin": {
+        "passband_ripple_1k_to_high_db": -0.0011,
+        "aliasing_plus_noise_floor_db": -57.16,
+        "channel_balance_db": 0.0,
+        "impulse_symmetry_err": 0.1871
+      },
+      "rust": {
+        "passband_ripple_1k_to_high_db": -0.0011,
+        "aliasing_plus_noise_floor_db": -57.16,
+        "channel_balance_db": 0.0,
+        "impulse_symmetry_err": 0.1871
+      }
+    },
+    "96000->48000": {
+      "kotlin": {
+        "passband_ripple_1k_to_high_db": -0.0009,
+        "aliasing_plus_noise_floor_db": -62.29,
+        "channel_balance_db": 0.0,
+        "impulse_symmetry_err": 0.0
+      },
+      "rust": {
+        "passband_ripple_1k_to_high_db": -0.0009,
+        "aliasing_plus_noise_floor_db": -62.29,
+        "channel_balance_db": 0.0,
+        "impulse_symmetry_err": 0.0
+      }
+    }
+  },
+  "wsola_stretcher": {
+    "vocal_formant@0.97x": {
+      "kotlin": {
+        "pitch_shift_cents": 0.28,
+        "max_step_jump": 0.0576,
+        "finite": true
+      },
+      "rust": {
+        "pitch_shift_cents": 0.28,
+        "max_step_jump": 0.0576,
+        "finite": true
+      }
+    },
+    "vocal_formant@1.03x": {
+      "kotlin": {
+        "pitch_shift_cents": 0.07,
+        "max_step_jump": 0.0576,
+        "finite": true
+      },
+      "rust": {
+        "pitch_shift_cents": 0.07,
+        "max_step_jump": 0.0576,
+        "finite": true
+      }
+    },
+    "percussion@0.97x": {
+      "kotlin": {
+        "pitch_shift_cents": 0.46,
+        "max_step_jump": 0.6486,
+        "finite": true
+      },
+      "rust": {
+        "pitch_shift_cents": 0.46,
+        "max_step_jump": 0.6486,
+        "finite": true
+      }
+    },
+    "percussion@1.03x": {
+      "kotlin": {
+        "pitch_shift_cents": 0.12,
+        "max_step_jump": 0.6486,
+        "finite": true
+      },
+      "rust": {
+        "pitch_shift_cents": 0.12,
+        "max_step_jump": 0.6486,
+        "finite": true
+      }
+    },
+    "bass@0.97x": {
+      "kotlin": {
+        "pitch_shift_cents": -0.93,
+        "max_step_jump": 0.0072,
+        "finite": true
+      },
+      "rust": {
+        "pitch_shift_cents": -0.93,
+        "max_step_jump": 0.0072,
+        "finite": true
+      }
+    },
+    "bass@1.03x": {
+      "kotlin": {
+        "pitch_shift_cents": 0.12,
+        "max_step_jump": 0.0072,
+        "finite": true
+      },
+      "rust": {
+        "pitch_shift_cents": 0.12,
+        "max_step_jump": 0.0072,
+        "finite": true
+      }
+    },
+    "piano_acoustic@0.97x": {
+      "kotlin": {
+        "pitch_shift_cents": 0.13,
+        "max_step_jump": 0.5046,
+        "finite": true
+      },
+      "rust": {
+        "pitch_shift_cents": 0.13,
+        "max_step_jump": 0.5046,
+        "finite": true
+      }
+    },
+    "piano_acoustic@1.03x": {
+      "kotlin": {
+        "pitch_shift_cents": 0.5,
+        "max_step_jump": 0.5046,
+        "finite": true
+      },
+      "rust": {
+        "pitch_shift_cents": 0.5,
+        "max_step_jump": 0.5046,
+        "finite": true
+      }
+    },
+    "orchestral@0.97x": {
+      "kotlin": {
+        "pitch_shift_cents": -0.08,
+        "max_step_jump": 0.0708,
+        "finite": true
+      },
+      "rust": {
+        "pitch_shift_cents": -0.08,
+        "max_step_jump": 0.0708,
+        "finite": true
+      }
+    },
+    "orchestral@1.03x": {
+      "kotlin": {
+        "pitch_shift_cents": 0.07,
+        "max_step_jump": 0.0708,
+        "finite": true
+      },
+      "rust": {
+        "pitch_shift_cents": 0.07,
+        "max_step_jump": 0.0708,
+        "finite": true
+      }
+    }
+  },
+  "licensed_house_flac_count": 20,
+  "licensed_house_flacs_sample": [
+    {
+      "file": "ia-037165e96d0f5488774204c2138fba2d61138675.flac",
+      "size_bytes": 11061361,
+      "stream_info": "Stream #0:0: Audio: flac, 44100 Hz, stereo, s16"
+    },
+    {
+      "file": "ia-21b6134e0e218e522cb797dc6edf06cd25175eb9.flac",
+      "size_bytes": 39191989,
+      "stream_info": "Stream #0:0: Audio: flac, 48000 Hz, stereo, s16"
+    },
+    {
+      "file": "ia-31a71e7bd1599b4155f0b21958681edc6adeb625.flac",
+      "size_bytes": 22179558,
+      "stream_info": "Stream #0:0: Audio: flac, 44100 Hz, stereo, s16"
+    },
+    {
+      "file": "ia-3d7b0bfbf7bb30c1c4668b64ba1c7b52449c50fc.flac",
+      "size_bytes": 25656379,
+      "stream_info": "Stream #0:0: Audio: flac, 44100 Hz, stereo, s16"
+    },
+    {
+      "file": "ia-5411d5aa38336e4dfe7dd918513e1d2689c3f44b.flac",
+      "size_bytes": 43193527,
+      "stream_info": "Stream #0:0: Audio: flac, 44100 Hz, stereo, s16"
+    },
+    {
+      "file": "ia-545c16b6a1e6d9cb97b9058b75ef8bb42c908532.flac",
+      "size_bytes": 19836975,
+      "stream_info": "Stream #0:0: Audio: flac, 44100 Hz, stereo, s16"
+    },
+    {
+      "file": "ia-7768f7d78947ff08c72b175735f307f2681e9633.flac",
+      "size_bytes": 34327276,
+      "stream_info": "Stream #0:0: Audio: flac, 44100 Hz, stereo, s16"
+    },
+    {
+      "file": "ia-7ebed8e1368cad246f0ec6fc8a626397a9572f1f.flac",
+      "size_bytes": 27167845,
+      "stream_info": "Stream #0:0: Audio: flac, 44100 Hz, stereo, s16"
+    },
+    {
+      "file": "ia-857f2bbfd477eadd86ec931f9e546fdf111fd907.flac",
+      "size_bytes": 15875391,
+      "stream_info": "Stream #0:0: Audio: flac, 44100 Hz, stereo, s16"
+    },
+    {
+      "file": "ia-923d4e96a877338a3fecbfeba53b741af87e625f.flac",
+      "size_bytes": 20594092,
+      "stream_info": "Stream #0:0: Audio: flac, 44100 Hz, stereo, s16"
+    },
+    {
+      "file": "ia-948063a230e80dbcf111e67b3891fe438f9eb0f6.flac",
+      "size_bytes": 19164635,
+      "stream_info": "Stream #0:0: Audio: flac, 44100 Hz, stereo, s16"
+    },
+    {
+      "file": "ia-9d682496a4064db2553feb5e62b6d3aa45378da2.flac",
+      "size_bytes": 14304934,
+      "stream_info": "Stream #0:0: Audio: flac, 44100 Hz, stereo, s16"
+    },
+    {
+      "file": "ia-a79e907b4db5950073f3bd13a12415529e037487.flac",
+      "size_bytes": 23128939,
+      "stream_info": "Stream #0:0: Audio: flac, 44100 Hz, stereo, s16"
+    },
+    {
+      "file": "ia-b68797756cecbc3a45800a6155b33c3ec9ba4558.flac",
+      "size_bytes": 32220740,
+      "stream_info": "Stream #0:0: Audio: flac, 44100 Hz, stereo, s32 (24 bit)"
+    },
+    {
+      "file": "ia-b6acf9b7ec2ebf4c1023329fb8ed9f38fdd4e845.flac",
+      "size_bytes": 15686078,
+      "stream_info": "Stream #0:0: Audio: flac, 44100 Hz, stereo, s16"
+    },
+    {
+      "file": "ia-db78fc30f0c3f08e572af5d09494575ac4c54bbc.flac",
+      "size_bytes": 91064931,
+      "stream_info": "Stream #0:0: Audio: flac, 48000 Hz, stereo, s16"
+    },
+    {
+      "file": "ia-e0acc86400f567ae75e30a5da149bb9c3273d5d7.flac",
+      "size_bytes": 26506016,
+      "stream_info": "Stream #0:0: Audio: flac, 44100 Hz, stereo, s16"
+    },
+    {
+      "file": "ia-f340c2dce1eb6ff637bba61540068cf6f8fbff32.flac",
+      "size_bytes": 22369095,
+      "stream_info": "Stream #0:0: Audio: flac, 44100 Hz, stereo, s16"
+    },
+    {
+      "file": "ia-f9252a062535f04a2ff0068387dff71a4dfe6275.flac",
+      "size_bytes": 25652634,
+      "stream_info": "Stream #0:0: Audio: flac, 44100 Hz, stereo, s16"
+    },
+    {
+      "file": "ia-fa070ea3d95d30731bd93b41fa4bcd80cdc38e99.flac",
+      "size_bytes": 16543794,
+      "stream_info": "Stream #0:0: Audio: flac, 44100 Hz, stereo, s16"
+    }
+  ]
+}
