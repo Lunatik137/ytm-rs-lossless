@@ -549,9 +549,12 @@ settings-updates-dev-build = Updates only work in the installed or portable app 
 settings-checking-for-updates = Checking for updates…
 settings-up-to-date = You're on the latest version ({ $version }).
 settings-update-downloading = Downloading { $version }… { $percent }%
-settings-update-ready = Version { $version } is ready. It installs when you close ytm-rs.
+settings-update-ready = Version { $version } is ready. It installs when you close or restart Spotube.
+settings-update-pending = Update available: Spotube { $version }.
 settings-update-available = Version { $version } is out. { $step }
-settings-update-failed = Couldn't check for updates: { $error }
+settings-update-failed = Update failed: { $error }
+settings-update-cancel = Cancel download
+settings-update-retry = Retry
 settings-update-rate-limited = { $minutes ->
     [one] GitHub is limiting update checks from your network. Try again in { $minutes } minute.
    *[other] GitHub is limiting update checks from your network. Try again in { $minutes } minutes.

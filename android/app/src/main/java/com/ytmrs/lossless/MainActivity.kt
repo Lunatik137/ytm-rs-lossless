@@ -21,9 +21,14 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.ui.platform.LocalLifecycleOwner
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import com.ytmrs.lossless.update.AppUpdater
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Brush
@@ -49,11 +54,29 @@ class MainActivity : ComponentActivity() {
         setContent {
             val vm: PlayerViewModel = viewModel()
             val state by vm.ui.collectAsState()
+            val pendingInstallIntent by vm.pendingInstallConfirmIntent.collectAsState()
             val context = LocalContext.current
+            val lifecycleOwner = LocalLifecycleOwner.current
             val focusManager = LocalFocusManager.current
             val keyboardController = LocalSoftwareKeyboardController.current
             val animPalette = rememberAnimatedPalette(state.artworkPalette)
             val isAmoled = state.settings.themePreset == ThemePreset.AMOLED
+
+            DisposableEffect(lifecycleOwner) {
+                val obs = LifecycleEventObserver { _, event ->
+                    if (event == Lifecycle.Event.ON_RESUME) {
+                        vm.onReturnFromInstallPermissionSettings()
+                    }
+                }
+                lifecycleOwner.lifecycle.addObserver(obs)
+                onDispose { lifecycleOwner.lifecycle.removeObserver(obs) }
+            }
+
+            LaunchedEffect(pendingInstallIntent) {
+                val intent = pendingInstallIntent ?: return@LaunchedEffect
+                vm.consumePendingInstallConfirmIntent()
+                runCatching { context.startActivity(intent) }
+            }
 
             val loginLauncher = rememberLauncherForActivityResult(
                 contract = ActivityResultContracts.StartActivityForResult()
@@ -211,6 +234,20 @@ class MainActivity : ComponentActivity() {
                             onConfirmCancel = { vm.confirmCancelDownload() }
                         )
                     }
+
+                    AppUpdateDialog(
+                        state = state.updateState,
+                        accent = accent,
+                        onStartUpdate = { rel -> vm.startUpdateDownload(rel) },
+                        onDismiss = { vm.dismissUpdateDialog() },
+                        onCancelDownload = { vm.cancelUpdateDownload() },
+                        onRetry = { vm.retryUpdate() },
+                        onOpenPermissionSettings = {
+                            runCatching {
+                                context.startActivity(AppUpdater.createInstallPermissionIntent(context))
+                            }
+                        }
+                    )
 
                     if (!state.nowPlayingOpen && state.statusMessage != null) {
                         Surface(

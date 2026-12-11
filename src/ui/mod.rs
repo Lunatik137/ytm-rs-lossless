@@ -951,6 +951,8 @@ pub struct App {
     whats_new: Option<String>,
     /// The user picked "Restart to update": install on exit, then relaunch.
     restart_for_update: bool,
+    /// When the user clicks "Update now" before background download finished, apply on completion.
+    install_when_ready: bool,
     /// Settings › Network: the saved proxy setting (`proxy::active()` is this run's),
     /// the mode picked on the page, the custom address being typed, its error, and
     /// the last connection test (`Some(None)` while one runs).
@@ -1329,6 +1331,7 @@ impl App {
                 (std::env::var_os("YTM_WHATS_NEW").is_some() || last.is_some_and(|v| crate::update::newer(&current, &v))).then_some(current)
             },
             restart_for_update: false,
+            install_when_ready: false,
             proxy_saved: crate::proxy::active().clone(),
             proxy_mode: crate::proxy::active().clone(),
             proxy_url: match crate::proxy::active() {

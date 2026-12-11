@@ -268,17 +268,25 @@ pub struct NotesDialog {
 pub fn dialog(app: &mut App, ctx: &egui::Context) {
     let Some(d) = app.notes_dialog.clone() else { return };
     let body = app.updater.as_ref().and_then(|u| u.notes(&d.version));
+    let upd_state = app.updater.as_ref().map(|u| u.state());
     // For a packaged copy, which can't install it itself: the new package to download,
     // except in a Flatpak, which Flatpak updates.
-    let available = app.updater.as_ref().and_then(|u| match u.state() {
-        crate::update::State::Available { version, url } if d.ready && version == d.version => Some(url),
+    let available = match &upd_state {
+        Some(crate::update::State::Available { version, url }) if d.ready && *version == d.version => Some(url.clone()),
         _ => None,
-    });
+    };
     let deb_url = available.clone().filter(|_| !crate::update::flatpak());
-    // Only while that version is still the one downloaded: a later check moves the
-    // state on (an Available one to Checking), and Restart would then install nothing.
-    let ready = app.updater.as_ref().is_some_and(|u| matches!(u.state(), crate::update::State::Ready { version, .. } if d.ready && version == d.version));
-    let (mut close, mut restart) = (false, false);
+    let ready = d.ready && matches!(&upd_state, Some(crate::update::State::Ready { version, .. }) if *version == d.version);
+    let pending_dl = d.ready && matches!(&upd_state, Some(crate::update::State::PendingDownload { version }) if *version == d.version);
+    let downloading = match &upd_state {
+        Some(crate::update::State::Downloading { version, percent }) if d.ready && *version == d.version => Some(*percent),
+        _ => None,
+    };
+    let failed = match &upd_state {
+        Some(crate::update::State::Failed(err)) if d.ready => Some(err.clone()),
+        _ => None,
+    };
+    let (mut close, mut restart, mut start_dl, mut cancel_dl, mut retry_dl) = (false, false, false, false, false);
     let accent = app.accent_color();
     widgets::modal_extras(ctx, egui::Id::unique("release-notes"));
     let modal = egui::Modal::new(egui::Id::unique("release-notes")).frame(surface()).backdrop_color(theme::shade(0.55)).show(ctx, |ui| {
@@ -289,7 +297,11 @@ pub fn dialog(app: &mut App, ctx: &egui::Context) {
             ui.horizontal(|ui| {
                 widgets::icon_at(ui, ui.cursor().min + vec2(8.0, 8.0), icon::SPARKLES, 15.0, accent);
                 ui.add_space(22.0);
-                let label = if available.is_some() { crate::tr!("window-update-available") } else if ready { crate::tr!("window-update-ready") } else { crate::tr!("settings-whats-new") };
+                let label = if available.is_some() || ready || pending_dl || downloading.is_some() || failed.is_some() {
+                    crate::tr!("window-update-available")
+                } else {
+                    crate::tr!("settings-whats-new")
+                };
                 let mut j = LayoutJob::default();
                 j.append(&label.to_uppercase(), 0.0, TextFormat { font_id: theme::semibold(12.0), color: theme::text_dim(), extra_letter_spacing: 1.0, ..Default::default() });
                 ui.label(j);
@@ -297,8 +309,14 @@ pub fn dialog(app: &mut App, ctx: &egui::Context) {
             ui.add_space(8.0);
             ui.label(egui::RichText::new(format!("Spotube {}", d.version)).font(theme::bold(26.0)).color(theme::text()));
             ui.add_space(6.0);
-            let sub = if available.is_some() {
+            let sub = if let Some(err) = &failed {
+                crate::tr!("settings-update-failed", error = err.as_str())
+            } else if let Some(pct) = downloading {
+                crate::tr!("settings-update-downloading", version = d.version.as_str(), percent = pct)
+            } else if available.is_some() {
                 crate::tr!("window-notes-status", version = crate::update::current_version(), step = crate::update::package_step())
+            } else if pending_dl {
+                crate::tr!("window-pending-download", version = d.version.as_str())
             } else if ready {
                 crate::tr!("window-installed-when-closed", version = d.version.as_str())
             } else if d.version == crate::update::current_version() {
@@ -307,7 +325,7 @@ pub fn dialog(app: &mut App, ctx: &egui::Context) {
                 // An update's dialog whose state a later check has moved on.
                 crate::tr!("window-release-available", version = d.version.as_str())
             };
-            ui.label(egui::RichText::new(sub).font(theme::regular(13.5)).color(theme::text_dim()));
+            ui.label(egui::RichText::new(sub).font(theme::regular(13.5)).color(if failed.is_some() { theme::RED } else { theme::text_dim() }));
         });
         hline(ui);
         let max_h = (ctx.content_rect().height() - 330.0).clamp(160.0, 460.0);
@@ -339,8 +357,17 @@ pub fn dialog(app: &mut App, ctx: &egui::Context) {
                     close |= widgets::pill(ui, crate::tr!("window-later"), None, false).clicked();
                 } else if available.is_some() {
                     close = widgets::pill(ui, crate::tr!("ui-close"), None, true).clicked();
+                } else if downloading.is_some() {
+                    cancel_dl = widgets::pill(ui, crate::tr!("settings-update-cancel"), None, false).clicked();
+                    close = widgets::pill(ui, crate::tr!("window-later"), None, false).clicked();
+                } else if failed.is_some() {
+                    retry_dl = widgets::pill(ui, crate::tr!("settings-update-retry"), None, true).clicked();
+                    close = widgets::pill(ui, crate::tr!("window-later"), None, false).clicked();
+                } else if pending_dl {
+                    start_dl = widgets::pill(ui, crate::tr!("window-update-now"), None, true).clicked();
+                    close = widgets::pill(ui, crate::tr!("window-later"), None, false).clicked();
                 } else if ready {
-                    restart = widgets::pill(ui, crate::tr!("settings-restart-to-update"), None, true).clicked();
+                    restart = widgets::pill(ui, crate::tr!("window-update-now"), None, true).clicked();
                     close = widgets::pill(ui, crate::tr!("window-later"), None, false).clicked();
                 } else {
                     close = widgets::pill(ui, crate::tr!("ui-close"), None, true).clicked();
@@ -348,10 +375,30 @@ pub fn dialog(app: &mut App, ctx: &egui::Context) {
             });
         });
     });
+    if cancel_dl {
+        app.install_when_ready = false;
+        if let Some(u) = &app.updater {
+            u.cancel();
+        }
+    }
+    if retry_dl {
+        app.install_when_ready = true;
+        if let Some(u) = &app.updater {
+            u.download_pending();
+        }
+    }
+    if start_dl {
+        app.install_when_ready = true;
+        if let Some(u) = &app.updater {
+            u.download_pending();
+        }
+    }
     if close || modal.should_close() {
+        app.install_when_ready = false;
         app.notes_dialog = None;
     }
     if restart {
+        app.install_when_ready = false;
         app.notes_dialog = None;
         app.restart_to_update(ctx);
     }

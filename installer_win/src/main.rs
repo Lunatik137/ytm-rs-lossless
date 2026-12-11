@@ -47,7 +47,7 @@ static PAYLOAD_ZIP: &[u8] = include_bytes!("../payload.zip");
 static PAYLOAD_ZIP: &[u8] = &[];
 
 const APP_DISPLAY_NAME: &str = "Spotube";
-const APP_VERSION: &str = "0.4.5";
+const APP_VERSION: &str = "0.4.6";
 const UNINSTALL_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\ytm-rs-exp";
 const PROTOCOL_KEY: &str = r"Software\Classes\ytm-rs";
 const SHORTCUT_NAME: &str = "Spotube.lnk";
@@ -71,6 +71,7 @@ struct SetupArgs {
     uninstall: bool,
     silent: bool,
     dir: Option<PathBuf>,
+    log: Option<PathBuf>,
     desktop: bool,
     extensions: bool,
     launch: bool,
@@ -82,6 +83,7 @@ impl Default for SetupArgs {
             uninstall: false,
             silent: false,
             dir: None,
+            log: None,
             desktop: true,
             extensions: true,
             launch: true,
@@ -89,24 +91,47 @@ impl Default for SetupArgs {
     }
 }
 
+fn strip_prefix_ignore_ascii_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    if s.len() >= prefix.len() && s[..prefix.len()].eq_ignore_ascii_case(prefix) {
+        Some(&s[prefix.len()..])
+    } else {
+        None
+    }
+}
+
 fn parse_args<I: IntoIterator<Item = String>>(args: I) -> SetupArgs {
     let mut cfg = SetupArgs::default();
     for raw in args {
         let lower = raw.to_ascii_lowercase();
-        if lower == "--uninstall" || lower == "/uninstall" {
+        if matches!(lower.as_str(), "--uninstall" | "/uninstall") {
             cfg.uninstall = true;
-        } else if lower == "--silent" || lower == "/s" || lower == "/silent" {
+        } else if matches!(
+            lower.as_str(),
+            "--silent" | "/s" | "/silent" | "/verysilent" | "/suppressmsgboxes" | "/norestart"
+        ) {
             cfg.silent = true;
-        } else if lower == "--no-desktop" {
+        } else if matches!(lower.as_str(), "--no-desktop" | "/nodesktop") {
             cfg.desktop = false;
-        } else if lower == "--no-ext" {
+        } else if matches!(lower.as_str(), "--no-ext" | "/noext") {
             cfg.extensions = false;
-        } else if lower == "--no-launch" {
+        } else if matches!(lower.as_str(), "--no-launch" | "/nolaunch") {
             cfg.launch = false;
-        } else if let Some(val) = raw.strip_prefix("--dir=").or_else(|| raw.strip_prefix("/D=")) {
+        } else if matches!(lower.as_str(), "/currentuser" | "/allusers") {
+            // Accepted for backward compatibility with older updater callers.
+        } else if let Some(val) = strip_prefix_ignore_ascii_case(&raw, "--dir=")
+            .or_else(|| strip_prefix_ignore_ascii_case(&raw, "/d="))
+            .or_else(|| strip_prefix_ignore_ascii_case(&raw, "/dir="))
+        {
             let trimmed = val.trim_matches('"').trim();
             if !trimmed.is_empty() {
                 cfg.dir = Some(PathBuf::from(trimmed));
+            }
+        } else if let Some(val) = strip_prefix_ignore_ascii_case(&raw, "--log=")
+            .or_else(|| strip_prefix_ignore_ascii_case(&raw, "/log="))
+        {
+            let trimmed = val.trim_matches('"').trim();
+            if !trimmed.is_empty() {
+                cfg.log = Some(PathBuf::from(trimmed));
             }
         }
     }
@@ -128,14 +153,14 @@ impl Strings {
 
     fn title(&self) -> &'static str {
         if self.vi {
-            "Cài đặt Spotube 0.4.5"
+            "Cài đặt Spotube 0.4.6"
         } else {
-            "Spotube 0.4.5 Setup"
+            "Spotube 0.4.6 Setup"
         }
     }
 
     fn heading(&self) -> &'static str {
-        "Spotube (v0.4.5)"
+        "Spotube (v0.4.6)"
     }
 
     fn subtitle(&self) -> &'static str {
@@ -996,9 +1021,23 @@ fn main() {
     }
 
     if args.silent {
+        use std::io::Write;
         let dir = args.dir.unwrap_or_else(default_install_dir);
-        if let Err(e) = install_all(&dir, args.desktop, args.extensions, |_, _| {}) {
-            let _ = e;
+        let mut log_file = args.log.as_ref().and_then(|p| {
+            if let Some(parent) = p.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            std::fs::File::create(p).ok()
+        });
+        let res = install_all(&dir, args.desktop, args.extensions, |pct, msg| {
+            if let Some(f) = &mut log_file {
+                let _ = writeln!(f, "[{pct}%] {msg}");
+            }
+        });
+        if let Err(e) = res {
+            if let Some(f) = &mut log_file {
+                let _ = writeln!(f, "ERROR: {e:#}");
+            }
             std::process::exit(1);
         }
         if args.launch {
@@ -1027,12 +1066,29 @@ mod tests {
             "--no-desktop".into(),
             "--no-launch".into(),
             "--dir=\"D:\\Apps\\ytm-rs\"".into(),
+            "--log=\"D:\\Logs\\install.log\"".into(),
         ]);
         assert!(parsed.silent);
         assert!(!parsed.desktop);
         assert!(parsed.extensions);
         assert!(!parsed.launch);
         assert_eq!(parsed.dir, Some(PathBuf::from(r"D:\Apps\ytm-rs")));
+        assert_eq!(parsed.log, Some(PathBuf::from(r"D:\Logs\install.log")));
+
+        let compat = parse_args([
+            "/VERYSILENT".into(),
+            "/SUPPRESSMSGBOXES".into(),
+            "/NORESTART".into(),
+            "/CURRENTUSER".into(),
+            "/DIR=\"C:\\Users\\Test\\AppData\\Local\\ytm-rs-exp\"".into(),
+            "/LOG=\"C:\\Users\\Test\\install.log\"".into(),
+        ]);
+        assert!(compat.silent);
+        assert_eq!(
+            compat.dir,
+            Some(PathBuf::from(r"C:\Users\Test\AppData\Local\ytm-rs-exp"))
+        );
+        assert_eq!(compat.log, Some(PathBuf::from(r"C:\Users\Test\install.log")));
     }
 
     #[test]
@@ -1051,7 +1107,7 @@ mod tests {
 
     #[test]
     fn upgrade_identity_and_version_stay_consistent() {
-        assert_eq!(APP_VERSION, "0.4.5");
+        assert_eq!(APP_VERSION, "0.4.6");
         assert_eq!(UNINSTALL_KEY, r"Software\Microsoft\Windows\CurrentVersion\Uninstall\ytm-rs-exp");
         assert_eq!(PROTOCOL_KEY, r"Software\Classes\ytm-rs");
         assert!(default_install_dir().ends_with("ytm-rs-exp"));

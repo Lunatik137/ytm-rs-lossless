@@ -3721,7 +3721,7 @@ fn settings_connections(app: &mut App, ui: &mut Ui) {
 fn settings_updates(app: &mut App, ui: &mut Ui) {
     let state = app.updater.as_ref().map(|u| u.state());
     let installed = super::updatable();
-    let (mut check, mut restart, mut channel) = (false, false, None);
+    let (mut check, mut download_now, mut cancel_dl, mut retry_dl, mut restart, mut channel) = (false, false, false, false, false, None);
     settings_section(ui, tr!("settings-updates"), None, None, |ui| {
         use crate::update::State;
         let status = if !installed {
@@ -3730,6 +3730,7 @@ fn settings_updates(app: &mut App, ui: &mut Ui) {
             match &state {
                 Some(State::Checking) => tr!("settings-checking-for-updates").to_owned(),
                 Some(State::UpToDate) => tr!("settings-up-to-date", version = crate::update::current_version()),
+                Some(State::PendingDownload { version }) => tr!("settings-update-pending", version = version.as_str()),
                 Some(State::Downloading { version, percent }) => tr!("settings-update-downloading", version = version.as_str(), percent = *percent),
                 Some(State::Ready { version, .. }) => tr!("settings-update-ready", version = version.as_str()),
                 Some(State::Available { version, .. }) => tr!("settings-update-available", version = version.as_str(), step = crate::update::package_step()),
@@ -3775,14 +3776,23 @@ fn settings_updates(app: &mut App, ui: &mut Ui) {
             }
             match &state {
                 Some(State::Ready { .. }) => restart = pill(ui, tr!("settings-restart-to-update"), Some(icon::SPARKLES), true).clicked(),
+                Some(State::PendingDownload { .. }) => download_now = pill(ui, tr!("window-update-now"), Some(icon::SPARKLES), true).clicked(),
                 // A Flatpak has nothing to download: Flatpak updates it.
                 Some(State::Available { url, .. }) if !crate::update::flatpak() => {
                     if pill(ui, tr!("settings-download"), Some(icon::SPARKLES), true).clicked() {
                         ui.ctx().open_url(egui::OpenUrl::new_tab(url));
                     }
                 }
-                Some(State::Checking | State::Downloading { .. }) => {
+                Some(State::Checking) => {
                     widgets::loader(ui);
+                }
+                Some(State::Downloading { .. }) => {
+                    widgets::loader(ui);
+                    ui.add_space(8.0);
+                    cancel_dl = pill(ui, tr!("settings-update-cancel"), None, false).clicked();
+                }
+                Some(State::Failed(_)) => {
+                    retry_dl = pill(ui, tr!("settings-update-retry"), None, true).clicked();
                 }
                 _ => check = pill(ui, tr!("settings-check-now"), None, false).clicked(),
             }
@@ -3794,7 +3804,7 @@ fn settings_updates(app: &mut App, ui: &mut Ui) {
         }
         // Release notes for the version that's ready, else the one running.
         let (notes_v, ready) = match &state {
-            Some(State::Ready { version, .. } | State::Available { version, .. }) => (version.clone(), true),
+            Some(State::Ready { version, .. } | State::PendingDownload { version } | State::Available { version, .. }) => (version.clone(), true),
             _ => (crate::update::current_version(), false),
         };
         if let Some(md) = app.updater.as_ref().and_then(|u| u.notes(&notes_v)).filter(|_| !filtering()) {
@@ -3828,7 +3838,20 @@ fn settings_updates(app: &mut App, ui: &mut Ui) {
         app.set_update_nightly(nightly);
     }
     if check && let Some(u) = &app.updater {
-        u.check();
+        u.check_mode(app.auto_update);
+    }
+    if download_now && let Some(u) = &app.updater {
+        app.install_when_ready = true;
+        u.download_pending();
+    }
+    if cancel_dl {
+        app.install_when_ready = false;
+        if let Some(u) = &app.updater {
+            u.cancel();
+        }
+    }
+    if retry_dl && let Some(u) = &app.updater {
+        u.check_mode(true);
     }
     if restart {
         app.restart_to_update(ui.ctx());

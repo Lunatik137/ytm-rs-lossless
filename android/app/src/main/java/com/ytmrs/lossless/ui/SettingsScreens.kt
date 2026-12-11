@@ -8,9 +8,11 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.*
@@ -28,10 +30,13 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.ytmrs.lossless.BuildConfig
 import com.ytmrs.lossless.R
 import com.ytmrs.lossless.data.*
 import com.ytmrs.lossless.player.AppUiState
 import com.ytmrs.lossless.player.PlayerViewModel
+import com.ytmrs.lossless.update.AppUpdateState
+import com.ytmrs.lossless.update.AppUpdater
 
 private data class SettingsCategory(
     val id: String,
@@ -49,7 +54,7 @@ private val CATEGORIES = listOf(
     SettingsCategory("themes", "Giao diện", "Chủ đề & Đổi màu động", "Đổi màu theo ảnh bìa, nền Mesh Kawarp, 6 preset", "theme color dynamic kawarp amoled mesh", Icons.Rounded.Palette),
     SettingsCategory("appearance", "Giao diện", "Hiển thị & Biểu tượng", "Badge chất lượng, giữ sáng màn hình, icon Warp", "appearance keep screen icon warp badge", Icons.Rounded.Tune),
     SettingsCategory("accounts", "Tài khoản & Nguồn", "Tài khoản & Nguồn nhạc", "Google YT Music, Spotify, Qobuz 24-bit, Monochrome, NetEase", "account login google spotify qobuz monochrome netease jiosaavn", Icons.Rounded.AccountCircle),
-    SettingsCategory("app", "Ứng dụng", "Tải xuống, Bộ nhớ & Thông tin", "Nhạc offline, xoá cache, lịch sử, phiên bản 0.4.5", "downloads storage cache history clear about version", Icons.Rounded.Storage)
+    SettingsCategory("app", "Ứng dụng", "Tải xuống, Cập nhật & Thông tin", "Nhạc offline, kiểm tra cập nhật, xóa cache, phiên bản ${BuildConfig.VERSION_NAME}", "downloads update version storage cache history clear about", Icons.Rounded.Storage)
 )
 
 @Composable
@@ -605,9 +610,122 @@ private fun SettingsDetailView(
                         }
                     }
                     item {
+                        SettingsLabel("Cập nhật ứng dụng")
+                        val upd = state.updateState
+                        val updContext = androidx.compose.ui.platform.LocalContext.current
+                        Surface(shape = RoundedCornerShape(14.dp), color = Color.White.copy(alpha = 0.06f)) {
+                            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                Text(
+                                    text = when (upd) {
+                                        AppUpdateState.Idle -> "Phiên bản hiện tại: v${BuildConfig.VERSION_NAME}"
+                                        AppUpdateState.Checking -> "Đang kiểm tra bản cập nhật mới…"
+                                        is AppUpdateState.UpToDate -> "Bạn đang dùng bản mới nhất (v${BuildConfig.VERSION_NAME})"
+                                        is AppUpdateState.Available -> "Có bản cập nhật: Spotube v${upd.release.version}"
+                                        is AppUpdateState.Downloading -> "Đang tải Spotube v${upd.release.version}… ${upd.percent}%"
+                                        is AppUpdateState.Verifying -> "Đang xác minh SHA-256 & chữ ký APK…"
+                                        is AppUpdateState.NeedsPermission -> "Cần cấp quyền cài ứng dụng từ Spotube để tiếp tục"
+                                        is AppUpdateState.Installing -> if (upd.awaitingSystemConfirm) {
+                                            "Đang chờ bạn xác nhận cài đặt trên màn hình hệ thống…"
+                                        } else {
+                                            "Đang chuẩn bị cài đặt Spotube v${upd.release.version}…"
+                                        }
+                                        is AppUpdateState.Error -> "Lỗi cập nhật: ${upd.message}"
+                                    },
+                                    color = if (upd is AppUpdateState.Error) Color(0xFFFF8A80) else Color.White,
+                                    fontSize = 13.5.sp,
+                                    fontWeight = FontWeight.Medium
+                                )
+                                when (upd) {
+                                    is AppUpdateState.Downloading -> {
+                                        LinearProgressIndicator(
+                                            progress = { (upd.percent / 100f).coerceIn(0f, 1f) },
+                                            modifier = Modifier.fillMaxWidth(),
+                                            color = accent
+                                        )
+                                        OutlinedButton(onClick = { vm.cancelUpdateDownload() }) {
+                                            Text("Hủy tải", color = Color.White)
+                                        }
+                                    }
+                                    is AppUpdateState.Checking, is AppUpdateState.Verifying, is AppUpdateState.Installing -> {
+                                        LinearProgressIndicator(modifier = Modifier.fillMaxWidth(), color = accent)
+                                    }
+                                    is AppUpdateState.Available -> {
+                                        if (upd.release.releaseNotes.isNotBlank()) {
+                                            Text(
+                                                text = upd.release.releaseNotes,
+                                                color = AppColors.TextSecondary,
+                                                fontSize = 12.sp,
+                                                maxLines = 5,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                            Button(
+                                                onClick = { vm.startUpdateDownload(upd.release) },
+                                                colors = ButtonDefaults.buttonColors(containerColor = accent)
+                                            ) {
+                                                Text("Cập nhật", color = Color.Black, fontWeight = FontWeight.Bold)
+                                            }
+                                            OutlinedButton(onClick = { vm.checkForUpdates(manual = true) }) {
+                                                Text("Kiểm tra lại", color = Color.White)
+                                            }
+                                        }
+                                    }
+                                    is AppUpdateState.NeedsPermission -> {
+                                        Button(
+                                            onClick = {
+                                                runCatching {
+                                                    updContext.startActivity(AppUpdater.createInstallPermissionIntent(updContext))
+                                                }
+                                            },
+                                            colors = ButtonDefaults.buttonColors(containerColor = accent)
+                                        ) {
+                                            Text("Mở cài đặt quyền cài APK", color = Color.Black, fontWeight = FontWeight.Bold)
+                                        }
+                                    }
+                                    is AppUpdateState.Error -> {
+                                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                            Button(
+                                                onClick = { vm.retryUpdate() },
+                                                colors = ButtonDefaults.buttonColors(containerColor = accent)
+                                            ) {
+                                                Text("Thử lại", color = Color.Black, fontWeight = FontWeight.Bold)
+                                            }
+                                            OutlinedButton(onClick = { vm.checkForUpdates(manual = true) }) {
+                                                Text("Kiểm tra lại", color = Color.White)
+                                            }
+                                        }
+                                    }
+                                    else -> {
+                                        Button(
+                                            onClick = { vm.checkForUpdates(manual = true) },
+                                            colors = ButtonDefaults.buttonColors(containerColor = accent)
+                                        ) {
+                                            Text("Kiểm tra cập nhật", color = Color.Black, fontWeight = FontWeight.Bold)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Spacer(Modifier.height(8.dp))
+                        ToggleTile(
+                            title = "Tự kiểm tra khi mở app",
+                            subtitle = "Giới hạn tối đa 6 giờ/lần trên kênh phát hành ổn định",
+                            checked = s.autoCheckUpdates,
+                            accent = accent
+                        ) { v -> vm.updateSettings { it.copy(autoCheckUpdates = v) } }
+                        Spacer(Modifier.height(8.dp))
+                        ToggleTile(
+                            title = "Tự động cài đặt bản cập nhật",
+                            subtitle = "Tự tải nền & gửi PackageInstaller (vẫn hỏi xác nhận nếu Android yêu cầu)",
+                            checked = s.autoInstallUpdates,
+                            accent = accent
+                        ) { v -> vm.updateSettings { it.copy(autoInstallUpdates = v) } }
+                    }
+                    item {
                         Surface(shape = RoundedCornerShape(14.dp), color = Color.White.copy(alpha = 0.05f)) {
                             Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                Text("Spotube Android v0.4.5", color = Color.White, fontWeight = FontWeight.Bold)
+                                Text("Spotube Android v${BuildConfig.VERSION_NAME}", color = Color.White, fontWeight = FontWeight.Bold)
                                 Text("Bản độc lập trên Android · Không cần kết nối PC.", color = AppColors.TextSecondary, fontSize = 12.5.sp)
                                 Text("InnerTube + Spotify Pathfinder + Monochrome/NetEase/JioSaavn FLAC + LRCLIB Karaoke", color = AppColors.TextSecondary, fontSize = 11.5.sp)
                             }
@@ -745,4 +863,151 @@ fun SingleLineSearchPill(
             }
         }
     }
+}
+
+@Composable
+fun AppUpdateDialog(
+    state: AppUpdateState,
+    accent: Color,
+    onStartUpdate: (com.ytmrs.lossless.update.ReleaseInfo) -> Unit,
+    onDismiss: () -> Unit,
+    onCancelDownload: () -> Unit,
+    onRetry: () -> Unit,
+    onOpenPermissionSettings: () -> Unit
+) {
+    val show = when (state) {
+        is AppUpdateState.Available -> !state.dismissed
+        is AppUpdateState.Downloading,
+        is AppUpdateState.Verifying,
+        is AppUpdateState.NeedsPermission,
+        is AppUpdateState.Installing,
+        is AppUpdateState.Error -> true
+        else -> false
+    }
+    if (!show) return
+
+    val release = when (state) {
+        is AppUpdateState.Available -> state.release
+        is AppUpdateState.Downloading -> state.release
+        is AppUpdateState.Verifying -> state.release
+        is AppUpdateState.NeedsPermission -> state.release
+        is AppUpdateState.Installing -> state.release
+        is AppUpdateState.Error -> state.release
+        else -> null
+    }
+
+    AlertDialog(
+        onDismissRequest = {
+            if (state !is AppUpdateState.Downloading && state !is AppUpdateState.Verifying) {
+                onDismiss()
+            }
+        },
+        containerColor = Color(0xFF14161D),
+        titleContentColor = Color.White,
+        textContentColor = Color.White,
+        title = {
+            Text(
+                text = if (release != null) "Có bản cập nhật v${release.version}" else "Lỗi cập nhật",
+                fontWeight = FontWeight.Bold
+            )
+        },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 320.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Text(
+                    text = "Phiên bản hiện tại: v${BuildConfig.VERSION_NAME}",
+                    color = AppColors.TextSecondary,
+                    fontSize = 12.5.sp
+                )
+                when (state) {
+                    is AppUpdateState.Available -> {
+                        val notes = state.release.releaseNotes.ifBlank { "Bản phát hành mới đã sẵn sàng để cài đặt." }
+                        Text(text = notes, color = Color.White.copy(alpha = 0.9f), fontSize = 13.5.sp)
+                    }
+                    is AppUpdateState.Downloading -> {
+                        Text(text = "Đang tải ${state.release.apkName} (${state.percent}%)…", fontSize = 13.5.sp)
+                        LinearProgressIndicator(
+                            progress = { (state.percent / 100f).coerceIn(0f, 1f) },
+                            modifier = Modifier.fillMaxWidth(),
+                            color = accent
+                        )
+                    }
+                    is AppUpdateState.Verifying -> {
+                        Text(text = "Đang xác minh SHA-256, package ID, versionCode và chữ ký…", fontSize = 13.5.sp)
+                        LinearProgressIndicator(modifier = Modifier.fillMaxWidth(), color = accent)
+                    }
+                    is AppUpdateState.NeedsPermission -> {
+                        Text(
+                            text = "Android yêu cầu bạn bật quyền \"Cài đặt ứng dụng không xác định\" cho Spotube trước khi tiếp tục.",
+                            fontSize = 13.5.sp
+                        )
+                    }
+                    is AppUpdateState.Installing -> {
+                        Text(
+                            text = if (state.awaitingSystemConfirm) {
+                                "Hệ thống đang hiển thị hộp thoại xác nhận cài đặt. Hãy chạm Cài đặt/Cập nhật để hoàn tất."
+                            } else {
+                                "Đang gửi gói cài đặt tới PackageInstaller…"
+                            },
+                            fontSize = 13.5.sp
+                        )
+                        LinearProgressIndicator(modifier = Modifier.fillMaxWidth(), color = accent)
+                    }
+                    is AppUpdateState.Error -> {
+                        Text(text = state.message, color = Color(0xFFFF8A80), fontSize = 13.5.sp)
+                    }
+                    else -> {}
+                }
+            }
+        },
+        confirmButton = {
+            when (state) {
+                is AppUpdateState.Available -> {
+                    Button(
+                        onClick = { onStartUpdate(state.release) },
+                        colors = ButtonDefaults.buttonColors(containerColor = accent)
+                    ) {
+                        Text("Cập nhật", color = Color.Black, fontWeight = FontWeight.Bold)
+                    }
+                }
+                is AppUpdateState.NeedsPermission -> {
+                    Button(
+                        onClick = onOpenPermissionSettings,
+                        colors = ButtonDefaults.buttonColors(containerColor = accent)
+                    ) {
+                        Text("Cấp quyền cài đặt", color = Color.Black, fontWeight = FontWeight.Bold)
+                    }
+                }
+                is AppUpdateState.Error -> {
+                    Button(
+                        onClick = onRetry,
+                        colors = ButtonDefaults.buttonColors(containerColor = accent)
+                    ) {
+                        Text("Thử lại", color = Color.Black, fontWeight = FontWeight.Bold)
+                    }
+                }
+                else -> {}
+            }
+        },
+        dismissButton = {
+            when (state) {
+                is AppUpdateState.Downloading -> {
+                    TextButton(onClick = onCancelDownload) {
+                        Text("Hủy tải", color = Color.White)
+                    }
+                }
+                is AppUpdateState.Verifying -> {}
+                else -> {
+                    TextButton(onClick = onDismiss) {
+                        Text("Để sau", color = AppColors.TextSecondary)
+                    }
+                }
+            }
+        }
+    )
 }

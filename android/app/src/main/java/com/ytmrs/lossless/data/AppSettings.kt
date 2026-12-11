@@ -78,7 +78,11 @@ data class AppSettings(
     val sourceMonochrome: Boolean = true,
     val sourceNetease: Boolean = true,
     val sourceQqMusic: Boolean = true,
-    val sourceJiosaavn: Boolean = true
+    val sourceJiosaavn: Boolean = true,
+
+    // 6. Updates
+    val autoCheckUpdates: Boolean = true,
+    val autoInstallUpdates: Boolean = false
 ) {
     fun clamped(): AppSettings = copy(
         playbackSpeed = playbackSpeed.coerceIn(0.75f, 2.0f),

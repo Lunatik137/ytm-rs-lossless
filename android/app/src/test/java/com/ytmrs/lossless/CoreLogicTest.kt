@@ -13,6 +13,7 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import org.junit.Assert.*
 import org.junit.Test
 import com.ytmrs.lossless.player.withLearnedGrid
+import kotlinx.coroutines.launch
 import java.io.File
 import java.nio.file.Files
 
@@ -910,5 +911,215 @@ class CoreLogicTest {
         assertFalse(com.ytmrs.lossless.player.PlayerViewModel.shouldTickAutoMixForMedia(null, "track-B"))
         assertFalse(com.ytmrs.lossless.player.PlayerViewModel.shouldTickAutoMixForMedia("track-B", null))
         assertTrue(com.ytmrs.lossless.player.PlayerViewModel.shouldTickAutoMixForMedia("track-B", "track-B"))
+    }
+
+    @Test
+    fun androidUpdaterSelectsStableReleaseVerifiesMetadataAndHandlesDownloadEdgeCases() {
+        val digestHex = "a".repeat(64)
+        val feedJson = """
+            [
+              {
+                "tag_name": "v9.9.9",
+                "draft": true,
+                "prerelease": false,
+                "body": "Draft build",
+                "assets": [{"name": "Spotube-9.9.9-android.apk", "browser_download_url": "https://example.invalid/draft.apk", "size": 100}]
+              },
+              {
+                "tag_name": "v0.4.8-rc.1",
+                "draft": false,
+                "prerelease": true,
+                "body": "Pre",
+                "assets": [{"name": "Spotube-0.4.8-rc.1-android.apk", "browser_download_url": "https://example.invalid/pre.apk", "size": 100}]
+              },
+              {
+                "tag_name": "v0.4.7",
+                "draft": false,
+                "prerelease": false,
+                "body": "Release notes 0.4.7",
+                "assets": [
+                  {"name": "Spotube-setup-0.4.7-win64.exe", "browser_download_url": "https://example.invalid/win.exe", "size": 200},
+                  {"name": "Spotube-0.4.7-android.apk", "browser_download_url": "https://example.invalid/apk", "size": 1234, "digest": "sha256:$digestHex"},
+                  {"name": "SHA256SUMS.txt", "browser_download_url": "https://example.invalid/sums", "size": 120}
+                ]
+              },
+              {
+                "tag_name": "v0.4.6",
+                "draft": false,
+                "prerelease": false,
+                "body": "Current",
+                "assets": [{"name": "Spotube-0.4.6-android.apk", "browser_download_url": "https://example.invalid/old.apk", "size": 1200}]
+              }
+            ]
+        """.trimIndent()
+
+        val selected = com.ytmrs.lossless.update.AppUpdater.selectLatestStableRelease(feedJson, "0.4.6")
+        assertNotNull(selected)
+        assertEquals("0.4.7", selected!!.version)
+        assertEquals("Spotube-0.4.7-android.apk", selected.apkName)
+        assertEquals(digestHex, selected.expectedSha256)
+        assertEquals("Release notes 0.4.7", selected.releaseNotes)
+        assertNull(com.ytmrs.lossless.update.AppUpdater.selectLatestStableRelease(feedJson, "0.4.7"))
+        assertNull(com.ytmrs.lossless.update.AppUpdater.selectLatestStableRelease(feedJson, "0.5.0"))
+
+        val sums = "$digestHex  Spotube-0.4.7-android.apk\n${"b".repeat(64)} *Spotube-setup-0.4.7-win64.exe\n"
+        assertEquals(digestHex, com.ytmrs.lossless.update.AppUpdater.parseSha256Sums(sums, "Spotube-0.4.7-android.apk"))
+
+        assertTrue(com.ytmrs.lossless.update.AppUpdater.shouldAutoCheck(1_000_000L, 0L, enabled = true))
+        assertFalse(com.ytmrs.lossless.update.AppUpdater.shouldAutoCheck(1_000_000L, 900_000L, enabled = true))
+        assertTrue(
+            com.ytmrs.lossless.update.AppUpdater.shouldAutoCheck(
+                nowMs = 900_000L + com.ytmrs.lossless.update.AppUpdater.AUTO_CHECK_INTERVAL_MS,
+                lastCheckMs = 900_000L,
+                enabled = true
+            )
+        )
+        assertFalse(com.ytmrs.lossless.update.AppUpdater.shouldAutoCheck(1_000_000_000L, 0L, enabled = false))
+
+        assertTrue(
+            com.ytmrs.lossless.update.AppUpdater.verifyApkMetadata(
+                apkPackageId = "com.ytmrs.lossless",
+                expectedPackageId = "com.ytmrs.lossless",
+                apkVersionCode = 47L,
+                currentVersionCode = 46L,
+                apkCertSha256s = setOf(digestHex),
+                installedCertSha256s = setOf(digestHex)
+            ).isSuccess
+        )
+        assertTrue(
+            com.ytmrs.lossless.update.AppUpdater.verifyApkMetadata(
+                "com.evil.clone", "com.ytmrs.lossless", 47L, 46L, setOf(digestHex), setOf(digestHex)
+            ).isFailure
+        )
+        assertTrue(
+            com.ytmrs.lossless.update.AppUpdater.verifyApkMetadata(
+                "com.ytmrs.lossless", "com.ytmrs.lossless", 46L, 46L, setOf(digestHex), setOf(digestHex)
+            ).isFailure
+        )
+        assertTrue(
+            com.ytmrs.lossless.update.AppUpdater.verifyApkMetadata(
+                "com.ytmrs.lossless", "com.ytmrs.lossless", 47L, 46L, setOf("f".repeat(64)), setOf(digestHex)
+            ).isFailure
+        )
+
+        // Mock HTTP server testing SHA-256 verification, missing checksum rejection, retry after network error, and cancel cleanup.
+        val payload = "mock-android-apk-bytes".toByteArray()
+        val md = java.security.MessageDigest.getInstance("SHA-256")
+        val payloadSha = md.digest(payload).joinToString("") { "%02x".format(it) }
+        val server = java.net.ServerSocket(0)
+        val port = server.localPort
+        val mode = java.util.concurrent.atomic.AtomicInteger(0) // 0=good, 1=bad_sha, 2=drop, 3=slow_cancel
+        val srvThread = Thread {
+            while (!server.isClosed) {
+                val sock = try { server.accept() } catch (_: Exception) { break }
+                try {
+                    val reader = sock.getInputStream().bufferedReader()
+                    val reqLine = reader.readLine().orEmpty()
+                    while (reader.readLine()?.isNotEmpty() == true) {}
+                    val out = sock.getOutputStream()
+                    val m = mode.get()
+                    if (reqLine.contains(" /sums ")) {
+                        val h = if (m == 1) "0".repeat(64) else payloadSha
+                        val body = "$h  Spotube-0.4.7-android.apk\n".toByteArray()
+                        out.write("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: ${body.size}\r\n\r\n".toByteArray())
+                        out.write(body)
+                    } else if (reqLine.contains(" /apk ")) {
+                        if (m == 2) {
+                            sock.close()
+                            continue
+                        }
+                        out.write("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: ${payload.size}\r\n\r\n".toByteArray())
+                        if (m == 3) {
+                            out.write(payload, 0, 4)
+                            out.flush()
+                            Thread.sleep(600)
+                        } else {
+                            out.write(payload)
+                        }
+                    }
+                    out.flush()
+                } catch (_: Exception) {
+                } finally {
+                    runCatching { sock.close() }
+                }
+            }
+        }
+        srvThread.start()
+
+        val tmpDir = Files.createTempDirectory("spotube-android-upd-test").toFile()
+        val http = OkHttpClient.Builder()
+            .retryOnConnectionFailure(false)
+            .connectionPool(okhttp3.ConnectionPool(0, 1, java.util.concurrent.TimeUnit.MILLISECONDS))
+            .build()
+        try {
+            val relWithSums = com.ytmrs.lossless.update.ReleaseInfo(
+                version = "0.4.7",
+                tagName = "v0.4.7",
+                releaseNotes = "notes",
+                htmlUrl = "",
+                apkName = "Spotube-0.4.7-android.apk",
+                apkUrl = "http://127.0.0.1:$port/apk",
+                apkSizeBytes = payload.size.toLong(),
+                expectedSha256 = null,
+                sha256SumsUrl = "http://127.0.0.1:$port/sums"
+            )
+            kotlinx.coroutines.runBlocking {
+                // Bad checksum fails & removes file.
+                mode.set(1)
+                val badRes = runCatching {
+                    com.ytmrs.lossless.update.AppUpdater.downloadAndVerifyFile(http, relWithSums, tmpDir, {})
+                }
+                assertTrue(badRes.isFailure)
+                assertFalse(File(tmpDir, relWithSums.apkName).exists())
+
+                // Network drop fails, then retry succeeds.
+                mode.set(2)
+                val netErr = runCatching {
+                    com.ytmrs.lossless.update.AppUpdater.downloadAndVerifyFile(http, relWithSums, tmpDir, {})
+                }
+                assertTrue(netErr.isFailure)
+
+                mode.set(0)
+                var lastPct = 0
+                val okFile = com.ytmrs.lossless.update.AppUpdater.downloadAndVerifyFile(http, relWithSums, tmpDir, { lastPct = it })
+                assertTrue(okFile.isFile)
+                assertEquals(100, lastPct)
+                assertEquals(payloadSha, com.ytmrs.lossless.update.AppUpdater.computeSha256(okFile))
+
+                // Missing SHA-256 fails.
+                val noShaRel = relWithSums.copy(expectedSha256 = null, sha256SumsUrl = null)
+                val noSha = runCatching {
+                    com.ytmrs.lossless.update.AppUpdater.downloadAndVerifyFile(http, noShaRel, tmpDir, {})
+                }
+                assertTrue(noSha.isFailure)
+
+                // Cancel mid-download removes .part and leaves no corrupt APK.
+                File(tmpDir, relWithSums.apkName).delete()
+                mode.set(3)
+                var capturedCall: okhttp3.Call? = null
+                val job = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
+                    com.ytmrs.lossless.update.AppUpdater.downloadAndVerifyFile(
+                        http = http,
+                        release = relWithSums,
+                        destDir = tmpDir,
+                        onProgress = {},
+                        onCallCreated = { capturedCall = it }
+                    )
+                }
+                val startWait = System.currentTimeMillis()
+                while (capturedCall == null && System.currentTimeMillis() - startWait < 3000L) {
+                    Thread.sleep(15)
+                }
+                Thread.sleep(50)
+                capturedCall?.cancel()
+                job.cancel()
+                runCatching { job.join() }
+                assertFalse(File(tmpDir, "${relWithSums.apkName}.part").exists())
+                assertFalse(File(tmpDir, relWithSums.apkName).exists())
+            }
+        } finally {
+            runCatching { server.close() }
+            tmpDir.deleteRecursively()
+        }
     }
 }

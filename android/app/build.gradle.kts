@@ -13,8 +13,8 @@ android {
         applicationId = "com.ytmrs.lossless"
         minSdk = 26
         targetSdk = 35
-        versionCode = 45
-        versionName = "0.4.5"
+        versionCode = 46
+        versionName = "0.4.6"
     }
 
     val releaseKeystorePath = System.getenv("ANDROID_KEYSTORE_PATH")

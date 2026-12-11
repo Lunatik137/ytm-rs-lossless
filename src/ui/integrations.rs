@@ -362,17 +362,27 @@ impl App {
             _ => self.update_checked.map_or(8.0, |t| t + 6.0 * 3600.0),
         };
         let due = now >= next && !matches!(u.state(), State::Ready { .. });
-        let enabled = self.auto_update && updatable() && dev_var("YTM_BACKGROUND").is_none_or(|_| dev_var("YTM_UPDATE_FORCE").is_some() || dev_var("YTM_UPDATE_FEED").is_some());
-        if enabled && due {
+        let can_check = updatable() && dev_var("YTM_BACKGROUND").is_none_or(|_| dev_var("YTM_UPDATE_FORCE").is_some() || dev_var("YTM_UPDATE_FEED").is_some());
+        if can_check && due {
             self.update_checked = Some(now);
-            u.check();
-        } else if enabled && !matches!(u.state(), State::Ready { .. }) {
+            u.check_mode(self.auto_update);
+        } else if can_check && !matches!(u.state(), State::Ready { .. }) {
             // An idle app doesn't repaint on its own: wake up when the next check is due.
             ctx.request_repaint_after(Duration::from_secs_f64((next - now).max(0.5) + 0.1));
         }
         match u.state() {
+            State::Ready { .. } if self.install_when_ready => {
+                self.install_when_ready = false;
+                self.notes_dialog = None;
+                self.restart_to_update(ctx);
+            }
             State::Ready { version, .. } if !self.update_announced => {
                 self.update_announced = true;
+                self.notes_dialog = Some(notes::NotesDialog { version, ready: true });
+            }
+            State::PendingDownload { version } if !self.update_announced && self.update_seen.as_ref() != Some(&version) => {
+                self.update_announced = true;
+                self.update_seen = Some(version.clone());
                 self.notes_dialog = Some(notes::NotesDialog { version, ready: true });
             }
             // A packaged copy (.deb, .rpm, Arch, Flatpak): once per version, not every launch (the sidebar keeps saying so).
@@ -380,6 +390,9 @@ impl App {
                 self.update_announced = true;
                 self.update_seen = Some(version.clone());
                 self.notes_dialog = Some(notes::NotesDialog { version, ready: true });
+            }
+            State::Failed(_) if self.install_when_ready => {
+                self.install_when_ready = false;
             }
             _ => {}
         }

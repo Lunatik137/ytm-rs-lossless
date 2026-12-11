@@ -136,6 +136,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       upgrade_compatible: ${{ steps.signing.outputs.upgrade_compatible }}
+      prev_tag: ${{ steps.signing.outputs.prev_tag }}
       old_sha256: ${{ steps.signing.outputs.old_sha256 }}
       new_sha256: ${{ steps.signing.outputs.new_sha256 }}
       signed_mode: ${{ steps.signing.outputs.signed_mode }}
@@ -219,6 +220,7 @@ jobs:
           fi
 
           echo "old_sha256=${OLD_SHA}" >> "$GITHUB_OUTPUT"
+          echo "prev_tag=${PREV_TAG:-none}" >> "$GITHUB_OUTPUT"
           echo "new_sha256=${NEW_SHA:-unknown}" >> "$GITHUB_OUTPUT"
           echo "upgrade_compatible=${COMPAT}" >> "$GITHUB_OUTPUT"
           echo "signed_mode=${ANDROID_SIGNED_MODE:-unknown}" >> "$GITHUB_OUTPUT"
@@ -267,6 +269,7 @@ jobs:
           VER="${{ needs.meta.outputs.version }}"
           SHA="${{ needs.meta.outputs.sha }}"
           ANDROID_OK="${{ needs.build-android.outputs.upgrade_compatible }}"
+          ANDROID_PREV_TAG="${{ needs.build-android.outputs.prev_tag }}"
           ANDROID_OLD_SHA="${{ needs.build-android.outputs.old_sha256 }}"
           ANDROID_NEW_SHA="${{ needs.build-android.outputs.new_sha256 }}"
           ANDROID_MODE="${{ needs.build-android.outputs.signed_mode }}"
@@ -283,7 +286,7 @@ jobs:
             STATUS_LINE="Published: Windows & Android build, test, and signing upgrade checks passed."
           else
             DRAFT="true"
-            STATUS_LINE="DRAFT: held in draft because Android APK signing certificate does not match previous release v0.4.4."
+            STATUS_LINE="DRAFT: held in draft because Android APK signing certificate does not match previous release ${ANDROID_PREV_TAG}."
           fi
           echo "draft=${DRAFT}" >> "$GITHUB_OUTPUT"
 
@@ -293,24 +296,23 @@ jobs:
           Commit: \`${SHA}\`
           Release Gate: **${STATUS_LINE}**
 
-          ### What's New in ${TAG} (Hybrid Smart Mix — Production Integration & Hardening)
-          - **Shared PCM Mixer & Unified Audio Clock (Android + PC/Rust Parity):**
-            - Replaced dual independent Android AudioTracks with a single-clock zero-allocation pipeline: \`PcmRingBuffer\` → 16-tap Blackman \`PolyphaseResampler\` → pitch-preserving \`WsolaTimeStretcher\` (±11 ms sub-bass search, < 1 cent error) → 3-band complementary \`DynamicMixEq\` (180 Hz Bass Swap, 3400 Hz Filter Sweep, 1400 Hz Vocal Pocket) → beat-synced \`EchoOutEffect\` → ITU-R BS.1770-5 \`TruePeakLimiter\` (-1.0 dBTP ceiling).
-            - Full Windows/Rust parity via \`src/audio/shared_mixer.rs\`, \`src/mix.rs\`, and \`src/audio.rs\`, preserving bit-perfect/native bypass when AutoMix is turned off.
-          - **Beat This! ONNX Runtime (FP16) & Downbeat/Meter/Phrase Decoding:**
-            - Integrated ONNX Beat/Downbeat inference (\`BeatThisRuntime.kt\`) under \`onnxRhythmAnalysis\` with SHA-256 caching, background priority + skip cancellation, and FP16 storage optimization (-46.9% size, -41.3% load time on emulator).
-            - Added Viterbi bar/meter decoding, half/double-time normalization, and multi-feature Foote SSM \`PhraseSegmenter\` supporting 4/8/16/32 bars across 4/4 and non-4/4 meters.
-          - **Vocal Protection, Smart Reorder 5 Journeys, Studio Mix & Stability:**
-            - Jamendo-trained \`VocalSvdModel\` + Vocal-Safe EQ, generalized energy/density fallback selection, 5 Energy Journeys (\`Balanced / Rise / Peak / Chill / Wave\`) with lock & undo, and Studio Mix Editor with presets, markers, and production DSP preview.
-            - Fixed Android MediaSession command routing during transitions and added \`StabilityTelemetry\` (0 underruns / 0 clipping across 8h soak & emulator stress tests).
+          > **Lưu ý bản chuyển tiếp (\`v0.4.6+\`):** Người dùng đang ở \`v0.4.5\` hoặc cũ hơn cần tải và cài đặt thủ công bản \`${TAG}\` một lần (cài đè trực tiếp, giữ nguyên dữ liệu/cấu hình). Từ \`v0.4.6\` trở đi, cả Windows và Android sẽ tự động kiểm tra, thông báo **"Có bản cập nhật"** và cập nhật ngay trong ứng dụng.
+
+          ### What's New in ${TAG}
+          - **Windows In-App Updater (\`src/update.rs\`, \`installer_win\`, \`Spotube-setup-${VER}-win64.exe\`, \`Spotube-portable-${VER}-win64.zip\`):**
+            - Fixed repository feed (\`Lunatik137/ytm-rs-lossless\`), CI asset names, Windows install detection (\`uninstall.exe\`), silent installer flags, strict SHA-256 verification (\`digest\` + \`SHA256SUMS.txt\`), background auto-update on exit/restart, and **"Cập nhật ngay"** / **"Để sau"** UI with error retry & cancellation.
+          - **Android Self-Updater (\`AppUpdater.kt\`, \`PackageInstaller\`, Settings):**
+            - Added rate-limited startup checks + manual **"Kiểm tra cập nhật"** in Settings, in-app update dialog with release notes and progress bar, mandatory verification of SHA-256, \`applicationId\`, \`versionCode\`, and signing certificate, plus \`PackageInstaller\` session handling (\`STATUS_PENDING_USER_ACTION\` and Unknown Sources permission guidance).
+          - **Hybrid Smart Mix & Playback Stability:**
+            - Fixed AutoMix post-handoff double-skip regression and preserved full Shared PCM Mixer / Beat This! ONNX / Vocal Protection / Studio Mix capabilities.
 
           ### Platform Upgrade & Signing Verification
           - **Windows (\`Spotube-setup-${VER}-win64.exe\` / \`Spotube-portable-${VER}-win64.zip\`):** Preserves \`UNINSTALL_KEY\`, \`%LOCALAPPDATA%\\ytm-rs-exp\`, and AppData settings/extensions; version updated cleanly to \`${VER}\`.
           - **Android (\`Spotube-${VER}-android.apk\`):**
             - Signing mode: \`${ANDROID_MODE}\`
-            - Previous release cert SHA-256: \`${ANDROID_OLD_SHA}\`
+            - Previous release (\`${ANDROID_PREV_TAG}\`) cert SHA-256: \`${ANDROID_OLD_SHA}\`
             - Current APK cert SHA-256: \`${ANDROID_NEW_SHA}\`
-            - Direct in-place upgrade over \`v0.4.4\` compatible: **${ANDROID_OK}** $( [[ "$ANDROID_OK" != "true" ]] && echo "(BLOCKED: \`v0.4.4\` was signed with an ephemeral GitHub runner debug keystore and no persistent keystore secret exists in repository secrets; installing over \`v0.4.4\` requires uninstalling the old APK or signing with the original key.)" )
+            - Direct in-place upgrade over \`${ANDROID_PREV_TAG}\` compatible: **${ANDROID_OK}**
           EOF
 
       - name: Create or Update GitHub Release

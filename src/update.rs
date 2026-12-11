@@ -60,9 +60,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use sha2::{Digest, Sha256};
 
-const ALL_RELEASES: &str = "https://api.github.com/repos/grapedjuice/ytm-rs/releases";
-const BY_TAG: &str = "https://api.github.com/repos/grapedjuice/ytm-rs/releases/tags/v";
-pub const RELEASES: &str = "https://github.com/grapedjuice/ytm-rs/releases";
+const ALL_RELEASES: &str = "https://api.github.com/repos/Lunatik137/ytm-rs-lossless/releases";
+const BY_TAG: &str = "https://api.github.com/repos/Lunatik137/ytm-rs-lossless/releases/tags/v";
+pub const RELEASES: &str = "https://github.com/Lunatik137/ytm-rs-lossless/releases";
 
 /// The first argument of the staged helper (see [`apply_main`]).
 const APPLY_FLAG: &str = "--apply-update";
@@ -77,10 +77,23 @@ const FAILED: &str = "install-failed.txt";
 type Notes = Arc<Mutex<std::collections::HashMap<String, Option<String>>>>;
 
 #[derive(Clone, Debug, PartialEq)]
+pub struct PendingRelease {
+    pub version: String,
+    pub tag: String,
+    pub asset_name: String,
+    pub url: String,
+    pub size: u64,
+    pub digest: Option<String>,
+    pub sums_url: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub enum State {
     Idle,
     Checking,
     UpToDate,
+    /// A newer version was detected while auto-download is disabled; awaiting user action.
+    PendingDownload { version: String },
     Downloading { version: String, percent: u8 },
     /// `installer` is the setup exe, or for the portable build the new ytm-rs.exe.
     Ready { version: String, installer: PathBuf },
@@ -103,6 +116,9 @@ pub struct Updater {
     downloads: Arc<Mutex<Option<Option<u64>>>>,
     /// The nightly channel, rather than stable.
     nightly: Arc<AtomicBool>,
+    cancel_flag: Arc<AtomicBool>,
+    pending: Arc<Mutex<Option<PendingRelease>>>,
+    feed_override: Option<String>,
 }
 
 /// What a nightly's version has between the base version and its build number.
@@ -124,6 +140,13 @@ pub fn is_nightly(version: &str) -> bool {
     version.contains(NIGHTLY)
 }
 
+/// Whether `dir` contains an installed Windows copy (Spotube's `uninstall.exe` or legacy `unins000.exe`)
+/// rather than a portable directory (`portable.txt`).
+pub(crate) fn has_windows_install_marker(dir: &Path) -> bool {
+    !dir.join("portable.txt").exists()
+        && (dir.join("uninstall.exe").exists() || dir.join("unins000.exe").exists())
+}
+
 /// Whether this copy was installed by the installer (which leaves its uninstaller
 /// beside the exe, or on Linux `install.sh` its `install.txt`), or on macOS runs from
 /// an app bundle that isn't the portable one, so it's safe to update in place.
@@ -138,8 +161,13 @@ pub fn installed() -> bool {
     if appimage_file().is_some() {
         return true;
     }
-    let marker = if cfg!(windows) { "unins000.exe" } else { "install.txt" };
-    exe.parent().is_some_and(|d| d.join(marker).exists())
+    if cfg!(windows) {
+        if portable_dir().is_some() {
+            return false;
+        }
+        return exe.parent().is_some_and(has_windows_install_marker);
+    }
+    exe.parent().is_some_and(|d| d.join("install.txt").exists())
 }
 
 /// Whether this copy was installed from the .deb, which marks it with `deb.txt` beside
@@ -287,6 +315,16 @@ pub(crate) fn bundle_of(exe: &Path) -> Option<&Path> {
     exe.ancestors().nth(3).filter(|a| a.extension().is_some_and(|x| x == "app"))
 }
 
+/// Windows asset filename produced by CI (`Spotube-setup-<ver>-win64.exe` / `Spotube-portable-<ver>-win64.zip`).
+pub(crate) fn windows_asset_name(version: &str, portable: bool, arch: &str) -> String {
+    let arch_tag = if arch == "aarch64" { "arm64" } else { "win64" };
+    if portable {
+        format!("Spotube-portable-{version}-{arch_tag}.zip")
+    } else {
+        format!("Spotube-setup-{version}-{arch_tag}.exe")
+    }
+}
+
 /// The release asset this copy updates from.
 fn asset_name(version: &str) -> String {
     let portable = portable_dir().is_some();
@@ -308,13 +346,15 @@ fn asset_name(version: &str) -> String {
         let kind = if portable { "portable-" } else { "" };
         return format!("ytm-rs-{kind}{version}-linux-{arch}.tar.gz");
     }
-    // ARM64 Windows builds have their own assets; x64 keeps the original names.
-    let (suffix, setup) = if cfg!(target_os = "macos") {
-        (format!("-macos-{arch}"), "dmg")
-    } else {
-        (if cfg!(target_arch = "aarch64") { "-arm64" } else { "" }.to_owned(), "exe")
-    };
-    if portable { format!("ytm-rs-portable-{version}{suffix}.zip") } else { format!("ytm-rs-setup-{version}{suffix}.{setup}") }
+    if cfg!(target_os = "macos") {
+        let suffix = format!("-macos-{arch}");
+        return if portable {
+            format!("Spotube-portable-{version}{suffix}.zip")
+        } else {
+            format!("Spotube-setup-{version}{suffix}.dmg")
+        };
+    }
+    windows_asset_name(version, portable, arch)
 }
 
 /// The portable build's folder: the download ships a `portable.txt` beside the exe
@@ -431,11 +471,11 @@ pub fn apply_main() -> bool {
             a.push(value);
             a
         };
+        let _ = scope;
         let status = Command::new(installer)
-            .args(["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART"])
-            .arg(scope)
-            .arg(arg("/DIR=", dir.as_os_str()))
-            .arg(arg("/LOG=", updates.join("install.log").as_os_str()))
+            .args(["--silent", "--no-launch"])
+            .arg(arg("--dir=", dir.as_os_str()))
+            .arg(arg("--log=", updates.join("install.log").as_os_str()))
             .status();
         // The next launch logs it (this process has no log of its own).
         let failed = match status {
@@ -530,18 +570,35 @@ impl Updater {
         // What the last install's helper left behind.
         #[cfg(windows)]
         let _ = std::fs::remove_file(dir.join(HELPER));
-        if let Ok(why) = std::fs::read_to_string(dir.join(FAILED)) {
-            log::warn!("update: the last update didn't install: {why} (see {})", dir.join("install.log").display());
+        let initial_state = if let Ok(why) = std::fs::read_to_string(dir.join(FAILED)) {
+            let trimmed = why.trim().to_owned();
+            log::warn!("update: the last update didn't install: {trimmed} (see {})", dir.join("install.log").display());
             let _ = std::fs::remove_file(dir.join(FAILED));
-        }
+            if trimmed.is_empty() { State::Idle } else { State::Failed(trimmed) }
+        } else {
+            State::Idle
+        };
         Self {
-            state: Arc::new(Mutex::new(State::Idle)),
+            state: Arc::new(Mutex::new(initial_state)),
             dir,
             wake: Arc::new(wake),
             notes: Default::default(),
             downloads: Default::default(),
             nightly: Arc::new(AtomicBool::new(nightly)),
+            cancel_flag: Arc::new(AtomicBool::new(false)),
+            pending: Default::default(),
+            feed_override: None,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_feed_for_test(&mut self, feed_url: String) {
+        self.feed_override = Some(feed_url);
+    }
+
+    #[allow(dead_code)]
+    pub fn pending_release(&self) -> Option<PendingRelease> {
+        self.pending.lock().unwrap().clone()
     }
 
     /// Switch channel. What was found or downloaded for the other one is dropped; a
@@ -637,11 +694,16 @@ impl Updater {
         None
     }
 
-    /// Check for a newer release and download it, in the background.
+    /// Check for a newer release in the background; when `auto_download` is true, also downloads & verifies it.
     pub fn check(&self) {
+        self.check_mode(true);
+    }
+
+    pub fn check_mode(&self, auto_download: bool) {
         if matches!(self.state(), State::Checking | State::Downloading { .. } | State::Ready { .. }) {
             return;
         }
+        self.cancel_flag.store(false, Relaxed);
         self.set(State::Checking);
         let this = self.clone();
         std::thread::spawn(move || {
@@ -651,7 +713,7 @@ impl Updater {
             };
             loop {
                 let nightly = this.nightly.load(Relaxed);
-                let result = rt.block_on(this.run(nightly));
+                let result = rt.block_on(this.run(nightly, auto_download));
                 // The channel changed while this ran: check again on the new one.
                 if this.nightly.load(Relaxed) != nightly {
                     continue;
@@ -662,6 +724,10 @@ impl Updater {
                         Some(&RateLimited(until)) => {
                             log::warn!("update check: GitHub's rate limit, trying again in {}s", until.saturating_duration_since(Instant::now()).as_secs());
                             this.set(State::RateLimited { until });
+                        }
+                        None if this.cancel_flag.load(Relaxed) => {
+                            let restored = this.pending.lock().unwrap().as_ref().map(|p| State::PendingDownload { version: p.version.clone() });
+                            this.set(restored.unwrap_or(State::Idle));
                         }
                         None => {
                             log::warn!("update check failed: {e:#}");
@@ -674,11 +740,51 @@ impl Updater {
         });
     }
 
-    async fn run(&self, nightly: bool) -> anyhow::Result<State> {
+    /// Download and verify the already-detected [`PendingRelease`] in the background.
+    pub fn download_pending(&self) {
+        let Some(pend) = self.pending.lock().unwrap().clone() else {
+            self.check_mode(true);
+            return;
+        };
+        if matches!(self.state(), State::Checking | State::Downloading { .. } | State::Ready { .. }) {
+            return;
+        }
+        self.cancel_flag.store(false, Relaxed);
+        self.set(State::Downloading { version: pend.version.clone(), percent: 0 });
+        let this = self.clone();
+        std::thread::spawn(move || {
+            let rt = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+                Ok(rt) => rt,
+                Err(e) => return this.set(State::Failed(e.to_string())),
+            };
+            match rt.block_on(this.download_release(&pend)) {
+                Ok(s) => this.set(s),
+                Err(e) if this.cancel_flag.load(Relaxed) => {
+                    let _ = e;
+                    this.set(State::PendingDownload { version: pend.version });
+                }
+                Err(e) => {
+                    log::warn!("update download failed: {e:#}");
+                    this.set(State::Failed(format!("{e:#}")));
+                }
+            }
+        });
+    }
+
+    /// Abort an in-flight download and restore `PendingDownload` (or `Idle`).
+    pub fn cancel(&self) {
+        self.cancel_flag.store(true, Relaxed);
+    }
+
+    async fn run(&self, nightly: bool, auto_download: bool) -> anyhow::Result<State> {
         let http = client()?;
         // The list, on stable too: GitHub's latest release is the one copies before 2.0.3
         // read, so it can stay the 2.0.3 that brings 2.0.2 back to 0.x while 0.x goes on.
-        let feed = std::env::var("YTM_UPDATE_FEED").unwrap_or_else(|_| format!("{ALL_RELEASES}?per_page=30"));
+        let feed = self
+            .feed_override
+            .clone()
+            .or_else(|| std::env::var("YTM_UPDATE_FEED").ok())
+            .unwrap_or_else(|| format!("{ALL_RELEASES}?per_page=30"));
         let feed: serde_json::Value = github_api(&http, &feed).await?.json().await?;
         let release = pick_release(feed, nightly).ok_or_else(|| anyhow::anyhow!("no releases found"))?;
         let tag = release["tag_name"].as_str().unwrap_or_default();
@@ -687,6 +793,7 @@ impl Updater {
         }
         let current = current_version();
         if !wanted(tag, &current, nightly) {
+            *self.pending.lock().unwrap() = None;
             log::info!("update: {current} is current (latest {tag}, {} channel)", if nightly { "nightly" } else { "stable" });
             return Ok(State::UpToDate);
         }
@@ -697,11 +804,13 @@ impl Updater {
             log::info!("update: {version} is out");
             return Ok(State::Available { url: format!("{RELEASES}/tag/{tag}"), version });
         }
-        let portable = portable_dir().is_some();
         let want = asset_name(&version);
         // A release published before its installer was built: nothing to install
         // yet, so this isn't an error. The next check picks it up.
-        let Some(asset) = release["assets"].as_array().and_then(|a| a.iter().find(|x| x["name"] == want.as_str())) else {
+        let Some(assets) = release["assets"].as_array() else {
+            return Ok(State::UpToDate);
+        };
+        let Some(asset) = assets.iter().find(|x| x["name"] == want.as_str()) else {
             log::info!("update: release {tag} has no {want} yet");
             return Ok(State::UpToDate);
         };
@@ -710,24 +819,53 @@ impl Updater {
             log::info!("update: {version} is out");
             return Ok(State::Available { version, url: url.to_owned() });
         }
-        let size = asset["size"].as_u64().unwrap_or(0);
+        let sums_url = assets
+            .iter()
+            .find(|x| x["name"] == "SHA256SUMS.txt")
+            .and_then(|x| x["browser_download_url"].as_str())
+            .map(str::to_owned);
+        let pend = PendingRelease {
+            version: version.clone(),
+            tag: tag.to_owned(),
+            asset_name: want,
+            url: url.to_owned(),
+            size: asset["size"].as_u64().unwrap_or(0),
+            digest: asset_sha256(asset),
+            sums_url,
+        };
+        *self.pending.lock().unwrap() = Some(pend.clone());
+        if !auto_download {
+            return Ok(State::PendingDownload { version });
+        }
+        self.download_release(&pend).await
+    }
+
+    async fn download_release(&self, pend: &PendingRelease) -> anyhow::Result<State> {
+        let http = client()?;
+        let portable = portable_dir().is_some();
+        let size = pend.size;
         std::fs::create_dir_all(&self.dir)?;
-        let path = self.dir.join(&want);
+        let path = self.dir.join(&pend.asset_name);
         if std::fs::metadata(&path).map(|m| m.len()).ok() != Some(size) || size == 0 {
-            log::info!("update: downloading {version} ({size} bytes)");
-            self.set(State::Downloading { version: version.clone(), percent: 0 });
-            let mut resp = http.get(url).send().await?.error_for_status()?;
+            log::info!("update: downloading {} ({} bytes)", pend.version, size);
+            self.set(State::Downloading { version: pend.version.clone(), percent: 0 });
+            let mut resp = http.get(&pend.url).send().await?.error_for_status()?;
             // Stream to a file beside, then rename, so a half-written file is never taken as ready.
             let part = path.with_extension("part");
             let mut file = std::io::BufWriter::new(std::fs::File::create(&part)?);
             let (mut got, mut shown) = (0u64, 0u8);
             while let Some(chunk) = resp.chunk().await? {
+                if self.cancel_flag.load(Relaxed) {
+                    drop(file);
+                    let _ = std::fs::remove_file(&part);
+                    anyhow::bail!("download cancelled");
+                }
                 std::io::Write::write_all(&mut file, &chunk)?;
                 got += chunk.len() as u64;
                 let percent = (got * 100).checked_div(size).map_or(0, |p| p.min(100) as u8);
                 if percent != shown {
                     shown = percent;
-                    self.set(State::Downloading { version: version.clone(), percent });
+                    self.set(State::Downloading { version: pend.version.clone(), percent });
                 }
             }
             std::io::Write::flush(&mut file)?;
@@ -738,17 +876,18 @@ impl Updater {
             }
             std::fs::rename(&part, &path)?;
         }
-        // Against the hash GitHub's API gives for the asset, a download kept from an
-        // earlier check too: the right size doesn't say the file is the release's.
-        match asset_sha256(asset) {
-            Some(sum) => {
-                let got = file_sha256(&path)?;
-                if got != sum {
-                    let _ = std::fs::remove_file(&path);
-                    anyhow::bail!("{want}'s SHA-256 is {got}, not {sum}");
-                }
+        // Verify SHA-256 strictly against GitHub's `digest` and/or `SHA256SUMS.txt`.
+        let expected = match resolve_expected_sha256(&http, pend.digest.as_deref(), pend.sums_url.as_deref(), &pend.asset_name).await {
+            Ok(sum) => sum,
+            Err(e) => {
+                let _ = std::fs::remove_file(&path);
+                return Err(e);
             }
-            None => log::warn!("update: release {tag} gives no SHA-256 for {want}, so it isn't checked"),
+        };
+        let got = file_sha256(&path)?;
+        if got != expected {
+            let _ = std::fs::remove_file(&path);
+            anyhow::bail!("{}'s SHA-256 is {got}, not {expected}", pend.asset_name);
         }
         // Old downloads are no longer needed.
         if let Ok(rd) = std::fs::read_dir(&self.dir) {
@@ -759,7 +898,7 @@ impl Updater {
                 }
             }
         }
-        let unpacked = self.dir.join(format!("ytm-rs-{version}"));
+        let unpacked = self.dir.join(format!("ytm-rs-{}", pend.version));
         let ready = if cfg!(target_os = "macos") && !portable {
             open_dmg(&path, &unpacked)?
         } else if appimage_file().is_some() {
@@ -770,8 +909,8 @@ impl Updater {
         } else {
             path
         };
-        log::info!("update: {version} ready at {}", ready.display());
-        Ok(State::Ready { version, installer: ready })
+        log::info!("update: {} ready at {}", pend.version, ready.display());
+        Ok(State::Ready { version: pend.version.clone(), installer: ready })
     }
 
     /// Run the downloaded installer silently once this process has exited, then
@@ -999,9 +1138,61 @@ fn unzip_exe(zip: &Path, dir: &Path) -> anyhow::Result<PathBuf> {
 }
 
 /// A release asset's SHA-256 as GitHub's API gives it (`"digest": "sha256:<hex>"`), in
-/// lowercase hex.
+/// lowercase hex. Full 64-digit validation is enforced in [`resolve_expected_sha256`].
 pub(crate) fn asset_sha256(asset: &serde_json::Value) -> Option<String> {
-    asset["digest"].as_str()?.strip_prefix("sha256:").map(str::to_ascii_lowercase)
+    let hex = asset["digest"].as_str()?.strip_prefix("sha256:")?.to_ascii_lowercase();
+    (!hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit())).then_some(hex)
+}
+
+/// Parses a `SHA256SUMS.txt` manifest and extracts the 64-char hex digest for `file_name`.
+pub(crate) fn parse_sha256sums(text: &str, file_name: &str) -> Option<String> {
+    let want_base = Path::new(file_name).file_name()?.to_str()?;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let Some((hash, rest)) = trimmed.split_once(char::is_whitespace) else { continue };
+        let hex = hash.trim().to_ascii_lowercase();
+        if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            continue;
+        }
+        let name = rest.trim().trim_start_matches('*');
+        let base = Path::new(name).file_name().and_then(|s| s.to_str()).unwrap_or(name);
+        if base == want_base {
+            return Some(hex);
+        }
+    }
+    None
+}
+
+async fn resolve_expected_sha256(
+    http: &reqwest::Client,
+    digest: Option<&str>,
+    sums_url: Option<&str>,
+    asset_name: &str,
+) -> anyhow::Result<String> {
+    let valid_digest = digest.filter(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit())).map(str::to_ascii_lowercase);
+    if let Some(url) = sums_url {
+        match http.get(url).send().await.and_then(|r| r.error_for_status()) {
+            Ok(resp) => {
+                let text = resp.text().await.unwrap_or_default();
+                if let Some(from_sums) = parse_sha256sums(&text, asset_name) {
+                    if let Some(d) = &valid_digest
+                        && *d != from_sums
+                    {
+                        anyhow::bail!("checksum conflict for {asset_name}: API digest {d} != SHA256SUMS.txt {from_sums}");
+                    }
+                    return Ok(from_sums);
+                }
+            }
+            Err(e) if valid_digest.is_none() => {
+                anyhow::bail!("couldn't download SHA256SUMS.txt to verify {asset_name}: {e}");
+            }
+            Err(_) => {}
+        }
+    }
+    valid_digest.ok_or_else(|| anyhow::anyhow!("release gives no SHA-256 checksum for {asset_name}"))
 }
 
 fn file_sha256(path: &Path) -> std::io::Result<String> {
@@ -1376,5 +1567,196 @@ name=io.github.grapedjuice.ytm-rs
             let later = feed(&[release("v0.4.2-nightly.20261210", true), release("v0.4.1", false)]);
             assert_eq!(update(&later, "0.4.0-nightly.20261126", true).as_deref(), Some("v0.4.2-nightly.20261210"));
         }
+    }
+
+    #[test]
+    fn windows_asset_names_and_markers_match_ci() {
+        assert_eq!(super::windows_asset_name("0.4.6", false, "x86_64"), "Spotube-setup-0.4.6-win64.exe");
+        assert_eq!(super::windows_asset_name("0.4.6", true, "x86_64"), "Spotube-portable-0.4.6-win64.zip");
+        assert_eq!(super::windows_asset_name("0.4.6", false, "aarch64"), "Spotube-setup-0.4.6-arm64.exe");
+        assert_eq!(super::windows_asset_name("0.4.6", true, "aarch64"), "Spotube-portable-0.4.6-arm64.zip");
+        assert!(super::ALL_RELEASES.contains("Lunatik137/ytm-rs-lossless"));
+        assert!(super::RELEASES.contains("Lunatik137/ytm-rs-lossless"));
+
+        let dir = std::env::temp_dir().join(format!("spotube-win-marker-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(!super::has_windows_install_marker(&dir));
+        std::fs::write(dir.join("uninstall.exe"), b"").unwrap();
+        assert!(super::has_windows_install_marker(&dir));
+        std::fs::write(dir.join("portable.txt"), b"").unwrap();
+        assert!(!super::has_windows_install_marker(&dir));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_sha256sums_parses_ci_output_and_rejects_bad_entries() {
+        let h = "a".repeat(64);
+        let h2 = "B".repeat(64);
+        let sums = format!(
+            "{h}  Spotube-setup-0.4.6-win64.exe\n{h2} *Spotube-0.4.6-android.apk\nbadhash  Spotube-portable-0.4.6-win64.zip\n"
+        );
+        assert_eq!(super::parse_sha256sums(&sums, "Spotube-setup-0.4.6-win64.exe").as_deref(), Some(h.as_str()));
+        assert_eq!(super::parse_sha256sums(&sums, "Spotube-0.4.6-android.apk").as_deref(), Some("b".repeat(64).as_str()));
+        assert_eq!(super::parse_sha256sums(&sums, "Spotube-portable-0.4.6-win64.zip"), None);
+        assert_eq!(super::parse_sha256sums(&sums, "missing.exe"), None);
+    }
+
+    #[test]
+    fn mock_server_update_flow_verifies_checksum_cancel_and_retry() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let asset_name = super::asset_name("9.9.9");
+        let valid_payload = b"spotube-mock-installer-payload".to_vec();
+        let mut hasher = sha2::Sha256::new();
+        use sha2::Digest;
+        hasher.update(&valid_payload);
+        let valid_sha = format!("{:x}", hasher.finalize());
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mode = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        // mode: 0 = bad checksum, 1 = drop connection (network error), 2 = valid checksum, 3 = slow cancel
+        let mode_srv = mode.clone();
+        let asset_srv = asset_name.clone();
+        let payload_srv = valid_payload.clone();
+        let sha_srv = valid_sha.clone();
+        let srv = std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mode_srv = mode_srv.clone();
+                let asset_srv = asset_srv.clone();
+                let payload_srv = payload_srv.clone();
+                let sha_srv = sha_srv.clone();
+                let quit_req = {
+                    let mut stream = stream;
+                    let mut buf = [0u8; 2048];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                    let first_line = req.lines().next().unwrap_or("").to_owned();
+                    let path = first_line.split_whitespace().nth(1).unwrap_or("/").to_owned();
+                    if path == "/quit" {
+                        let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+                        let _ = stream.flush();
+                        true
+                    } else {
+                        std::thread::spawn(move || {
+                            let cur_mode = mode_srv.load(std::sync::atomic::Ordering::Relaxed);
+                            if path.starts_with("/releases") {
+                                if cur_mode == 1 {
+                                    let _ = stream.shutdown(std::net::Shutdown::Both);
+                                    return;
+                                }
+                                let sums_entry = if cur_mode == 0 { "0".repeat(64) } else { sha_srv.clone() };
+                                let body = serde_json::json!([{
+                                    "tag_name": "v9.9.9",
+                                    "draft": false,
+                                    "prerelease": false,
+                                    "body": "Test release notes",
+                                    "assets": [
+                                        {
+                                            "name": asset_srv,
+                                            "size": payload_srv.len(),
+                                            "browser_download_url": format!("http://{addr}/download")
+                                        },
+                                        {
+                                            "name": "SHA256SUMS.txt",
+                                            "size": sums_entry.len() + asset_srv.len() + 3,
+                                            "browser_download_url": format!("http://{addr}/sums")
+                                        }
+                                    ]
+                                }]).to_string();
+                                let hdr = format!(
+                                    "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                                    body.len()
+                                );
+                                let _ = stream.write_all(hdr.as_bytes());
+                                let _ = stream.write_all(body.as_bytes());
+                            } else if path == "/sums" {
+                                let sums_entry = if cur_mode == 0 { "0".repeat(64) } else { sha_srv.clone() };
+                                let body = format!("{sums_entry}  {asset_srv}\n");
+                                let hdr = format!("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n", body.len());
+                                let _ = stream.write_all(hdr.as_bytes());
+                                let _ = stream.write_all(body.as_bytes());
+                            } else if path == "/download" {
+                                let hdr = format!("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n", payload_srv.len());
+                                let _ = stream.write_all(hdr.as_bytes());
+                                if cur_mode == 3 {
+                                    let _ = stream.write_all(&payload_srv[..4]);
+                                    let _ = stream.flush();
+                                    std::thread::sleep(Duration::from_millis(600));
+                                } else {
+                                    let _ = stream.write_all(&payload_srv);
+                                }
+                            }
+                            let _ = stream.flush();
+                        });
+                        false
+                    }
+                };
+                if quit_req {
+                    break;
+                }
+            }
+        });
+
+        let root = std::env::temp_dir().join(format!("spotube-update-mock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut updater = super::Updater::new(&root, false, || {});
+        updater.set_feed_for_test(format!("http://{addr}/releases"));
+
+        let wait_until = |pred: &dyn Fn(&super::State) -> bool| {
+            let start = std::time::Instant::now();
+            loop {
+                let st = updater.state();
+                if pred(&st) {
+                    return st;
+                }
+                assert!(start.elapsed() < Duration::from_secs(10), "timed out in state {st:?}");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+
+        // 1. Check with auto_download = false stops at PendingDownload.
+        updater.check_mode(false);
+        let st = wait_until(&|s| !matches!(s, super::State::Checking));
+        assert_eq!(st, super::State::PendingDownload { version: "9.9.9".to_owned() });
+        assert_eq!(updater.pending_release().as_ref().map(|p| p.version.as_str()), Some("9.9.9"));
+
+        // 2. Mode 0 (checksum mismatch) rejects & deletes downloaded file.
+        updater.download_pending();
+        let st = wait_until(&|s| matches!(s, super::State::Failed(_)));
+        assert!(matches!(st, super::State::Failed(ref msg) if msg.contains("SHA-256")), "unexpected {st:?}");
+        assert!(!root.join("updates").join(&asset_name).exists());
+
+        // 3. Mode 1 (network error) fails, then mode 2 retry succeeds to Ready (on non-portable installer).
+        mode.store(1, std::sync::atomic::Ordering::Relaxed);
+        updater.check_mode(true);
+        let st = wait_until(&|s| matches!(s, super::State::Failed(_)));
+        assert!(matches!(st, super::State::Failed(_)));
+
+        // 4. Mode 3 (cancel during slow download) cleans .part and restores PendingDownload.
+        mode.store(3, std::sync::atomic::Ordering::Relaxed);
+        updater.check_mode(false);
+        wait_until(&|s| matches!(s, super::State::PendingDownload { .. }));
+        updater.download_pending();
+        wait_until(&|s| matches!(s, super::State::Downloading { .. }));
+        updater.cancel();
+        let st = wait_until(&|s| matches!(s, super::State::PendingDownload { .. } | super::State::Idle));
+        assert_eq!(st, super::State::PendingDownload { version: "9.9.9".to_owned() });
+
+        if super::portable_dir().is_none() {
+            // 5. Mode 2 succeeds with valid SHA256SUMS.txt on installer mode.
+            mode.store(2, std::sync::atomic::Ordering::Relaxed);
+            updater.download_pending();
+            let st = wait_until(&|s| matches!(s, super::State::Ready { .. } | super::State::Failed(_)));
+            assert!(matches!(st, super::State::Ready { ref version, .. } if version == "9.9.9"), "got {st:?}");
+        }
+
+        if let Ok(mut quit) = std::net::TcpStream::connect(addr) {
+            let _ = quit.write_all(b"GET /quit HTTP/1.1\r\n\r\n");
+        }
+        let _ = srv.join();
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -15,6 +15,7 @@ import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
 import com.google.common.util.concurrent.MoreExecutors
 import com.ytmrs.lossless.data.*
+import com.ytmrs.lossless.update.*
 import com.ytmrs.lossless.ui.ArtworkPalette
 import com.ytmrs.lossless.ui.basePaletteFor
 import com.ytmrs.lossless.ui.extractArtworkPalette
@@ -138,7 +139,11 @@ data class AppUiState(
     val sleepTimerRemainingMs: Long = 0L,
     val sleepAfterCurrentTrack: Boolean = false,
     val abLoopStartMs: Long? = null,
-    val abLoopEndMs: Long? = null
+    val abLoopEndMs: Long? = null,
+
+    // App Self-Update state
+    val updateState: AppUpdateState = AppUpdateState.Idle,
+    val lastUpdateCheckMs: Long = 0L
 ) {
     val repeatOne: Boolean get() = repeat == QueueRepeat.TRACK
 
@@ -220,6 +225,12 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     private var probeJob: Job? = null
     private var paletteJob: Job? = null
     private var translateJob: Job? = null
+    private var updateCheckJob: Job? = null
+    private var updateDownloadJob: Job? = null
+    private var activeUpdateCall: okhttp3.Call? = null
+    private var lastDownloadedApk: java.io.File? = null
+    private val _pendingInstallConfirmIntent = MutableStateFlow<android.content.Intent?>(null)
+    val pendingInstallConfirmIntent: StateFlow<android.content.Intent?> = _pendingInstallConfirmIntent.asStateFlow()
     private val downloadJobs = HashMap<String, Job>()
     private val playSeq = AtomicLong(0L)
     private var activePlaySeq = 0L
@@ -297,6 +308,8 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         startTicker()
         refreshDownloads()
         refreshAll()
+        observeInstallCallbacks()
+        scheduleInitialUpdateCheck()
     }
 
     private fun restorePreferencesAndCaches() {
@@ -362,6 +375,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         _ui.update {
             it.copy(
                 settings = loadedSettings,
+                lastUpdateCheckMs = prefs.getLong("last_update_check_ms", 0L),
                 artworkPalette = basePaletteFor(PlatformMode.YOUTUBE, loadedSettings.themePreset),
                 ytmSignedIn = ytm.isSignedIn,
                 spotifySignedIn = spotify.isSignedIn,
@@ -2349,6 +2363,260 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
 
     fun dismissError() {
         _ui.update { it.copy(error = null) }
+    }
+
+    private fun observeInstallCallbacks() {
+        viewModelScope.launch {
+            UpdateInstallBus.events.collect { ev ->
+                val activeRelease = when (val st = _ui.value.updateState) {
+                    is AppUpdateState.Installing -> st.release
+                    is AppUpdateState.NeedsPermission -> st.release
+                    is AppUpdateState.Available -> st.release
+                    else -> null
+                }
+                when (ev) {
+                    is InstallCallbackEvent.PendingUserAction -> {
+                        _pendingInstallConfirmIntent.value = ev.confirmIntent
+                        if (activeRelease != null) {
+                            _ui.update {
+                                it.copy(
+                                    updateState = AppUpdateState.Installing(
+                                        release = activeRelease,
+                                        awaitingSystemConfirm = true
+                                    )
+                                )
+                            }
+                        }
+                    }
+                    is InstallCallbackEvent.Success -> {
+                        lastDownloadedApk?.delete()
+                        lastDownloadedApk = null
+                        _pendingInstallConfirmIntent.value = null
+                        _ui.update {
+                            it.copy(
+                                updateState = AppUpdateState.UpToDate(System.currentTimeMillis()),
+                                statusMessage = "Cập nhật ứng dụng thành công"
+                            )
+                        }
+                    }
+                    is InstallCallbackEvent.Aborted -> {
+                        _pendingInstallConfirmIntent.value = null
+                        _ui.update {
+                            it.copy(
+                                updateState = activeRelease?.let { rel -> AppUpdateState.Available(rel, dismissed = true) }
+                                    ?: AppUpdateState.Error(ev.message, null)
+                            )
+                        }
+                    }
+                    is InstallCallbackEvent.Failed -> {
+                        _pendingInstallConfirmIntent.value = null
+                        _ui.update {
+                            it.copy(updateState = AppUpdateState.Error(ev.message, activeRelease))
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun scheduleInitialUpdateCheck() {
+        viewModelScope.launch {
+            delay(2_500L)
+            val st = _ui.value
+            val now = System.currentTimeMillis()
+            if (AppUpdater.shouldAutoCheck(now, st.lastUpdateCheckMs, st.settings.autoCheckUpdates)) {
+                checkForUpdates(manual = false)
+            }
+        }
+    }
+
+    fun checkForUpdates(manual: Boolean = true) {
+        val currentState = _ui.value.updateState
+        if (currentState is AppUpdateState.Checking ||
+            currentState is AppUpdateState.Downloading ||
+            currentState is AppUpdateState.Verifying ||
+            currentState is AppUpdateState.Installing
+        ) return
+
+        updateCheckJob?.cancel()
+        updateCheckJob = viewModelScope.launch {
+            _ui.update { it.copy(updateState = AppUpdateState.Checking) }
+            val result = runCatching {
+                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    AppUpdater.fetchLatestRelease(http)
+                }
+            }
+            val now = System.currentTimeMillis()
+            result.onSuccess { rel ->
+                prefs.edit().putLong("last_update_check_ms", now).apply()
+                if (rel == null) {
+                    _ui.update {
+                        it.copy(
+                            lastUpdateCheckMs = now,
+                            updateState = AppUpdateState.UpToDate(now)
+                        )
+                    }
+                } else {
+                    _ui.update {
+                        it.copy(
+                            lastUpdateCheckMs = now,
+                            updateState = AppUpdateState.Available(rel, dismissed = false)
+                        )
+                    }
+                    if (!manual && _ui.value.settings.autoInstallUpdates) {
+                        startUpdateDownload(rel)
+                    }
+                }
+            }.onFailure { e ->
+                if (e is CancellationException) return@onFailure
+                if (manual) {
+                    _ui.update {
+                        it.copy(
+                            updateState = AppUpdateState.Error(
+                                "Không thể kiểm tra cập nhật: ${e.message ?: "lỗi mạng"}",
+                                null
+                            )
+                        )
+                    }
+                } else {
+                    _ui.update { it.copy(updateState = AppUpdateState.Idle) }
+                }
+            }
+        }
+    }
+
+    fun startUpdateDownload(release: ReleaseInfo) {
+        if (updateDownloadJob?.isActive == true) return
+        updateDownloadJob = viewModelScope.launch {
+            val ctx = getApplication<Application>()
+            val destDir = java.io.File(ctx.cacheDir, "updates")
+            _ui.update { it.copy(updateState = AppUpdateState.Downloading(release, 0)) }
+            val downloaded = runCatching {
+                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    val file = AppUpdater.downloadAndVerifyFile(
+                        http = http,
+                        release = release,
+                        destDir = destDir,
+                        onProgress = { pct ->
+                            _ui.update { st ->
+                                if (st.updateState is AppUpdateState.Downloading) {
+                                    st.copy(updateState = AppUpdateState.Downloading(release, pct))
+                                } else st
+                            }
+                        },
+                        onCallCreated = { call -> activeUpdateCall = call }
+                    )
+                    _ui.update { it.copy(updateState = AppUpdateState.Verifying(release)) }
+                    val verifyRes = AppUpdater.verifyDownloadedApk(ctx, file)
+                    verifyRes.getOrElse { err ->
+                        file.delete()
+                        throw err
+                    }
+                    file
+                }
+            }
+            activeUpdateCall = null
+            downloaded.onSuccess { apkFile ->
+                lastDownloadedApk = apkFile
+                if (!AppUpdater.canRequestPackageInstalls(ctx)) {
+                    _ui.update {
+                        it.copy(updateState = AppUpdateState.NeedsPermission(release, apkFile.absolutePath))
+                    }
+                    return@onSuccess
+                }
+                launchPackageInstaller(ctx, release, apkFile)
+            }.onFailure { e ->
+                if (e is CancellationException) {
+                    _ui.update { it.copy(updateState = AppUpdateState.Available(release, dismissed = true)) }
+                    return@onFailure
+                }
+                _ui.update {
+                    it.copy(
+                        updateState = AppUpdateState.Error(
+                            e.message ?: "Tải hoặc xác minh bản cập nhật thất bại",
+                            release
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    private fun launchPackageInstaller(ctx: Application, release: ReleaseInfo, apkFile: java.io.File) {
+        viewModelScope.launch {
+            _ui.update { it.copy(updateState = AppUpdateState.Installing(release, awaitingSystemConfirm = false)) }
+            val res = runCatching {
+                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    AppUpdater.commitPackageInstallerSession(
+                        context = ctx,
+                        apkFile = apkFile,
+                        autoInstall = _ui.value.settings.autoInstallUpdates
+                    )
+                }
+            }
+            res.onFailure { e ->
+                _ui.update {
+                    it.copy(
+                        updateState = AppUpdateState.Error(
+                            "Không thể khởi chạy trình cài đặt: ${e.message ?: "lỗi hệ thống"}",
+                            release
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    fun cancelUpdateDownload() {
+        activeUpdateCall?.cancel()
+        activeUpdateCall = null
+        updateDownloadJob?.cancel()
+        updateDownloadJob = null
+        val cur = _ui.value.updateState
+        if (cur is AppUpdateState.Downloading) {
+            _ui.update { it.copy(updateState = AppUpdateState.Available(cur.release, dismissed = true)) }
+        }
+    }
+
+    fun dismissUpdateDialog() {
+        when (val st = _ui.value.updateState) {
+            is AppUpdateState.Available -> _ui.update { it.copy(updateState = st.copy(dismissed = true)) }
+            is AppUpdateState.Error -> _ui.update {
+                it.copy(updateState = st.release?.let { r -> AppUpdateState.Available(r, dismissed = true) } ?: AppUpdateState.Idle)
+            }
+            is AppUpdateState.NeedsPermission -> _ui.update {
+                it.copy(updateState = AppUpdateState.Available(st.release, dismissed = true))
+            }
+            else -> {}
+        }
+    }
+
+    fun retryUpdate() {
+        when (val st = _ui.value.updateState) {
+            is AppUpdateState.Error -> {
+                val rel = st.release
+                if (rel != null) startUpdateDownload(rel) else checkForUpdates(manual = true)
+            }
+            is AppUpdateState.Available -> startUpdateDownload(st.release)
+            else -> checkForUpdates(manual = true)
+        }
+    }
+
+    fun onReturnFromInstallPermissionSettings() {
+        val st = _ui.value.updateState as? AppUpdateState.NeedsPermission ?: return
+        val ctx = getApplication<Application>()
+        if (AppUpdater.canRequestPackageInstalls(ctx)) {
+            val file = java.io.File(st.apkPath)
+            if (file.isFile) {
+                launchPackageInstaller(ctx, st.release, file)
+            } else {
+                startUpdateDownload(st.release)
+            }
+        }
+    }
+
+    fun consumePendingInstallConfirmIntent() {
+        _pendingInstallConfirmIntent.value = null
     }
 
     override fun onCleared() {
