@@ -64,6 +64,13 @@ android {
         buildConfig = true
     }
 
+    packaging {
+        jniLibs {
+            // Keep the universal APK compact. Android extracts the native libraries on install.
+            useLegacyPackaging = true
+        }
+    }
+
     // Optional, checksum-pinned models. The default build uses app-private model files.
     providers.gradleProperty("beatModelAssets").orNull?.let { path ->
         sourceSets.getByName("main").assets.srcDir(file(path))
