@@ -744,7 +744,7 @@ pub fn select_strategy_and_timelines(
     list
 }
 
-fn resample_all(src: &[f32], in_rate: u32, out_rate: u32, channels: usize) -> Vec<f32> {
+pub(super) fn resample_all(src: &[f32], in_rate: u32, out_rate: u32, channels: usize) -> Vec<f32> {
     if in_rate == out_rate {
         return src.to_vec();
     }

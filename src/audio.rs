@@ -22,6 +22,7 @@ pub mod automation;
 pub(crate) mod candidates;
 pub mod eq;
 pub mod limiter;
+mod rhythm_worker;
 pub mod reverb;
 pub mod shared_mixer;
 pub mod spectrum;
@@ -1286,15 +1287,24 @@ impl Tail {
 
     /// How `shared`'s song (`length` long) ends. Only its tail is decoded off-thread
     /// over the same buffer, supporting FLAC/Opus/AAC cleanly.
-    fn scan_analysis(shared: Arc<Shared>, length: Duration) -> Option<TailAnalysis> {
+    fn scan_analysis(shared: Arc<Shared>, length: Duration, learned: bool) -> Option<TailAnalysis> {
         let mut d = stream::decoder_passive(shared, true).ok()?;
-        let from = length.saturating_sub(TAIL);
+        let worker = learned.then(rhythm_worker::RhythmWorker::configured).flatten();
+        let window = if worker.is_some() { Duration::from_secs(16) } else { TAIL };
+        let from = length.saturating_sub(window);
         if !from.is_zero() {
             rodio::Source::try_seek(&mut d, from).ok()?;
         }
-        let (lvls, mut beat) = analyze_mix_edge(&mut d, TAIL);
+        let rate = rodio::Source::sample_rate(&d).get();
+        let mut pcm = worker.as_ref().map(|_| Vec::new());
+        let (lvls, mut beat) = analyze_mix_edge_pcm(&mut d, window, pcm.as_mut());
         let tail = Self::measure(&lvls, Duration::from_millis(MIX_ANALYSIS_WINDOW_MS.into()));
         beat.slice_start_ms = from.as_millis() as u64;
+        if let Some(grid) = worker.zip(pcm).and_then(|(worker, pcm)| worker.analyze(&pcm, rate)) {
+            beat = beat.with_learned_grid(&grid, true);
+        }
+        log::debug!("automix_analysis edge=tail start_ms={} window_ms={} rhythm={}",
+            beat.slice_start_ms, window.as_millis(), beat.rhythm.is_some());
         Some(TailAnalysis { tail, beat })
     }
 
@@ -1305,6 +1315,12 @@ impl Tail {
 }
 
 fn analyze_mix_edge(d: &mut impl rodio::Source, budget: Duration) -> (Vec<f32>, crate::mix::BeatAnalysis) {
+    analyze_mix_edge_pcm(d, budget, None)
+}
+
+fn analyze_mix_edge_pcm(
+    d: &mut impl rodio::Source, budget: Duration, mut mono_pcm: Option<&mut Vec<f32>>,
+) -> (Vec<f32>, crate::mix::BeatAnalysis) {
     let (ch, rate) = (d.channels().get() as usize, d.sample_rate().get());
     let mut tonality = crate::mix::Tonality::new(rate);
     let mut sv = crate::mix::SpectralVocalTracker::new(rate);
@@ -1328,6 +1344,7 @@ fn analyze_mix_edge(d: &mut impl rodio::Source, budget: Duration) -> (Vec<f32>, 
             ch_i += 1;
             if ch_i == ch {
                 let mono = mono_acc / ch as f32;
+                if let Some(pcm) = mono_pcm.as_deref_mut() { pcm.push(mono); }
                 tonality.sample(mono);
                 sv.sample(mono);
                 mono_acc = 0.0;
@@ -1428,7 +1445,16 @@ pub fn scan_head_async(status: Arc<AudioStatus>, key: String, shared: Arc<Shared
         if budget >= Duration::from_secs(4)
             && let Ok(mut d) = stream::decoder_passive(shared, false)
         {
-            let (levels, beat) = analyze_mix_edge(&mut d, budget);
+            let worker = rhythm_worker::RhythmWorker::configured();
+            let rate = rodio::Source::sample_rate(&d).get();
+            let mut pcm = worker.as_ref().map(|_| Vec::new());
+            let (levels, mut beat) = analyze_mix_edge_pcm(&mut d, budget, pcm.as_mut());
+            status.cache_beat(key.clone(), beat.clone());
+            if let Some(grid) = worker.zip(pcm).and_then(|(worker, pcm)| worker.analyze(&pcm, rate)) {
+                beat = beat.with_learned_grid(&grid, false);
+            }
+            log::debug!("automix_analysis edge=head generation={generation} window_ms={} rhythm={}",
+                budget.as_millis(), beat.rhythm.is_some());
             if observe_v3
                 && status.automix.load(Ordering::Relaxed)
                 && !status.bit_perfect.load(Ordering::Relaxed)
@@ -2711,6 +2737,11 @@ fn run(
                 } else {
                     Duration::ZERO
                 };
+                let use_phrase_clock = live_gain_enabled && auto_on && output.remote.is_none()
+                    && head_beat.as_ref().is_some_and(|beat| beat.rhythm.is_some())
+                    && tail_beat.as_ref().is_some_and(|beat| beat.rhythm.is_some());
+                // The analyzer's slice origin and the cue are on the untrimmed source clock.
+                let analysis_end = if use_phrase_clock { length.or(end_a) } else { end_a };
                 let plan_for = |tail: Option<&crate::mix::BeatAnalysis>| {
                     crate::mix::plan_automix(
                         mode,
@@ -2720,13 +2751,19 @@ fn run(
                         false,
                         tail,
                         head_beat.as_ref(),
-                        if auto_on { end_a.map_or(remaining_a_ms, |end| end.as_millis() as u32) } else { remaining_a_ms },
+                        if auto_on { analysis_end.map_or(remaining_a_ms, |end| end.as_millis() as u32) } else { remaining_a_ms },
                         budget_dur.as_millis() as u32,
                     )
                 };
                 let plan = if has_waiting {
                     let plan = plan_for(tail_beat.as_ref());
-                    if plan.matched && (outgoing_clock.is_none() || remaining_a_ms < 2400) {
+                    let missed_phrase_cue = use_phrase_clock && plan.outgoing_cue_ms.is_some_and(|cue| {
+                        outgoing_clock.as_ref().is_none_or(|clock| song_pos(clock) > Duration::from_millis(cue))
+                    });
+                    if missed_phrase_cue {
+                        log::debug!("automix_phrase_cue generation={generation} event=missed cue_ms={:?}", plan.outgoing_cue_ms);
+                    }
+                    if plan.matched && (outgoing_clock.is_none() || remaining_a_ms < 2400 || missed_phrase_cue) {
                         plan_for(None)
                     } else {
                         plan
@@ -2736,6 +2773,7 @@ fn run(
                         kind: crate::mix::MixPlanKind::StandardCut,
                         blend_ms: 0,
                         entry_skip_ms: 0,
+                        outgoing_cue_ms: None,
                         initial_tempo_ratio: 1.0,
                         effective_b_bpm: None,
                         matched: false,
@@ -2762,7 +2800,11 @@ fn run(
                     outgoing_clock.zip(tail_beat.as_ref()).and_then(|(clock, tail)| {
                         let pos = clock.load(Ordering::Relaxed);
                         let target = if plan.kind == crate::mix::MixPlanKind::PhraseMix {
-                            let phrase_start = (end_a?.as_millis() as u64).saturating_sub(u64::from(plan.blend_ms));
+                            let phrase_start = if use_phrase_clock {
+                                plan.outgoing_cue_ms?
+                            } else {
+                                (end_a?.as_millis() as u64).saturating_sub(u64::from(plan.blend_ms))
+                            };
                             if phrase_start >= pos {
                                 phrase_start
                             } else {
@@ -2784,7 +2826,8 @@ fn run(
                 if auto_on {
                     if let Some((clock, target, _)) = &beat_launch {
                         let start = song_pos(clock).max(Duration::from_millis(*target));
-                        if let Some(end) = end_a {
+                        let render_end = if use_phrase_clock && plan.outgoing_cue_ms.is_some() { length.or(end_a) } else { end_a };
+                        if let Some(end) = render_end {
                             crossfade = crossfade.min(end.saturating_sub(start).div_f32(status.speed()).as_millis() as u32);
                         }
                     } else if remaining_a_ms > 0 {
@@ -2834,7 +2877,8 @@ fn run(
                         if let Some(timeline) = timeline.or_else(|| (!plan.matched).then(|| automation::live_gain_timeline(crossfade, rate))) {
                             let timeline = Arc::new(timeline);
                             if slot.set(timeline.clone()).is_ok() {
-                                log::debug!("automix_v3_live_timeline generation={generation} strategy={:?} overlap_ms={crossfade}", timeline.strategy);
+                                log::debug!("automix_v3_live_timeline generation={generation} strategy={:?} overlap_ms={crossfade} outgoing_cue_ms={:?}",
+                                    timeline.strategy, plan.outgoing_cue_ms);
                                 meter.live_gain_in = Some(timeline);
                             }
                         }
@@ -3516,13 +3560,19 @@ fn run(
                 0
             } else if auto_on && end.is_some_and(|end| end.saturating_sub(pos) <= TAIL) {
                 let head = status.mix_next_key.lock().unwrap().as_deref().and_then(|key| status.cached_beat(key));
+                let use_phrase_clock = live_gain_enabled && output.remote.is_none()
+                    && head.as_ref().is_some_and(|beat| beat.rhythm.is_some())
+                    && analyzed_tail.is_some_and(|tail| tail.beat.rhythm.is_some());
+                let analysis_end = if use_phrase_clock { length.or(end) } else { end };
                 let plan = crate::mix::plan_automix(
                     crate::mix::TransitionMode::AutoMix, 0, false, false, false,
                     analyzed_tail.map(|a| &a.beat), head.as_ref(),
-                    end.map_or(0, |end| end.as_millis() as u32), MAX_LEAD.as_millis() as u32,
+                    analysis_end.map_or(0, |end| end.as_millis() as u32), MAX_LEAD.as_millis() as u32,
                 );
-                // Wake the handoff slightly early so the incoming source can wait on the beat.
-                if plan.matched {
+                // Wake early enough to attach deck B before the selected outgoing cue.
+                if let Some((cue, end)) = plan.outgoing_cue_ms.filter(|_| use_phrase_clock).zip(end) {
+                    end.saturating_sub(Duration::from_millis(cue)).div_f32(status.speed()).as_millis() as u32 + 160
+                } else if plan.matched {
                     (plan.blend_ms as f32 / status.speed()).round() as u32 + 160
                 } else {
                     plan.blend_ms
@@ -3545,7 +3595,7 @@ fn run(
                 let (slot, s) = (Arc::new(std::sync::OnceLock::new()), s.clone());
                 tail = Some(slot.clone());
                 std::thread::spawn(move || {
-                    let found = Tail::scan_analysis(s, d);
+                    let found = Tail::scan_analysis(s, d, auto_on);
                     log::debug!("audio: song ends {found:?}");
                     if let Some(t) = found {
                         let _ = slot.set(t);

@@ -596,21 +596,32 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         }
         if (manualOutroVersion == st.queueVersion && remMs <= 12_000L) return
 
-        // Tail PCM scan (~30s before end) off main & UI threads.
-        val tailKey = st.activeAudio?.url?.takeIf { it.isNotBlank() } ?: curr.id
-        if (remMs <= 30_000L && tailScanTrackKey != tailKey) {
+        // Start before standby preroll. The audio governor can temporarily preempt a scan after seek.
+        val stream = st.activeAudio
+        val tailKey = stream?.url?.takeIf { it.isNotBlank() } ?: curr.id
+        if (stream != null && !stream.isHls && remMs <= 45_000L && tailScanTrackKey != tailKey) {
+            tailScanJob?.cancel()
             tailScanTrackKey = tailKey
-            val stream = st.activeAudio
-            if (stream != null && !stream.isHls) {
-                tailScanJob?.cancel()
-                tailScanJob = viewModelScope.launch {
-                    val scanned = AudioPcmAnalyzer.analyzeTail(tailKey, stream.url, durMs, stream.isHls,
-                        st.settings.onnxRhythmAnalysis) { legacy ->
-                        if (tailScanTrackKey == tailKey) tailBeatAnalysis = legacy
+            val version = st.queueVersion
+            val deadline = android.os.SystemClock.elapsedRealtime() + (remMs / st.settings.playbackSpeed).toLong() - 5_500L
+            tailScanJob = viewModelScope.launch {
+                var attempts = 0
+                while (tailScanTrackKey == tailKey && _ui.value.queueVersion == version &&
+                    attempts < 4 && android.os.SystemClock.elapsedRealtime() < deadline) {
+                    if (!AutoMixDeckBridge.shouldDeferBackgroundAudioWork()) {
+                        attempts++
+                        val result = AudioPcmAnalyzer.analyzeTail(tailKey, stream.url, durMs, stream.isHls,
+                            st.settings.onnxRhythmAnalysis) { legacy ->
+                            if (tailScanTrackKey == tailKey && _ui.value.queueVersion == version &&
+                                tailBeatAnalysis?.rhythm == null) tailBeatAnalysis = legacy
+                        }
+                        if (tailScanTrackKey != tailKey || _ui.value.queueVersion != version) return@launch
+                        if (result != null) {
+                            tailBeatAnalysis = result
+                            if (result.rhythm != null || !st.settings.onnxRhythmAnalysis) return@launch
+                        }
                     }
-                    if (tailScanTrackKey == tailKey) {
-                        tailBeatAnalysis = scanned
-                    }
+                    kotlinx.coroutines.delay(750L)
                 }
             }
         }
@@ -734,6 +745,9 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
                             .put("unstableTempo", gate.unstableTempo)
                             .put("tailConfidence", tailBeatAnalysis?.confidence)
                             .put("headConfidence", headBeat?.confidence)
+                            .put("phraseRejection", tailBeatAnalysis?.let { tail ->
+                                headBeat?.let { AutoMixPlanner.phraseRejection(tail, it, durMs, 8000) }
+                            })
                             .put("cueMs", plan.entrySkipMs)
                             .put("overlapMs", plan.blendMs).toString())
                     }

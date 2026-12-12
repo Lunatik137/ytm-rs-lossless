@@ -359,98 +359,529 @@ object AutoMixPlanner {
 
     internal data class PhraseDecision(val rejection: String?, val plan: AutoMixPlan? = null)
 
+    internal data class OverlapMetrics(
+        val totalCost: Float,
+        val vocalOverlapTerm: Float,
+        val chromaConflictTerm: Float,
+        val bassConflictTerm: Float,
+        val rmsDeltaTerm: Float,
+        val vocalActivityOverlap: Float,
+        val harmonicCompatibility: Float,
+        val energyCompatibility: Float,
+        val bassClash: Float
+    )
+
+    private data class PhraseEvaluation(
+        val decision: PhraseDecision,
+        val diagnostics: PhraseSearchDiagnostics?
+    )
+
     fun phraseRejection(a: BeatAnalysis, b: BeatAnalysis, remainingMs: Long, maxCueMs: Int): String {
         if (!beatEligibility(a, b).eligible) return "beat_prerequisite_rejected"
-        val (ratio, bpm) = matchBpmRatio(requireNotNull(a.bpm), requireNotNull(b.bpm)) ?: return "stretch_limit"
-        return assessPhrase(a, b, ratio, bpm, remainingMs, maxCueMs).rejection ?: "selected"
+        val bpm = requireNotNull(a.bpm)
+        val (ratio, effBpm) = matchBpmRatio(bpm, requireNotNull(b.bpm)) ?: return "stretch_limit"
+        return evaluatePhraseSearch(a, b, ratio, bpm, effBpm, remainingMs, maxCueMs, collectDiagnostics = false)
+            .decision.rejection ?: "selected"
     }
 
-    private fun assessPhrase(a: BeatAnalysis, b: BeatAnalysis, ratio: Float, bpm: Float,
-                             remainingMs: Long, maxCueMs: Int): PhraseDecision {
-        val tail = a.rhythm ?: return PhraseDecision("missing_outgoing_rhythm")
-        val head = b.rhythm ?: return PhraseDecision("missing_incoming_rhythm")
-        val meter = tail.meter ?: return PhraseDecision("missing_outgoing_meter")
-        if (head.meter == null) return PhraseDecision("missing_incoming_meter")
-        if (meter != head.meter) return PhraseDecision("meter_mismatch")
-        val dbConf = minOf(tail.downbeatConfidence ?: 0f, head.downbeatConfidence ?: 0f)
-        if (dbConf < 0.45f) return PhraseDecision("low_downbeat_confidence")
-        if (minOf(tail.meterConfidence, head.meterConfidence) < 0.35f) return PhraseDecision("low_meter_confidence")
-        val phraseConf = minOf(tail.phraseConfidence ?: 0f, head.phraseConfidence ?: 0f)
-        if (phraseConf < 0.40f) return PhraseDecision("low_phrase_confidence")
-
-        // Protect early lead vocals in B while permitting legitimate intro phrase boundaries inside 0..7.5s.
-        val maxSafeCue = minOf(maxCueMs, 7500)
-        val firstEarlyVocalIdx = b.vocalActivityProfile.indexOfFirst { it >= 0.58f }
-        val vocalLimitMs = if (firstEarlyVocalIdx in 0..3) {
-            maxOf(b.leadingSilenceMs + 1200, firstEarlyVocalIdx * 500 + 300)
-        } else maxSafeCue
-        val cueWindowEnd = minOf(maxSafeCue, vocalLimitMs).coerceAtLeast(b.leadingSilenceMs)
-
-        val rawCues = ArrayList<Int>(head.sectionRisesMs.size + 1)
-        for (c in head.sectionRisesMs) {
-            if (c in b.leadingSilenceMs..cueWindowEnd) rawCues.add(c)
+    @JvmOverloads
+    fun diagnosePhraseSearch(
+        a: BeatAnalysis?,
+        b: BeatAnalysis?,
+        remainingMs: Long,
+        maxCueMs: Int = 8000
+    ): PhraseSearchDiagnostics {
+        if (a == null || b == null) {
+            return PhraseSearchDiagnostics(pairEligible = false, gateRejectionReason = "missing_analysis")
         }
-        if (head.downbeatsMs.isNotEmpty() && (b.startRmsDb ?: -60f) >= -28f) {
-            val db0 = head.downbeatsMs[0]
-            if (db0 in b.leadingSilenceMs..minOf(cueWindowEnd, b.leadingSilenceMs + 900) && db0 !in rawCues) {
-                rawCues.add(db0)
+        val bpmA = a.bpm
+        val bpmB = b.bpm
+        val matched = if (bpmA != null && bpmB != null) matchBpmRatio(bpmA, bpmB) else null
+        val ratio = matched?.first ?: 1f
+        val effBpm = matched?.second ?: bpmA ?: 0f
+        return requireNotNull(
+            evaluatePhraseSearch(a, b, ratio, bpmA ?: 0f, effBpm, remainingMs, maxCueMs, collectDiagnostics = true).diagnostics
+        )
+    }
+
+    private fun assessPhrase(
+        a: BeatAnalysis, b: BeatAnalysis, ratio: Float, bpm: Float,
+        remainingMs: Long, maxCueMs: Int, effBpm: Float = bpm
+    ): PhraseDecision =
+        evaluatePhraseSearch(a, b, ratio, bpm, effBpm, remainingMs, maxCueMs, collectDiagnostics = false).decision
+
+    private fun evaluatePhraseSearch(
+        a: BeatAnalysis,
+        b: BeatAnalysis,
+        ratio: Float,
+        bpmA: Float,
+        effBpm: Float,
+        remainingMs: Long,
+        maxCueMs: Int,
+        collectDiagnostics: Boolean
+    ): PhraseEvaluation {
+        val elig = beatEligibility(a, b)
+        val rawBpmA = a.bpm
+        val rawBpmB = b.bpm
+        val octaveFactor = if (rawBpmA != null && rawBpmA > 0f && effBpm > 0f) effBpm / rawBpmA else 1f
+        val tail = a.rhythm
+        val head = b.rhythm
+        val meterA = tail?.meter
+        val meterB = head?.meter
+        val dbConfA = tail?.downbeatConfidence ?: 0f
+        val dbConfB = head?.downbeatConfidence ?: 0f
+        val meterConfA = tail?.meterConfidence ?: 0f
+        val meterConfB = head?.meterConfidence ?: 0f
+        val phraseConfA = tail?.phraseConfidence ?: 0f
+        val phraseConfB = head?.phraseConfidence ?: 0f
+        val tailLength = remainingMs - a.sliceStartMs
+        val tailEnd = if (a.sliceStartMs == 0L) minOf(16_000L, tailLength) else tailLength
+        val activeTailEnd = (tailEnd - a.trailingSilenceMs).coerceAtLeast(0L)
+
+        // Half-time / double-time bar-tempo check validates b.bpm * ratio against the matched
+        // effective BPM target (bpmA * octaveFactor, where octaveFactor in {0.5, 1.0, 2.0}).
+        val barTempoTarget = if (bpmA > 0f) bpmA * octaveFactor else effBpm
+        val gateReason = when {
+            collectDiagnostics && !elig.eligible -> "beat_prerequisite_rejected"
+            rawBpmA == null || rawBpmB == null || bpmA <= 0f -> "missing_tempo"
+            collectDiagnostics && matchBpmRatio(rawBpmA, rawBpmB) == null -> "stretch_limit"
+            barTempoTarget <= 0f || abs(rawBpmB * ratio / barTempoTarget - 1f) > 0.05f -> "different_bar_tempo"
+            tail == null -> "missing_outgoing_rhythm"
+            head == null -> "missing_incoming_rhythm"
+            meterA == null -> "missing_outgoing_meter"
+            meterB == null -> "missing_incoming_meter"
+            meterA != meterB -> "meter_mismatch"
+            minOf(dbConfA, dbConfB) < 0.45f -> "low_downbeat_confidence"
+            minOf(meterConfA, meterConfB) < 0.35f -> "low_meter_confidence"
+            minOf(phraseConfA, phraseConfB) < 0.40f -> "low_phrase_confidence"
+            tailLength < 0L -> "outgoing_end_before_analysis_slice"
+            else -> null
+        }
+
+        if ((gateReason != null && !collectDiagnostics) || tail == null || head == null || rawBpmA == null || rawBpmB == null || bpmA <= 0f) {
+            val diag = if (!collectDiagnostics) null else PhraseSearchDiagnostics(
+                pairEligible = false,
+                gateRejectionReason = gateReason,
+                bpmA = rawBpmA,
+                bpmB = rawBpmB,
+                tempoRatio = ratio,
+                effectiveBpmB = effBpm.takeIf { it > 0f },
+                octaveFactor = octaveFactor,
+                beatConfidenceA = a.confidence,
+                beatConfidenceB = b.confidence,
+                downbeatConfidenceA = dbConfA,
+                downbeatConfidenceB = dbConfB,
+                meterA = meterA,
+                meterB = meterB,
+                meterConfidenceA = meterConfA,
+                meterConfidenceB = meterConfB,
+                phraseConfidenceA = phraseConfA,
+                phraseConfidenceB = phraseConfB,
+                tailEndMs = tailEnd,
+                effectiveTailEndMs = activeTailEnd,
+                trailingSilenceMs = a.trailingSilenceMs,
+                leadingSilenceMs = b.leadingSilenceMs,
+                naturalFadeMs = a.naturalFadeMs,
+                outgoingDownbeatsMs = tail?.downbeatsMs ?: emptyList(),
+                incomingDownbeatsMs = head?.downbeatsMs ?: emptyList(),
+                outgoingSectionChangesMs = tail?.sectionChangesMs ?: emptyList(),
+                incomingSectionRisesMs = head?.sectionRisesMs ?: emptyList()
+            )
+            return PhraseEvaluation(PhraseDecision(gateReason), diag)
+        }
+
+        val meter = meterA ?: 4
+        val tolerance = (a.beatPeriodMs / 4).coerceIn(80, 180)
+        val maxCue = minOf(maxCueMs, 7500)
+        val barDurationA = meter * 60000f / bpmA
+        val barDurationB = (meterB ?: meter) * 60000f / rawBpmB
+
+        // Observed bar duration near tail absorbs integer-IBI quantization drift across multi-bar spans.
+        val tailBarIntervals = tail.downbeatsMs.zipWithNext { x, y -> (y - x).toFloat() }
+            .filter { it in (barDurationA * 0.92f)..(barDurationA * 1.08f) }
+        val observedBarDurationA = if (tailBarIntervals.size >= 2) {
+            val recent = tailBarIntervals.takeLast(4).sorted()
+            recent[recent.size / 2]
+        } else barDurationA
+
+        // Anchor outgoing phrase end to the actual musical outro boundary (activeTailEnd snapped to
+        // the last audible downbeat/bar) instead of raw silence-padded tailEnd.
+        val lastAudibleDb = tail.downbeatsMs.lastOrNull { it <= activeTailEnd }
+        var nextBarAfterSnapped = activeTailEnd
+        val snappedEnd = if (lastAudibleDb != null) {
+            var pos = lastAudibleDb.toFloat()
+            while ((pos + observedBarDurationA).roundToInt() <= activeTailEnd) {
+                pos += observedBarDurationA
             }
+            nextBarAfterSnapped = (pos + observedBarDurationA).roundToInt().toLong()
+            pos.roundToInt().toLong()
+        } else activeTailEnd
+        val outAnchors = LinkedHashSet<Long>(2)
+        if (activeTailEnd > 0L && abs(nextBarAfterSnapped - activeTailEnd) <= tolerance) {
+            outAnchors.add(activeTailEnd)
         }
-        val tailChanges = tail.sectionChangesMs
-        if (tailChanges.isEmpty() || (head.sectionRisesMs.isEmpty() && rawCues.isEmpty())) {
-            return PhraseDecision("missing_section_boundary")
+        if (snappedEnd > 0L) outAnchors.add(snappedEnd)
+        if (activeTailEnd > 0L && (abs(activeTailEnd - snappedEnd) <= tolerance * 2L ||
+                abs(nextBarAfterSnapped - activeTailEnd) <= tolerance * 2L)) {
+            outAnchors.add(activeTailEnd)
         }
-        if (rawCues.isEmpty()) return PhraseDecision("no_unprotected_cue_in")
+        val primaryOutEnd = outAnchors.firstOrNull() ?: activeTailEnd
 
-        val tailLength = if (a.sliceStartMs > 0) remainingMs - a.sliceStartMs else minOf(16000L, remainingMs)
-        val tolMs = maxOf(150, (a.beatPeriodMs * 0.45f).roundToInt())
-        data class PhraseCand(val duration: Int, val cue: Int, val score: Double)
-        var best: PhraseCand? = null
-        val capRemaining = if (remainingMs > 600L) remainingMs - 500L else remainingMs
+        // Equivalent phrase spans: 1..32 bars within [2400..24000] ms (1-bar breakdown/outro allowed at
+        // slow tempos / double-time >= 2400ms; 4/8-bar phrases get slight ranking priority).
+        val barMultiples = intArrayOf(1, 2, 4, 8, 16, 32)
+        val nominalSpanDurations = barMultiples.map { it to (it * barDurationA).roundToInt() }
+        val observedSpanDurations = barMultiples.map { it to (it * observedBarDurationA).roundToInt() }
 
-        for (bars in listOf(4, 8, 16, 32)) {
-            val duration = (bars * meter * 60000f / bpm).roundToInt()
-            if (duration !in 2400..24000 || duration > capRemaining) continue
-            val matchedBoundary = tailChanges.minByOrNull { abs((tailLength - duration) - it) } ?: continue
-            val alignErr = abs((tailLength - duration) - matchedBoundary).toDouble()
-            if (alignErr > tolMs) continue
+        fun localTempoNear(ev: RhythmEvidence, ms: Int, fallback: Float): Float {
+            if (ev.localTempoBpm.isEmpty()) return fallback
+            if (ev.observedBeatsMs.size < 5) return ev.localTempoBpm.average().toFloat()
+            var bestIdx = 0
+            var bestDist = Int.MAX_VALUE
+            for (k in ev.localTempoBpm.indices) {
+                val beatIdx = (k * 2 + 2).coerceIn(0, ev.observedBeatsMs.lastIndex)
+                val d = abs(ev.observedBeatsMs[beatIdx] - ms)
+                if (d < bestDist) {
+                    bestDist = d
+                    bestIdx = k
+                }
+            }
+            return ev.localTempoBpm[bestIdx]
+        }
 
-            for (cue in rawCues) {
-                val vocalRisk = vocalCollisionAt(a, b, tailLength - duration, duration, cue)
-                // Score prefers tight boundary fit, minimal vocal clash, earlier cue (content preservation), 4/8 bar balance.
-                val durBonus = if (bars in 4..8) 0.15 else 0.05
-                val score = 1.0 - (alignErr / tolMs) * 0.35 - vocalRisk * 0.65 - (cue / 10000.0) * 0.15 + durBonus
-                if (best == null || score > best.score) {
-                    best = PhraseCand(duration, cue, score)
+        fun roleNear(ev: RhythmEvidence, ms: Int): String? =
+            ev.sectionBoundaries.minByOrNull { abs(it.timeMs - ms) }
+                ?.takeIf { abs(it.timeMs - ms) <= tolerance }?.role?.name
+
+        val beatConf = minOf(a.confidence, b.confidence)
+        val dbConf = minOf(dbConfA, dbConfB)
+        val ka = a.key
+        val kb = b.key
+        val keyCompatible = ka == null || kb == null || ka.confidence < 0.12 || kb.confidence < 0.12 || ka.isCompatible(kb)
+        val driftPenalty = (maxOf(tail.driftPercent ?: 0f, head.driftPercent ?: 0f) / 6f).coerceIn(0f, 1f)
+        val stretchPenalty = (abs(ratio - 1f) / 0.04f).coerceIn(0f, 1f)
+
+        data class RawCandidate(
+            val diag: PhraseCandidateDiagnostic?,
+            val passedFilters: Boolean,
+            val cost: Float,
+            val durationMs: Int,
+            val cueMs: Int,
+            val outEndMs: Long
+        )
+
+        val rawCandidates = if (collectDiagnostics) ArrayList<RawCandidate>() else null
+        var bestIdx = -1
+        var bestCost = Float.POSITIVE_INFINITY
+        var bestDuration = 0
+        var bestCue = 0
+        var bestOutEnd = primaryOutEnd
+
+        for (outCue in tail.downbeatsMs) {
+            val ssmBoundaryA = tail.sectionChangesMs.any { abs(it - outCue) <= tolerance }
+            val instrumentalOutroA = outCue >= activeTailEnd - maxOf(a.naturalFadeMs, (barDurationA * 4).roundToInt()) &&
+                (a.naturalFadeMs >= 2000 || (
+                    a.vocalActivityProfile.take(outCue / 500).any { it >= 0.45f } &&
+                    a.vocalActivityProfile.drop(outCue / 500).let { rem -> rem.isNotEmpty() && rem.average() < 0.35 }
+                ))
+            val isBoundaryA = ssmBoundaryA || instrumentalOutroA
+            val roleA = roleNear(tail, outCue) ?: if (instrumentalOutroA) "INSTRUMENTAL_TAIL" else null
+            val localTempA = localTempoNear(tail, outCue, bpmA)
+
+            // Pick the best snapped musical outro anchor for this outCue (preferring snapped bar end).
+            var chosenOutEnd = primaryOutEnd
+            var bestAnchorErr = Int.MAX_VALUE
+            var bestBarsCount = 4
+            var bestAnchorDuration = chosenOutEnd - outCue
+            for (anchorEnd in outAnchors) {
+                val dur = anchorEnd - outCue
+                if (dur <= 0L) continue
+                for (mIdx in barMultiples.indices) {
+                    val bars = barMultiples[mIdx]
+                    val nomErr = abs(nominalSpanDurations[mIdx].second - dur.toInt())
+                    val obsErr = abs(observedSpanDurations[mIdx].second - dur.toInt())
+                    val err = minOf(nomErr, obsErr)
+                    if (err < bestAnchorErr || (err == bestAnchorErr && anchorEnd == snappedEnd)) {
+                        bestAnchorErr = err
+                        bestBarsCount = bars
+                        chosenOutEnd = anchorEnd
+                        bestAnchorDuration = dur
+                    }
+                }
+            }
+            val duration = bestAnchorDuration
+            val barErr = bestAnchorErr
+            val spanPrefTerm = when (bestBarsCount) {
+                4, 8 -> 0.00f
+                2, 16 -> 0.02f
+                else -> 0.06f
+            }
+
+            for (cue in head.downbeatsMs) {
+                val localTempB = localTempoNear(head, cue, rawBpmB)
+                val firstBar = cue == head.downbeatsMs.firstOrNull() && cue <= b.leadingSilenceMs + 900
+                val isRise = head.sectionRisesMs.any { abs(it - cue) <= tolerance }
+                val isBreakdownEntry = head.sectionBoundaries.any {
+                    abs(it.timeMs - cue) <= tolerance && it.role == SectionRole.BREAKDOWN
+                }
+                val isBoundaryB = firstBar || isRise || isBreakdownEntry
+                val roleB = roleNear(head, cue) ?: if (firstBar) "FIRST_BAR" else null
+                val audibleSkip = (cue - b.leadingSilenceMs).coerceAtLeast(0)
+
+                // Check vocal blocks strictly BEFORE cue (0 until cue / 500) so vocals starting AT cue
+                // are never flagged as skipped; allow <=1 beat pickup into bar 1 when only heuristic
+                // spectral tracker is available, while preserving full ML SVD & >900ms vocal protection.
+                val preCueBlocks = (cue / 500).coerceAtLeast(0)
+                val hasSvd = b.svdVocalProfile.isNotEmpty()
+                val crossedVocal = if (audibleSkip <= 0) {
+                    false
+                } else if (hasSvd) {
+                    b.svdVocalProfile.take(preCueBlocks).any { it >= 0.58f }
+                } else if (firstBar && audibleSkip <= minOf(900, b.beatPeriodMs.coerceAtLeast(300) + 100)) {
+                    false
+                } else {
+                    b.vocalActivityProfile.take(preCueBlocks).any { it >= 0.58f }
+                }
+
+                val step = b.structuralStepMs
+                val preCueSteps = if (step > 0) cue / step else 0
+                val crossedMusic = step > 0 && (0 until minOf(preCueSteps, b.structuralFeatures.size / 16))
+                    .any { b.structuralFeatures[it * 16 + 15] > -35f }
+                val contentProtectedSkip = audibleSkip > 0 && (crossedVocal ||
+                    (audibleSkip > 900 && (crossedMusic || b.structuralFeatures.isEmpty())))
+
+                val errTerm = 0.25f * barErr / tolerance.toFloat()
+                val skipTerm = 0.15f * audibleSkip / 7500f
+                val localTempoDelta = abs(localTempB * ratio / (localTempA * octaveFactor) - 1f)
+                val localTempoTerm = (localTempoDelta * 2f).coerceIn(0f, 0.2f)
+
+                val candidateReject = when {
+                    gateReason != null -> gateReason
+                    duration < 2400L -> "duration_below_2400ms"
+                    duration > 24000L -> "duration_above_24000ms"
+                    !isBoundaryA -> "outgoing_cue_not_section_boundary"
+                    barErr > tolerance -> "duration_not_bar_multiple"
+                    cue < b.leadingSilenceMs -> "incoming_cue_in_leading_silence"
+                    cue > maxCue -> "incoming_cue_exceeds_buffer"
+                    !isBoundaryB -> "incoming_cue_not_section_rise_or_first_bar"
+                    contentProtectedSkip && crossedVocal -> "incoming_skip_crosses_vocal"
+                    contentProtectedSkip -> "incoming_skip_crosses_music"
+                    else -> null
+                }
+
+                val passed = candidateReject == null
+                if (!passed && !collectDiagnostics) continue
+
+                val metrics = if (duration > 0L) {
+                    phraseOverlapMetrics(a, b, outCue, cue, duration.toInt().coerceAtMost(24000), ratio, keyCompatible)
+                } else {
+                    OverlapMetrics(0f, 0f, 0f, 0f, 0f, 0f, if (keyCompatible) 1f else 0f, 0.5f, 0f)
+                }
+                val totalCost = metrics.totalCost + errTerm + skipTerm + spanPrefTerm + localTempoTerm
+
+                if (collectDiagnostics && rawCandidates != null) {
+                    val contentPres = if (contentProtectedSkip) 0f else (1f - audibleSkip / 7500f).coerceIn(0f, 1f)
+                    val artifacts = (0.45f * stretchPenalty + 0.30f * driftPenalty + 0.25f * metrics.bassClash).coerceIn(0f, 1f)
+                    val scoreMap = linkedMapOf(
+                        "vocalOverlapTerm" to metrics.vocalOverlapTerm,
+                        "chromaConflictTerm" to metrics.chromaConflictTerm,
+                        "bassConflictTerm" to metrics.bassConflictTerm,
+                        "rmsDeltaTerm" to metrics.rmsDeltaTerm,
+                        "barDurationErrorTerm" to errTerm,
+                        "audibleSkipTerm" to skipTerm,
+                        "spanPreferenceTerm" to spanPrefTerm,
+                        "localTempoTerm" to localTempoTerm,
+                        "totalCost" to totalCost,
+                        "barDurationErrorMs" to barErr.toFloat(),
+                        "audibleSkipMs" to audibleSkip.toFloat(),
+                        "matchedBarsA" to bestBarsCount.toFloat(),
+                        "outAnchorEndMs" to chosenOutEnd.toFloat()
+                    )
+                    val diag = PhraseCandidateDiagnostic(
+                        outgoingCueMs = outCue,
+                        incomingCueMs = cue,
+                        overlapDurationMs = duration.toInt(),
+                        localTempoA = localTempA,
+                        localTempoB = localTempB,
+                        barDurationA = barDurationA,
+                        barDurationB = barDurationB,
+                        beatConfidence = beatConf,
+                        downbeatConfidence = dbConf,
+                        meterA = meterA,
+                        meterB = meterB,
+                        phraseBoundaryA = isBoundaryA,
+                        phraseBoundaryB = isBoundaryB,
+                        sectionRoleA = roleA,
+                        sectionRoleB = roleB,
+                        vocalActivityOverlap = metrics.vocalActivityOverlap,
+                        harmonicCompatibility = metrics.harmonicCompatibility,
+                        energyCompatibility = metrics.energyCompatibility,
+                        contentPreservation = contentPres,
+                        estimatedArtifacts = artifacts,
+                        scoreComponents = scoreMap,
+                        accepted = false,
+                        rejectionReason = candidateReject
+                    )
+                    val idx = rawCandidates.size
+                    rawCandidates.add(RawCandidate(diag, passed, totalCost, duration.toInt(), cue, chosenOutEnd))
+                    if (passed && totalCost < bestCost) {
+                        bestCost = totalCost
+                        bestIdx = idx
+                        bestDuration = duration.toInt()
+                        bestCue = cue
+                        bestOutEnd = chosenOutEnd
+                    }
+                } else if (passed && totalCost < bestCost) {
+                    bestCost = totalCost
+                    bestDuration = duration.toInt()
+                    bestCue = cue
+                    bestOutEnd = chosenOutEnd
+                    bestIdx = 0
                 }
             }
         }
-        val chosen = best ?: return PhraseDecision("no_aligned_section_within_buffer")
-        return PhraseDecision(null, AutoMixPlan(MixPlanKind.PHRASE_MIX, chosen.duration, chosen.cue, ratio, bpm, true))
+
+        val plan = if (bestIdx >= 0 && gateReason == null) {
+            AutoMixPlan(MixPlanKind.PHRASE_MIX, bestDuration, bestCue, ratio, effBpm.takeIf { it > 0f } ?: bpmA, true)
+        } else null
+        val effectiveReason = gateReason ?: if (plan == null) "no_aligned_section_within_buffer" else null
+
+        val finalDiagnostics = if (!collectDiagnostics || rawCandidates == null) null else {
+            val finalCandidates = rawCandidates.mapIndexed { idx, item ->
+                when {
+                    idx == bestIdx && gateReason == null -> item.diag!!.copy(accepted = true, rejectionReason = null)
+                    item.passedFilters -> item.diag!!.copy(accepted = false, rejectionReason = "outscored_by_better_candidate")
+                    else -> item.diag!!
+                }
+            }
+            PhraseSearchDiagnostics(
+                pairEligible = gateReason == null,
+                gateRejectionReason = effectiveReason,
+                candidates = finalCandidates,
+                bpmA = rawBpmA,
+                bpmB = rawBpmB,
+                tempoRatio = ratio,
+                effectiveBpmB = effBpm.takeIf { it > 0f },
+                octaveFactor = octaveFactor,
+                beatConfidenceA = a.confidence,
+                beatConfidenceB = b.confidence,
+                downbeatConfidenceA = dbConfA,
+                downbeatConfidenceB = dbConfB,
+                meterA = meterA,
+                meterB = meterB,
+                meterConfidenceA = meterConfA,
+                meterConfidenceB = meterConfB,
+                phraseConfidenceA = phraseConfA,
+                phraseConfidenceB = phraseConfB,
+                tailEndMs = tailEnd,
+                effectiveTailEndMs = bestOutEnd,
+                trailingSilenceMs = a.trailingSilenceMs,
+                leadingSilenceMs = b.leadingSilenceMs,
+                naturalFadeMs = a.naturalFadeMs,
+                outgoingDownbeatsMs = tail.downbeatsMs,
+                incomingDownbeatsMs = head.downbeatsMs,
+                outgoingSectionChangesMs = tail.sectionChangesMs,
+                incomingSectionRisesMs = head.sectionRisesMs,
+                selectedPlanKind = plan?.kind?.name,
+                selectedBlendMs = plan?.blendMs ?: 0,
+                selectedEntrySkipMs = plan?.entrySkipMs ?: 0,
+                selectedTempoRatio = plan?.initialTempoRatio ?: ratio
+            )
+        }
+        return PhraseEvaluation(PhraseDecision(effectiveReason, plan), finalDiagnostics)
     }
 
-    private fun vocalCollisionAt(
-        tailA: BeatAnalysis,
-        headB: BeatAnalysis,
-        tailOffsetMs: Long,
-        durationMs: Int,
-        cueInMs: Int
-    ): Double {
-        val profA = tailA.vocalActivityProfile
-        val profB = headB.vocalActivityProfile
-        if (profA.isEmpty() || profB.isEmpty()) {
-            return minOf(tailA.vocalActivityMean, headB.vocalActivityMean).toDouble()
+    // These costs are heuristics over local PCM descriptors.
+    private fun phraseOverlapCost(
+        a: BeatAnalysis, b: BeatAnalysis, outCue: Int, cue: Int, duration: Int, ratio: Float
+    ): Float = phraseOverlapMetrics(a, b, outCue, cue, duration, ratio, true).totalCost
+
+    private fun phraseOverlapMetrics(
+        a: BeatAnalysis, b: BeatAnalysis, outCue: Int, cue: Int, duration: Int, ratio: Float, keyCompatible: Boolean
+    ): OverlapMetrics {
+        fun index(analysis: BeatAnalysis, ms: Int): Int {
+            val step = analysis.structuralStepMs
+            return if (step > 0 && ms / step < analysis.structuralFeatures.size / 16) ms / step * 16 else -1
         }
-        val steps = (durationMs / 500).coerceIn(2, 16)
-        var sum = 0.0
-        for (k in 0 until steps) {
-            val tMsA = tailOffsetMs.coerceAtLeast(0L) + k * 500L
-            val tMsB = cueInMs.toLong() + k * 500L
-            val idxA = ((tMsA / 500L).toInt()).coerceIn(0, profA.lastIndex)
-            val idxB = ((tMsB / 500L).toInt()).coerceIn(0, profB.lastIndex)
-            sum += minOf(profA[idxA], profB[idxB])
+
+        var vocalTerm = 0f
+        var chromaTerm = 0f
+        var bassTerm = 0f
+        var rmsTerm = 0f
+        var rawVocalOverlap = 0f
+        var rawChromaSimSum = 0f
+        var chromaSamples = 0
+        var rawRmsDiffSum = 0f
+        var rmsSamples = 0
+        var rawBassSum = 0f
+
+        repeat(12) { sample ->
+            val t = (sample + 0.5f) / 12f
+            val elapsed = duration * t
+            val at = outCue + elapsed.toInt()
+            val bt = cue + (elapsed * ratio).toInt()
+            val vocalA = a.vocalActivityProfile.getOrElse(at / 500) { a.vocalActivityMean }
+            val vocalB = b.vocalActivityProfile.getOrElse(bt / 500) { b.vocalActivityMean }
+            val overlap = 4f * t * (1f - t)
+            val vMin = minOf(vocalA, vocalB)
+            rawVocalOverlap += vMin
+            vocalTerm += 0.65f * overlap * vMin
+            val ia = index(a, at)
+            val ib = index(b, bt)
+            if (ia >= 0 && ib >= 0) {
+                val x = a.structuralFeatures
+                val y = b.structuralFeatures
+                var dot = 0f
+                var normA = 0f
+                var normB = 0f
+                for (pitch in 0 until 12) {
+                    val left = x[ia + pitch]
+                    val right = y[ib + pitch]
+                    dot += left * right
+                    normA += left * left
+                    normB += right * right
+                }
+                val magnitude = sqrt(normA * normB)
+                if (magnitude > 1e-6f) {
+                    val sim = (dot / magnitude).coerceIn(0f, 1f)
+                    rawChromaSimSum += sim
+                    chromaSamples++
+                    chromaTerm += 0.22f * overlap * (1f - sim)
+                }
+                val bassMin = minOf(x[ia + 12], y[ib + 12])
+                rawBassSum += bassMin
+                bassTerm += 0.15f * overlap * bassMin
+                val rmsDiff = abs(x[ia + 15] - y[ib + 15])
+                rawRmsDiffSum += rmsDiff
+                rmsSamples++
+                rmsTerm += 0.12f * overlap * (rmsDiff / 18f).coerceAtMost(1f)
+            }
         }
-        return sum / steps
+        val vMean = vocalTerm / 12f
+        val cMean = chromaTerm / 12f
+        val bMean = bassTerm / 12f
+        val rMean = rmsTerm / 12f
+        val total = vMean + cMean + bMean + rMean
+        val chromaCompat = if (chromaSamples > 0) rawChromaSimSum / chromaSamples else 0.7f
+        val harmonicCompat = if (keyCompatible) chromaCompat else (chromaCompat * 0.25f)
+        val energyCompat = if (rmsSamples > 0) {
+            (1f - (rawRmsDiffSum / rmsSamples) / 18f).coerceIn(0f, 1f)
+        } else {
+            val outDb = a.endRmsDb
+            val inDb = b.startRmsDb
+            if (outDb != null && inDb != null) (1f - abs(outDb - inDb) / 18f).coerceIn(0f, 1f) else 0.5f
+        }
+        return OverlapMetrics(
+            totalCost = total,
+            vocalOverlapTerm = vMean,
+            chromaConflictTerm = cMean,
+            bassConflictTerm = bMean,
+            rmsDeltaTerm = rMean,
+            vocalActivityOverlap = (rawVocalOverlap / 12f).coerceIn(0f, 1f),
+            harmonicCompatibility = harmonicCompat.coerceIn(0f, 1f),
+            energyCompatibility = energyCompat,
+            bassClash = (rawBassSum / 12f).coerceIn(0f, 1f)
+        )
     }
 
     fun fixedFadeRejection(tail: BeatAnalysis?, head: BeatAnalysis?): String? {
@@ -611,7 +1042,7 @@ object AutoMixPlanner {
                     val matched = matchBpmRatio(tailA.bpm, headB.bpm)
                     if (matched != null) {
                         val (ratio, effBpm) = matched
-                        assessPhrase(tailA, headB, ratio, effBpm, remainingAMs, headBMaxSeekMs).plan?.let { return it }
+                        assessPhrase(tailA, headB, ratio, tailA.bpm, remainingAMs, headBMaxSeekMs, effBpm).plan?.let { return it }
                         val baseMs = automixTransitionMs(8000, naturalFade, effBpm)
                         val period = headB.beatPeriodMs.coerceIn(1, 1000)
                         val phaseNudge = Math.floorMod(headB.beatPhaseMs - silenceSkip, period)
@@ -792,7 +1223,7 @@ object AudioPcmAnalyzer {
 
     suspend fun analyzeTail(key: String, url: String, durationMs: Long, isHls: Boolean, learned: Boolean = false,
                             onLegacy: (suspend (BeatAnalysis) -> Unit)? = null): BeatAnalysis? {
-        val cacheKey = analysisKey(key, learned)
+        val cacheKey = analysisKey("tail-window-v2:$durationMs:$key", learned)
         tailCache[cacheKey]?.let { return it }
         if (isHls || url.isBlank() || durationMs <= 8000L) return null
         val tailLenUs = 16_000_000L
@@ -803,7 +1234,10 @@ object AudioPcmAnalyzer {
             onLegacy?.invoke(it)
         }) ?: return null
         if (tailCache.size > 128) tailCache.clear()
-        tailCache[cacheKey] = analyzed
+        if (!learned || analyzed.rhythm != null) tailCache[cacheKey] = analyzed
+        if (com.ytmrs.lossless.BuildConfig.DEBUG) android.util.Log.d("MixAudio",
+            "event=tail_analysis_ready requestedStartUs=$startUs decodedStartMs=${analyzed.sliceStartMs} " +
+                "windowUs=$tailLenUs confidence=${analyzed.confidence} rhythm=${analyzed.rhythm != null}")
         return analyzed
     }
 
@@ -849,7 +1283,11 @@ object AudioPcmAnalyzer {
             activeWorkers.incrementAndGet()
             try {
                 val decoded = decodeMutex.withLock {
-                    if (isAudioCriticalCheck()) return@withLock null
+                    if (isAudioCriticalCheck()) {
+                        if (com.ytmrs.lossless.BuildConfig.DEBUG) android.util.Log.d("MixAudio",
+                            "event=analysis_preempted startUs=$startUs")
+                        return@withLock null
+                    }
                     val extractor = MediaExtractor()
                     var codec: MediaCodec? = null
                     try {
@@ -910,10 +1348,15 @@ object AudioPcmAnalyzer {
                 var sawInputEos = false
                 var sawOutputEos = false
                 val endUs = startUs + maxDurationUs
+                var decodedOutCount = 0
 
                 while (!sawOutputEos && levels.size < maxWindows) {
                     ensureActive()
-                    if (isAudioCriticalCheck()) return@withLock null
+                    if (isAudioCriticalCheck()) {
+                        if (com.ytmrs.lossless.BuildConfig.DEBUG) android.util.Log.d("MixAudio",
+                            "event=analysis_preempted startUs=$startUs")
+                        return@withLock null
+                    }
                     if (!sawInputEos) {
                         val inIdx = codec.dequeueInputBuffer(10_000L)
                         if (inIdx >= 0) {
@@ -1003,6 +1446,7 @@ object AudioPcmAnalyzer {
                             }
                         }
                         codec.releaseOutputBuffer(outIdx, false)
+                        if (startUs > 0L && (++decodedOutCount and 15) == 0) kotlinx.coroutines.delay(4L)
                     }
                 }
                 interleaved?.let { pcm ->

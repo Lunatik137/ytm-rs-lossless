@@ -5,6 +5,7 @@ import hashlib
 import json
 from pathlib import Path
 import subprocess
+import sys
 
 import numpy as np
 import onnxruntime as ort
@@ -91,6 +92,30 @@ def postprocess_runtime(beat_logits: np.ndarray, downbeat_logits: np.ndarray):
     )
 
 
+def run_pcm_worker(model_dir, input_path, output_path):
+    """One bounded native-decode excerpt from the desktop analysis worker."""
+    options = ort.SessionOptions()
+    options.intra_op_num_threads = 1
+    options.inter_op_num_threads = 1
+    options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_EXTENDED
+    print("checking model checksums", file=sys.stderr, flush=True)
+    for filename, checksum in ARTIFACTS.items():
+        verified(model_dir / filename, checksum)
+    audio = np.fromfile(input_path, dtype="<f4")
+    if not 4 * 22050 <= audio.size <= 16 * 22050 or not np.isfinite(audio).all():
+        raise ValueError(f"Invalid PCM analysis window, {audio.size} samples")
+    print(f"loading ONNX, {audio.size} source samples", file=sys.stderr, flush=True)
+    mel, tracker = [ort.InferenceSession(str(model_dir / name), options, providers=["CPUExecutionProvider"])
+                    for name in ("logmel.onnx", "beat_this.onnx")]
+    print("running ONNX", file=sys.stderr, flush=True)
+    spect, = mel.run(None, {"audio": audio})
+    beat, downbeat = track_logits(tracker, spect)
+    beats, downbeats, beat_probs, downbeat_probs = postprocess_runtime(beat, downbeat)
+    output_path.write_text(json.dumps(dict(beats=beats, downbeats=downbeats,
+                                           beatProbs=beat_probs, downbeatProbs=downbeat_probs),
+                                     allow_nan=False), encoding="utf-8")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("models", type=Path)
@@ -148,4 +173,7 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    if len(sys.argv) == 5 and sys.argv[1] == "--pcm-worker":
+        run_pcm_worker(*(Path(arg) for arg in sys.argv[2:]))
+    else:
+        main()

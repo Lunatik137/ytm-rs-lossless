@@ -817,6 +817,7 @@ pub struct AutoMixPlan {
     pub kind: MixPlanKind,
     pub blend_ms: u32,
     pub entry_skip_ms: u32,
+    pub outgoing_cue_ms: Option<u64>,
     pub initial_tempo_ratio: f32,
     pub effective_b_bpm: Option<f32>,
     pub matched: bool,
@@ -1228,6 +1229,27 @@ pub fn assess_phrase(
 }
 
 #[allow(clippy::too_many_arguments)]
+// A complete observed bar averages the timing quantization of individual beats.
+fn observed_phrase_bpm(beat: &BeatAnalysis, is_tail: bool) -> Option<f32> {
+    let rhythm = beat.rhythm.as_ref()?;
+    let meter = rhythm.meter.filter(|&n| n > 0)?;
+    let downbeats = &rhythm.downbeats_ms;
+    let edge = if is_tail { downbeats.get(downbeats.len().checked_sub(3)?..)? } else { downbeats.get(..3)? };
+    let period = beat.beat_period_ms as f32;
+    if rhythm.downbeat_confidence.unwrap_or(0.0) < 0.45
+        || rhythm.meter_confidence < 0.35
+        || period <= 0.0
+        || edge.windows(2).any(|span| {
+            let per_beat = span[1].saturating_sub(span[0]) as f32 / meter as f32;
+            (per_beat - period).abs() > (period * 0.07).max(30.0)
+        })
+    {
+        return None;
+    }
+    let two_bars_ms = edge[2].checked_sub(edge[0]).filter(|&ms| ms > 0)?;
+    Some(120_000.0 * meter as f32 / two_bars_ms as f32)
+}
+
 fn evaluate_phrase_search(
     a: &BeatAnalysis,
     b: &BeatAnalysis,
@@ -1238,8 +1260,12 @@ fn evaluate_phrase_search(
     max_cue_ms: u32,
     collect_diagnostics: bool,
 ) -> (Result<AutoMixPlan, &'static str>, Option<PhraseSearchDiagnostics>) {
+    let bar_tempos = observed_phrase_bpm(a, true).zip(observed_phrase_bpm(b, false));
+    let bar_match = bar_tempos.and_then(|(a, b)| match_bpm_ratio(a, b).map(|(ratio, effective)| (ratio, a, effective)));
+    let (ratio, bpm_a, eff_bpm) = bar_match.unwrap_or((ratio, bpm_a, eff_bpm));
     let raw_bpm_a = a.bpm;
     let raw_bpm_b = b.bpm;
+    let incoming_bar_bpm = bar_tempos.map(|(_, b)| b).or(raw_bpm_b);
     let octave_factor = if bpm_a > 0.0 && eff_bpm > 0.0 { eff_bpm / bpm_a } else { 1.0 };
     let tail = a.rhythm.as_ref();
     let head = b.rhythm.as_ref();
@@ -1274,7 +1300,9 @@ fn evaluate_phrase_search(
         Some("beat_prerequisite_rejected")
     } else if raw_bpm_a.is_none() || raw_bpm_b.is_none() || bpm_a <= 0.0 {
         Some("missing_tempo")
-    } else if bar_tempo_target <= 0.0 || raw_bpm_b.is_some_and(|incoming| (incoming * ratio / bar_tempo_target - 1.0).abs() > 0.05) {
+    } else if bar_tempo_target <= 0.0 || (bar_tempos.is_some() && bar_match.is_none())
+        || incoming_bar_bpm.is_some_and(|incoming| (incoming * ratio / bar_tempo_target - 1.0).abs() > 0.05)
+    {
         Some("different_bar_tempo")
     } else if tail.is_none() {
         Some("missing_outgoing_rhythm")
@@ -1608,6 +1636,7 @@ fn evaluate_phrase_search(
             kind: MixPlanKind::PhraseMix,
             blend_ms: best_tuple.0,
             entry_skip_ms: best_tuple.1,
+            outgoing_cue_ms: Some(a.slice_start_ms + u64::from(best_tuple.2 - best_tuple.0)),
             initial_tempo_ratio: ratio,
             effective_b_bpm: Some(if eff_bpm > 0.0 { eff_bpm } else { bpm_a }),
             matched: true,
@@ -1771,11 +1800,11 @@ fn select_best_fallback_plan(
     };
     let (Some(a), Some(b)) = (tail_a, head_b) else {
         let fallback_ms = if natural_fade >= 3500 { 3500 } else { 4200 };
-        return AutoMixPlan { kind: MixPlanKind::ShortEqualPowerFallback, blend_ms: cap_blend(fallback_ms), entry_skip_ms: silence_skip, initial_tempo_ratio: 1.0, effective_b_bpm: tail_a.and_then(|x| x.bpm), matched: false };
+        return AutoMixPlan { kind: MixPlanKind::ShortEqualPowerFallback, blend_ms: cap_blend(fallback_ms), entry_skip_ms: silence_skip, outgoing_cue_ms: None, initial_tempo_ratio: 1.0, effective_b_bpm: tail_a.and_then(|x| x.bpm), matched: false };
     };
     let (Some(out_db), Some(in_db)) = (a.end_rms_db, b.start_rms_db) else {
         let fallback_ms = if natural_fade >= 3500 { 3500 } else { 4200 };
-        return AutoMixPlan { kind: MixPlanKind::ShortEqualPowerFallback, blend_ms: cap_blend(fallback_ms), entry_skip_ms: silence_skip, initial_tempo_ratio: 1.0, effective_b_bpm: a.bpm, matched: false };
+        return AutoMixPlan { kind: MixPlanKind::ShortEqualPowerFallback, blend_ms: cap_blend(fallback_ms), entry_skip_ms: silence_skip, outgoing_cue_ms: None, initial_tempo_ratio: 1.0, effective_b_bpm: a.bpm, matched: false };
     };
     let min_edge_db = out_db.min(in_db);
     let delta_db = (out_db - in_db).abs();
@@ -1824,7 +1853,7 @@ fn select_best_fallback_plan(
         }
     }
     let best = cands.into_iter().max_by(|x, y| x.3.total_cmp(&y.3)).unwrap();
-    AutoMixPlan { kind: best.0, blend_ms: cap_blend(best.1), entry_skip_ms: best.2, initial_tempo_ratio: 1.0, effective_b_bpm: a.bpm, matched: false }
+    AutoMixPlan { kind: best.0, blend_ms: cap_blend(best.1), entry_skip_ms: best.2, outgoing_cue_ms: None, initial_tempo_ratio: 1.0, effective_b_bpm: a.bpm, matched: false }
 }
 
 /// Computes the deterministic AutoMix plan matching Android `AutoMixPlanner` parity.
@@ -1845,6 +1874,7 @@ pub fn plan_automix(
             kind: MixPlanKind::GaplessBitPerfect,
             blend_ms: 0,
             entry_skip_ms: 0,
+            outgoing_cue_ms: None,
             initial_tempo_ratio: 1.0,
             effective_b_bpm: None,
             matched: false,
@@ -1855,6 +1885,7 @@ pub fn plan_automix(
             kind: MixPlanKind::GaplessRepeatOne,
             blend_ms: 0,
             entry_skip_ms: 0,
+            outgoing_cue_ms: None,
             initial_tempo_ratio: 1.0,
             effective_b_bpm: None,
             matched: false,
@@ -1865,6 +1896,7 @@ pub fn plan_automix(
             kind: MixPlanKind::StandardCut,
             blend_ms: 0,
             entry_skip_ms: 0,
+            outgoing_cue_ms: None,
             initial_tempo_ratio: 1.0,
             effective_b_bpm: None,
             matched: false,
@@ -1883,6 +1915,7 @@ pub fn plan_automix(
                 kind: MixPlanKind::Crossfade,
                 blend_ms,
                 entry_skip_ms,
+                outgoing_cue_ms: None,
                 initial_tempo_ratio: 1.0,
                 effective_b_bpm: None,
                 matched: false,
@@ -1894,6 +1927,7 @@ pub fn plan_automix(
                     kind: MixPlanKind::GaplessSequentialAlbum,
                     blend_ms: 0,
                     entry_skip_ms: 0,
+                    outgoing_cue_ms: None,
                     initial_tempo_ratio: 1.0,
                     effective_b_bpm: None,
                     matched: false,
@@ -1934,6 +1968,7 @@ pub fn plan_automix(
                         kind: MixPlanKind::BeatMatch,
                         blend_ms: cap_blend(base_ms),
                         entry_skip_ms,
+                        outgoing_cue_ms: None,
                         initial_tempo_ratio: ratio,
                         effective_b_bpm: Some(eff_bpm),
                         matched: true,
@@ -2581,6 +2616,29 @@ pub fn automix_transition_ms(base_ms: u32, natural_fade_ms: u32, bpm: Option<f32
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn phrase_tempo_uses_the_observed_bars_when_beat_periods_quantize_to_the_same_value() {
+        let edge = |downbeats_ms: Vec<u32>| super::BeatAnalysis {
+            beat_period_ms: 760,
+            rhythm: Some(super::RhythmEvidence {
+                meter: Some(4),
+                meter_confidence: 0.9,
+                downbeat_confidence: Some(0.9),
+                downbeats_ms,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let tail = edge(vec![1000, 4000, 7020, 10000]);
+        let head = edge(vec![0, 3080, 6160, 9220]);
+        let bpm_a = super::observed_phrase_bpm(&tail, true).unwrap();
+        let bpm_b = super::observed_phrase_bpm(&head, false).unwrap();
+        let (ratio, _) = super::match_bpm_ratio(bpm_a, bpm_b).unwrap();
+        assert!((ratio - 6160.0 / 6000.0).abs() < 1e-6);
+        assert!(super::observed_phrase_bpm(&edge(vec![0, 3080, 9220]), false).is_none());
+    }
+
     use super::*;
     use crate::model::Link;
 
@@ -2849,6 +2907,7 @@ mod tests {
         };
         let best = assess_phrase(&a, &b, 1.0, 120.0, 116_000, 8_000).unwrap();
         assert_eq!((best.blend_ms, best.entry_skip_ms), (8_000, 0));
+        assert_eq!(best.outgoing_cue_ms, Some(108_000));
         assert_eq!(assess_phrase(&a, &b, 1.0, 120.0, 16_000, 8_000), Err("outgoing_end_before_analysis_slice"));
     }
 
