@@ -1,0 +1,55 @@
+{
+  "schema_version": 1,
+  "purpose": "android_playback_validation",
+  "cases": [
+    {
+      "id": "phrase-blend-physical",
+      "speed": 1,
+      "seek_ms": 130000,
+      "inputs": [
+        {
+          "id": "082834",
+          "title": "082834",
+          "file": "082834.mp3",
+          "duration_seconds": 174,
+          "sha256": "3b9711eede1a95390551b782c0b67a5ee50df11a9828aa2964362c27ec515602"
+        },
+        {
+          "id": "035537",
+          "title": "035537",
+          "file": "035537.mp3",
+          "duration_seconds": 136,
+          "sha256": "3c74d4b1c429015d82ab7b10cb198d053816130385f992cb78dd736cba000e13"
+        }
+      ]
+    },
+    {
+      "id": "mixed-flac-physical",
+      "speed": 1,
+      "seek_ms": null,
+      "inputs": [
+        {
+          "id": "format-44100",
+          "title": "44100",
+          "file": "format-44100.flac",
+          "duration_seconds": 12,
+          "sha256": "aa27fde7f69c380dd2c15d9f9c955699ccb1ddb2c1db35654de6ace364b351fe"
+        },
+        {
+          "id": "format-48000",
+          "title": "48000",
+          "file": "format-48000.flac",
+          "duration_seconds": 12,
+          "sha256": "436b08bc744383bcb95fce1066f0364dcdefa783d1f3dc0d82468e7d7c25f747"
+        },
+        {
+          "id": "format-96000",
+          "title": "96000",
+          "file": "format-96000.flac",
+          "duration_seconds": 12,
+          "sha256": "2090a8b213660ee6774df51c0cbeb2344eba7c533fb63fc1a238645a48abf84f"
+        }
+      ]
+    }
+  ]
+}
