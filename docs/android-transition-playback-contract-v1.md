@@ -22,3 +22,11 @@ All ranking, feature extraction, and optional evaluator calls belong upstream of
 ## Acceptance
 
 See [Android validation results](android-playback-validation.md) for the earlier physical PCM recovery. Timeline acceptance requires physical capture from the APK implementing this contract, stage execution and waveform checks, plus the requested regression matrix. Keep `DO_NOT_RELEASE_ANDROID` and `PENDING_DEVICE_VALIDATION` until those checks pass.
+
+### Rust and Kotlin alignment notes for Agent 2
+
+The archived Rust Phrase Blend has stage starts 0, 0.30 and 0.75 with the same labels as the Kotlin preset. Android binds those boundaries to the already chosen 6,000 ms overlap. The archival Rust WAV uses 7,869 ms and a 1.020 initial ratio. The physical run uses 1.027027. These are useful for stage contract comparison. A waveform parity fixture should pass the same source hash, source cue, duration, ratio, output rate, and processing controls on both platforms.
+
+The current Rust and Kotlin offline paths use progress-driven EQ profiles. The Android live renderer applies the explicit low/mid/high curve values and echo send. The desktop wire adapter needs to declare which values are authoritative for live parity. No musical ranking rule is proposed by this document.
+
+The Android native and V2 fallback capabilities carry their independent production evidence. Strategies other than Phrase Blend need an eligible selected plan supplied by the producer and separate physical captures. The proposed playback boundary does not require training artifacts.
