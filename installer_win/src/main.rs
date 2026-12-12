@@ -266,6 +266,43 @@ fn safe_rel_path(name: &str) -> Option<PathBuf> {
     if out.as_os_str().is_empty() { None } else { Some(out) }
 }
 
+fn write_payload_file(dest: &Path, source: &mut impl std::io::Read) -> Result<()> {
+    let name = dest.file_name().context("payload file without a name")?.to_string_lossy();
+    let pending = dest.with_file_name(format!(".{name}.spotube-pending-{}", std::process::id()));
+    let previous = dest.with_file_name(format!(".{name}.spotube-previous"));
+    let result = (|| -> Result<()> {
+        let mut out = std::fs::OpenOptions::new().create_new(true).write(true).open(&pending)?;
+        std::io::copy(source, &mut out)?;
+        drop(out);
+
+        let had_previous = dest.exists();
+        if had_previous {
+            if previous.exists() {
+                std::fs::remove_file(&previous)?;
+            }
+            // Legacy updater helpers load these DLLs from the installation folder.
+            // The mapped files can be renamed even while Windows prevents writes.
+            std::fs::rename(dest, &previous)?;
+        }
+        if let Err(err) = std::fs::rename(&pending, dest) {
+            if had_previous {
+                std::fs::rename(&previous, dest).with_context(|| {
+                    format!("restore {} from {} after replacing it failed: {err}", dest.display(), previous.display())
+                })?;
+            }
+            return Err(err.into());
+        }
+        if had_previous {
+            let _ = std::fs::remove_file(&previous);
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&pending);
+    }
+    result.with_context(|| format!("replace {}", dest.display()))
+}
+
 fn install_all(
     install_dir: &Path,
     desktop: bool,
@@ -334,8 +371,7 @@ fn install_all(
             if let Some(p) = dest.parent() {
                 std::fs::create_dir_all(p)?;
             }
-            let mut out = std::fs::File::create(&dest).with_context(|| format!("write {}", dest.display()))?;
-            std::io::copy(&mut entry, &mut out)?;
+            write_payload_file(&dest, &mut entry)?;
         }
         on_progress(pct, format!("{}", rel.display()));
     }

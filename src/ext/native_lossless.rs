@@ -18,6 +18,23 @@ const VISIONOS_UA: &str =
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15";
 const PER_SOURCE_TIMEOUT: Duration = Duration::from_millis(4500);
 const PINNED_SOURCE_TIMEOUT: Duration = Duration::from_millis(8000);
+static QOBUZ_RETRY_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn qobuz_rate_limited() -> bool {
+    QOBUZ_RETRY_AT.load(std::sync::atomic::Ordering::Relaxed) > crate::unix_secs()
+}
+
+fn record_qobuz_rate_limit(response: &reqwest::Response) {
+    if response.status() != reqwest::StatusCode::TOO_MANY_REQUESTS {
+        return;
+    }
+    let seconds = response.headers().get(reqwest::header::RETRY_AFTER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .unwrap_or(60)
+        .max(1);
+    QOBUZ_RETRY_AT.fetch_max(crate::unix_secs().saturating_add(seconds), std::sync::atomic::Ordering::Relaxed);
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BuiltinSourceSpec {
@@ -353,7 +370,11 @@ async fn probe_single_source(
                 ext_id: spec.id.to_owned(),
                 ext_name: spec.label.to_owned(),
                 elapsed_ms,
-                outcome: "no matching stream".into(),
+                outcome: if spec.id == "builtin.qobuz" && qobuz_rate_limited() {
+                    "rate-limited (HTTP 429)"
+                } else {
+                    "no matching stream"
+                }.into(),
                 matched: false,
             },
         ),
@@ -371,6 +392,9 @@ async fn probe_single_source(
 }
 
 async fn try_qobuz_hires(http: &reqwest::Client, track: &ExtTrackInput) -> Option<ResolvedExtStream> {
+    if qobuz_rate_limited() {
+        return None;
+    }
     let mut queries = Vec::new();
     if let Some(isrc) = track.isrc.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         queries.push(isrc.to_owned());
@@ -408,6 +432,10 @@ async fn try_qobuz_hires(http: &reqwest::Client, track: &ExtTrackInput) -> Optio
         else {
             continue;
         };
+        record_qobuz_rate_limit(&resp);
+        if qobuz_rate_limited() {
+            return None;
+        }
         if !resp.status().is_success() {
             continue;
         }
@@ -487,6 +515,10 @@ async fn try_qobuz_hires(http: &reqwest::Client, track: &ExtTrackInput) -> Optio
             else {
                 continue;
             };
+            record_qobuz_rate_limit(&resp);
+            if qobuz_rate_limited() {
+                return None;
+            }
             if !resp.status().is_success() {
                 continue;
             }
@@ -806,13 +838,14 @@ async fn try_netease(
     ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
     let br_tiers: &[u32] = if allow_lossy { &[999, 320] } else { &[999] };
 
-    for (best_id, _, cand_dur) in ranked.into_iter().take(2) {
-        let dur_sec = if cand_dur > 0 {
-            cand_dur
-        } else {
-            track.duration_ms.unwrap_or(0) / 1000
-        };
-        for &br in br_tiers {
+    let mut lossy_fallback = None;
+    for &br in br_tiers {
+        for (best_id, _, cand_dur) in ranked.iter().take(2) {
+            let dur_sec = if *cand_dur > 0 {
+                *cand_dur
+            } else {
+                track.duration_ms.unwrap_or(0) / 1000
+            };
             let url_req = format!(
                 "https://music-api.gdstudio.xyz/api.php?types=url&source=netease&id={best_id}&br={br}"
             );
@@ -854,9 +887,9 @@ async fn try_netease(
                 }
             }
 
-            let is_flac = cdn_url.to_ascii_lowercase().contains(".flac") || actual_br >= 740;
-            if is_flac {
-                if let Some(probed) = probe_flac_header(
+            let flac_hint = cdn_url.to_ascii_lowercase().contains(".flac") || actual_br >= 740;
+            if (br == 999 || flac_hint)
+                && let Some(probed) = probe_flac_header(
                     http,
                     &cdn_url,
                     16,
@@ -867,11 +900,14 @@ async fn try_netease(
                     "NetEase FLAC",
                 )
                 .await
-                {
-                    return Some(probed);
-                }
-            } else if allow_lossy && probe_direct_audio_url(http, &cdn_url).await {
-                return Some(ResolvedExtStream {
+            {
+                return Some(probed);
+            }
+            if !flac_hint && allow_lossy
+                && lossy_fallback.as_ref().is_none_or(|s: &ResolvedExtStream| actual_br > s.bitrate_kbps.unwrap_or(0))
+                && probe_direct_audio_url(http, &cdn_url).await
+            {
+                lossy_fallback = Some(ResolvedExtStream {
                     ext_id: "builtin.netease".into(),
                     ext_name: "NetEase (FLAC / 320k)".into(),
                     provider: "NetEase HQ".into(),
@@ -889,7 +925,7 @@ async fn try_netease(
             }
         }
     }
-    None
+    lossy_fallback
 }
 
 async fn try_qqmusic(
@@ -1306,8 +1342,8 @@ fn replace_saavn_bitrate(url: &str, target: &str) -> String {
 async fn probe_flac_header(
     http: &reqwest::Client,
     url: &str,
-    fallback_bits: u32,
-    fallback_rate: u32,
+    _fallback_bits: u32,
+    _fallback_rate: u32,
     dur_sec: u64,
     ext_id: &str,
     ext_name: &str,
@@ -1326,25 +1362,14 @@ async fn probe_flac_header(
         return None;
     }
     let final_url = resp.url().to_string();
-    let ctype = resp
-        .headers()
-        .get(reqwest::header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    let head = resp.bytes().await.ok()?;
-    let has_flac_magic = head.starts_with(b"fLaC");
-    if !has_flac_magic && !ctype.contains("flac") {
-        return None;
+    let mut response = resp;
+    let mut head = Vec::with_capacity(42);
+    while head.len() < 42 {
+        let chunk = response.chunk().await.ok()??;
+        let n = (42 - head.len()).min(chunk.len());
+        head.extend_from_slice(&chunk[..n]);
     }
-    let (mut bits, mut sr) = (
-        fallback_bits.clamp(16, 32),
-        fallback_rate.clamp(8_000, 384_000),
-    );
-    if let Some((parsed_bits, parsed_sr)) = parse_flac_streaminfo(&head) {
-        bits = parsed_bits;
-        sr = parsed_sr;
-    }
+    let (bits, sr) = parse_flac_streaminfo(&head)?;
     Some(ResolvedExtStream {
         ext_id: ext_id.to_owned(),
         ext_name: ext_name.to_owned(),
@@ -1455,92 +1480,61 @@ pub fn score_match(
     cand_dur_sec: u64,
     cand_isrc: Option<&str>,
 ) -> f64 {
-    if let (Some(ti), Some(ci)) = (
-        target.isrc.as_deref().map(str::trim).filter(|s| !s.is_empty()),
-        cand_isrc.map(str::trim).filter(|s| !s.is_empty()),
-    ) && ti.eq_ignore_ascii_case(ci)
-    {
-        return 1.0;
-    }
-
-    let t_target = norm(&strip_featuring(&clean_title(&target.title)));
-    let t_cand = norm(&strip_featuring(&clean_title(cand_title)));
-    if t_target.is_empty() || t_cand.is_empty() {
+    let target_dur = target.duration_ms.unwrap_or(0) / 1000;
+    let candidate_dur = normalize_duration_sec(cand_dur_sec);
+    let duration_diff = (target_dur > 0 && candidate_dur > 0).then(|| target_dur.abs_diff(candidate_dur));
+    if duration_diff.is_some_and(|diff| diff > 10) {
         return 0.0;
     }
 
-    let title_score = if t_target == t_cand {
-        1.0
-    } else if t_cand.contains(&t_target) || t_target.contains(&t_cand) {
-        0.88
-    } else {
-        let w1: HashSet<&str> = t_target.split_whitespace().collect();
-        let w2: HashSet<&str> = t_cand.split_whitespace().collect();
-        let inter = w1.intersection(&w2).count() as f64;
-        let union = w1.union(&w2).count().max(1) as f64;
-        (inter / union) * 0.82
+    if let (Some(expected), Some(actual)) = (
+        target.isrc.as_deref().and_then(recording_code),
+        cand_isrc.and_then(recording_code),
+    ) {
+        return if expected == actual { 1.0 } else { 0.0 };
+    }
+
+    let primary = target.artists.first().map(String::as_str).unwrap_or(&target.artist);
+    let artist = norm(&without_topic_suffix(primary.split([',', ';', '、']).next().unwrap_or_default()));
+    let recording_title = |title: &str| {
+        let title = match title.split_once(" - ") {
+            Some((prefix, song)) if !artist.is_empty() && norm(&strip_featuring(&clean_title(prefix))) == artist => song,
+            _ => title,
+        };
+        norm(&strip_featuring(&clean_title(title)))
     };
-    if title_score < 0.50 {
+    let title = recording_title(&target.title);
+    if title.is_empty() || title != recording_title(cand_title) {
+        return 0.0;
+    }
+    if artist.is_empty() || !cand_artist.split([',', ';', '、']).any(|credit| norm(&without_topic_suffix(credit)) == artist) {
         return 0.0;
     }
 
-    let mut artist_pool: Vec<String> = Vec::new();
-    if !target.artist.trim().is_empty() {
-        let n = norm(&first_artist(&target.artist));
-        if !n.is_empty() {
-            artist_pool.push(n);
-        }
+    match duration_diff {
+        None => 0.80,
+        Some(0..=3) => 0.97,
+        Some(_) => 0.90,
     }
-    for a in &target.artists {
-        let n = norm(&first_artist(a));
-        if !n.is_empty() && !artist_pool.contains(&n) {
-            artist_pool.push(n);
-        }
-    }
-    let feat = extract_featured_artist(&target.title);
-    if !feat.is_empty() {
-        let n = norm(&first_artist(&feat));
-        if !n.is_empty() && !artist_pool.contains(&n) {
-            artist_pool.push(n);
-        }
-    }
+}
 
-    let a_cand = norm(cand_artist);
-    let artist_score = if artist_pool.is_empty() || a_cand.is_empty() {
-        0.55
-    } else if artist_pool
-        .iter()
-        .any(|a| a_cand.contains(a) || a.contains(&a_cand))
-    {
-        1.0
+fn recording_code(value: &str) -> Option<String> {
+    let compact: String = value.chars().filter(|c| !c.is_whitespace() && *c != '-').collect();
+    let bytes = compact.as_bytes();
+    (bytes.len() == 12
+        && bytes[..2].iter().all(u8::is_ascii_alphabetic)
+        && bytes[2..5].iter().all(u8::is_ascii_alphanumeric)
+        && bytes[5..].iter().all(u8::is_ascii_digit))
+        .then(|| compact.to_ascii_uppercase())
+}
+
+fn without_topic_suffix(credit: &str) -> String {
+    let credit = credit.trim();
+    if credit.to_ascii_lowercase().ends_with(" - topic") {
+        credit[..credit.len() - " - topic".len()].trim_end().to_owned()
     } else {
-        let c_tokens: HashSet<&str> = a_cand
-            .split_whitespace()
-            .filter(|w| w.chars().count() >= 2)
-            .collect();
-        let has_shared = artist_pool.iter().any(|a| {
-            a.split_whitespace()
-                .filter(|w| w.chars().count() >= 2)
-                .any(|w| c_tokens.contains(w))
-        });
-        if has_shared { 0.72 } else { 0.10 }
-    };
-
-    let target_dur = target.duration_ms.map_or(0, |ms| ms / 1000);
-    let norm_cand_dur = normalize_duration_sec(cand_dur_sec);
-    let dur_penalty = if target_dur > 0 && norm_cand_dur > 0 {
-        let diff = target_dur.abs_diff(norm_cand_dur);
-        match diff {
-            0..=3 => 0.0,
-            4..=10 => 0.08,
-            11..=16 => 0.25,
-            _ => 0.55,
-        }
-    } else {
-        0.0
-    };
-
-    (title_score * 0.65 + artist_score * 0.35 - dur_penalty).clamp(0.0, 1.0)
+        credit.to_owned()
+    }
 }
 
 pub fn normalize_duration_sec(raw: u64) -> u64 {
@@ -1555,22 +1549,20 @@ pub fn clean_title(t: &str) -> String {
     strip_bracket_tags(
         t,
         &[
-            "official",
-            "music",
-            "audio",
-            "video",
-            "lyric",
-            "visualizer",
-            "mv",
+            "official music video", "official music audio", "official video", "official audio",
+            "music video", "music audio", "official lyrics video", "official lyric video",
+            "official lyrics", "official lyric", "official visualizer", "official mv",
+            "lyrics video", "lyric video", "lyrics", "lyric", "visualizer", "video", "audio", "mv",
         ],
-    )
-    .0
+        true,
+    ).0
 }
 
 pub fn strip_featuring(t: &str) -> String {
     let (mut stripped, _) = strip_bracket_tags(
         t,
         &["feat.", "feat", "ft.", "ft", "featuring", "with", "cùng với"],
+        false,
     );
     let lower = stripped.to_lowercase();
     let mut cut_at: Option<usize> = None;
@@ -1589,6 +1581,7 @@ pub fn extract_featured_artist(t: &str) -> String {
     let (_, inner) = strip_bracket_tags(
         t,
         &["feat.", "feat", "ft.", "ft", "featuring", "with", "cùng với"],
+        false,
     );
     if inner.is_empty() {
         return String::new();
@@ -1599,7 +1592,7 @@ pub fn extract_featured_artist(t: &str) -> String {
     )
 }
 
-fn strip_bracket_tags(s: &str, prefixes: &[&str]) -> (String, String) {
+fn strip_bracket_tags(s: &str, prefixes: &[&str], exact: bool) -> (String, String) {
     let mut out = String::with_capacity(s.len());
     let mut captured = String::new();
     let mut i = 0usize;
@@ -1610,7 +1603,7 @@ fn strip_bracket_tags(s: &str, prefixes: &[&str]) -> (String, String) {
             let close = if open == b'(' { b')' } else { b']' };
             if let Some(rel_end) = s[i + 1..].find(char::from(close)) {
                 let inner_raw = s[i + 1..i + 1 + rel_end].trim();
-                if let Some(rest) = match_prefix_word(inner_raw, prefixes) {
+                if let Some(rest) = match_prefix_word(inner_raw, prefixes).filter(|rest| !exact || rest.is_empty()) {
                     if captured.is_empty() && !rest.is_empty() {
                         captured = rest.trim().to_owned();
                     }
@@ -1941,8 +1934,12 @@ mod tests {
     #[test]
     fn scores_exact_isrc_and_vietnamese_titles() {
         let t = mk_track("Chờ Anh Về (Official MV)", "B Ray", 228, Some("VNA0R2600001"));
-        assert!((score_match(&t, "Unrelated", "Nobody", 120, Some("VNA0R2600001")) - 1.0).abs() < 1e-6);
-        let sc = score_match(&t, "CHỜ ANH VỀ", "B Ray", 228, None);
+        assert!((score_match(&t, "Different localized title", "Different translated credit", 228, Some("VNA0R2600001")) - 1.0).abs() < 1e-6);
+        assert_eq!(score_match(&t, "CHỜ ANH VỀ", "B Other", 228, None), 0.0);
+        assert_eq!(score_match(&t, "CHỜ ANH VỀ (Live)", "B Ray", 228, None), 0.0);
+        assert_eq!(score_match(&t, "CHỜ ANH VỀ", "B Ray", 50, Some("VNA0R2600001")), 0.0);
+        assert_eq!(score_match(&t, "CHỜ ANH VỀ", "B Ray", 228, Some("VNA0R2600002")), 0.0);
+        let sc = score_match(&t, "B Ray - CHỜ ANH VỀ (Official Audio)", "B Ray - Topic", 228, None);
         assert!(sc > 0.95, "expected near-1.0 match score, got {sc}");
     }
 

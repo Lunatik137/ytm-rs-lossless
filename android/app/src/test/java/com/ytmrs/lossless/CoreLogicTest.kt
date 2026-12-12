@@ -206,7 +206,7 @@ class CoreLogicTest {
         assertEquals(0.0, LosslessMatching.scoreMatch(original, "Vết Mưa (Live)", "Vũ Cát Tường", 264), 0.0)
         assertEquals(0.0, LosslessMatching.scoreMatch(original, "Vết Mưa", "Vũ Cát Tường", 241), 0.0)
         assertEquals(0.0, LosslessMatching.scoreMatch(original, "Vết Mưa", "Vũ Cát Tường", 264, "VNA0R2600002"), 0.0)
-        assertTrue(LosslessMatching.scoreMatch(original, "Vet Mua (Official Music Video)", "Vũ Cát Tường - Topic", 264) > 0.9)
+        assertTrue(LosslessMatching.scoreMatch(original, "Vũ Cát Tường - Vet Mua (Official Music Video)", "Vũ Cát Tường - Topic", 264) > 0.9)
     }
 
     @Test

@@ -3255,15 +3255,23 @@ impl Backend {
             format!("{} {}", track.artist_line(), track.title)
         };
         let tracks = ytm::search_songs(&self.api, &query, false).await?;
-        let target_sec = track.duration;
+        let target = ext_input_from_track(&track, false);
         let matched = tracks
             .into_iter()
-            .filter(|t| !t.id.is_empty())
-            .min_by_key(|cand| match (target_sec, cand.duration) {
-                (Some(a), Some(b)) => a.abs_diff(b),
-                _ => 60,
+            .filter(|cand| !cand.id.is_empty() && !cand.id.starts_with("sp:"))
+            .filter_map(|cand| {
+                let confidence = crate::ext::native_lossless::score_match(
+                    &target,
+                    &cand.title,
+                    &cand.artist_line(),
+                    u64::from(cand.duration.unwrap_or(0)),
+                    None,
+                );
+                (confidence > 0.0).then_some((confidence, cand))
             })
-            .ok_or_else(|| anyhow::anyhow!("no YouTube Music fallback match for {query}"))?;
+            .max_by(|(a, _), (b, _)| a.total_cmp(b))
+            .map(|(_, track)| track)
+            .ok_or_else(|| anyhow::anyhow!("no matching YouTube Music recording for {query}"))?;
         log::info!("spotify fallback: matched \"{}\" -> yt:{}", query, matched.id);
         self.resolve(&matched.id, want).await
     }

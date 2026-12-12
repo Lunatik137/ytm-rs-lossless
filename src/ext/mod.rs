@@ -1030,7 +1030,7 @@ impl ExtManager {
             for (ext_id, ext_name, worker) in candidates {
                 let (payload, eff_lossy) = payload_for(&ext_id, &worker.shared.version);
                 let (stream_opt, step) = self
-                    .evaluate_candidate(ext_id, ext_name, worker, payload, &track.title, timeout, track.ahead, eff_lossy)
+                    .evaluate_candidate(ext_id, ext_name, worker, payload, &track, timeout, track.ahead, eff_lossy)
                     .await;
                 trace.push(step);
                 if let Some(stream) = stream_opt {
@@ -1062,7 +1062,7 @@ impl ExtManager {
 
         if let Some((ext_id, ext_name, worker)) = iter.next() {
             let (payload, eff_lossy) = payload_for(&ext_id, &worker.shared.version);
-            inflight.push(self.evaluate_candidate(ext_id, ext_name, worker, payload, &track.title, timeout, track.ahead, eff_lossy));
+            inflight.push(self.evaluate_candidate(ext_id, ext_name, worker, payload, &track, timeout, track.ahead, eff_lossy));
         }
 
         let mut exhaust = false;
@@ -1081,7 +1081,7 @@ impl ExtManager {
                     if !exhaust && inflight.len() < MAX_IN_FLIGHT {
                         if let Some((ext_id, ext_name, worker)) = iter.next() {
                             let (payload, eff_lossy) = payload_for(&ext_id, &worker.shared.version);
-                            inflight.push(self.evaluate_candidate(ext_id, ext_name, worker, payload, &track.title, timeout, track.ahead, eff_lossy));
+                            inflight.push(self.evaluate_candidate(ext_id, ext_name, worker, payload, &track, timeout, track.ahead, eff_lossy));
                         } else {
                             exhaust = true;
                         }
@@ -1090,7 +1090,7 @@ impl ExtManager {
                 _ = &mut hedge_timer, if !exhaust && inflight.len() < MAX_IN_FLIGHT => {
                     if let Some((ext_id, ext_name, worker)) = iter.next() {
                         let (payload, eff_lossy) = payload_for(&ext_id, &worker.shared.version);
-                        inflight.push(self.evaluate_candidate(ext_id, ext_name, worker, payload, &track.title, timeout, track.ahead, eff_lossy));
+                        inflight.push(self.evaluate_candidate(ext_id, ext_name, worker, payload, &track, timeout, track.ahead, eff_lossy));
                     } else {
                         exhaust = true;
                     }
@@ -1114,7 +1114,7 @@ impl ExtManager {
         ext_name: String,
         worker: Arc<ExtWorker>,
         payload: String,
-        track_title: &str,
+        track: &ExtTrackInput,
         timeout: Duration,
         ahead: bool,
         allow_lossy: bool,
@@ -1203,7 +1203,8 @@ impl ExtManager {
             );
         }
 
-        match self.validate_audio_response(&ext_id, &ext_name, &val, allow_lossy).await {
+        let track_title = &track.title;
+        match self.validate_audio_response(&ext_id, &ext_name, &val, allow_lossy, track).await {
             Ok(stream) => {
                 let ms = t0.elapsed().as_millis() as u64;
                 {
@@ -1283,7 +1284,19 @@ impl ExtManager {
         ext_name: &str,
         val: &serde_json::Value,
         allow_lossy: bool,
+        track: &ExtTrackInput,
     ) -> anyhow::Result<ResolvedExtStream> {
+        if let Some(recording) = val.get("matchedTrack").or_else(|| val.get("track")).filter(|v| v.is_object()) {
+            let title = recording["title"].as_str().unwrap_or_default();
+            let artist = recording["artist"].as_str().unwrap_or_default();
+            let duration = recording["durationMs"].as_u64().unwrap_or(0) / 1000;
+            let isrc = recording["isrc"].as_str();
+            if (!title.is_empty() || !artist.is_empty() || isrc.is_some())
+                && native_lossless::score_match(track, title, artist, duration, isrc) == 0.0
+            {
+                anyhow::bail!("extension returned metadata for a different recording");
+            }
+        }
         let url = val.get("url").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
         let manifest = val.get("manifest").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
         anyhow::ensure!(url.is_some() || manifest.is_some(), "missing url and manifest");
@@ -1382,6 +1395,12 @@ impl ExtManager {
                 bit_depth = bit_depth.or(hdr_bits);
                 sample_rate = sample_rate.or(hdr_sr);
             }
+        }
+
+        if let (Some(expected), Some(actual)) = (track.duration_ms.filter(|d| *d > 0), duration_ms)
+            && expected.abs_diff(actual) > 10_000
+        {
+            anyhow::bail!("extension stream duration differs from the requested recording");
         }
 
         if !is_lossless {

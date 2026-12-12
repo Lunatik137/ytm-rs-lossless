@@ -29,6 +29,7 @@ import java.nio.charset.StandardCharsets
 import java.text.Normalizer
 import java.util.Base64
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 import javax.crypto.Cipher
 import javax.crypto.spec.SecretKeySpec
 import kotlin.math.abs
@@ -100,6 +101,7 @@ class LosslessResolver(
     private data class Cached(val result: ResolveResult, val expires: Long)
     private val cache = LinkedHashMap<CacheKey, Cached>(32, 0.75f, true)
     private var cacheGeneration = 0L
+    private val qobuzRetryAtMs = AtomicLong()
 
     fun clearCache() = synchronized(cache) {
         cache.clear()
@@ -142,7 +144,8 @@ class LosslessResolver(
             cacheGeneration
         }
         val result = resolveNetwork(track, settings, preferredSource, t0)
-        val expires = result.candidates.fold(t0 + 600_000L) { limit, candidate ->
+        val cacheLifetimeMs = if (result.selected.lossless || settings.qualityMode == AudioQualityMode.YTM_ONLY) 600_000L else 30_000L
+        val expires = result.candidates.fold(t0 + cacheLifetimeMs) { limit, candidate ->
             minOf(limit, streamCacheDeadline(candidate.url, t0))
         }
         synchronized(cache) {
@@ -424,6 +427,7 @@ class LosslessResolver(
      * (verified 24-bit / 48 kHz FLAC on SECRET & major catalog).
      */
     private fun tryQobuzHiRes(track: TrackItem): ResolvedAudio? {
+        checkQobuzRateLimit()
         val queries = buildList {
             track.isrc?.trim()?.takeIf { it.isNotBlank() }?.let(::add)
             addAll(buildQueries(track).take(3))
@@ -442,6 +446,7 @@ class LosslessResolver(
 
             val items = runCatching {
                 fastHttp.newCall(searchReq).execute().use { resp ->
+                    recordQobuzRateLimit(resp)
                     if (!resp.isSuccessful) return@use emptyList()
                     val raw = resp.body?.string() ?: return@use emptyList()
                     val root = json.parseToJsonElement(raw).objOrNull ?: return@use emptyList()
@@ -451,6 +456,7 @@ class LosslessResolver(
                 }
             }.getOrElse { emptyList() }
 
+            checkQobuzRateLimit()
             for (obj in items) {
                 val id = obj["id"]?.primOrNull?.contentOrNull?.removePrefix("tidal:") ?: continue
                 if (id.isBlank() || !seenIds.add(id)) continue
@@ -483,12 +489,15 @@ class LosslessResolver(
                     .build()
                 val streamData = runCatching {
                     fastHttp.newCall(streamReq).execute().use { resp ->
+                        recordQobuzRateLimit(resp)
                         if (!resp.isSuccessful) return@use null
                         val raw = resp.body?.string() ?: return@use null
                         val root = json.parseToJsonElement(raw).objOrNull ?: return@use null
                         root["data"]?.objOrNull ?: root
                     }
-                }.getOrNull() ?: continue
+                }.getOrNull()
+                checkQobuzRateLimit()
+                if (streamData == null) continue
 
                 if (streamData["sample"]?.primOrNull?.booleanOrNull == true ||
                     streamData["preview"]?.primOrNull?.booleanOrNull == true ||
@@ -511,6 +520,22 @@ class LosslessResolver(
             }
         }
         return null
+    }
+
+    private fun recordQobuzRateLimit(response: okhttp3.Response) {
+        if (response.code != 429) return
+        val elapsed = android.os.SystemClock.elapsedRealtime()
+        val waitMs = response.header("Retry-After")?.trim()?.toLongOrNull()?.coerceIn(1, (Long.MAX_VALUE - elapsed) / 1000)?.times(1000)
+            ?: response.headers.getDate("Retry-After")?.let { (it.time - System.currentTimeMillis()).coerceAtLeast(1000) }
+            ?: 60_000L
+        val retryAt = elapsed + waitMs
+        qobuzRetryAtMs.updateAndGet { maxOf(it, retryAt) }
+    }
+
+    private fun checkQobuzRateLimit() {
+        if (android.os.SystemClock.elapsedRealtime() < qobuzRetryAtMs.get()) {
+            error("Qobuz đang giới hạn yêu cầu (HTTP 429)")
+        }
     }
 
     private fun tryMonochromeFlac(track: TrackItem): ResolvedAudio? {
@@ -718,9 +743,10 @@ class LosslessResolver(
         }
 
         val topCandidates = rankedAll.sortedByDescending { it.second }.take(2)
-        for ((bestId, _, candDurSec) in topCandidates) {
-            val durSec = candDurSec.takeIf { it > 0 } ?: track.effectiveDurationSec
-            for (br in listOf(999, 320)) {
+        var lossyFallback: ResolvedAudio? = null
+        for (br in listOf(999, 320)) {
+            for ((bestId, _, candDurSec) in topCandidates) {
+                val durSec = candDurSec.takeIf { it > 0 } ?: track.effectiveDurationSec
                 val urlReq = Request.Builder()
                     .url("https://music-api.gdstudio.xyz/api.php?types=url&source=netease&id=$bestId&br=$br")
                     .header("User-Agent", YtmEngine.VISIONOS_UA)
@@ -741,14 +767,15 @@ class LosslessResolver(
                             val estSec = (size * 8.0) / (actualBr * 1000.0)
                             if (estSec < 48.0) return@use null
                         }
-                        val isFlac = url.contains(".flac", true) || actualBr >= 740
-                        if (isFlac) {
-                            probeFlacHeader(
-                                url = url,
-                                durSec = durSec,
-                                sourceId = AudioSourceId.NETEASE,
-                                sourceLabel = "NetEase FLAC"
-                            )
+                        val flacHint = url.contains(".flac", true) || actualBr >= 740
+                        val flac = if (br == 999 || flacHint) probeFlacHeader(
+                            url = url,
+                            durSec = durSec,
+                            sourceId = AudioSourceId.NETEASE,
+                            sourceLabel = "NetEase FLAC"
+                        ) else null
+                        if (flac != null || flacHint) {
+                            flac
                         } else {
                             if (!probeDirectAudioUrl(url)) return@use null
                             ResolvedAudio(
@@ -765,10 +792,11 @@ class LosslessResolver(
                         }
                     }
                 }.getOrNull()
-                if (resolved != null) return resolved
+                if (resolved?.lossless == true) return resolved
+                if ((resolved?.bitrateKbps ?: 0) > (lossyFallback?.bitrateKbps ?: 0)) lossyFallback = resolved
             }
         }
-        return null
+        return lossyFallback
     }
 
     private fun tryQqMusic(track: TrackItem): ResolvedAudio? {
@@ -1147,11 +1175,11 @@ object LosslessMatching {
             return if (expectedIsrc == actualIsrc) 1.0 else 0.0
         }
 
-        val title = norm(stripFeaturing(cleanTitle(target.title)))
-        val candidateTitle = norm(stripFeaturing(cleanTitle(candTitle)))
+        val artist = norm(primaryCredit(target.artist))
+        val title = recordingTitle(target.title, artist)
+        val candidateTitle = recordingTitle(candTitle, artist)
         if (title.isEmpty() || title != candidateTitle) return 0.0
 
-        val artist = norm(primaryCredit(target.artist))
         val credits = candArtist.split(',', ';', '、')
         if (artist.isEmpty() || credits.none { norm(it.trim().replace(topicSuffix, "")) == artist }) return 0.0
 
@@ -1169,6 +1197,13 @@ object LosslessMatching {
         """\s*[\[(](?:(?:official\s+)?(?:music\s+)?(?:video|audio)|(?:official\s+)?(?:lyric(?:s)?(?:\s+video)?|visualizer|mv))[\])]""",
         RegexOption.IGNORE_CASE
     )
+
+    private fun recordingTitle(title: String, artist: String): String {
+        val parts = title.split(" - ", limit = 2)
+        val actualTitle = if (parts.size == 2 && artist.isNotEmpty() &&
+            norm(stripFeaturing(cleanTitle(parts[0]))) == artist) parts[1] else title
+        return norm(stripFeaturing(cleanTitle(actualTitle)))
+    }
 
     private fun recordingCode(value: String?): String? = value
         ?.filterNot { it.isWhitespace() || it == '-' }
