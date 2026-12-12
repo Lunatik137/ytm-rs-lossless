@@ -432,6 +432,8 @@ async function run() {
         const startTime = Date.now();
         const deadline = startTime + seconds * 1000;
         let startResources = false;
+        let nextResourceSnapshot = startTime + 300000;
+        let resourceSnapshotIndex = 1;
         while (Date.now() < deadline && !fatal && logger.exitCode === null && (target === 0 || handoffs < target)) {
             if (route === "shared" && !guest && fixtureStartedAt &&
                 Date.now() - fixtureStartedAt > 30000 && !outputHasFrames) {
@@ -441,6 +443,10 @@ async function run() {
             if (!startResources && args["no-tap"] && outputHasFrames) {
                 startResources = true;
                 await resourceSnapshot("start");
+            }
+            if (startResources && Date.now() >= nextResourceSnapshot) {
+                await resourceSnapshot(String(resourceSnapshotIndex++).padStart(2, "0"));
+                nextResourceSnapshot += 300000;
             }
             const next = actionList[actions.length];
             if (next && Date.now() >= startTime + next.atSeconds * 1000) {
