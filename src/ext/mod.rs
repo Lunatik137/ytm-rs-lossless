@@ -1904,8 +1904,8 @@ myspoti.provide('audio.source', function(track) {
         var mpdXml = '<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" mediaPresentationDuration="PT3M0S">' +
             '<Period><AdaptationSet mimeType="audio/mp4" contentType="audio">' +
             '<Representation id="0" codecs="flac" audioSamplingRate="96000">' +
-            '<SegmentTemplate initialization="https://flac.example.invalid/init.mp4" media="https://flac.example.invalid/$Number$.m4s" startNumber="1">' +
-            '<SegmentTimeline><S t="0" d="192000" r="1"/></SegmentTimeline>' +
+            '<SegmentTemplate initialization="https://flac.example.invalid/init.mp4" media="https://flac.example.invalid/$Number$.m4s" startNumber="1" timescale="1000">' +
+            '<SegmentTimeline><S t="0" d="90000" r="1"/></SegmentTimeline>' +
             '</SegmentTemplate></Representation></AdaptationSet></Period></MPD>';
         return {
             provider: 'Mirror-B',
