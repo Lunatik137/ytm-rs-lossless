@@ -17,6 +17,7 @@ const options = Object.fromEntries([
 ].map(key => [key, { type: "string" }]));
 options["force-wsola"] = { type: "boolean" };
 options["no-tap"] = { type: "boolean" };
+options["approved-long-run"] = { type: "boolean" };
 const { values: args, positionals: [command] } = parseArgs({ options, allowPositionals: true });
 
 const quote = value => "'" + value.replaceAll("'", "'\\''") + "'";
@@ -254,8 +255,11 @@ function inspectWav(data, reference) {
 async function run() {
     const packageName = args.package ?? pkg + ".playbackvalidation";
     const speed = Number(args.speed ?? 1.25);
-    const target = Number(args.handoffs ?? 20);
-    const seconds = Number(args.seconds ?? 900);
+    const target = Number(args.handoffs ?? 3);
+    const seconds = Number(args.seconds ?? 90);
+    if (seconds > 300 && !args["approved-long-run"]) {
+        throw new Error("Runs longer than five minutes require explicit approval before using --approved-long-run");
+    }
     const schedSeconds = Number(args["sched-seconds"] ?? 0);
     const httpPort = Number(args["debug-http-port"] ?? 0);
     if (!Number.isInteger(httpPort) || httpPort < 0 || httpPort > 65535) {

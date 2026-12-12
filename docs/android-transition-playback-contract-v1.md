@@ -30,3 +30,20 @@ The archived Rust Phrase Blend has stage starts 0, 0.30 and 0.75 with the same l
 The current Rust and Kotlin offline paths use progress-driven EQ profiles. The Android live renderer applies the explicit low/mid/high curve values and echo send. The desktop wire adapter needs to declare which values are authoritative for live parity. No musical ranking rule is proposed by this document.
 
 The Android native and V2 fallback capabilities carry their independent production evidence. Strategies other than Phrase Blend need an eligible selected plan supplied by the producer and separate physical captures. The proposed playback boundary does not require training artifacts.
+
+### V3 playback adapter review
+
+Compared with Agent 2's `codex/automix-v3-production` at `2d20640` (`src/audio/automation.rs` and `docs/research/automix-v3-production-handoff.md`). The Rust struct serializes camelCase fields and SCREAMING_SNAKE_CASE strategy IDs. These fields are suitable inputs for an adapter; the desktop branch has yet to publish a selected production timeline envelope.
+
+| Rust field | Android adapter rule |
+| --- | --- |
+| `strategy`, `eligible` | Map known strategy IDs and accept eligible plans only. Unknown IDs fall back to V2. |
+| `durationMs`, `entrySkipMs` | Require equality with the selected Android plan's overlap and incoming cue. Bind the immutable plan and both track IDs to the queue revision before preparation. |
+| `sampledCurve[].normT` | Interpolate between normalized knots with strict ordering and endpoints 0 and 1. Schedule against the shared output frame clock. |
+| `sampledCurve` gains, EQ, cutoffs, tempo and echo | Map explicit controls. Tempo is relative to playback speed. The Android tempo bounds are 0.92 to 1.08. Declare filter mode, vocal protection, level trim, limiter, EQ cadence and echo behavior for waveform comparison. |
+| `stages[]` | Map contiguous normalized intervals and stable labels. Timed DSP comes from the curve. Decline nonzero loop bars or stages that require source-loop scheduling. |
+| `events[]`, `beatGridMs`, `downbeatsMs` | Diagnostics and offline alignment. They carry no independent commands on Android. If audible behavior depends on a discrete event, require an explicit supported operation before promotion. |
+| `stemA`, `stemB` | Android mixes stereo deck PCM. Any timeline requiring independently processed stems must fall back. |
+| `qualityScore`, `rationale`, `naturalFallbackPreferred`, `fallbackStrategy` | Keep upstream. Android retains its local V2 fallback. |
+
+For a parity fixture, export the exact selected envelope and both source hashes with the reference WAV and overlap frame interval. Android should capture the same envelope at the same rate with equivalent DSP settings. Align the start against the source cue before comparing individual samples and stage boundaries. Preserve both WAVs, the alignment offset, stage timings, maximum and RMS sample differences, and any missing or clipped frames. Current capture only proves the three-stage Phrase Blend for the V2-derived eligible plan. The remaining strategies need the producer envelope and separate short physical captures before capability promotion.

@@ -140,4 +140,24 @@ A descriptive codec-state analysis also found one 1.005-second window with three
 
 The Galaxy S22 Timeline APK completed the 30-minute stress run at 1×. It wrote 79,427,584 frames at 44.1 kHz (1,801.08 seconds) and completed 130 consecutive handoffs. Active and incoming missing PCM counts, starvation incidents and invalid PCM counts were zero. Thermal status was 0 at all samples. Battery temperature rose from 28.3 °C to 29.4 °C while powered by USB. App PSS was 154,247 KiB at start, peaked at 178,294 KiB and ended at 173,113 KiB. RSS ended below its starting value, while swap PSS increased. These samples show memory residency movement during the run and do not establish a leak or long-term stability.
 
-The user cancelled the two-hour run. The partial log shows Android entered Dozing while the validation MediaSession was playing after Home and Sleep. The captured segment recorded 15 handoffs and 9,357,824 output frames (about 212 seconds total), with zero missing active or incoming frames and zero starvation incidents. Treat this as a short screen-off/background check. Both the app and runner were stopped. The interrupted shell left the device's stay-awake-while-plugged-in setting enabled. The partial log and cancelled analysis remain available under arm64-timeline-stress-2h.
+The user cancelled the two-hour run. Its phase status is DEFERRED_NOT_REQUIRED_FOR_CURRENT_PHASE. The partial log shows Android entered Dozing while the validation MediaSession was playing after Home and Sleep. The captured segment recorded 15 handoffs and 9,357,824 output frames (about 212 seconds total), with zero missing active or incoming frames and zero starvation incidents. Treat this as a short screen-off/background check. Both the app and runner were stopped. The interrupted shell left the device's stay-awake-while-plugged-in setting enabled. The partial log and cancelled analysis remain available under arm64-timeline-stress-2h.
+
+## Resource-efficient validation policy
+
+The two-hour test is **DEFERRED_NOT_REQUIRED_FOR_CURRENT_PHASE**. Keep its partial capture as a short background/screen-off observation. The five-speed 100-handoff regression, three-stage physical Phrase Blend and 30-minute run remain valid for their measured fixture and APK. They do not establish long-duration stability.
+
+Start with a test around the changed capability. Use 3–5 handoffs for a new strategy and 5–10 for a mixer or decoder change. Aim for 1–5 minutes per physical run. Retest only the affected paths. Extend the run when reproducing an intermittent failure or when shorter data cannot resolve the question. The runner defaults to 90 seconds and three handoffs.
+
+Do not schedule long playback automatically. Consider it for a suspected leak, thermal or accumulating fault, major decoder or mixer lifecycle change, or a formal release risk. State the reason, time, resource impact and success criteria, then obtain explicit approval before passing the long-run opt-in. Two-hour, eight-hour and overnight tests are deferred for this phase.
+
+### Short native regression
+
+A 60-second Galaxy S22 run at 2× with AutoMix OFF and ONNX OFF logged five output-advancing events, zero native sink underruns, zero AudioTrack restart warnings and zero shared schedules. This confirms the native path for the measured fixture and archived Timeline APK. The native control has no PCM tap. See `arm64-short-native-bypass` in the validation output root.
+
+### Short decoder-load comparisons
+
+Reuse the archived unity-speed WSOLA bypass versus forced-WSOLA pair as the single-track control. Both runs ended at 794,112 frames and differed by at most one PCM16 LSB. Reuse the archived HTTP Range interruption on the matching fixture. Repeat either control only for a change that affects it.
+
+For the remaining controlled load comparison, pair short windows on the same handset, APK, local input and output route. Count decoders delivering buffers in the measurement window and retain their roles (active, incoming, analysis). An allocated MediaCodec or a running thread alone does not define an active decoder. Start with sequential active-only, active plus incoming preparation, and active plus incoming plus real analysis decoding. Hold unity speed, codec, WSOLA, ONNX and analysis settings fixed in the matched windows. Collect source PCM produced/consumed, active and incoming ring occupancy, output frames and wall time, codec and app CPU, PSS, thermal state, AudioTrack write timing and governor deferrals. Change WSOLA, ONNX and analysis one at a time after establishing those decoder-role controls. If the governor defers the analysis producer, label that window as a governor deferral and keep it out of the matched three-decoder throughput comparison.
+
+The current isolated APK can set ONNX and force WSOLA at unity. It cannot independently hold the analysis decoder active or set the decoder count. Keep the earlier three-codec event as an observation. The missing control is independent debug-only assignment of real decoder work with role telemetry. Production admission limits should stay enabled for governor acceptance.
