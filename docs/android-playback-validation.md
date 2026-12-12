@@ -175,3 +175,9 @@ The current isolated APK can set ONNX and force WSOLA at unity. It cannot indepe
 | Android/Kotlin control interpolation | Shared normalized-knot lookup covered by a JVM regression. Cross-platform waveform parity remains pending a matched render and cue. |
 | Controlled 1/2/3 decoder workload | Pending independent decoder-role controls. Keep the existing WSOLA control and codec observation. |
 | Long-duration stability | DEFERRED_NOT_REQUIRED_FOR_CURRENT_PHASE. |
+
+### Normalized-knot fix regression
+
+The tracked Android build passed all 40 JVM tests. The isolated validation APK passed all 47 tests, including a regression with nonuniform knots shared by the live tempo sampler and offline Kotlin evaluator. Its SHA-256 is `4A9A5A4413DFB2E61D270E64A370C938CC4FC1B588C32E5026727C599E840D11`.
+
+The Galaxy S22 on this APK completed five consecutive short equal-power V2 fallback handoffs at 2× and one targeted three-stage Phrase Blend handoff at 1× with a seek to 130 seconds. Both captures recorded zero missing active or incoming frames, starvation incidents, invalid PCM samples and clipping-rail samples. The fallback capture showed zero candidate discontinuities at block boundaries. In the Phrase Blend tap, the one reported boundary candidate was before the scheduled overlap and matched 16,384 identical frames at a non-block-aligned position in the prior same-fixture capture. The Phrase Blend overlap was 264,600 output frames at 44.1 kHz, rendered all three stages, and completed handoff 499 frames after the scheduled overlap end, within one 512-frame render block. The WAV and logs are under `arm64-short-curve-fallback` and `arm64-short-curve-phrase-verified`. This was a targeted regression of the existing strategy and fallback. Cross-platform waveform parity still requires an equivalent Rust render with the same plan.
