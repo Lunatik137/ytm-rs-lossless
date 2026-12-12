@@ -1505,7 +1505,9 @@ impl App {
         if let Some(ids) = smoke.as_deref().and_then(|q| q.strip_prefix("id:")) {
             // "id:a,b,c" queues several.
             let track = |id: &str| Track { id: id.to_owned(), title: id.to_owned(), music_video: dev_var("YTM_VIDEO").is_some(), ..Default::default() };
-            app.play_list(ids.split(',').map(track).collect(), 0);
+            let tracks = ids.split(',').map(track).collect();
+            let from = std::env::var("YTM_SMOKE_START_MS").ok().and_then(|ms| ms.parse().ok()).unwrap_or(0);
+            app.play_smoke_list(tracks, Duration::from_millis(from));
         } else if let Some(q) = smoke {
             app.go(Page::Search(q.clone()));
             app.smoke = Some(q);

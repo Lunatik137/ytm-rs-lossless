@@ -132,6 +132,10 @@ struct Stretch {
     /// The second half of the last window laid down, already weighted: the first half
     /// of the next one goes over it.
     tail: Vec<f32>,
+    /// Mono scratch for the reference and candidate windows. Downmix each source frame
+    /// once per hop instead of in every correlation candidate.
+    reference_mono: Vec<f32>,
+    search_mono: Vec<f32>,
     /// Where in `buf` the song carries on from the last window: what the next one
     /// should sound like, to fit.
     natural: usize,
@@ -144,7 +148,11 @@ impl Stretch {
         let n = ((rate as f64 * STRETCH_WINDOW) as usize).max(64) & !1;
         let s = (rate as f64 * STRETCH_SEARCH) as usize;
         let hann = (0..n).map(|i| (0.5 - 0.5 * (std::f64::consts::TAU * i as f64 / n as f64).cos()) as f32).collect();
-        Self { n, h: n / 2, s, hann, tail: vec![0.0; n / 2 * ch], natural: 0, on: false }
+        Self {
+            n, h: n / 2, s, hann, tail: vec![0.0; n / 2 * ch],
+            reference_mono: vec![0.0; n], search_mono: vec![0.0; n + 2 * s],
+            natural: 0, on: false,
+        }
     }
 
     /// Silence kept past the song's end, for windows reaching over it.
@@ -495,19 +503,28 @@ impl<S: rodio::Source> Tempo<S> {
     /// Where near `target` a window sounds most like the song carrying on from
     /// `natural`: normalised cross-correlation, roughly over every few frames first, then
     /// exactly around the best of those.
-    fn line_up(&self, target: usize, natural: usize) -> usize {
-        let (ch, n, s) = (self.ch(), self.stretch.n, self.stretch.s);
-        let mono = |f: usize| -> f32 { self.buf[f * ch..(f + 1) * ch].iter().sum() };
-        let score = |c: usize, step: usize| -> f32 {
+    fn line_up(&mut self, target: usize, natural: usize) -> usize {
+        let ch = self.ch();
+        let Stretch { n, s, reference_mono, search_mono, .. } = &mut self.stretch;
+        let (n, s) = (*n, *s);
+        let (lo, hi) = (target.saturating_sub(s), target + s);
+        let reference = &self.buf[natural * ch..(natural + n) * ch];
+        let search = &self.buf[lo * ch..(hi + n) * ch];
+        for (mono, frame) in reference_mono.iter_mut().zip(reference.chunks_exact(ch)) {
+            *mono = frame.iter().sum();
+        }
+        for (mono, frame) in search_mono.iter_mut().zip(search.chunks_exact(ch)) {
+            *mono = frame.iter().sum();
+        }
+        let score = |candidate: usize, step: usize| -> f32 {
+            let start = candidate - lo;
             let (mut xc, mut e) = (0.0f32, 0.0f32);
-            for i in (0..n).step_by(step) {
-                let a = mono(c + i);
-                xc += a * mono(natural + i);
+            for (&a, &b) in search_mono[start..start + n].iter().zip(reference_mono.iter()).step_by(step) {
+                xc += a * b;
                 e += a * a;
             }
             if e > 1e-9 { xc / e.sqrt() } else { f32::MIN }
         };
-        let (lo, hi) = (target.saturating_sub(s), target + s);
         let best_of = |from: usize, to: usize, by: usize, step: usize| {
             (from..=to).step_by(by).map(|c| (c, score(c, step))).fold((target, f32::MIN), |b, x| if x.1 > b.1 { x } else { b })
         };

@@ -157,6 +157,15 @@ impl App {
         self.backend.request(Req::Art { key, url });
     }
 
+    /// Start a diagnostic queue at a source position without changing the selected transition.
+    pub(super) fn play_smoke_list(&mut self, tracks: Vec<Track>, from: Duration) {
+        if from.is_zero() {
+            self.play_list(tracks, 0);
+        } else if self.queue.replace_keeping_shuffle(tracks, 0, None) {
+            self.start_current(from, false, Start::Usual);
+        }
+    }
+
     pub(super) fn play_list(&mut self, tracks: Vec<Track>, start: usize) {
         self.play_list_filling(tracks, start, None);
     }
