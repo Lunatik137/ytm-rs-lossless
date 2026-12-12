@@ -104,16 +104,15 @@ def main():
             subprocess.run([args.engine, "--automix-candidates", a, b, pair_dir, str(args.top_k)], check=True)
             report = load(pair_dir / "engine-report.json")
             requests = {row["candidate_id"]: row for row in load(pair_dir / "evaluation-requests.json")}
-            selected = report["provisional_selection"]
-            if not selected:
-                raise ValueError("No candidate passed the deterministic checks")
             paths = {key: pair_dir / value["render"]["path"] for key, value in requests.items()}
             v3_arms = [(paths[item["id"]], item["id"]) for item in report["items"] if item["technical"]["passed"]]
             if len(v3_arms) >= 2:
                 rows_07.append((index, v3_arms, case["tracks"]))
-            item = next(item for item in report["items"] if item["id"] == selected)
-            if item["candidate"]["fixed"]:
-                raise ValueError("Selected candidate is a fixed baseline")
+            item = next((item for item in report["items"]
+                         if item["technical"]["passed"] and not item["candidate"]["fixed"]), None)
+            if item is None:
+                raise ValueError("No V3 example passed the deterministic checks")
+            selected = item["id"]  # Coverage example for listening, not a musical rank.
             names = ["fixed_crossfade", "hybrid_smart_mix", "automix_v2"]
             known = [(args.v2_listening / file, identity) for file, identity in zip(case["files"], names, strict=True)]
             if not all(path.is_file() for path, _ in known):

@@ -6,6 +6,10 @@ import math
 from pathlib import Path
 
 
+class ModelVersionMismatch(ValueError):
+    pass
+
+
 def read(path):
     return json.loads(path.read_text(encoding="utf-8"))
 
@@ -16,7 +20,7 @@ def bounded_number(value, name, maximum=1.0):
     return value
 
 
-def rank(batch, responses, model_version):
+def rank(batch, responses, model_version, *, min_confidence, max_uncertainty):
     requests = {row["candidate_id"]: row for row in read(batch / "evaluation-requests.json")}
     technical = {row["id"]: row["technical"]["passed"] for row in read(batch / "engine-report.json")["items"]}
     if not requests or requests.keys() != technical.keys():
@@ -24,9 +28,11 @@ def rank(batch, responses, model_version):
     results = {}
     for result in responses:
         key = result["candidate_id"]
+        if result["model_version"] != model_version:
+            raise ModelVersionMismatch("Evaluator version mismatch")
         if (key not in requests or key in results or result["schema_version"] != 1
-                or result["model_version"] != model_version or result["evaluator_type"] != "learned"):
-            raise ValueError("Unknown or duplicate candidate, schema mismatch, or evaluator version mismatch")
+                or result["evaluator_type"] != "learned"):
+            raise ValueError("Unknown or duplicate candidate, or schema mismatch")
         if type(result["technical_pass"]) is not bool:
             raise ValueError("technical_pass must be Boolean")
         for key_name in ("diagnostic_evidence", "recommended_changes"):
@@ -40,25 +46,43 @@ def rank(batch, responses, model_version):
         duration = request["render"]["frames"] / request["render"]["sample_rate_hz"]
         for timestamp in result["failure_timestamps_s"]:
             bounded_number(timestamp, "failure timestamp", duration)
+        opponents = set()
         for preference in result["pairwise_preferences"]:
             other = preference["other_candidate_id"]
-            if other not in requests or other == key:
+            if other not in requests or other == key or other in opponents:
                 raise ValueError("Unknown pairwise opponent")
+            opponents.add(other)
             bounded_number(preference["probability_preferred"], "pairwise preference")
         results[key] = result
     if results.keys() != requests.keys():
         raise ValueError("Evaluator must respond to every candidate to rank this batch")
-    eligible = [key for key in results if technical[key] and results[key]["technical_pass"]]
+    technical_pass = {key for key in results if technical[key] and results[key]["technical_pass"]}
+    eligible = [key for key in technical_pass if results[key]["confidence"] >= min_confidence
+                and results[key]["uncertainty"] <= max_uncertainty
+                and not any(isinstance(event, dict) and (event.get("is_ood") is True or event.get("verdict") == "UNCERTAIN")
+                            for event in results[key]["diagnostic_evidence"])]
     eligible.sort(key=lambda key: (
         -results[key]["musical_quality"], results[key]["uncertainty"], -results[key]["confidence"], key
     ))
+    winner = eligible[0] if eligible else None
+    if winner and any(
+        (key == winner and edge["other_candidate_id"] in eligible and edge["probability_preferred"] < 0.5)
+        or (key != winner and edge["other_candidate_id"] == winner and edge["probability_preferred"] > 0.5)
+        for key in eligible for edge in results[key]["pairwise_preferences"]
+    ):
+        winner = None
+        status = "pairwise_ranking_disagreement"
+    else:
+        status = "selected" if winner else ("low_confidence" if technical_pass else "technical_failure")
     return {
         "schema_version": 1,
         "model_version": model_version,
-        "selected_candidate_id": eligible[0] if eligible else None,
+        "status": status,
+        "selected_candidate_id": winner,
         "ranking": eligible,
-        "excluded_by_technical_gate": sorted(requests.keys() - set(eligible)),
-        "recommended_changes": results[eligible[0]]["recommended_changes"] if eligible else [],
+        "excluded_by_technical_gate": sorted(requests.keys() - technical_pass),
+        "excluded_by_confidence": sorted(technical_pass - set(eligible)),
+        "recommended_changes": results[winner]["recommended_changes"] if winner else [],
     }
 
 
@@ -67,8 +91,12 @@ def main():
     parser.add_argument("batch", type=Path)
     parser.add_argument("responses", type=Path)
     parser.add_argument("--model-version", required=True)
+    parser.add_argument("--min-confidence", type=float, required=True)
+    parser.add_argument("--max-uncertainty", type=float, required=True)
     args = parser.parse_args()
-    print(json.dumps(rank(args.batch, read(args.responses), args.model_version), indent=2))
+    print(json.dumps(rank(args.batch, read(args.responses), args.model_version,
+                          min_confidence=bounded_number(args.min_confidence, "min confidence"),
+                          max_uncertainty=bounded_number(args.max_uncertainty, "max uncertainty")), indent=2))
 
 
 if __name__ == "__main__":

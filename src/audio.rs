@@ -1319,6 +1319,8 @@ pub fn scan_head_async(status: Arc<AudioStatus>, key: String, shared: Arc<Shared
         }
         return;
     }
+    let generation = status.wanted_gen.load(Ordering::Relaxed);
+    let observe_v3 = cfg!(windows) && std::env::var_os("YTM_AUTOMIX_V3_OBSERVE").is_some_and(|v| v == "1");
     let _ = std::thread::Builder::new().name("automix-head".into()).spawn(move || {
         for _ in 0..60 {
             if shared.error().is_some() || shared.is_complete() || shared.head_in_memory() >= Duration::from_secs(12) {
@@ -1331,7 +1333,18 @@ pub fn scan_head_async(status: Arc<AudioStatus>, key: String, shared: Arc<Shared
         if budget >= Duration::from_secs(4)
             && let Ok(mut d) = stream::decoder_passive(shared, false)
         {
-            let (_, beat) = analyze_mix_edge(&mut d, budget);
+            let (levels, beat) = analyze_mix_edge(&mut d, budget);
+            if observe_v3
+                && status.automix.load(Ordering::Relaxed)
+                && !status.bit_perfect.load(Ordering::Relaxed)
+                && status.wanted_gen.load(Ordering::Relaxed) == generation
+                && status.mix_next_key.lock().unwrap().as_deref() == Some(key.as_str())
+            {
+                let cues = candidates::incoming::discover(&beat, &levels, MIX_ANALYSIS_WINDOW_MS);
+                if let Ok(cues) = serde_json::to_string(&cues) {
+                    log::debug!("automix_v3_cue_observation generation={generation} budget_ms={} cues={cues}", budget.as_millis());
+                }
+            }
             status.cache_beat(key, beat);
         }
         if status.mix_state() == MixLifecycle::Preparing {

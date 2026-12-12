@@ -9,7 +9,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, ensure};
 use rodio::{Decoder, Source};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::analyze_mix_edge;
@@ -23,12 +23,15 @@ const CONTEXT_MS: u32 = 2_000;
 const EDGE: Duration = Duration::from_secs(70);
 const MAX_RENDER_MS: u64 = 180_000;
 
+pub(super) mod incoming;
+
 struct TrackEdge {
     hash: String,
     pcm: Vec<f32>,
     rate: u32,
     start_ms: u64,
     analysis: BeatAnalysis,
+    levels_db: Vec<f32>,
 }
 
 impl TrackEdge {
@@ -58,7 +61,7 @@ impl TrackEdge {
         let mut source = rodio::buffer::SamplesBuffer::new(
             rodio::ChannelCount::new(2).unwrap(), rodio::SampleRate::new(rate).unwrap(), pcm.clone(),
         );
-        let (_, analysis) = analyze_mix_edge(&mut source, duration);
+        let (levels_db, analysis) = analyze_mix_edge(&mut source, duration);
         let mut file = BufReader::new(File::open(path)?);
         let mut digest = Sha256::new();
         let mut block = [0; 64 * 1024];
@@ -67,7 +70,7 @@ impl TrackEdge {
             if count == 0 { break; }
             digest.update(&block[..count]);
         }
-        Ok(Self { hash: format!("{:x}", digest.finalize()), pcm, rate, start_ms: from.as_millis() as u64, analysis })
+        Ok(Self { hash: format!("{:x}", digest.finalize()), pcm, rate, start_ms: from.as_millis() as u64, analysis, levels_db })
     }
 
     fn len_ms(&self) -> u32 {
@@ -82,11 +85,48 @@ struct Candidate {
     fixed: bool,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Mutation {
+    focus: Focus,
+    out_ms: u32,
+    in_ms: u32,
+    overlap_ms: u32,
+    strategy: DjStrategy,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Focus { VocalHandoff, BassHandoff, PhraseAlignment }
+
+impl Mutation {
+    fn is_parent(&self, candidate: &Candidate) -> bool {
+        self.out_ms == candidate.out_ms && self.in_ms == candidate.timeline.entry_skip_ms
+            && self.overlap_ms == candidate.timeline.duration_ms && self.strategy == candidate.timeline.strategy
+    }
+
+    fn accepts(&self, candidate: &Candidate, beat_ms: u32) -> bool {
+        let timeline = &candidate.timeline;
+        let shifted_cue = self.in_ms.abs_diff(timeline.entry_skip_ms) >= 350;
+        let shifted_out = self.out_ms.abs_diff(candidate.out_ms) >= beat_ms.max(350);
+        let shifted_overlap = self.overlap_ms.abs_diff(timeline.duration_ms) >= beat_ms.max(350);
+        let different_strategy = timeline.strategy != self.strategy;
+        match self.focus {
+            Focus::VocalHandoff =>
+                shifted_cue || (shifted_overlap && timeline.duration_ms < self.overlap_ms)
+                || (different_strategy && matches!(timeline.strategy, DjStrategy::VocalHandoff
+                    | DjStrategy::VocalCallAndResponse | DjStrategy::InstrumentalBridge)),
+            Focus::BassHandoff => different_strategy && timeline.strategy == DjStrategy::BassHandoff,
+            Focus::PhraseAlignment => shifted_cue || shifted_out || shifted_overlap,
+        }
+    }
+}
+
 fn frame(ms: u32, rate: u32) -> usize {
     (u64::from(ms) * u64::from(rate) / 1000) as usize
 }
 
-fn candidates(a: &TrackEdge, b: &TrackEdge) -> Vec<Candidate> {
+fn candidates(a: &TrackEdge, b: &TrackEdge, incoming_cues: &[incoming::Cue]) -> Vec<Candidate> {
     let tail = &a.analysis;
     let head = &b.analysis;
     let end = a.len_ms().saturating_sub(tail.trailing_silence_ms);
@@ -114,13 +154,8 @@ fn candidates(a: &TrackEdge, b: &TrackEdge) -> Vec<Candidate> {
         k.echo_send_a = 0.0;
     }
     let mut list = vec![Candidate { out_ms: end.saturating_sub(fixed_duration), timeline: fixed, fixed: true }];
-    let mut incoming = vec![head.leading_silence_ms];
     let mut outgoing = Vec::new();
     let mut spans = vec![4_200];
-    if let Some(grid) = &head.rhythm {
-        incoming.extend(grid.section_boundaries.iter().filter(|mark| mark.delta_db >= 0.0)
-            .map(|mark| mark.time_ms).filter(|&ms| ms <= 12_000));
-    }
     if let Some(grid) = &tail.rhythm {
         outgoing.extend(grid.section_boundaries.iter().filter(|mark| mark.delta_db <= 0.0)
             .map(|mark| mark.time_ms).filter(|&ms| ms + 2_400 < end).rev().take(4));
@@ -132,9 +167,6 @@ fn candidates(a: &TrackEdge, b: &TrackEdge) -> Vec<Candidate> {
             }
         }
     }
-    incoming.sort_unstable();
-    incoming.dedup();
-    incoming.truncate(3);
     spans.sort_unstable();
     spans.dedup();
     let tempo = tail.bpm.zip(head.bpm)
@@ -147,7 +179,7 @@ fn candidates(a: &TrackEdge, b: &TrackEdge) -> Vec<Candidate> {
     let mut eligible = Vec::new();
     let mut keys = HashSet::new();
     for span in spans {
-        for &cue in &incoming {
+        for cue in incoming_cues.iter().filter(|cue| cue.accepted).map(|cue| cue.ms) {
             for strategy in DjStrategy::ALL {
                 // This engine requires a verified loop region before it can trim or repeat source PCM.
                 if strategy == DjStrategy::IntelligentLooping { continue; }
@@ -162,12 +194,18 @@ fn candidates(a: &TrackEdge, b: &TrackEdge) -> Vec<Candidate> {
             }
         }
     }
-    eligible.sort_by(|a, b| b.timeline.quality_score.total_cmp(&a.timeline.quality_score));
-    // Put the leading feasible candidate of each strategy ahead of its nearby variants.
-    let mut seen = HashSet::new();
-    let (leaders, variants): (Vec<_>, Vec<_>) = eligible.into_iter().partition(|c| seen.insert(c.timeline.strategy));
-    list.extend(leaders);
-    list.extend(variants);
+    // Reserve a slot for every distinct cue before adding repeated cues. This
+    // ordering is for coverage under a render budget, independent of quality.
+    let mut cues = HashSet::new();
+    let mut strategies = HashSet::new();
+    let (cue_leaders, rest): (Vec<_>, Vec<_>) = eligible.into_iter()
+        .partition(|c| cues.insert(c.timeline.entry_skip_ms));
+    strategies.extend(cue_leaders.iter().map(|c| c.timeline.strategy));
+    let (strategy_leaders, rest): (Vec<_>, Vec<_>) = rest.into_iter()
+        .partition(|c| strategies.insert(c.timeline.strategy));
+    list.extend(cue_leaders);
+    list.extend(strategy_leaders);
+    list.extend(rest);
     list
 }
 
@@ -262,10 +300,13 @@ fn audio_asset(dir: &Path, name: &str, rate: u32, pcm: &[f32]) -> Result<AudioAs
 
 pub(crate) fn run_cli(args: impl Iterator<Item = OsString>) -> Result<()> {
     let args: Vec<_> = args.collect();
-    ensure!((3..=5).contains(&args.len()), "usage: --automix-candidates TRACK_A TRACK_B OUTPUT_DIR [TOP_K] [DEADLINE_SECONDS]");
+    ensure!((3..=6).contains(&args.len()), "usage: --automix-candidates TRACK_A TRACK_B OUTPUT_DIR [TOP_K] [DEADLINE_SECONDS] [MUTATION_JSON]");
     let top_k = args.get(3).map(|s| s.to_string_lossy().parse::<usize>()).transpose()?.unwrap_or(8);
     let seconds = args.get(4).map(|s| s.to_string_lossy().parse::<u64>()).transpose()?.unwrap_or(90);
     ensure!((1..=32).contains(&top_k) && (1..=3_600).contains(&seconds), "invalid budget");
+    let mutation: Option<Mutation> = args.get(5).map(|path| -> Result<_> {
+        Ok(serde_json::from_reader(BufReader::new(File::open(path)?))?)
+    }).transpose()?;
     let deadline = Instant::now() + Duration::from_secs(seconds);
     let a = TrackEdge::open(Path::new(&args[0]), true).context("analyze outgoing source")?;
     let b = TrackEdge::open(Path::new(&args[1]), false).context("analyze incoming source")?;
@@ -279,7 +320,14 @@ pub(crate) fn run_cli(args: impl Iterator<Item = OsString>) -> Result<()> {
     let mut selected = None;
     let mut used_ms = 0;
     let mut attempts = 0;
-    for candidate in candidates(&a, &b) {
+    let incoming_cues = incoming::discover(&b.analysis, &b.levels_db, super::MIX_ANALYSIS_WINDOW_MS);
+    let mut shortlist = candidates(&a, &b, &incoming_cues);
+    if let Some(edit) = &mutation {
+        shortlist.retain(|candidate| candidate.fixed || edit.is_parent(candidate)
+            || edit.accepts(candidate, a.analysis.beat_period_ms));
+        shortlist.sort_by_key(|candidate| if candidate.fixed { 0 } else if edit.is_parent(candidate) { 1 } else { 2 });
+    }
+    for candidate in shortlist {
         if attempts >= top_k || Instant::now() >= deadline { break; }
         let duration = candidate.timeline.duration_ms;
         let context = frame(CONTEXT_MS, RATE);
@@ -327,8 +375,8 @@ pub(crate) fn run_cli(args: impl Iterator<Item = OsString>) -> Result<()> {
             transition: Span { start_frame: start, end_frame: end },
             after: Span { start_frame: end, end_frame: expected },
         };
-        if verdict.passed && (selected.is_none() || !candidate.fixed && selected.as_ref().is_some_and(|(_, fixed)| *fixed)) {
-            selected = Some((digest.clone(), candidate.fixed));
+        if verdict.passed && candidate.fixed {
+            selected = Some(digest.clone());
         }
         internal.push(serde_json::json!({"id": digest, "candidate": candidate, "technical": verdict}));
         requests.push(request);
@@ -339,7 +387,7 @@ pub(crate) fn run_cli(args: impl Iterator<Item = OsString>) -> Result<()> {
     fs::write(dir.join("engine-report.json"), serde_json::to_vec_pretty(&serde_json::json!({
         "schema_version": VERSION, "dsp_version": DSP_VERSION, "evaluator": "deterministic_technical_only",
         "requested_top_k": top_k, "render_attempts": attempts, "render_budget_ms_used": used_ms,
-        "provisional_selection": selected.map(|(id, _)| id), "items": internal
+        "provisional_selection": selected, "incoming_cues": incoming_cues, "items": internal
     }))?)?;
     ensure!(!requests.is_empty(), "no candidate could be rendered within the configured budget");
     Ok(())
