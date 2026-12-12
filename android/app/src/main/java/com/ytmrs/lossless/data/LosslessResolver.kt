@@ -33,7 +33,7 @@ import javax.crypto.Cipher
 import javax.crypto.spec.SecretKeySpec
 import kotlin.math.abs
 
-internal data class FlacFormat(val sampleRate: Int, val channels: Int, val bitDepth: Int)
+internal data class FlacFormat(val sampleRate: Int, val channels: Int, val bitDepth: Int, val totalSamples: Long = 0)
 
 internal fun flacStreamInfo(head: ByteArray): FlacFormat? {
     if (head.size < 42 || head[0] != 0x66.toByte() || head[1] != 0x4c.toByte() ||
@@ -43,7 +43,9 @@ internal fun flacStreamInfo(head: ByteArray): FlacFormat? {
     val rate = (byte(18) shl 12) or (byte(19) shl 4) or (byte(20) ushr 4)
     val bits = (((byte(20) and 1) shl 4) or (byte(21) ushr 4)) + 1
     if (rate == 0 || bits !in 4..32) return null
-    return FlacFormat(rate, ((byte(20) ushr 1) and 7) + 1, bits)
+    var totalSamples = (byte(21) and 15).toLong()
+    for (i in 22..25) totalSamples = (totalSamples shl 8) or byte(i).toLong()
+    return FlacFormat(rate, ((byte(20) ushr 1) and 7) + 1, bits, totalSamples)
 }
 
 internal fun streamCacheDeadline(url: String, resolvedAt: Long): Long {
@@ -86,7 +88,14 @@ class LosslessResolver(
     }
 
     private data class CacheKey(
-        val id: String, val source: AudioSourceId, val quality: AudioQualityMode, val sources: List<Boolean>
+        val id: String,
+        val title: String,
+        val artist: String,
+        val durationSec: Int,
+        val isrc: String?,
+        val source: AudioSourceId,
+        val quality: AudioQualityMode,
+        val sources: List<Boolean>
     )
     private data class Cached(val result: ResolveResult, val expires: Long)
     private val cache = LinkedHashMap<CacheKey, Cached>(32, 0.75f, true)
@@ -108,19 +117,25 @@ class LosslessResolver(
         if (preferredSource == AudioSourceId.OFFLINE || preferredSource == AudioSourceId.AUTO) {
             downloads.getLocalFile(track.id)?.let { file ->
                 val audio = offlineAudio(track, file)
-                return@withContext ResolveResult(
-                    selected = audio,
-                    candidates = listOf(audio),
-                    trace = listOf(ResolveTraceEntry(AudioSourceId.OFFLINE, "Offline", 0L, true, "File cục bộ (${audio.codec})")),
-                    totalMs = 0L
-                )
+                if (audio != null) {
+                    return@withContext ResolveResult(
+                        selected = audio,
+                        candidates = listOf(audio),
+                        trace = listOf(ResolveTraceEntry(AudioSourceId.OFFLINE, "Offline", 0L, true, "File cục bộ (${audio.codec})")),
+                        totalMs = 0L
+                    )
+                }
+                if (preferredSource == AudioSourceId.OFFLINE) {
+                    error("Thời lượng tệp đã tải không khớp với bài hát đã chọn")
+                }
             }
             if (preferredSource == AudioSourceId.OFFLINE) {
                 error("Bài hát chưa được tải về máy")
             }
         }
 
-        val key = CacheKey(track.id, preferredSource, settings.qualityMode, listOf(settings.sourceQobuzHiRes,
+        val key = CacheKey(track.id, track.title, track.artist, track.effectiveDurationSec, track.isrc,
+            preferredSource, settings.qualityMode, listOf(settings.sourceQobuzHiRes,
             settings.sourceMonochrome, settings.sourceNetease, settings.sourceQqMusic, settings.sourceJiosaavn))
         val generation = synchronized(cache) {
             cache[key]?.takeIf { it.expires > t0 }?.let { return@withContext it.result.copy(totalMs = 0L) }
@@ -139,12 +154,15 @@ class LosslessResolver(
         result
     }
 
-    private fun offlineAudio(track: TrackItem, file: java.io.File): ResolvedAudio {
+    private fun offlineAudio(track: TrackItem, file: java.io.File): ResolvedAudio? {
         val ext = file.extension.uppercase().ifBlank { "AUDIO" }
         val format = if (ext == "FLAC") file.inputStream().buffered().use { input ->
             val head = ByteArray(42)
             if (input.read(head) == head.size) flacStreamInfo(head) else null
         } else null
+        val expectedMs = track.effectiveDurationSec * 1000L
+        val measuredMs = format?.let { it.totalSamples * 1000L / it.sampleRate } ?: 0L
+        if (expectedMs > 0 && measuredMs > 0 && abs(expectedMs - measuredMs) > 10_000L) return null
         return ResolvedAudio(
             url = Uri.fromFile(file).toString(),
             bitDepth = format?.bitDepth,
@@ -390,11 +408,15 @@ class LosslessResolver(
         if (!track.isSpotify && track.id.isNotBlank() && !track.id.startsWith("sp:")) {
             return track.id
         }
-        val query = LosslessMatching.buildQueries(track).firstOrNull().orEmpty()
-        val res = ytm.search(query)
-        val best = res.tracks.maxByOrNull { LosslessMatching.scoreMatch(track, it.title, it.artist, it.effectiveDurationSec) }
-            ?: res.tracks.firstOrNull()
-        return best?.id ?: error("Không tìm thấy trên YouTube Music: '${track.title}'")
+        for (query in LosslessMatching.buildQueries(track).take(2)) {
+            val match = ytm.search(query).tracks
+                .filter { it.id.isNotBlank() && !it.id.startsWith("sp:") }
+                .map { it to LosslessMatching.scoreMatch(track, it.title, it.artist, it.effectiveDurationSec, it.isrc) }
+                .filter { it.second > 0.0 }
+                .maxByOrNull { it.second }
+            if (match != null) return match.first.id
+        }
+        error("Không tìm thấy bản thu khớp với «${track.title}» trên YouTube Music")
     }
 
     /**
@@ -602,6 +624,10 @@ class LosslessResolver(
                 val finalUrl = resp.request.url.toString()
                 val sizeBytes = parseTotalBytesFromHeaders(resp.header("Content-Range"), resp.header("Content-Length"))
                 val format = flacStreamInfo(resp.peekBody(42).bytes()) ?: return@use null
+                val measuredMs = format.totalSamples * 1000 / format.sampleRate
+                if (durSec > 0 && measuredMs > 0 && abs(measuredMs - durSec * 1000L) > 10_000L) {
+                    return@use null
+                }
                 ResolvedAudio(
                     url = finalUrl,
                     codec = "FLAC",
@@ -610,7 +636,7 @@ class LosslessResolver(
                     sampleRate = format.sampleRate,
                     sourceLabel = sourceLabel,
                     sourceId = sourceId,
-                    durationMs = durSec * 1000L,
+                    durationMs = measuredMs.takeIf { it > 0 } ?: (durSec * 1000L),
                     sizeBytes = sizeBytes,
                     channels = format.channels,
                     streamHost = hostOf(finalUrl)
@@ -1110,67 +1136,52 @@ object LosslessMatching {
         candDurSec: Int,
         candIsrc: String? = null
     ): Double {
-        if (!target.isrc.isNullOrBlank() && !candIsrc.isNullOrBlank() &&
-            target.isrc.equals(candIsrc, ignoreCase = true)
-        ) {
-            return 1.0
-        }
-
-        val tTarget = norm(stripFeaturing(cleanTitle(target.title)))
-        val tCand = norm(stripFeaturing(cleanTitle(candTitle)))
-        if (tTarget.isEmpty() || tCand.isEmpty()) return 0.0
-
-        val titleScore = when {
-            tTarget == tCand -> 1.0
-            tCand.contains(tTarget) || tTarget.contains(tCand) -> 0.88
-            else -> {
-                val w1 = tTarget.split(" ").filter { it.isNotEmpty() }.toSet()
-                val w2 = tCand.split(" ").filter { it.isNotEmpty() }.toSet()
-                val inter = w1.intersect(w2).size.toDouble()
-                val union = w1.union(w2).size.coerceAtLeast(1).toDouble()
-                (inter / union) * 0.82
-            }
-        }
-        if (titleScore < 0.50) return 0.0
-
-        val artistPool = buildList {
-            if (target.artist.isNotBlank()) add(target.artist)
-            extractFeaturedArtist(target.title).takeIf { it.isNotBlank() }?.let(::add)
-        }.map { norm(firstArtist(it)) }.filter { it.isNotEmpty() }
-
-        val aCand = norm(candArtist)
-        val artistScore = when {
-            artistPool.isEmpty() || aCand.isEmpty() -> 0.55
-            artistPool.any { a -> aCand.contains(a) || a.contains(aCand) } -> 1.0
-            else -> {
-                val cTokens = aCand.split(" ").filter { it.length >= 2 }.toSet()
-                val tTokens = artistPool.flatMap { it.split(" ") }.filter { it.length >= 2 }.toSet()
-                if (cTokens.intersect(tTokens).isNotEmpty()) 0.72 else 0.10
-            }
-        }
-
         val targetDur = target.effectiveDurationSec
-        val normCandDur = normalizeDurationSec(candDurSec)
-        val durPenalty = if (targetDur > 0 && normCandDur > 0) {
-            val diff = abs(targetDur - normCandDur)
-            when {
-                diff <= 3 -> 0.0
-                diff <= 10 -> 0.08
-                diff <= 16 -> 0.25
-                else -> 0.55
-            }
-        } else 0.0
+        val candidateDur = normalizeDurationSec(candDurSec)
+        val durationDiff = if (targetDur > 0 && candidateDur > 0) abs(targetDur - candidateDur) else null
+        if (durationDiff != null && durationDiff > 10) return 0.0
 
-        return (titleScore * 0.65 + artistScore * 0.35 - durPenalty).coerceIn(0.0, 1.0)
+        val expectedIsrc = recordingCode(target.isrc)
+        val actualIsrc = recordingCode(candIsrc)
+        if (expectedIsrc != null && actualIsrc != null) {
+            return if (expectedIsrc == actualIsrc) 1.0 else 0.0
+        }
+
+        val title = norm(stripFeaturing(cleanTitle(target.title)))
+        val candidateTitle = norm(stripFeaturing(cleanTitle(candTitle)))
+        if (title.isEmpty() || title != candidateTitle) return 0.0
+
+        val artist = norm(primaryCredit(target.artist))
+        val credits = candArtist.split(',', ';', '、')
+        if (artist.isEmpty() || credits.none { norm(it.trim().replace(topicSuffix, "")) == artist }) return 0.0
+
+        // Rank already accepted recordings, giving priority to candidates with measured duration.
+        return when (durationDiff) {
+            null -> 0.80
+            in 0..3 -> 0.97
+            else -> 0.90
+        }
     }
+
+    private val isrcPattern = Regex("[A-Z]{2}[A-Z0-9]{3}[0-9]{7}")
+    private val topicSuffix = Regex("""\s+-\s+topic$""", RegexOption.IGNORE_CASE)
+    private val decorativeTag = Regex(
+        """\s*[\[(](?:(?:official\s+)?(?:music\s+)?(?:video|audio)|(?:official\s+)?(?:lyric(?:s)?(?:\s+video)?|visualizer|mv))[\])]""",
+        RegexOption.IGNORE_CASE
+    )
+
+    private fun recordingCode(value: String?): String? = value
+        ?.filterNot { it.isWhitespace() || it == '-' }
+        ?.uppercase(java.util.Locale.ROOT)
+        ?.takeIf { isrcPattern.matches(it) }
+
+    private fun primaryCredit(credit: String): String = credit
+        .substringBefore(',').substringBefore(';').substringBefore('、').trim().replace(topicSuffix, "")
 
     fun normalizeDurationSec(raw: Int): Int =
         if (raw > 5400) (raw + 500) / 1000 else raw
 
-    fun cleanTitle(t: String): String =
-        t.replace(Regex("""\s*\((?:Official|Music|Audio|Video|Lyric|Visualizer|MV).*?\)""", RegexOption.IGNORE_CASE), "")
-            .replace(Regex("""\s*\[(?:Official|Audio|Video|Lyric|MV).*?\]""", RegexOption.IGNORE_CASE), "")
-            .trim()
+    fun cleanTitle(t: String): String = t.replace(decorativeTag, "").trim()
 
     fun stripFeaturing(t: String): String =
         t.replace(Regex("""\s*[\(\[](?:feat\.?|ft\.?|featuring|with|cùng với)\b.*?[\)\]]""", RegexOption.IGNORE_CASE), "")

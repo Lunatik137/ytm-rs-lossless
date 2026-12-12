@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Version to build from main and stage for verification (e.g. v0.4.7)'
+        description: 'Version to build from main and stage for verification (e.g. v0.4.8 or v0.4.8-android)'
         required: true
         type: string
 
@@ -18,6 +18,8 @@ jobs:
       tag: ${{ steps.ver.outputs.tag }}
       version: ${{ steps.ver.outputs.version }}
       sha: ${{ steps.ver.outputs.sha }}
+      android_only: ${{ steps.ver.outputs.android_only }}
+      asset_version: ${{ steps.ver.outputs.asset_version }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -39,7 +41,13 @@ jobs:
             echo "Invalid semver tag: '$TAG'" >&2
             exit 1
           fi
-          VER="${TAG#v}"
+          ASSET_VER="${TAG#v}"
+          VER="$ASSET_VER"
+          ANDROID_ONLY=false
+          if [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-android$ ]]; then
+            ANDROID_ONLY=true
+            VER="${ASSET_VER%-android}"
+          fi
 
           SHA="$(git rev-parse HEAD)"
           if TAG_SHA="$(git rev-parse -q --verify "refs/tags/${TAG}^{commit}")" && [[ "$TAG_SHA" != "$SHA" ]]; then
@@ -66,6 +74,9 @@ jobs:
           do
             NAME="${pair%%:*}"
             VAL="${pair#*:}"
+            if [[ "$ANDROID_ONLY" == true && "$NAME" != android/app/build.gradle.kts ]]; then
+              continue
+            fi
             if [[ "$VAL" != "$VER" ]]; then
               echo "Version mismatch in ${NAME}: expected '${VER}', got '${VAL}'" >&2
               exit 1
@@ -76,9 +87,12 @@ jobs:
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "version=${VER}" >> "$GITHUB_OUTPUT"
           echo "sha=${SHA}" >> "$GITHUB_OUTPUT"
+          echo "android_only=$ANDROID_ONLY" >> "$GITHUB_OUTPUT"
+          echo "asset_version=$ASSET_VER" >> "$GITHUB_OUTPUT"
 
   build-windows-x64:
     needs: meta
+    if: ${{ needs.meta.outputs.android_only != 'true' }}
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -167,7 +181,7 @@ jobs:
           trap 'rm -f "$ANDROID_KEYSTORE_PATH"' EXIT
           printf '%s' "$KEYSTORE_B64" | base64 -d > "$ANDROID_KEYSTORE_PATH"
           gradle assembleRelease --no-daemon
-          cp app/build/outputs/apk/release/app-release.apk "../dist/Spotube-${{ needs.meta.outputs.version }}-android.apk"
+          cp app/build/outputs/apk/release/app-release.apk "../dist/Spotube-${{ needs.meta.outputs.asset_version }}-android.apk"
           echo "ANDROID_SIGNED_MODE=release-keystore" >> "$GITHUB_ENV"
 
       - name: Verify APK Signing Certificate & Upgrade Compatibility
@@ -185,7 +199,7 @@ jobs:
               tr '[:upper:]' '[:lower:]' | sort -u | paste -sd ',' -
           }
 
-          NEW_APK="dist/Spotube-${{ needs.meta.outputs.version }}-android.apk"
+          NEW_APK="dist/Spotube-${{ needs.meta.outputs.asset_version }}-android.apk"
           AAPT="$(find "$ANDROID_HOME/build-tools" -name aapt -type f | sort -V | tail -n1)"
           apk_package() {
             local badging
@@ -202,7 +216,11 @@ jobs:
           echo "$NEW_OUT"
           NEW_SHA="$(certificate_digests <<< "$NEW_OUT")"
 
-          PREV_TAG="$(gh release view --json tagName --jq .tagName)"
+          PREV_TAG="$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=20" --jq '
+            map(select(.draft == false and .prerelease == false and
+                       any(.assets[]; .name | endswith("-android.apk"))))
+            | sort_by(.tag_name | ltrimstr("v") | split("-")[0] | split(".") | map(tonumber))
+            | last | .tag_name // empty')"
           OLD_SHA="none"
           COMPAT="false"
           if [[ -n "$PREV_TAG" ]]; then
@@ -239,6 +257,7 @@ jobs:
     permissions:
       contents: write
     needs: [meta, build-windows-x64, build-android]
+    if: ${{ always() && needs.meta.result == 'success' && needs.build-android.result == 'success' && (needs.meta.outputs.android_only == 'true' || needs.build-windows-x64.result == 'success') }}
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
@@ -253,12 +272,15 @@ jobs:
       - name: Verify Deliverables & Compute SHA256SUMS.txt
         run: |
           V="${{ needs.meta.outputs.version }}"
-          REQUIRED=(
-            "Spotube-setup-${V}-win64.exe"
-            "Spotube-portable-${V}-win64.zip"
-            "ytm-rs-lossless-${V}-source.zip"
-            "Spotube-${V}-android.apk"
-          )
+          ASSET_VER="${{ needs.meta.outputs.asset_version }}"
+          REQUIRED=("Spotube-$ASSET_VER-android.apk")
+          if [[ "${{ needs.meta.outputs.android_only }}" != true ]]; then
+            REQUIRED+=(
+              "Spotube-setup-$V-win64.exe"
+              "Spotube-portable-$V-win64.zip"
+              "ytm-rs-lossless-$V-source.zip"
+            )
+          fi
           for f in "${REQUIRED[@]}"; do
             if [[ ! -s "artifacts/${f}" ]]; then
               echo "Missing or empty deliverable: artifacts/${f}" >&2
@@ -306,7 +328,8 @@ jobs:
         with:
           tag_name: ${{ needs.meta.outputs.tag }}
           target_commitish: ${{ needs.meta.outputs.sha }}
-          name: Spotube ${{ needs.meta.outputs.tag }} (Windows / Android)
+          name: Spotube ${{ needs.meta.outputs.tag }} (${{ needs.meta.outputs.android_only == 'true' && 'Android' || 'Windows / Android' }})
+          make_latest: ${{ needs.meta.outputs.android_only != 'true' }}
           draft: true
           generate_release_notes: false
           body_path: /tmp/release_body.md

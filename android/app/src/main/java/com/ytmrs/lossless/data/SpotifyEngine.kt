@@ -539,9 +539,15 @@ class SpotifyEngine(
         } else {
             require(kotlin.math.abs(from - to) == 1)
             val offset = minOf(from, to)
+            require(offset >= 0 && offset + 1 < rows.size) { "Vị trí bài hát không hợp lệ" }
             val snapshot = webApiGet("$url?fields=snapshot_id")["snapshot_id"]?.primOrNull?.contentOrNull
                 ?: error("Thiếu phiên bản playlist")
-            val page = webApiGet("$url/items?offset=$offset&limit=2")["items"]?.arrOrNull.orEmpty()
+            val page = try {
+                webApiGet("$url/items?offset=$offset&limit=2")["items"]?.arrOrNull.orEmpty()
+            } catch (error: WebApiError) {
+                if (error.code !in listOf(404, 405)) throw error
+                webApiGet("$url/tracks?offset=$offset&limit=2")["items"]?.arrOrNull.orEmpty()
+            }
             check(page.size == 2 && page.indices.all { i ->
                 val row = page[i].objOrNull
                 val item = (row?.get("item") ?: row?.get("track")).objOrNull
@@ -558,7 +564,7 @@ class SpotifyEngine(
         try {
             webApiRequest("$url/items", method, body)
         } catch (error: WebApiError) {
-            if (track == null || error.code !in listOf(404, 405)) throw error
+            if (error.code !in listOf(404, 405)) throw error
             webApiRequest("$url/tracks", method, body)
         }
     }

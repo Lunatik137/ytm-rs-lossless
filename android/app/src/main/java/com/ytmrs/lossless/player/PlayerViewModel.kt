@@ -2024,6 +2024,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
                 positionMs = seekToMsOnReady,
                 durationMs = fallbackDur,
                 qualityBadge = "Đang dò nguồn...",
+                activeAudio = null,
                 sourceLabel = if (sourceOverride != AudioSourceId.AUTO) sourceOverride.label else "",
                 activeSourceOverride = sourceOverride,
                 probingSources = false,

@@ -12,6 +12,7 @@ import android.provider.Settings
 import com.ytmrs.lossless.BuildConfig
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -29,6 +30,9 @@ import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
+import java.net.SocketException
+import java.net.SocketTimeoutException
+import java.net.UnknownHostException
 import java.security.MessageDigest
 
 data class ReleaseInfo(
@@ -216,13 +220,28 @@ object AppUpdater {
             .header("Accept", "application/vnd.github+json")
             .header("User-Agent", "Spotube-Android/${BuildConfig.VERSION_NAME}")
             .build()
-        val body = http.newCall(req).execute().use { resp ->
-            if (!resp.isSuccessful) {
-                throw IOException("HTTP ${resp.code} khi kiểm tra bản cập nhật")
+        repeat(2) { attempt ->
+            currentCoroutineContext().ensureActive()
+            try {
+                http.newCall(req).execute().use { response ->
+                    if (response.isSuccessful) {
+                        val body = response.body?.string()
+                            ?: throw IOException("Phản hồi kiểm tra cập nhật rỗng")
+                        return selectLatestStableRelease(body, currentVersion)
+                    }
+                    val retryable = response.code in setOf(408, 500, 502, 503, 504) &&
+                        response.header("Retry-After") == null
+                    if (attempt != 0 || !retryable) {
+                        throw IOException("HTTP ${response.code} khi kiểm tra bản cập nhật")
+                    }
+                }
+            } catch (e: IOException) {
+                val transient = e is SocketTimeoutException || e is SocketException || e is UnknownHostException
+                if (attempt != 0 || !transient) throw e
             }
-            resp.body?.string() ?: throw IOException("Phản hồi kiểm tra cập nhật rỗng")
+            delay(750L)
         }
-        return selectLatestStableRelease(body, currentVersion)
+        error("Update feed retry ended without a response")
     }
 
     suspend fun resolveExpectedSha256(

@@ -9,6 +9,7 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
+import okhttp3.ResponseBody.Companion.toResponseBody
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.junit.Assert.*
 import org.junit.Test
@@ -195,6 +196,17 @@ class CoreLogicTest {
         )
         val qScore = LosslessMatching.scoreMatch(target, "SECRET", "TINH HÀ \"SAY HI\"", 227)
         assertTrue("Expected high score for SECRET on Qobuz, got $qScore", qScore >= 0.85)
+    }
+
+    @Test
+    fun recordingMatchRejectsLookalikeTracks() {
+        val original = TrackItem(id = "sp:original", title = "Vết Mưa", artist = "Vũ Cát Tường",
+            durationSec = 264, spotify = true, isrc = "VNA0R2600001")
+        assertEquals(0.0, LosslessMatching.scoreMatch(original, "Vết Mưa", "Vũ Khác", 264), 0.0)
+        assertEquals(0.0, LosslessMatching.scoreMatch(original, "Vết Mưa (Live)", "Vũ Cát Tường", 264), 0.0)
+        assertEquals(0.0, LosslessMatching.scoreMatch(original, "Vết Mưa", "Vũ Cát Tường", 241), 0.0)
+        assertEquals(0.0, LosslessMatching.scoreMatch(original, "Vết Mưa", "Vũ Cát Tường", 264, "VNA0R2600002"), 0.0)
+        assertTrue(LosslessMatching.scoreMatch(original, "Vet Mua (Official Music Video)", "Vũ Cát Tường - Topic", 264) > 0.9)
     }
 
     @Test
@@ -1168,4 +1180,36 @@ class CoreLogicTest {
             tmpDir.deleteRecursively()
         }
     }
+
+    @org.junit.Test
+    fun updateFeedRetriesTemporaryFailuresButRespectsRateLimits() = kotlinx.coroutines.runBlocking {
+        var calls = 0
+        var retryAfter: String? = null
+        val http = OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                calls += 1
+                val code = if (calls == 1) 503 else 200
+                val response = okhttp3.Response.Builder()
+                    .request(chain.request())
+                    .protocol(okhttp3.Protocol.HTTP_1_1)
+                    .code(code)
+                    .message(if (code == 200) "OK" else "Service unavailable")
+                    .body("[]".toResponseBody("application/json".toMediaType()))
+                retryAfter?.let { response.header("Retry-After", it) }
+                response.build()
+            }
+            .build()
+        val url = "https://example.test/releases"
+        assertNull(com.ytmrs.lossless.update.AppUpdater.fetchLatestRelease(http, url, "0.4.7"))
+        assertEquals(2, calls)
+
+        calls = 0
+        retryAfter = "60"
+        val error = runCatching {
+            com.ytmrs.lossless.update.AppUpdater.fetchLatestRelease(http, url, "0.4.7")
+        }.exceptionOrNull()
+        assertTrue(error is java.io.IOException)
+        assertEquals(1, calls)
+    }
+
 }
