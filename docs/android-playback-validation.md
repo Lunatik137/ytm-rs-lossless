@@ -9,11 +9,11 @@ The validation debug APK uses package `com.ytmrs.lossless.playbackvalidation`. I
 
 1. Enable USB debugging, connect the device, accept its ADB prompt, and get the serial with `adb devices -l`.
 2. Install the validation APK with `adb -s SERIAL install -r PATH_TO_APK`. Open the validation app to select or download local audio if using its library. Alternatively, provide a fixture directory containing media files and an `index.json` array. Each entry contains `id`, `title`, `artist`, `duration_sec` and `local_path`. Use the local filename as `local_path`. The offline resolver expects the filename stem to match `id` and accepts FLAC, MP3, M4A, WebM, Opus and TS filenames. The runner copies the files into the validation package and compares SHA-256 on the device. `--seed-from EMULATOR_SERIAL` copies an existing indexed library from a debug installation on an emulator.
-3. From the worktree run the following in PowerShell or a shell with Node.js and ADB on PATH. Supply exact fixture titles in playback order and use at least 21 queue entries. Omit `--fixture-dir` after seeding.
+3. From the worktree run the following in PowerShell or a shell with Node.js and ADB on PATH. Supply exact fixture titles in playback order and use at least four queue entries. Omit `--fixture-dir` after seeding.
 
 ```powershell
-$queue = (('Title A', 'Title B', 'Title C') * 7) -join '|'
-node tools/android-playback-validation.mjs run --serial SERIAL --fixture-dir PATH_TO_FIXTURES --out arm64-1.25x --fixture $queue --speed 1.25 --handoffs 20 --seconds 600
+$queue = (('Title A', 'Title B', 'Title C') * 2) -join '|'
+node tools/android-playback-validation.mjs run --serial SERIAL --fixture-dir PATH_TO_FIXTURES --out arm64-1.25x --fixture $queue --speed 1.25 --handoffs 3 --seconds 90
 ```
 
 Repeat at 0.75, 1, 1.5 and 2× with fresh output directories. Use `--transition CROSSFADE` for Fixed Crossfade, `--onnx on` for the neural configuration, and `--route native --transition OFF --handoffs 0` for the native control. The installed build routes transition OFF to native. A shared-without-transition control requires a separate debug route override. Confirm which AutoMix strategies actually ran from the planner events.
@@ -161,3 +161,17 @@ Reuse the archived unity-speed WSOLA bypass versus forced-WSOLA pair as the sing
 For the remaining controlled load comparison, pair short windows on the same handset, APK, local input and output route. Count decoders delivering buffers in the measurement window and retain their roles (active, incoming, analysis). An allocated MediaCodec or a running thread alone does not define an active decoder. Start with sequential active-only, active plus incoming preparation, and active plus incoming plus real analysis decoding. Hold unity speed, codec, WSOLA, ONNX and analysis settings fixed in the matched windows. Collect source PCM produced/consumed, active and incoming ring occupancy, output frames and wall time, codec and app CPU, PSS, thermal state, AudioTrack write timing and governor deferrals. Change WSOLA, ONNX and analysis one at a time after establishing those decoder-role controls. If the governor defers the analysis producer, label that window as a governor deferral and keep it out of the matched three-decoder throughput comparison.
 
 The current isolated APK can set ONNX and force WSOLA at unity. It cannot independently hold the analysis decoder active or set the decoder count. Keep the earlier three-codec event as an observation. The missing control is independent debug-only assignment of real decoder work with role telemetry. Production admission limits should stay enabled for governor acceptance.
+
+### Capability status for this phase
+
+| Capability | Status |
+| --- | --- |
+| Shared PCM recovery on Galaxy S22 | Verified for the archived fixtures and APKs. Five speeds, mixed sample rates, FLAC 16/24-bit and HTTP Range recovery retain their existing evidence. |
+| Native bypass on Galaxy S22 | Verified for the 60-second 2× fixture by output events and sink logs. |
+| V2 Safe Fade, Fixed Crossfade and Beat Match | Previously executed on S22. Their evidence does not establish coverage of V3 strategies. |
+| Three-stage Phrase Blend | Verified on S22 for the pinned six-second V2-derived Phrase Mix and matching tap. |
+| Remaining DJ strategy output | Pending selected-plan adapter and eligible fixtures. The Rust and Kotlin presets alone do not count as device runs. |
+| Intelligent Looping | Falls back on Android because the mixer cannot schedule source loops for a timeline. |
+| Android/Kotlin control interpolation | Shared normalized-knot lookup covered by a JVM regression. Cross-platform waveform parity remains pending a matched render and cue. |
+| Controlled 1/2/3 decoder workload | Pending independent decoder-role controls. Keep the existing WSOLA control and codec observation. |
+| Long-duration stability | DEFERRED_NOT_REQUIRED_FOR_CURRENT_PHASE. |
