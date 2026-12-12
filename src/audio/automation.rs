@@ -250,11 +250,7 @@ pub fn evaluate_keyframe_at(tl: &TransitionTimeline, norm_t: f32) -> AutomationK
             stem_b: StemLaneGains::UNITY,
         };
     }
-    let last = tl.sampled_curve.len() - 1;
-    let pos = t * last as f32;
-    let i0 = (pos.floor() as usize).min(last);
-    let i1 = (i0 + 1).min(last);
-    let frac = (pos - i0 as f32).clamp(0.0, 1.0);
+    let (i0, i1, frac) = curve_interval(tl, t);
     let a = &tl.sampled_curve[i0];
     let b = &tl.sampled_curve[i1];
     let lerp = |x: f32, y: f32| x + (y - x) * frac;
@@ -290,6 +286,15 @@ pub fn evaluate_keyframe_at(tl: &TransitionTimeline, norm_t: f32) -> AutomationK
     }
 }
 
+fn curve_interval(timeline: &TransitionTimeline, t: f32) -> (usize, usize, f32) {
+    let curve = &timeline.sampled_curve;
+    let left = curve.partition_point(|key| key.norm_t <= t).saturating_sub(1);
+    let right = (left + 1).min(curve.len() - 1);
+    let width = curve[right].norm_t - curve[left].norm_t;
+    let fraction = if width > 0.0 { (t - curve[left].norm_t) / width } else { 0.0 };
+    (left, right, fraction)
+}
+
 /// Common gain envelope for the desktop mixer and offline timeline renderer.
 /// The sum is bounded before per-deck multiplication, with unity at an
 /// unattenuated endpoint. Device volume and limiting remain downstream.
@@ -299,12 +304,10 @@ fn blend_gain(gain_a: f32, gain_b: f32, level: f32) -> (f32, f32) {
 }
 
 pub(super) fn live_overlap_gains(timeline: &TransitionTimeline, frame: u32, frames: u32) -> (f32, f32) {
-    let last = timeline.sampled_curve.len() - 1;
-    let position = (frame as f32 / frames.saturating_sub(1).max(1) as f32).clamp(0.0, 1.0) * last as f32;
-    let index = position as usize;
-    let current = &timeline.sampled_curve[index];
-    let next = &timeline.sampled_curve[(index + 1).min(last)];
-    let fraction = position - index as f32;
+    let progress = (frame as f32 / frames.saturating_sub(1).max(1) as f32).clamp(0.0, 1.0);
+    let (left, right, fraction) = curve_interval(timeline, progress);
+    let current = &timeline.sampled_curve[left];
+    let next = &timeline.sampled_curve[right];
     blend_gain(
         current.gain_a + (next.gain_a - current.gain_a) * fraction,
         current.gain_b + (next.gain_b - current.gain_b) * fraction,
@@ -316,6 +319,36 @@ pub(super) fn live_overlap_gains(timeline: &TransitionTimeline, frame: u32, fram
 /// The timeline is prepared on the engine control thread.
 pub(super) fn live_gain_timeline(duration_ms: u32, sample_rate: u32) -> TransitionTimeline {
     build_strategy_timeline(DjStrategy::HarmonicBlend, None, None, duration_ms, 0, 1.0, sample_rate)
+}
+
+/// Carry the deterministic planner's exact cue, overlap and tempo into the live
+/// and wire representation. Strategy heuristics must not retime a selected plan.
+pub(super) fn selected_phrase_timeline(
+    plan: &crate::mix::AutoMixPlan, a: Option<&BeatAnalysis>, b: Option<&BeatAnalysis>, rate: u32,
+) -> Option<TransitionTimeline> {
+    if plan.kind != crate::mix::MixPlanKind::PhraseMix || !plan.matched
+        || !(0.92..=1.08).contains(&plan.initial_tempo_ratio) || plan.blend_ms == 0 {
+        return None;
+    }
+    let mut timeline = build_strategy_timeline(
+        DjStrategy::PhraseBlend, a, b, plan.blend_ms, plan.entry_skip_ms, plan.initial_tempo_ratio, rate,
+    );
+    if !timeline.eligible { return None; }
+    let scale = plan.blend_ms as f32 / timeline.duration_ms as f32;
+    timeline.duration_ms = plan.blend_ms;
+    for key in &mut timeline.sampled_curve { key.time_ms = key.norm_t * plan.blend_ms as f32; }
+    for stage in &mut timeline.stages {
+        stage.duration_ms = ((stage.end_norm - stage.start_norm) * plan.blend_ms as f32).round() as u32;
+    }
+    for event in &mut timeline.events {
+        event.time_ms *= scale;
+        event.frame_offset = (event.time_ms as f64 * f64::from(rate) / 1000.0).round() as usize;
+        event.bar_index *= scale;
+        event.beat_index *= scale;
+    }
+    timeline.beat_grid_ms.retain(|ms| *ms <= plan.blend_ms as f32);
+    timeline.downbeats_ms.retain(|ms| *ms <= plan.blend_ms as f32);
+    Some(timeline)
 }
 
 fn smoothstep(v: f32) -> f32 {

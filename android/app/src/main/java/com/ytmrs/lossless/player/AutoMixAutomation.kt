@@ -5,7 +5,9 @@ import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.pow
 import kotlin.math.sin
+import kotlinx.serialization.Serializable
 
+@Serializable
 enum class DjStrategy {
     DRUM_LED_TRANSITION,
     PHRASE_BLEND,
@@ -22,6 +24,7 @@ enum class DjStrategy {
     INTELLIGENT_LOOPING
 }
 
+@Serializable
 data class StemLaneGains(
     val drums: Float = 1f,
     val bass: Float = 1f,
@@ -33,6 +36,7 @@ data class StemLaneGains(
     }
 }
 
+@Serializable
 data class AutomationKeyframe(
     val normT: Float,
     val timeMs: Float,
@@ -54,6 +58,7 @@ data class AutomationKeyframe(
     val stemB: StemLaneGains = StemLaneGains.UNITY
 )
 
+@Serializable
 data class AutomationEvent(
     val frameOffset: Int,
     val timeMs: Float,
@@ -63,6 +68,7 @@ data class AutomationEvent(
     val label: String
 )
 
+@Serializable
 data class AutomationStage(
     val name: String,
     val startNorm: Float,
@@ -74,6 +80,8 @@ data class AutomationStage(
     val loopBarsA: Int = 0
 )
 
+/** Camel-case wire fields shared with the Rust TransitionTimeline. */
+@Serializable
 data class TransitionTimeline(
     val strategy: DjStrategy,
     val eligible: Boolean,

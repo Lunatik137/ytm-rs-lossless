@@ -469,6 +469,12 @@ object AutoMixDeckBridge {
         val eng = mixerEngine ?: return false
         if (!sharedMixerEnabled || !isStandbyReadyFor(token) || plan.blendMs <= 0) return false
         if (p.playbackState != Player.STATE_READY && !p.isPlaying) return false
+        // Admit the verified timeline only for the same resolved deck pair.
+        // The mixer still runs the current V2 plan if the timeline is absent.
+        val selectedTimeline = timeline?.takeIf {
+            it.strategy == DjStrategy.PHRASE_BLEND && plan.kind == MixPlanKind.PHRASE_MIX &&
+                p.currentMediaItem?.mediaId == token.fromId && sb.currentMediaItem?.mediaId == token.toId
+        }
         val slotIdx = deckSlots[sb] ?: return false
         val standbySlot = eng.slot(slotIdx)
         if (standbySlot.role == SharedPcmMixerEngine.DeckRole.IDLE) {
@@ -498,7 +504,7 @@ object AutoMixDeckBridge {
                 outgoingTrimGain = outgoingTrimGain,
                 incomingTrimGain = incomingTrimGain,
                 echoOut = echoOut,
-                timeline = timeline,
+                timeline = selectedTimeline,
                 protectVocals = protectVocals
             )
         ) return false
@@ -576,7 +582,7 @@ object AutoMixDeckBridge {
             if (eng != null) {
                 val prog = eng.currentMixProgress()
                 onProgress(prog)
-                if ((sharedEngineCompletedToken == tok || !eng.isMixing()) && !promoted) {
+                if (sharedEngineCompletedToken == tok && !promoted) {
                     promoted = true
                     completeSwap(baseSpeed)
                     onPromoteCompleted(tok)

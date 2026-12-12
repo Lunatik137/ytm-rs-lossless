@@ -537,6 +537,12 @@ struct MixStart {
 
 type LiveGainSlot = Arc<std::sync::OnceLock<Arc<automation::TransitionTimeline>>>;
 
+struct LiveDeckDsp {
+    incoming_filter: automation::FilterSweepStage,
+    outgoing_filter: automation::FilterSweepStage,
+    echo: shared_mixer::EchoOutEffect,
+}
+
 /// Pass-through source that tracks loudness (RMS over ~23 ms windows, smoothed) and
 /// applies per-song normalization gain and crossfade ramps. `fade_out` is set by the audio
 /// thread to the fade-out length in ms (0 = keep playing, maybe with `HOLD`); a new value
@@ -579,6 +585,7 @@ struct Meter<S> {
     eq_tick: u32,
     live_gain_in: Option<Arc<automation::TransitionTimeline>>,
     live_gain_out: Option<LiveGainSlot>,
+    live_dsp: Option<LiveDeckDsp>,
 }
 
 impl<S: rodio::Source> Meter<S> {
@@ -598,6 +605,7 @@ impl<S: rodio::Source> Meter<S> {
             eq_tick: 0,
             live_gain_in: None,
             live_gain_out: None,
+            live_dsp: None,
         };
         m.pause_step = 1.0 / m.samples(PAUSE_FADE_MS) as f32;
         m.instant_step = 1.0 / m.samples(INSTANT_FADE_MS) as f32;
@@ -761,8 +769,35 @@ impl<S: rodio::Source> Iterator for Meter<S> {
                 };
                 if let Some((timeline, at, len, incoming)) = timeline {
                     let channels = u32::from(self.inner.channels().get());
-                    let (a, b) = automation::live_overlap_gains(timeline, at / channels, len / channels);
-                    s *= if incoming { b } else { a };
+                    let frame = at / channels;
+                    let frames = len / channels;
+                    let (a, b) = automation::live_overlap_gains(timeline, frame, frames);
+                    let gain = if incoming { b } else { a };
+                    if let Some(dsp) = self.live_dsp.as_mut().filter(|_| timeline.strategy == automation::DjStrategy::PhraseBlend) {
+                        let filter = if incoming { &mut dsp.incoming_filter } else { &mut dsp.outgoing_filter };
+                        let progress = (frame as f32 / frames.saturating_sub(1).max(1) as f32).min(1.0);
+                        let key = automation::evaluate_keyframe_at(timeline, progress);
+                        if self.phase == 0 && frame % 64 == 0 {
+                            let (low, mid, high, cutoff) = if incoming {
+                                (key.low_eq_b, key.mid_eq_b, key.high_eq_b, key.filter_cutoff_hz_b)
+                            } else {
+                                (key.low_eq_a, key.mid_eq_a, key.high_eq_a, key.filter_cutoff_hz_a)
+                            };
+                            self.mix_eq.set_band_gains(low, mid, high);
+                            filter.update_cutoff(cutoff);
+                            dsp.echo.update(progress, !incoming && key.echo_send_a > 0.0);
+                            if incoming && let Some((speed, _)) = &self.deck_speed {
+                                speed.sync_from(&self.status.speed, key.tempo_ratio, (key.tempo_ratio - 1.0).abs() >= 0.002);
+                            }
+                        }
+                        let filtered = filter.process_sample(self.phase, self.mix_eq.process_sample(self.phase, s));
+                        let dry = filtered * gain;
+                        s = if incoming { dry } else {
+                            dry + (dsp.echo.process_sample(self.phase, filtered, gain) - dry) * key.echo_send_a
+                        };
+                    } else {
+                        s *= gain;
+                    }
                 } else {
                     match *ramp {
                         Ramp::In { at, len, automix: true } => {
@@ -800,7 +835,14 @@ impl<S: rodio::Source> Iterator for Meter<S> {
                         if *automix {
                             self.status.mix_progress.store(0f32.to_bits(), Ordering::Relaxed);
                             self.status.set_mix_state(MixLifecycle::Completed);
-                            if self.deck_speed.is_some() {
+                            if let Some((speed, ratio)) = &mut self.deck_speed {
+                                if let Some(timeline) = self.live_gain_in.as_ref()
+                                    && timeline.strategy == automation::DjStrategy::PhraseBlend
+                                    && let Some(final_key) = timeline.sampled_curve.last()
+                                {
+                                    *ratio = final_key.tempo_ratio;
+                                    speed.sync_from(&self.status.speed, *ratio, (*ratio - 1.0).abs() >= 0.002);
+                                }
                                 let samples_per_second = u64::from(self.inner.sample_rate().get()) * u64::from(self.inner.channels().get());
                                 self.tempo_release = Some((0, samples_per_second * 2));
                             }
@@ -2772,19 +2814,29 @@ fn run(
                 } else { 0 };
                 let fade_flag = if has_waiting && crossfade > 0 { crossfade | auto_flag } else { 0 };
                 let mut meter = Meter::new(tempo_src, status.clone(), fade_flag, fade_out.clone()).with_norm(norm.clone()).with_deck_speed(meter_speed);
-                live_gain_slot = live_gain_enabled.then(|| Arc::new(std::sync::OnceLock::new()));
+                live_gain_slot = (live_gain_enabled && auto_on && output.remote.is_none())
+                    .then(|| Arc::new(std::sync::OnceLock::new()));
                 meter.live_gain_out = live_gain_slot.clone();
                 if auto_on && fade_flag != 0
                     && let Some(f) = fading.iter_mut().find(|f| f.waiting.is_some())
                 {
-                    if live_gain_enabled && !plan.matched && output.remote.is_none()
-                        && (status.speed() - 1.0).abs() < 0.002
+                    if live_gain_slot.is_some() && (status.speed() - 1.0).abs() < 0.002
                         && let Some(slot) = &f.live_gain
                     {
-                        let timeline = Arc::new(automation::live_gain_timeline(crossfade, rate));
-                        if slot.set(timeline.clone()).is_ok() {
-                            meter.live_gain_in = Some(timeline);
-                            log::debug!("automix_v3_live_gain generation={generation} overlap_ms={crossfade}");
+                        let requested_cue = Duration::from_millis(u64::from(plan.entry_skip_ms));
+                        let source_frame = Duration::from_secs(1) / rate.max(1);
+                        let timeline = if crossfade == plan.blend_ms
+                            && beat_launch.is_some()
+                            && lead.abs_diff(requested_cue) <= source_frame
+                        {
+                            automation::selected_phrase_timeline(&plan, tail_beat.as_ref(), head_beat.as_ref(), rate)
+                        } else { None };
+                        if let Some(timeline) = timeline.or_else(|| (!plan.matched).then(|| automation::live_gain_timeline(crossfade, rate))) {
+                            let timeline = Arc::new(timeline);
+                            if slot.set(timeline.clone()).is_ok() {
+                                log::debug!("automix_v3_live_timeline generation={generation} strategy={:?} overlap_ms={crossfade}", timeline.strategy);
+                                meter.live_gain_in = Some(timeline);
+                            }
                         }
                     }
                     f.waiting = None;
@@ -2793,6 +2845,13 @@ fn run(
                     status.set_mix_state(MixLifecycle::Ready);
                 } else {
                     status.set_mix_state(MixLifecycle::Idle);
+                }
+                if live_gain_slot.is_some() {
+                    meter.live_dsp = Some(LiveDeckDsp {
+                        incoming_filter: automation::FilterSweepStage::new(rate, ch, false),
+                        outgoing_filter: automation::FilterSweepStage::new(rate, ch, true),
+                        echo: shared_mixer::EchoOutEffect::new(rate, ch),
+                    });
                 }
                 player.append(meter);
                 player.play();

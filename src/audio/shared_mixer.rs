@@ -525,6 +525,14 @@ pub struct DynamicMixEq {
 }
 
 impl DynamicMixEq {
+    pub(super) fn set_band_gains(&mut self, low: f32, mid: f32, high: f32) {
+        self.low_gain = low;
+        self.mid_gain = mid;
+        self.high_gain = high;
+        self.active = low != 1.0 || mid != 1.0 || high != 1.0;
+        self.update_vocal_bell(0.0);
+    }
+
     pub fn new(sample_rate: u32, channels: usize) -> Self {
         let sr = sample_rate.max(8_000) as f64;
         let ch = channels.max(1);

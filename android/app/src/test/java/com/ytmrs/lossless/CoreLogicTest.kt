@@ -27,6 +27,12 @@ class CoreLogicTest {
         val last = base.sampledCurve.last().copy(tempoRatio = 1f)
         val knot = first.copy(normT = 0.25f, tempoRatio = 1.06f)
         val timeline = base.copy(sampledCurve = listOf(first, knot, last))
+        val wire = Json { encodeDefaults = true }
+        val encoded = wire.encodeToString(timeline)
+        assertTrue(encoded.contains("\"strategy\":\"BASS_HANDOFF\""))
+        assertTrue(encoded.contains("\"sampledCurve\":"))
+        assertTrue(encoded.contains("\"stemA\":"))
+        assertEquals(timeline, wire.decodeFromString<com.ytmrs.lossless.player.TransitionTimeline>(encoded))
         assertTrue(com.ytmrs.lossless.player.PlaybackAutomation.supports(timeline))
         val playback = com.ytmrs.lossless.player.PlaybackAutomation(timeline, 401, 48_000, 2)
         assertEquals(1.06f, playback.tempoAt(100), 0.000001f)

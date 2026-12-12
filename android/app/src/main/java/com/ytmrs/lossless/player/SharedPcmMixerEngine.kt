@@ -685,8 +685,8 @@ internal class SharedPcmMixerEngine(
 
             masterFrameClock.set(baseFrame + frames)
             val endFrame = sched.startMasterFrame + sched.durationFrames
-            val aEndedEarly = active.ring.isEos() && active.ring.availableToRead() == 0
-            if (baseFrame + frames >= endFrame || (automation == null && aEndedEarly)) {
+            // The ring can be empty while WSOLA still owns outgoing audio.
+            if (baseFrame + frames >= endFrame) {
                 promoteIncomingLocked(sched)
             }
         } else {
@@ -748,7 +748,7 @@ internal class SharedPcmMixerEngine(
         val resampler = slot.resampler
         val stretcher = slot.stretcher
         val needsStretch = stretcher != null &&
-            (abs(speedRatio - 1.0f) >= 0.002f || stretcher.availableOutputFrames() > 0)
+            (abs(speedRatio - 1.0f) >= 0.002f || stretcher.hasBufferedPcm())
         if (resampler == null && !needsStretch) {
             val read = slot.ring.read(dst, dstFrameOffset, frames)
             slot.framesConsumedIn.addAndGet(read.toLong())
@@ -761,7 +761,8 @@ internal class SharedPcmMixerEngine(
             while (resampler.availableOutputFrames() < frames && guard++ < 8) {
                 val availIn = slot.ring.availableToRead()
                 if (availIn <= 0) break
-                val toPull = minOf(availIn, stageScratch.size / CHANNELS)
+                val toPull = minOf(availIn, resampler.availableInputSpace(), stageScratch.size / CHANNELS)
+                if (toPull <= 0) break
                 val got = slot.ring.read(stageScratch, 0, toPull)
                 if (got <= 0) break
                 slot.framesConsumedIn.addAndGet(got.toLong())
@@ -787,7 +788,7 @@ internal class SharedPcmMixerEngine(
                 slot.framesConsumedIn.addAndGet(got.toLong())
                 ws.pushInput(stageScratch, 0, got)
             } else {
-                val toPullIn = minOf(slot.ring.availableToRead(), stageScratch.size / CHANNELS)
+                val toPullIn = minOf(slot.ring.availableToRead(), resampler.availableInputSpace(), stageScratch.size / CHANNELS)
                 if (toPullIn > 0) {
                     val gotIn = slot.ring.read(stageScratch, 0, toPullIn)
                     if (gotIn > 0) {

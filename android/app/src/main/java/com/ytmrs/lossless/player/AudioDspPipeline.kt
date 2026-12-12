@@ -44,6 +44,9 @@ internal class PolyphaseResampler(
         history.fill(0f)
     }
 
+    fun availableInputSpace(): Int =
+        histCapacityFrames - histFrames - if (!primed && !isBypass) radius else 0
+
     fun pushInput(src: FloatArray, srcFrameOffset: Int, frames: Int): Int {
         if (frames <= 0) return 0
         if (!primed && !isBypass) {
@@ -198,6 +201,8 @@ internal class WsolaTimeStretcher(
     fun setTempoRatio(ratio: Float) {
         currentRatio = ratio.coerceIn(0.90f, 1.10f)
     }
+
+    fun hasBufferedPcm(): Boolean = inFrames > 0 || availableOutputFrames() > 0
 
     fun availableInputSpace(): Int = inCap - inFrames
 
