@@ -30,7 +30,7 @@ def mutation_for(winner, recommendations, items):
     }
 
 
-def evaluate(command, timeout, batch, responses, version, minimum, maximum):
+def evaluate(command, timeout, batch, responses, version, minimum, maximum, *, require_v2=False):
     try:
         subprocess.run(command, check=True, timeout=timeout)
     except subprocess.TimeoutExpired:
@@ -38,11 +38,39 @@ def evaluate(command, timeout, batch, responses, version, minimum, maximum):
     except (OSError, subprocess.CalledProcessError):
         return {"status": "evaluator_unavailable"}
     try:
-        return rank(batch, read(responses), version, min_confidence=minimum, max_uncertainty=maximum)
+        rows = read(responses)
+        result = rank(batch, rows, version, min_confidence=minimum, max_uncertainty=maximum)
+        if require_v2 and not all(
+            any(isinstance(evidence, dict) and evidence.get("evaluator_release") == "automix-quality-ai-v2"
+                for evidence in row["diagnostic_evidence"])
+            for row in rows
+        ):
+            return {"status": "evaluator_release_not_admitted"}
+        return result
     except ModelVersionMismatch:
         return {"status": "model_version_mismatch"}
     except (OSError, TypeError, ValueError, KeyError, AttributeError):
         return {"status": "invalid_response"}
+
+
+def reviewed_for_optimization(path, model_version):
+    review = read(path)
+    return (
+        review.get("schema_version") == 1
+        and review.get("evaluator_generation") == 2
+        and review.get("evaluator_release") == "automix-quality-ai-v2"
+        and review.get("model_version") == model_version
+        and review.get("decision") == "approved_for_bounded_offline_optimization"
+        and review.get("human_pilot_used") is False
+        and review.get("evaluation_sources") == {
+            "professional_references": True,
+            "expert_preferences": True,
+            "independent_technical_validation": True,
+        }
+        and isinstance(review.get("evidence"), list)
+        and len(review["evidence"]) > 0
+        and all(isinstance(item, str) and item.strip() for item in review["evidence"])
+    )
 
 
 def main():
@@ -60,6 +88,7 @@ def main():
     parser.add_argument("--checkpoint", type=Path)
     parser.add_argument("--min-confidence", type=float)
     parser.add_argument("--max-uncertainty", type=float)
+    parser.add_argument("--v2-review", type=Path, help="Independent V2 admission evidence for offline optimization")
     args = parser.parse_args()
     if args.top_k != sorted(set(args.top_k)) or not all(1 <= k <= 32 for k in args.top_k):
         parser.error("Top-K values must be unique and strictly increasing in 1..32")
@@ -72,6 +101,9 @@ def main():
     if evaluator:
         bounded_number(args.min_confidence, "min confidence")
         bounded_number(args.max_uncertainty, "max uncertainty")
+    optimize = bool(args.v2_review)
+    if optimize and (not evaluator or not reviewed_for_optimization(args.v2_review, args.model_version)):
+        parser.error("offline optimization requires an approved independent review of the pinned V2 checkpoint")
     args.output.mkdir(parents=True)
     deadline = time.monotonic() + args.budget_seconds
     rounds = []
@@ -124,11 +156,19 @@ def main():
                 evaluation_command,
                 max(0, remaining), args.output, responses, args.model_version,
                 args.min_confidence, args.max_uncertainty,
+                require_v2=optimize,
             )
-            write(args.output / f"ranked-k{k}.json", ranked)
             row["evaluator_status"] = ranked["status"]
             winner = ranked.get("selected_candidate_id")
             if winner:
+                row["shadow_candidate_id"] = winner
+            if optimize:
+                write(args.output / f"ranked-k{k}.json", ranked)
+            else:
+                observation = {key: value for key, value in ranked.items() if key != "selected_candidate_id"}
+                observation.update(use="shadow_only", shadow_candidate_id=winner)
+                write(args.output / f"shadow-k{k}.json", observation)
+            if optimize and winner:
                 row["selection"] = winner
                 row["selection_type"] = "learned"
                 mutation = mutation_for(winner, ranked["recommended_changes"], engine_report["items"])
@@ -136,11 +176,14 @@ def main():
         write(args.output / f"engine-k{k}.json", engine_report)
         rounds.append(row)
         write(args.output / "search-report.json", {
-            "evaluator": "learned" if evaluator else "deterministic_technical_only",
+            "evaluator": ("learned_v2_offline_optimization" if optimize else "learned_shadow") if evaluator
+                         else "deterministic_technical_only",
             "model_version": args.model_version,
             "rounds": rounds,
         })
-        if evaluator:
+        if evaluator and not optimize:
+            break
+        if optimize:
             key = json.dumps(mutation, sort_keys=True)
             if not winner or not mutation or key in tried_mutations:
                 break

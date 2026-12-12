@@ -1,5 +1,31 @@
 # AutoMix V3 evaluator and playback handoff
 
+## Current evaluation policy
+
+Evaluator V1 is restricted to shadow analysis. Its estimates, the earlier user Human Pilot, and any listening dashboard activity are excluded from optimization and production decisions. The dashboard remains available for optional inspection. The batch pipeline does not require a human ballot.
+
+Agent 1 can consume the content-addressed `blind-listening.json` export in bounded slices. Agent 4 can attach provenance and reference diagnostics using the opaque sample IDs outside the blind payload. For optimization admission, provide a V2 review artifact keyed to the frozen model SHA-256. It records the independent evidence for professional references, expert preferences and independent technical validation, with held-out recording-family grouping documented in the linked reports. The search controller checks the review before enabling offline mutation from model feedback. Offline selection still needs regression and an explicit production promotion decision.
+
+The review file consumed by `--v2-review` uses `schema_version` 1, `evaluator_generation` 2, `evaluator_release` equal to `automix-quality-ai-v2`, and `model_version` equal to the full verified SHA-256. The approval token is `approved_for_bounded_offline_optimization`. Set `human_pilot_used` to false and record `professional_references`, `expert_preferences`, and `independent_technical_validation` in `evaluation_sources`. Supply the reviewed evidence locations in `evidence`. Each native response must report the same V2 release in its diagnostic evidence. The current branch does not carry a V2 approval.
+
+Reference timing and quality labels have different uses. Rights-cleared DJ audio and independent technical measurements support timing and fidelity checks. Expert preferences from material with documented provenance support musical ranking. UnmixDB's generated fades support cue and alignment tests with a known generator. They do not supply expert musical preferences. Keep reference families, source versions and treatment siblings together in the split.
+
+Agent 4 reviewed this gate from `codex/automix-expert-reference` at `d670b30c18e3b73f795b49c70eb72b1da3e45ba0`. The audit supports technical and professional-reference shadow cohorts. It found insufficient rights-cleared expert preferences and independent holdout evidence for V2 optimization approval. The manifest location and gate were shared with Agent 1 and Agent 4.
+
+### Windows gain lane
+
+The opt-in `YTM_AUTOMIX_V3_LIVE_GAIN=1` applies the same timeline gain interpolation and overlap ceiling at the live stereo mixer callback and in the offline timeline renderer. The opt-in applies to local non-beat-matched AutoMix at unity speed and prepares the gain timeline on the engine control thread. The outgoing slot is published once and follows the outgoing deck. Seek replacement and gapless promotion fall back to the existing route. Playback OFF, Bit-Perfect and remote playback do not use this lane.
+
+The flag is unset by default. Offline DSP continues to own filter, EQ, echo and tempo behavior for V3 candidates. Actual WASAPI capture of the new opt-in, hardware measurement of relative deck phase, a shared scheduler for cross-rate or beat-matched plans, full DSP timeline delivery and production selection remain open.
+
+### Batch manifest and cost limits
+
+`tools/prepare_automix_evaluator_batches.py EXISTING_TARGET OUTPUT` stages existing WAV/FLAC assets under opaque IDs and deduplicates exact bytes within each timing context. The separate local index joins IDs back to existing dashboards. Known V3 sample boundaries are exported when the normalized listening file has matching geometry. Legacy audio-only clips retain unknown timing and must not be used as exact cue validation. Run the adapter with `--listening --offset N --limit K` to process a slice. It writes observations marked `shadow_only` and does not compute pairwise preferences across unrelated pairs.
+
+The export under `target/automix-v3-autonomous/listening` indexed 210 audio references across seven cohorts, including Batches 02–07 and the V2 triplets. It contains 177 distinct inputs and 36 exact transition windows. In a one-item check, the pinned V1 checkpoint `62e4ab0ec78b3e94541432b724ac7065228e02d130958a5eec1d4a313aabba41` received and reported the same 2.000–8.886 s window. This verifies transport and timing on that item.
+
+Before rendering a candidate, the engine checks entry and exit margins, CPU budget and near-duplicates with the same strategy and substantially equivalent cue, overlap and tempo parameters. V1 runs one bounded search round. The V2 loop can mutate only supported technical/musical dimensions and retains its fixed reference and parent where feasible. Artifacts from a round remain local to review and never update playback automatically.
+
 ## Status
 
 The frozen checkpoint can consume the blind v1 request in a limited offline run. Production acceptance is blocked on delivering a selected timeline through the Windows renderer and capturing that route. Android playback and evaluator training are separate workstreams.
@@ -8,7 +34,7 @@ The first commit on this branch, `280ef39`, snapshots the desktop pilot from the
 
 ## Evaluator interface
 
-- The checkpoint `evaluator_v1.pt` was pinned to SHA-256 `afaf4ef78a919cbbdbeb5ec975f497ac17c636fec303d6d9f8297787167164fc`. The existing audit reports 38 held-out pairwise comparisons and 0.7368 derived accuracy. Its independent human pilot reports Spearman 0.1522 and 0.1947 on Batches 02 and 03. The checkpoint is suitable for limited contract verification. These results are insufficient to enable its ranking by default.
+- An earlier V1 transport run used SHA-256 `afaf4ef78a919cbbdbeb5ec975f497ac17c636fec303d6d9f8297787167164fc`. It remains historical smoke evidence. The current V1 checkpoint is used for the shadow transport check above. Neither result enters the optimization target.
 - The adapter uses decoded float32 stereo WAV, uses the exact render-frame overlap for inference, verifies the source and render assets, and allows only blind request fields. Agent 1's current API consumes the mixed signal. The original tracks are validated transport inputs for future source-aware evaluation. The adapter requires the original MERT and CLAP cache offline, uses one CPU thread and writes its feature caches to the integration run directory.
 - Musical and dimension estimates are rescaled from Agent 1's documented units. Uncertainty is the complement of Agent 1's confidence and is an integration convention. Epistemic ensemble deviation remains in its original units in diagnostic evidence. The policy preserves engine and evaluator technical gates, abstains on low confidence, out-of-distribution inputs or pairwise disagreement, and records failure states while retaining the fixed technical fallback.
 - A one-candidate integration run completed using real checkpoint inference on an existing FLAC benchmark transition. It exercised unit conversion, exact transition bounds, checkpoint identity and response validation. It was a transport test on the existing corpus. No new listening-quality claim is based on it.

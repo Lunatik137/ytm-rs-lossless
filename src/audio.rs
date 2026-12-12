@@ -535,6 +535,8 @@ struct MixStart {
     beat: Option<(Arc<AtomicU64>, u64, u32)>,
 }
 
+type LiveGainSlot = Arc<std::sync::OnceLock<Arc<automation::TransitionTimeline>>>;
+
 /// Pass-through source that tracks loudness (RMS over ~23 ms windows, smoothed) and
 /// applies per-song normalization gain and crossfade ramps. `fade_out` is set by the audio
 /// thread to the fade-out length in ms (0 = keep playing, maybe with `HOLD`); a new value
@@ -575,6 +577,8 @@ struct Meter<S> {
     /// Dynamic Mix EQ active during non-bit-perfect AutoMix overlaps.
     mix_eq: shared_mixer::DynamicMixEq,
     eq_tick: u32,
+    live_gain_in: Option<Arc<automation::TransitionTimeline>>,
+    live_gain_out: Option<LiveGainSlot>,
 }
 
 impl<S: rodio::Source> Meter<S> {
@@ -592,6 +596,8 @@ impl<S: rodio::Source> Meter<S> {
             tempo_release: None, mix_start: None, fade_in_flags: fade_in_ms & !FADE_MS_MASK,
             mix_eq: shared_mixer::DynamicMixEq::new(eq_rate, eq_ch),
             eq_tick: 0,
+            live_gain_in: None,
+            live_gain_out: None,
         };
         m.pause_step = 1.0 / m.samples(PAUSE_FADE_MS) as f32;
         m.instant_step = 1.0 / m.samples(INSTANT_FADE_MS) as f32;
@@ -642,6 +648,38 @@ impl<S: rodio::Source> Meter<S> {
         }
         Some(s)
     }
+}
+
+#[cfg(test)]
+#[test]
+fn live_gain_drives_both_stereo_decks_through_handoff() {
+    let status = Arc::new(AudioStatus::default());
+    let out = Arc::new(AtomicU32::new(0));
+    let rate = 8_000;
+    let frames = rate / 10;
+    let ones = || rodio::buffer::SamplesBuffer::new(
+        rodio::ChannelCount::new(2).unwrap(),
+        rodio::SampleRate::new(rate).unwrap(),
+        vec![1.0; 2 * (frames + 2) as usize],
+    );
+    let timeline = Arc::new(automation::live_gain_timeline(100, rate));
+    let slot = LiveGainSlot::default();
+    assert!(slot.set(timeline.clone()).is_ok());
+    let mut a = Meter::new(ones(), status.clone(), 0, out.clone());
+    let fade = AUTOMIX_FLAG | 100;
+    let mut b = Meter::new(ones(), status, fade, Arc::new(AtomicU32::new(0)));
+    a.live_gain_out = Some(slot);
+    b.live_gain_in = Some(timeline.clone());
+    b.mix_start = Some(MixStart { outgoing: out, fade, beat: None });
+    for frame in 0..frames {
+        let expected = automation::live_overlap_gains(&timeline, frame, frames);
+        for _ in 0..2 {
+            assert!((b.next().unwrap() - expected.1).abs() < 1e-6);
+            assert!((a.next().unwrap() - expected.0).abs() < 1e-6);
+        }
+    }
+    assert_eq!(a.next(), None);
+    assert_eq!(b.next(), Some(1.0));
 }
 
 impl<S: rodio::Source> Iterator for Meter<S> {
@@ -713,29 +751,43 @@ impl<S: rodio::Source> Iterator for Meter<S> {
         let mut s = if bit_perfect { raw_sample } else { raw_sample * self.cur_norm };
         if let Some(ramp) = &mut self.ramp {
             if !bit_perfect {
-                match *ramp {
-                    Ramp::In { at, len, automix: true } => {
-                        if (self.eq_tick & 127) == 0 {
-                            self.mix_eq.update(at as f32 / len.max(1) as f32, false,
-                                self.fade_in_flags & BASS_SWAP_FLAG != 0, self.fade_in_flags & FILTER_SWEEP_FLAG != 0, 0.0, 1.0);
+                let timeline = match *ramp {
+                    Ramp::In { at, len, automix: true } => self.live_gain_in.as_ref()
+                        .map(|timeline| (timeline, at, len, true)),
+                    Ramp::Out { at, len, automix: true, .. } => self.live_gain_out.as_ref()
+                        .and_then(|slot| slot.get())
+                        .map(|timeline| (timeline, at, len, false)),
+                    _ => None,
+                };
+                if let Some((timeline, at, len, incoming)) = timeline {
+                    let channels = u32::from(self.inner.channels().get());
+                    let (a, b) = automation::live_overlap_gains(timeline, at / channels, len / channels);
+                    s *= if incoming { b } else { a };
+                } else {
+                    match *ramp {
+                        Ramp::In { at, len, automix: true } => {
+                            if (self.eq_tick & 127) == 0 {
+                                self.mix_eq.update(at as f32 / len.max(1) as f32, false,
+                                    self.fade_in_flags & BASS_SWAP_FLAG != 0, self.fade_in_flags & FILTER_SWEEP_FLAG != 0, 0.0, 1.0);
+                            }
+                            self.eq_tick = self.eq_tick.wrapping_add(1);
+                            s = self.mix_eq.process_sample(self.phase, s);
                         }
-                        self.eq_tick = self.eq_tick.wrapping_add(1);
-                        s = self.mix_eq.process_sample(self.phase, s);
-                    }
-                    Ramp::Out { at, len, automix: true, .. } => {
-                        if (self.eq_tick & 127) == 0 {
-                            let progress = at as f32 / len.max(1) as f32;
-                            let duck = ((self.seen_out & VOCAL_DUCK_MASK) >> VOCAL_DUCK_SHIFT) as f32 * -0.5;
-                            self.mix_eq.update(progress, true,
-                                self.seen_out & BASS_SWAP_FLAG != 0, self.seen_out & FILTER_SWEEP_FLAG != 0,
-                                duck * (progress * std::f32::consts::PI).sin(), 1.0);
+                        Ramp::Out { at, len, automix: true, .. } => {
+                            if (self.eq_tick & 127) == 0 {
+                                let progress = at as f32 / len.max(1) as f32;
+                                let duck = ((self.seen_out & VOCAL_DUCK_MASK) >> VOCAL_DUCK_SHIFT) as f32 * -0.5;
+                                self.mix_eq.update(progress, true,
+                                    self.seen_out & BASS_SWAP_FLAG != 0, self.seen_out & FILTER_SWEEP_FLAG != 0,
+                                    duck * (progress * std::f32::consts::PI).sin(), 1.0);
+                            }
+                            self.eq_tick = self.eq_tick.wrapping_add(1);
+                            s = self.mix_eq.process_sample(self.phase, s);
                         }
-                        self.eq_tick = self.eq_tick.wrapping_add(1);
-                        s = self.mix_eq.process_sample(self.phase, s);
+                        _ => {}
                     }
-                    _ => {}
+                    s *= ramp.gain();
                 }
-                s *= ramp.gain();
             }
             match ramp {
                 Ramp::In { at, len, automix } => {
@@ -1114,6 +1166,7 @@ struct Fading {
     song_clock: Option<Arc<AtomicU64>>,
     /// It was already fading out by itself (its outro) when the next song was asked for.
     outro: bool,
+    live_gain: Option<LiveGainSlot>,
 }
 
 /// A song queued right behind the playing one in `player` for gapless handoff.
@@ -1932,7 +1985,7 @@ fn put_in<S: rodio::Source + Send + 'static>(player: &mut Player, mixer: &Mixer,
         // Its own `norm`: a volume change sets a fading song's from its `shared`, none here,
         // which would turn the playing one's normalization off.
         let norm = Arc::new(AtomicU32::new(norm.load(Ordering::Relaxed)));
-        fading.push(Fading { player: old, shared: None, norm, out: old_out, waiting: None, song_clock: None, outro: false });
+        fading.push(Fading { player: old, shared: None, norm, out: old_out, waiting: None, song_clock: None, outro: false, live_gain: None });
     }
 }
 
@@ -2437,6 +2490,8 @@ fn run(
     player.set_volume(slider_gain(&status, volume));
     // The playing source's fade-out and normalization controls (see `Meter`).
     let mut fade_out = Arc::new(AtomicU32::new(0));
+    let live_gain_enabled = cfg!(windows) && std::env::var_os("YTM_AUTOMIX_V3_LIVE_GAIN").is_some_and(|value| value == "1");
+    let mut live_gain_slot: Option<LiveGainSlot> = None;
     let mut norm = Arc::new(AtomicU32::new(1f32.to_bits()));
     // Songs fading out under the current one (more than one only for a moment).
     let mut fading: Vec<Fading> = Vec::new();
@@ -2717,9 +2772,21 @@ fn run(
                 } else { 0 };
                 let fade_flag = if has_waiting && crossfade > 0 { crossfade | auto_flag } else { 0 };
                 let mut meter = Meter::new(tempo_src, status.clone(), fade_flag, fade_out.clone()).with_norm(norm.clone()).with_deck_speed(meter_speed);
+                live_gain_slot = live_gain_enabled.then(|| Arc::new(std::sync::OnceLock::new()));
+                meter.live_gain_out = live_gain_slot.clone();
                 if auto_on && fade_flag != 0
                     && let Some(f) = fading.iter_mut().find(|f| f.waiting.is_some())
                 {
+                    if live_gain_enabled && !plan.matched && output.remote.is_none()
+                        && (status.speed() - 1.0).abs() < 0.002
+                        && let Some(slot) = &f.live_gain
+                    {
+                        let timeline = Arc::new(automation::live_gain_timeline(crossfade, rate));
+                        if slot.set(timeline.clone()).is_ok() {
+                            meter.live_gain_in = Some(timeline);
+                            log::debug!("automix_v3_live_gain generation={generation} overlap_ms={crossfade}");
+                        }
+                    }
                     f.waiting = None;
                     meter.mix_start = Some(MixStart { outgoing: f.out.clone(), fade: fade_flag, beat: beat_launch });
                     log::debug!("audio: {:?} into generation {generation} over {crossfade} ms, {lead:?} skipped (ratio={:.3})", plan.kind, plan.initial_tempo_ratio);
@@ -2834,6 +2901,7 @@ fn run(
                 }
                 current = q.generation;
                 fade_out = q.fade_out;
+                live_gain_slot = None;
                 song_ms = q.song_ms;
                 position_start = Duration::ZERO;
                 norm = q.norm;
@@ -2889,6 +2957,7 @@ fn run(
                 }
                 let heard = output.pulled();
                 put_in(&mut player, &output.mixer, &mut fading, &mut fade_out, &norm, &status, song, heard);
+                live_gain_slot = None;
                 // Paused, nothing else tells the UI (and the system media controls) where it is now.
                 status.set_position(at.as_millis() as u64);
                 wake();
@@ -2987,7 +3056,7 @@ fn run(
                 let outro = known.zip(end).is_some_and(|(t, e)| t.outro(e.saturating_sub(pos)));
                 log::debug!("audio: handing off from generation {current}, {left:?} left (ends {known:?}, in its outro: {outro})");
                 let old = std::mem::replace(&mut player, Player::connect_new(&output.mixer));
-                fading.push(Fading { player: old, shared: shared.take(), norm: norm.clone(), out: fade_out.clone(), waiting: Some((Instant::now(), left)), song_clock: Some(song_ms.clone()), outro });
+                fading.push(Fading { player: old, shared: shared.take(), norm: norm.clone(), out: fade_out.clone(), waiting: Some((Instant::now(), left)), song_clock: Some(song_ms.clone()), outro, live_gain: live_gain_slot.take() });
                 current = 0;
                 prepared_seek = Prepared::default();
                 status.playing.store(false, Ordering::Relaxed);
@@ -3024,7 +3093,7 @@ fn run(
                     if current != 0 && !player.is_paused() && !player.empty() {
                         fade_out.store(QUICK_FADE_MS, Ordering::Relaxed);
                         let old = std::mem::replace(&mut player, Player::connect_new(&output.mixer));
-                        fading.push(Fading { player: old, shared: shared.take(), norm: norm.clone(), out: fade_out.clone(), waiting: None, song_clock: None, outro: false });
+                        fading.push(Fading { player: old, shared: shared.take(), norm: norm.clone(), out: fade_out.clone(), waiting: None, song_clock: None, outro: false, live_gain: None });
                     } else {
                         clear(&mut player, &output);
                     }
@@ -3971,6 +4040,7 @@ mod tests {
             waiting: Some((Instant::now(), Some(Duration::from_secs(left)))),
             song_clock: None,
             outro,
+            live_gain: None,
         };
         // (Less a moment: the time since the handoff.)
         let about = |ms: u32| ms - 100..=ms;

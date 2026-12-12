@@ -290,6 +290,34 @@ pub fn evaluate_keyframe_at(tl: &TransitionTimeline, norm_t: f32) -> AutomationK
     }
 }
 
+/// Common gain envelope for the desktop mixer and offline timeline renderer.
+/// The sum is bounded before per-deck multiplication, with unity at an
+/// unattenuated endpoint. Device volume and limiting remain downstream.
+fn blend_gain(gain_a: f32, gain_b: f32, level: f32) -> (f32, f32) {
+    let trim = level / 1.0f32.max(gain_a + gain_b);
+    (gain_a * trim, gain_b * trim)
+}
+
+pub(super) fn live_overlap_gains(timeline: &TransitionTimeline, frame: u32, frames: u32) -> (f32, f32) {
+    let last = timeline.sampled_curve.len() - 1;
+    let position = (frame as f32 / frames.saturating_sub(1).max(1) as f32).clamp(0.0, 1.0) * last as f32;
+    let index = position as usize;
+    let current = &timeline.sampled_curve[index];
+    let next = &timeline.sampled_curve[(index + 1).min(last)];
+    let fraction = position - index as f32;
+    blend_gain(
+        current.gain_a + (next.gain_a - current.gain_a) * fraction,
+        current.gain_b + (next.gain_b - current.gain_b) * fraction,
+        1.0,
+    )
+}
+
+/// Only the gain lane is admitted to the current live experimental path.
+/// The timeline is prepared on the engine control thread.
+pub(super) fn live_gain_timeline(duration_ms: u32, sample_rate: u32) -> TransitionTimeline {
+    build_strategy_timeline(DjStrategy::HarmonicBlend, None, None, duration_ms, 0, 1.0, sample_rate)
+}
+
 fn smoothstep(v: f32) -> f32 {
     let t = v.clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
@@ -834,9 +862,7 @@ pub(super) fn render_timeline(
                 flt_b.update_cutoff(kf.filter_cutoff_hz_b);
                 echo_a.update(p, kf.echo_send_a > 0.01);
             }
-            let trim = level / 1.0f32.max(kf.gain_a + kf.gain_b);
-            let g_a = kf.gain_a * trim;
-            let g_b = kf.gain_b * trim;
+            let (g_a, g_b) = blend_gain(kf.gain_a, kf.gain_b, level);
             let idx_a = (a_mix_start + f) * ch;
             let idx_b = rel * ch;
             for c in 0..ch {
@@ -867,6 +893,22 @@ pub(super) fn render_timeline(
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    #[test]
+    fn live_gain_uses_offline_envelope_at_the_same_render_frame() {
+        let timeline = live_gain_timeline(4200, 48_000);
+        let frames = 201_600;
+        for frame in [0, 1, 12_345, 100_800, frames - 1] {
+            let key = evaluate_keyframe_at(&timeline, frame as f32 / (frames - 1) as f32);
+            let expected = blend_gain(key.gain_a, key.gain_b, 1.0);
+            let actual = live_overlap_gains(&timeline, frame, frames);
+            assert!((actual.0 - expected.0).abs() < 1e-6);
+            assert!((actual.1 - expected.1).abs() < 1e-6);
+            assert!(actual.0 + actual.1 <= 1.0 + f32::EPSILON);
+        }
+        assert_eq!(live_overlap_gains(&timeline, 0, frames), (1.0, 0.0));
+        assert_eq!(live_overlap_gains(&timeline, frames - 1, frames), (0.0, 1.0));
+    }
 
     fn sine_track(frames: usize, sr: u32, hz: f64) -> Vec<f32> {
         let mut out = vec![0.0f32; frames * 2];

@@ -94,9 +94,12 @@ def main():
     parser.add_argument("--min-confidence", type=float, required=True)
     parser.add_argument("--max-uncertainty", type=float, required=True)
     args = parser.parse_args()
-    print(json.dumps(rank(args.batch, read(args.responses), args.model_version,
-                          min_confidence=bounded_number(args.min_confidence, "min confidence"),
-                          max_uncertainty=bounded_number(args.max_uncertainty, "max uncertainty")), indent=2))
+    observation = rank(args.batch, read(args.responses), args.model_version,
+                       min_confidence=bounded_number(args.min_confidence, "min confidence"),
+                       max_uncertainty=bounded_number(args.max_uncertainty, "max uncertainty"))
+    observation["shadow_candidate_id"] = observation.pop("selected_candidate_id")
+    observation["use"] = "shadow_only"
+    print(json.dumps(observation, indent=2))
 
 
 if __name__ == "__main__":

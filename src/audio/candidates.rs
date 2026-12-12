@@ -122,6 +122,15 @@ impl Mutation {
     }
 }
 
+fn same_render_neighborhood(a: &Candidate, b: &Candidate) -> bool {
+    a.fixed == b.fixed
+        && a.timeline.strategy == b.timeline.strategy
+        && a.out_ms.abs_diff(b.out_ms) < 350
+        && a.timeline.entry_skip_ms.abs_diff(b.timeline.entry_skip_ms) < 350
+        && a.timeline.duration_ms.abs_diff(b.timeline.duration_ms) < 350
+        && (a.timeline.initial_tempo_ratio - b.timeline.initial_tempo_ratio).abs() < 0.002
+}
+
 fn frame(ms: u32, rate: u32) -> usize {
     (u64::from(ms) * u64::from(rate) / 1000) as usize
 }
@@ -320,6 +329,8 @@ pub(crate) fn run_cli(args: impl Iterator<Item = OsString>) -> Result<()> {
     let mut selected = None;
     let mut used_ms = 0;
     let mut attempts = 0;
+    let mut neighborhoods = Vec::new();
+    let mut pruned_near_duplicates = 0;
     let incoming_cues = incoming::discover(&b.analysis, &b.levels_db, super::MIX_ANALYSIS_WINDOW_MS);
     let mut shortlist = candidates(&a, &b, &incoming_cues);
     if let Some(edit) = &mutation {
@@ -337,6 +348,10 @@ pub(crate) fn run_cli(args: impl Iterator<Item = OsString>) -> Result<()> {
         let cost = u64::from(duration + 2 * CONTEXT_MS);
         if duration < 500 || candidate.out_ms < CONTEXT_MS + 5 || b_end > b.len_ms()
             || out_end > a.len_ms() || used_ms + cost > MAX_RENDER_MS { continue; }
+        if neighborhoods.iter().any(|other| same_render_neighborhood(&candidate, other)) {
+            pruned_near_duplicates += 1;
+            continue;
+        }
         used_ms += cost;
         attempts += 1;
         let cache_key = serde_json::to_vec(&(DSP_VERSION, RATE, CONTEXT_MS, &a.hash, &b.hash, a.start_ms, b.start_ms, &candidate))?;
@@ -364,6 +379,7 @@ pub(crate) fn run_cli(args: impl Iterator<Item = OsString>) -> Result<()> {
         let start = context;
         let end = start + frame(duration, RATE);
         let verdict = technical(&pcm, start, end);
+        neighborhoods.push(candidate.clone());
         let render = audio_asset(&dir, &digest, RATE, &pcm)?;
         let request = Request {
             schema_version: VERSION, candidate_id: digest.clone(), capture_type: "offline_production_dsp_primitives",
@@ -387,6 +403,7 @@ pub(crate) fn run_cli(args: impl Iterator<Item = OsString>) -> Result<()> {
     fs::write(dir.join("engine-report.json"), serde_json::to_vec_pretty(&serde_json::json!({
         "schema_version": VERSION, "dsp_version": DSP_VERSION, "evaluator": "deterministic_technical_only",
         "requested_top_k": top_k, "render_attempts": attempts, "render_budget_ms_used": used_ms,
+        "pruned_near_duplicate_candidates": pruned_near_duplicates,
         "provisional_selection": selected, "incoming_cues": incoming_cues, "items": internal
     }))?)?;
     ensure!(!requests.is_empty(), "no candidate could be rendered within the configured budget");

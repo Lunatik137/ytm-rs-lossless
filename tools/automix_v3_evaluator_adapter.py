@@ -5,6 +5,7 @@ import hashlib
 import itertools
 import json
 import os
+import math
 from pathlib import Path
 import re
 import struct
@@ -62,6 +63,32 @@ def requests(path):
         yield key, path, start / rate, end / rate, frames / rate
 
 
+def listening_items(manifest):
+    payload = json.loads(manifest.read_text(encoding="utf-8"))
+    if payload["schema_version"] != 1:
+        raise ValueError("Unsupported listening manifest")
+    root = manifest.resolve().parent
+    seen = set()
+    for item in payload["items"]:
+        key, name, timing = (item[field] for field in ("sample_id", "path", "transition_s"))
+        if (key in seen or not re.fullmatch("[0-9a-f]{64}", key)
+                or not re.fullmatch(rf"audio/{key}\.(?:wav|flac)", name)):
+            raise ValueError("Invalid listening asset identity")
+        path = (root / name).resolve()
+        if not path.is_relative_to(root):
+            raise ValueError("Listening asset escapes the batch")
+        if item["timing_mode"] == "known":
+            start, end = timing
+            if not (math.isfinite(start) and math.isfinite(end) and 0 < start < end):
+                raise ValueError("Invalid listening window")
+        elif item["timing_mode"] == "audio_only" and timing is None:
+            start, end = None, None
+        else:
+            raise ValueError("Invalid timing provenance")
+        seen.add(key)
+        yield key, path, start, end, item["audio_sha256"]
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("requests", type=Path)
@@ -69,8 +96,21 @@ def main():
     parser.add_argument("model_version", help="Full SHA-256 of the trusted checkpoint")
     parser.add_argument("--evaluator-source", type=Path, required=True)
     parser.add_argument("--checkpoint", type=Path, required=True)
+    parser.add_argument("--listening", action="store_true", help="Read the blind listening manifest instead of a pair contract")
+    parser.add_argument("--offset", type=int, default=0)
+    parser.add_argument("--limit", type=int, default=4, help="Maximum listening items per invocation")
     args = parser.parse_args()
-    items = list(requests(args.requests))
+    if args.offset < 0 or not 1 <= args.limit <= 32:
+        parser.error("invalid listening slice")
+    items = (list(itertools.islice(listening_items(args.requests), args.offset, args.offset + args.limit))
+             if args.listening else list(requests(args.requests)))
+    if not items:
+        raise ValueError("No items in evaluation slice")
+    if args.listening:
+        for _, path, _, _, checksum in items:
+            with path.open("rb") as stream:
+                if hashlib.file_digest(stream, "sha256").hexdigest() != checksum:
+                    raise ValueError("Listening asset checksum mismatch")
     with args.checkpoint.open("rb") as checkpoint:
         digest = hashlib.file_digest(checkpoint, "sha256").hexdigest()
     if digest != args.model_version:
@@ -99,6 +139,13 @@ def main():
     native, responses = {}, {}
     for key, path, start, end, duration in items:
         value = evaluator.evaluate_clip(path, t_in_s=start, t_out_s=end, blind_id=key)
+        if args.listening:
+            responses[key] = {
+                "sample_id": key, "model_version": digest, "use": "shadow_only",
+                "timing_mode": "known" if start is not None else "audio_only",
+                "observation": {name: data for name, data in value.items() if not name.startswith("_")},
+            }
+            continue
         native[key] = value
         responses[key] = {
             "schema_version": 1, "candidate_id": key, "evaluator_type": "learned", "model_version": digest,
@@ -109,12 +156,13 @@ def main():
             "failure_timestamps_s": [event["t_start_s"] for event in value["failure_timestamps"]
                                      if 0 <= event["t_start_s"] <= duration],
             "diagnostic_evidence": [{"verdict": value["verdict"], "is_ood": value["is_ood"],
+                                     "evaluator_release": value["evaluator_version"],
                                      "ensemble_std_points": value["ensemble_std"],
                                      "hard_gate_failures": value["hard_gate_failures"]},
                                     *value["failure_timestamps"]],
             "pairwise_preferences": [], "recommended_changes": value["recommended_improvements"],
         }
-    for a, b in itertools.combinations(responses, 2):
+    for a, b in itertools.combinations(native, 2):
         result = evaluator.compare_pair(native[a], native[b])
         if result["decision"] in {"A_BETTER", "B_BETTER"}:
             probability = result["prob_a_better"]

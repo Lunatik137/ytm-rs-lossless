@@ -1,5 +1,7 @@
 # AutoMix evaluator contract v1
 
+Contract v1 is a wire format. Evaluator V1 is allowed for shadow research only. It cannot change the technical selection or trigger candidate mutation. The CLI ranker reports a shadow candidate ID. For the independent V2 admission review and batch workflow, see [the current handoff](automix-v3-production-handoff.md#current-evaluation-policy).
+
 The desktop engine exports `evaluation-requests.json` next to an `audio/` directory. Hand the evaluator the request file and the relative audio assets it references. The internal `engine-report.json` includes the strategy, candidate order, heuristic and technical diagnostics. Keep that file with the engine.
 
 The [JSON Schema](automix-evaluator-v1.schema.json) defines the wire format for both arrays. Validate frame ordering, duration and cross-record references against the request batch as well.

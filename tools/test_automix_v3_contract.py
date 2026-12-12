@@ -48,6 +48,8 @@ def main():
     with patch("automix_v3_search.subprocess.run"):
         status = evaluate(probe, 5, args.batch, response_file.with_name("missing.json"), model, 0.55, 0.45)
         assert status["status"] == "invalid_response"
+        assert evaluate(probe, 5, args.batch, response_file, model, 0.55, 0.45,
+                        require_v2=True)["status"] == "evaluator_release_not_admitted"
 
     # Exercise the policy using the measured row and a second fixture identity.
     # This is a transport test and emits no evaluator labels or scores.
