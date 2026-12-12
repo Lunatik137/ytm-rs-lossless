@@ -121,3 +121,7 @@ The live WAV comparison took 0–30%, 30–75% and 75–100% windows from each r
 | Intelligent Looping and independent stem lanes | Unsupported by this stereo playback consumer |
 | V3 selection | Pending the desktop wire adapter and a verified independent evaluator checkpoint |
 | Technical release | DO_NOT_RELEASE_ANDROID · PENDING_DEVICE_VALIDATION |
+
+### Output pacing follow-up
+
+The archived 2-vCPU trace contains intervals with 80,514–262,144 frames in the active ring and zero newly missing active PCM frames, while AudioTrack wrote only 4,228–6,327 output frames/s at a configured 44.1 kHz. During those intervals the decoder sink accepted 22,194–78,064 source frames/s and the render path consumed 8,339–13,839 source frames/s. These intervals show output pacing under slowdown with sufficient queued PCM. In the separately bounded scheduler trace, maximum runnable delay was 27.48 ms in the mixer, 301.06 ms in the ExoPlayer playback thread and 310.53 ms in the MediaCodec loop. Codec output throughput, runnable wait and blocking AudioTrack writes are measured independently. The trace does not identify whether the remaining blocking time came from AudioFlinger, the emulator HAL or host virtualization. No new emulator load benchmark was run for this follow-up.

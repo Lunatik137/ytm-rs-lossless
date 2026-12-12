@@ -166,7 +166,7 @@ function analyze(log, wav, reference) {
         handoffs: handoffs.length, consecutiveHandoffs, completedPlans, handoffEvents: handoffs, scheduleEvents: schedules, failures,
         nativeSinkUnderruns, audioTrackRestartWarnings, outputAdvancingEvents,
         neuralInferences, neuralPreemptions,
-        snapshots: snapshots.length, audioTrackWriteStalls: writeStalls.length,
+        snapshots: snapshots.length, outputRate: snapshots.at(-1)?.mixer.rate ?? null, audioTrackWriteStalls: writeStalls.length,
         maxAudioTrackWriteStallMs: writeStalls.length ? Math.max(...writeStalls) : null,
         writtenFrames: max("trackWritten"),
         missingFrames: max("missingFrames"), incomingMissingFrames: max("incomingMissingFrames"),
@@ -492,6 +492,11 @@ async function run() {
         }
     }
     const result = analyze(await readFile(logPath, "utf8"), wav);
+    if (args["no-tap"] && route === "shared" && seconds >= 60) {
+        result.outputDurationSeconds = result.outputRate ? result.writtenFrames / result.outputRate : null;
+        result.minimumOutputDurationSeconds = seconds - 20;
+        if (!(result.outputDurationSeconds >= result.minimumOutputDurationSeconds)) process.exitCode = 1;
+    }
     await writeFile(join(args.out, "summary.json"), JSON.stringify(result, null, 2));
     console.log({ fixtureStarted, handoffs, missingFrames: result.missingFrames, wav: result.wav });
     if (!fixtureStarted || fatal || result.consecutiveHandoffs < target || !result.outputAdvancingEvents) process.exitCode = 1;
