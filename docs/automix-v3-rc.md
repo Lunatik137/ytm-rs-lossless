@@ -1,0 +1,21 @@
+# AutoMix V3 release candidate
+
+Branch `codex/automix-v3-rc` combines Windows engine commit `4759ca5` and Android playback commit `950bce3` in merge `0cc7eea`. Integration commit `52912a4` is scoped to the timeline, DSP connection and handoff.
+
+## Capability scope and rollback
+
+- Windows. `YTM_AUTOMIX_V3_LIVE_GAIN=1` remains opt-in. The local route can execute a selected Phrase Blend with the timeline gain, EQ, filter, send and tempo lanes when the deterministic plan, prepared cue and full overlap agree. The release candidate uses the normal V2 fallback outside the admitted scope. Remove the variable and restart to roll back the Windows preview.
+- Android. The shared frame-clock path accepts the matched Phrase Blend for the current media pair. Unsupported strategies keep the existing V2 route. Turn off **Shared PCM Mixer** in transition settings to use the older playback route, or set the transition to **Off** for native playback.
+- Learned ranking. Search and bounded mutation use the existing versioned offline contract. Evaluator V1 remains shadow-only and neural stem separation remains off. No checkpoint has approval for learned optimization. Keep Batch 06/07 available, and preserve the independent expert and technical approval gate. No Human MOS was produced.
+
+## Verification scope
+
+The Windows unit and mixing harness checks cover the gain law, lifecycle cancellation, bit-perfect bypass, seek and pause. The two-handoff WASAPI harness capture reports a peak of −1.00 dBTP and no detected jumps greater than 0.65. It uses real local files and the Windows output engine. The application provider path, selected Phrase Blend at actual output and sample-level relative deck alignment still lack Windows production evidence. The normal Windows scan does not populate the downbeat and phrase evidence required for deterministic Phrase Mix.
+
+The Windows application smoke used an isolated developer-profile build from the RC source, with the app's standard queue and three local FLAC files. The WASAPI tap captured stereo float PCM at 48 kHz. AutoMix ON completed two Beat Match V2 handoffs at 7,672 and 7,357 ms. The OFF control completed two gapless switches. Sample peaks were −7.11 and −8.63 dBFS respectively, with zero non-finite or full-scale samples. These files are in `target/rc/windows-app-automix/` and `target/rc/windows-app-off/`. The planner logged heuristic beats with no rhythm evidence, and candidate cue observation did not produce a live V3 selection. Remote provider recovery and sample-level V3 alignment remain unverified.
+The archived Galaxy S22 evidence covers 100 handoffs at five speeds, 130 handoffs over 30 minutes, and a three-stage Phrase Blend. These captures come from a separately instrumented APK. The Android RC ports the scheduled-frame handoff, WSOLA pending-audio check and resampler input bounds from that snapshot. Those counts apply to the instrumented build. The earlier network recovery run logged a 17-frame starvation event. See the [Android evidence](android-playback-validation.md) and [capture provenance](android-playback-capture-handoff-v1.md).
+
+The freshly built Android RC passed all 40 JVM tests and produced a 45.1 MB APK. Android signature schemes v2 and v3 verify against the v0.4.6 certificate, SHA-256 `61910654e54b09e58cb4faf79e4e6165531a510c7dae5cf66464376f538e47cb`. This review artifact retains versionCode 46.
+
+A separate, instrumented RC APK ran the same playback code on the Galaxy S22. The 2× FLAC fixture completed three V2 fallback handoffs, with zero rail samples and a peak of −7.39 dBFS in its 22.05 kHz stereo PCM tap. The 20-second transition-off control logged native FLAC decoding and output advancing into the second item. On the previous Phrase Blend fixture, the RC completed the handoff twice using V2 fallback. Both runs reported missing outgoing energy and tempo. The seek reached 130001 ms for a 130000 ms request in one run. Exact missing-frame counters were unavailable in this instrumented RC build. The archive contains the original fully instrumented S22 measurements. The new captures are under `target/rc/android-device/`.
+The existing evaluator contract smoke passed using the archived inference. No long stress or model training was run. This RC needs Windows production output validation before promotion.
