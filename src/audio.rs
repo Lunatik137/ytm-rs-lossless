@@ -23,6 +23,7 @@ pub(crate) mod candidates;
 pub mod eq;
 pub mod limiter;
 mod rhythm_worker;
+mod frame_trace;
 pub mod reverb;
 pub mod shared_mixer;
 pub mod spectrum;
@@ -174,6 +175,7 @@ pub struct AudioStatus {
     spectrum_on: AtomicBool,
     /// How far the output device runs behind the decoder (its buffer), in ms.
     latency_ms: AtomicU32,
+    frame_trace: Option<Arc<frame_trace::Trace>>,
     /// Cast runs a burst ahead, so the published position already allows for its buffer.
     cast_clock: AtomicBool,
     /// How the network speakers picked are doing, for "Play on" to show.
@@ -587,6 +589,9 @@ struct Meter<S> {
     live_gain_in: Option<Arc<automation::TransitionTimeline>>,
     live_gain_out: Option<LiveGainSlot>,
     live_dsp: Option<LiveDeckDsp>,
+    trace_generation: u64,
+    trace_stage: u16,
+
 }
 
 impl<S: rodio::Source> Meter<S> {
@@ -607,6 +612,8 @@ impl<S: rodio::Source> Meter<S> {
             live_gain_in: None,
             live_gain_out: None,
             live_dsp: None,
+            trace_generation: 0,
+            trace_stage: u16::MAX,
         };
         m.pause_step = 1.0 / m.samples(PAUSE_FADE_MS) as f32;
         m.instant_step = 1.0 / m.samples(INSTANT_FADE_MS) as f32;
@@ -742,7 +749,18 @@ impl<S: rodio::Source> Iterator for Meter<S> {
         if self.seen_out == 0 {
             self.status.active_norm.store(self.cur_norm.to_bits(), Ordering::Relaxed);
         }
+        let frame = self.phase == 0;
+        let trace_this_frame = frame && self.trace_generation != 0
+            && (self.live_gain_in.is_some() || self.live_gain_out.as_ref().is_some_and(|slot| slot.get().is_some()));
+        if trace_this_frame {
+            frame_trace::SOURCE.set(None);
+        }
         let raw_sample = self.raw()?;
+        let mut trace_event = "sample";
+        let mut trace_gain = 1.0;
+        let mut trace_eq = raw_sample;
+        let mut trace_filter = raw_sample;
+        let mut trace_burst = false;
         if let Some(start) = self.mix_start.take() {
             start.outgoing.store(start.fade, Ordering::Relaxed);
             self.status.set_mix_state(MixLifecycle::Mixing);
@@ -754,6 +772,11 @@ impl<S: rodio::Source> Iterator for Meter<S> {
                 let p = (*at as f32 / (*len).max(1) as f32).min(1.0);
                 let mult = crate::mix::automix_recovery_tempo_at(p, *ratio);
                 speed.sync_from(&self.status.speed, mult, (mult - 1.0).abs() >= 0.002);
+            }
+            if *at == 0 {
+                trace_event = "recovery_start";
+            } else if *at == *len {
+                trace_event = "recovery_command_complete";
             }
             *at += 1;
         }
@@ -774,6 +797,22 @@ impl<S: rodio::Source> Iterator for Meter<S> {
                     let frames = len / channels;
                     let (a, b) = automation::live_overlap_gains(timeline, frame, frames);
                     let gain = if incoming { b } else { a };
+                    if trace_this_frame {
+                        let progress = frame as f32 / frames.saturating_sub(1).max(1) as f32;
+                        let stage = timeline.stages.partition_point(|stage| stage.end_norm < 1.0 && progress >= stage.end_norm) as u16;
+                        if self.trace_stage != stage {
+                            trace_event = if at == 0 { "start" } else { "stage" };
+                            self.trace_stage = stage;
+                        }
+                        if at + channels >= len {
+                            trace_event = if incoming { "handoff_last_overlap_frame" } else { "outgoing_last_overlap_frame" };
+                        }
+                        trace_gain = gain;
+                        // Three short full-rate windows make the EQ/filter input and output
+                        // measurable without writing or retaining an entire deck on the audio thread.
+                        let window = self.inner.sample_rate().get() / 28;
+                        trace_burst = [1, 2, 3].into_iter().any(|part| frame.abs_diff(frames * part / 4) < window / 2);
+                    }
                     if let Some(dsp) = self.live_dsp.as_mut().filter(|_| timeline.strategy == automation::DjStrategy::PhraseBlend) {
                         let filter = if incoming { &mut dsp.incoming_filter } else { &mut dsp.outgoing_filter };
                         let progress = (frame as f32 / frames.saturating_sub(1).max(1) as f32).min(1.0);
@@ -791,7 +830,12 @@ impl<S: rodio::Source> Iterator for Meter<S> {
                                 speed.sync_from(&self.status.speed, key.tempo_ratio, (key.tempo_ratio - 1.0).abs() >= 0.002);
                             }
                         }
-                        let filtered = filter.process_sample(self.phase, self.mix_eq.process_sample(self.phase, s));
+                        let equalized = self.mix_eq.process_sample(self.phase, s);
+                        let filtered = filter.process_sample(self.phase, equalized);
+                        if trace_this_frame {
+                            trace_eq = equalized;
+                            trace_filter = filtered;
+                        }
                         let dry = filtered * gain;
                         s = if incoming { dry } else {
                             dry + (dsp.echo.process_sample(self.phase, filtered, gain) - dry) * key.echo_send_a
@@ -902,6 +946,27 @@ impl<S: rodio::Source> Iterator for Meter<S> {
             }
             self.acc = 0.0;
             self.n = 0;
+        }
+        if trace_this_frame
+            && let Some(trace) = &self.status.frame_trace
+            && let Some(output) = frame_trace::OUTPUT.get()
+            && let Some(source) = frame_trace::SOURCE.get()
+            && (trace_burst || output.index.is_multiple_of(64) || trace_event != "sample")
+        {
+            trace.record(frame_trace::Record {
+                output,
+                generation: self.trace_generation,
+                source_rate: self.inner.sample_rate().get(),
+                source_channels: self.inner.channels().get(),
+                source,
+                event: trace_event,
+                gain: trace_gain,
+                stage: self.trace_stage,
+                raw: raw_sample * self.cur_norm,
+                eq: trace_eq,
+                filter: trace_filter,
+                rendered: s,
+            });
         }
         self.phase = (self.phase + 1) % self.inner.channels().get() as usize;
         Some(s)
@@ -2437,6 +2502,7 @@ struct Bridge {
     /// When on, pulls frames bit-for-bit without EQ, reverb, stereo, or limiter.
     bit_perfect: Arc<AtomicBool>,
     tap: Option<WavTap>,
+    trace_frame: Option<frame_trace::OutputFrame>,
 }
 
 impl Bridge {
@@ -2448,7 +2514,8 @@ impl Bridge {
         let stereo = stereo.then(|| stereo::Stereo::new(status.stereo.clone(), rate));
         let limiter = limiter::Limiter::new(status.limit.clone(), rate, channels);
         let tap = WavTap::open_from_env(channels, rate);
-        Self { inner: Some(source), slot, frame: vec![0.0; channels.max(1) as usize], at: 0, eq, reverb, stereo, limiter, bit_perfect: status.bit_perfect.clone(), tap }
+        let trace_frame = status.frame_trace.as_ref().map(|trace| trace.stream(rate, channels));
+        Self { inner: Some(source), slot, frame: vec![0.0; channels.max(1) as usize], at: 0, eq, reverb, stereo, limiter, bit_perfect: status.bit_perfect.clone(), tap, trace_frame }
     }
 }
 
@@ -2457,6 +2524,10 @@ impl Iterator for Bridge {
     fn next(&mut self) -> Option<Self::Item> {
         let channel = self.at;
         self.at = (self.at + 1) % self.frame.len();
+        if channel == 0 && let Some(frame) = &mut self.trace_frame {
+            frame_trace::OUTPUT.set(Some(*frame));
+            frame.index += 1;
+        }
         if self.bit_perfect.load(Ordering::Relaxed) {
             if channel == 0 {
                 for s in &mut self.frame {
@@ -2524,7 +2595,7 @@ const IDLE_CLOSE: Duration = Duration::from_secs(30);
 
 pub fn spawn(volume: f32, log_volume: bool, device: Destination, events: Sender<AudioEvent>, wake: impl Fn() + Send + 'static) -> AudioHandle {
     let (tx, rx) = unbounded();
-    let status = Arc::new(AudioStatus::default());
+    let status = Arc::new(AudioStatus { frame_trace: frame_trace::Trace::open(), ..AudioStatus::default() });
     status.volume.store(volume.to_bits(), Ordering::Relaxed);
     status.log_volume.store(log_volume, Ordering::Relaxed);
     let st = status.clone();
@@ -2847,7 +2918,10 @@ fn run(
                     None
                 };
                 let meter_speed = deck_speed.as_ref().map(|spd| (spd.clone(), plan.initial_tempo_ratio));
-                let tempo_src = tempo::Tempo::new(decoder, deck_speed.unwrap_or_else(|| status.speed.clone()), position_start, song_ms.clone());
+                let tempo_src = tempo::Tempo::with_provenance(
+                    decoder, deck_speed.unwrap_or_else(|| status.speed.clone()), position_start,
+                    song_ms.clone(), status.frame_trace.is_some(),
+                );
                 let auto_flag = if auto_on && has_waiting {
                     let profile = crate::mix::profile_for(&plan, tail_beat.as_ref(), head_beat.as_ref());
                     AUTOMIX_FLAG
@@ -2860,6 +2934,9 @@ fn run(
                 live_gain_slot = (live_gain_enabled && auto_on && output.remote.is_none())
                     .then(|| Arc::new(std::sync::OnceLock::new()));
                 meter.live_gain_out = live_gain_slot.clone();
+                if status.frame_trace.is_some() {
+                    meter.trace_generation = generation;
+                }
                 if auto_on && fade_flag != 0
                     && let Some(f) = fading.iter_mut().find(|f| f.waiting.is_some())
                 {
@@ -2879,6 +2956,14 @@ fn run(
                             if slot.set(timeline.clone()).is_ok() {
                                 log::debug!("automix_v3_live_timeline generation={generation} strategy={:?} overlap_ms={crossfade} outgoing_cue_ms={:?}",
                                     timeline.strategy, plan.outgoing_cue_ms);
+                                if status.frame_trace.is_some() {
+                                    for (deck, analysis) in [("outgoing", tail_beat.as_ref()), ("incoming", head_beat.as_ref())] {
+                                        if let Some(analysis) = analysis && let Some(rhythm) = &analysis.rhythm {
+                                            log::debug!("automix_frame_grid generation={generation} deck={deck} origin_ms={} beats_ms={:?} downbeats_ms={:?}",
+                                                analysis.slice_start_ms, rhythm.observed_beats_ms, rhythm.downbeats_ms);
+                                        }
+                                    }
+                                }
                                 meter.live_gain_in = Some(timeline);
                             }
                         }
@@ -3571,7 +3656,9 @@ fn run(
                 );
                 // Wake early enough to attach deck B before the selected outgoing cue.
                 if let Some((cue, end)) = plan.outgoing_cue_ms.filter(|_| use_phrase_clock).zip(end) {
-                    end.saturating_sub(Duration::from_millis(cue)).div_f32(status.speed()).as_millis() as u32 + 160
+                    // The UI and decoder handoff can take several control ticks even with
+                    // a cached next track. Keep the outgoing deck audible until its source cue.
+                    end.saturating_sub(Duration::from_millis(cue)).div_f32(status.speed()).as_millis() as u32 + 1000
                 } else if plan.matched {
                     (plan.blend_ms as f32 / status.speed()).round() as u32 + 160
                 } else {
@@ -4297,7 +4384,7 @@ mod tests {
         let slot = Arc::new(std::sync::Mutex::new(None));
         let (eq, stereo, limiter) = (eq::Eq::new(status.eq.clone(), 48_000, 2), Some(stereo::Stereo::new(status.stereo.clone(), 48_000)), limiter::Limiter::new(status.limit.clone(), 48_000, 2));
         let reverb = reverb::Reverb::new(status.reverb.clone(), 48_000);
-        let bridge = Bridge { inner: Some(source), slot: slot.clone(), frame: vec![0.0; 2], at: 0, eq, reverb, stereo, limiter, bit_perfect: status.bit_perfect.clone(), tap: None };
+        let bridge = Bridge { inner: Some(source), slot: slot.clone(), frame: vec![0.0; 2], at: 0, eq, reverb, stereo, limiter, bit_perfect: status.bit_perfect.clone(), tap: None, trace_frame: None };
         let (mut eq, mut limiter) = (eq::Eq::new(status.eq.clone(), 48_000, 2), limiter::Limiter::new(status.limit.clone(), 48_000, 2));
         let want = samples.iter().enumerate().map(|(n, s)| limiter.process(eq.process(*s, n % 2), n % 2));
         assert!(bridge.take(samples.len()).map(f32::to_bits).eq(want.map(f32::to_bits)));

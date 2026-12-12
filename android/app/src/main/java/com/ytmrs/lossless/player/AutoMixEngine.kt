@@ -647,7 +647,8 @@ object AutoMixPlanner {
                 val preCueSteps = if (step > 0) cue / step else 0
                 val crossedMusic = step > 0 && (0 until minOf(preCueSteps, b.structuralFeatures.size / 16))
                     .any { b.structuralFeatures[it * 16 + 15] > -35f }
-                val contentProtectedSkip = audibleSkip > 0 && (crossedVocal ||
+                val vocalEvidenceMissing = b.svdVocalProfile.isEmpty() && b.vocalActivityProfile.isEmpty()
+                val contentProtectedSkip = audibleSkip > 0 && (vocalEvidenceMissing || crossedVocal ||
                     (audibleSkip > 900 && (crossedMusic || b.structuralFeatures.isEmpty())))
 
                 val errTerm = 0.25f * barErr / tolerance.toFloat()
@@ -664,6 +665,7 @@ object AutoMixPlanner {
                     cue < b.leadingSilenceMs -> "incoming_cue_in_leading_silence"
                     cue > maxCue -> "incoming_cue_exceeds_buffer"
                     !isBoundaryB -> "incoming_cue_not_section_rise_or_first_bar"
+                    contentProtectedSkip && vocalEvidenceMissing -> "incoming_skip_vocal_unknown"
                     contentProtectedSkip && crossedVocal -> "incoming_skip_crosses_vocal"
                     contentProtectedSkip -> "incoming_skip_crosses_music"
                     else -> null

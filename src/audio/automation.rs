@@ -336,7 +336,12 @@ pub(super) fn selected_phrase_timeline(
     if !timeline.eligible { return None; }
     let scale = plan.blend_ms as f32 / timeline.duration_ms as f32;
     timeline.duration_ms = plan.blend_ms;
-    for key in &mut timeline.sampled_curve { key.time_ms = key.norm_t * plan.blend_ms as f32; }
+    for key in &mut timeline.sampled_curve {
+        key.time_ms = key.norm_t * plan.blend_ms as f32;
+        // The selected bar ratio maps both endpoints. Recover only after the handoff,
+        // when changing the incoming deck's tempo cannot pull its beats off the other deck.
+        key.tempo_ratio = plan.initial_tempo_ratio;
+    }
     for stage in &mut timeline.stages {
         stage.duration_ms = ((stage.end_norm - stage.start_norm) * plan.blend_ms as f32).round() as u32;
     }
@@ -926,6 +931,26 @@ pub(super) fn render_timeline(
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    #[test]
+    fn selected_phrase_keeps_matched_tempo_through_handoff() {
+        let analysis = BeatAnalysis { rhythm: Some(Default::default()), ..Default::default() };
+        let plan = crate::mix::AutoMixPlan {
+            kind: crate::mix::MixPlanKind::PhraseMix,
+            blend_ms: 3_000,
+            entry_skip_ms: 0,
+            outgoing_cue_ms: Some(12_000),
+            initial_tempo_ratio: 1.025,
+            effective_b_bpm: None,
+            matched: true,
+        };
+        let timeline = selected_phrase_timeline(&plan, Some(&analysis), Some(&analysis), 48_000).unwrap();
+        for progress in [0.0, 0.25, 0.55, 0.8, 1.0] {
+            assert_eq!(evaluate_keyframe_at(&timeline, progress).tempo_ratio, plan.initial_tempo_ratio);
+        }
+        assert_eq!(crate::mix::automix_recovery_tempo_at(0.0, plan.initial_tempo_ratio), plan.initial_tempo_ratio);
+        assert_eq!(crate::mix::automix_recovery_tempo_at(1.0, plan.initial_tempo_ratio), 1.0);
+    }
 
     #[test]
     fn live_gain_uses_offline_envelope_at_the_same_render_frame() {

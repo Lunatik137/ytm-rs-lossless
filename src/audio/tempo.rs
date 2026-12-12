@@ -219,6 +219,11 @@ const DRAIN: usize = 8192;
 const BLOCK: usize = 1024;
 
 /// A song at the listener's speed and pitch.
+struct Provenance {
+    mid: Vec<super::frame_trace::SourceFrame>,
+    out: Vec<super::frame_trace::SourceFrame>,
+}
+
 pub struct Tempo<S> {
     inner: S,
     speed: Arc<Speed>,
@@ -250,11 +255,16 @@ pub struct Tempo<S> {
     out: Vec<f32>,
     out_ms: Vec<u64>,
     out_pos: usize,
+    provenance: Option<Provenance>,
 }
 
 impl<S: rodio::Source> Tempo<S> {
     /// `inner` starts `at` into the song; `pos` follows where it's up to.
     pub fn new(inner: S, speed: Arc<Speed>, at: Duration, pos: Arc<AtomicU64>) -> Self {
+        Self::with_provenance(inner, speed, at, pos, false)
+    }
+
+    pub(super) fn with_provenance(inner: S, speed: Arc<Speed>, at: Duration, pos: Arc<AtomicU64>, trace: bool) -> Self {
         let (channels, rate) = (inner.channels(), inner.sample_rate());
         let ch = channels.get() as usize;
         let stretch = Stretch::new(rate.get(), ch);
@@ -279,9 +289,13 @@ impl<S: rodio::Source> Tempo<S> {
             mid_end: None,
             kernel: Kernel::new(),
             out: Vec::with_capacity(BLOCK * ch),
-            stretch,
             out_ms: Vec::with_capacity(BLOCK),
             out_pos: 0,
+            provenance: trace.then(|| Provenance {
+                mid: Vec::with_capacity(DRAIN + CHUNK + 4 * HISTORY + stretch.n),
+                out: Vec::with_capacity(BLOCK),
+            }),
+            stretch,
         };
         t.reset(at);
         t
@@ -304,6 +318,11 @@ impl<S: rodio::Source> Tempo<S> {
         self.mid.resize(HISTORY * ch, 0.0);
         self.mid_ms.clear();
         self.mid_ms.resize(HISTORY, at.as_secs_f64() * 1000.0);
+        if let Some(trace) = &mut self.provenance {
+            let position = self.first as f64 + HISTORY as f64;
+            trace.mid.clear();
+            trace.mid.resize(HISTORY, source_frame(position, position, position, 0.0, 1.0));
+        }
         self.mid_t = HISTORY as f64;
         self.mid_end = None;
         self.pos.store(at.as_millis() as u64, Ordering::Relaxed);
@@ -331,6 +350,9 @@ impl<S: rodio::Source> Tempo<S> {
     fn fill(&mut self) {
         self.out.clear();
         self.out_ms.clear();
+        if let Some(trace) = &mut self.provenance {
+            trace.out.clear();
+        }
         self.out_pos = 0;
         while self.out_ms.len() < BLOCK && self.next_frame() {}
     }
@@ -364,6 +386,12 @@ impl<S: rodio::Source> Tempo<S> {
         self.mid.extend_from_slice(&self.buf[from * ch..to * ch]);
         let (first, rate) = (self.first as f64, self.rate.get() as f64);
         self.mid_ms.extend((from..to).map(|f| (first + f as f64) * 1000.0 / rate));
+        if let Some(trace) = &mut self.provenance {
+            trace.mid.extend((from..to).map(|frame| {
+                let position = first + frame as f64;
+                source_frame(position, position, position, 0.0, 1.0)
+            }));
+        }
         self.t = to as f64;
         // Let go of what's gone on, keeping the history.
         let done = to.saturating_sub(HISTORY);
@@ -386,6 +414,9 @@ impl<S: rodio::Source> Tempo<S> {
                 let last = self.mid_ms.last().copied().unwrap_or(0.0);
                 self.mid.resize(self.mid.len() + HISTORY * self.ch(), 0.0);
                 self.mid_ms.resize(n + HISTORY, last);
+                if let Some(trace) = &mut self.provenance {
+                    trace.mid.resize(n + HISTORY, trace.mid.last().copied().unwrap_or_default());
+                }
             }
         }
     }
@@ -438,6 +469,15 @@ impl<S: rodio::Source> Tempo<S> {
         let rate = self.rate.get() as f64;
         let (first, t) = (self.first as f64, self.t);
         self.mid_ms.extend((0..h).map(|j| (first + t + j as f64 * speed as f64) * 1000.0 / rate));
+        if let Some(trace) = &mut self.provenance {
+            trace.mid.extend((0..h).map(|j| source_frame(
+                first + t + j as f64 * f64::from(speed),
+                first + (natural + j) as f64,
+                first + (best + j) as f64,
+                st.hann[j],
+                speed,
+            )));
+        }
         self.t += h as f64 * speed as f64;
         self.stretch.natural = best + h;
         // Let go of what's played, keeping what the search and the next window reach back to.
@@ -518,17 +558,31 @@ impl<S: rodio::Source> Tempo<S> {
         let b = self.mid_ms.get(base + 1).copied().unwrap_or(a);
         let ms = a + (b - a) * (self.mid_t - base as f64);
         self.out_ms.push(ms.max(0.0) as u64);
+        if let Some(trace) = &mut self.provenance {
+            let mut stamp = trace.mid[base];
+            stamp.clock = ms * self.rate.get() as f64 / 1000.0;
+            stamp.fractional = self.mid_t - base as f64;
+            stamp.tempo *= ratio;
+            trace.out.push(stamp);
+        }
         self.mid_t += ratio as f64;
         // Let go of what's played, keeping the history.
         let done = (self.mid_t as usize).saturating_sub(HISTORY);
         if done >= DRAIN {
             self.mid.drain(..done * ch);
             self.mid_ms.drain(..done);
+            if let Some(trace) = &mut self.provenance {
+                trace.mid.drain(..done);
+            }
             self.mid_t -= done as f64;
             self.mid_end = self.mid_end.map(|e| e - done);
         }
         true
     }
+}
+
+fn source_frame(clock: f64, previous: f64, selected: f64, overlap: f32, tempo: f32) -> super::frame_trace::SourceFrame {
+    super::frame_trace::SourceFrame { clock, previous, selected, overlap, fractional: 0.0, tempo }
 }
 
 impl<S: rodio::Source> Iterator for Tempo<S> {
@@ -538,6 +592,9 @@ impl<S: rodio::Source> Iterator for Tempo<S> {
         let ch = self.ch();
         if self.out_pos.is_multiple_of(ch) {
             self.pos.store(self.out_ms[self.out_pos / ch], Ordering::Relaxed);
+            if let Some(trace) = &self.provenance {
+                super::frame_trace::SOURCE.set(Some(trace.out[self.out_pos / ch]));
+            }
         }
         self.out_pos += 1;
         // The next block at once, so the span after this one is known.
@@ -608,6 +665,34 @@ mod tests {
 
     fn left(samples: &[f32]) -> Vec<f32> {
         samples.iter().step_by(2).copied().collect()
+    }
+
+    #[test]
+    fn provenance_reconstructs_wsola_samples_without_changing_playback() {
+        let rate = 48_000;
+        let samples: Vec<_> = (0..rate)
+            .map(|frame| (frame as f32 * 0.123).sin() * 0.4)
+            .collect();
+        let source = || rodio::buffer::SamplesBuffer::new(
+            rodio::ChannelCount::MIN,
+            rodio::SampleRate::new(rate).unwrap(),
+            samples.clone(),
+        );
+        let speed = Arc::new(Speed::default());
+        speed.set(1.027);
+        speed.set_keep_pitch(true);
+        let pos = || Arc::new(AtomicU64::new(0));
+        let traced = Tempo::with_provenance(source(), speed.clone(), Duration::ZERO, pos(), true);
+        let reference = Tempo::new(source(), speed, Duration::ZERO, pos());
+        for (traced, reference) in traced.zip(reference).take(rate as usize / 2) {
+            let provenance = super::super::frame_trace::SOURCE.get().unwrap();
+            let previous = samples[provenance.previous as usize];
+            let selected = samples[provenance.selected as usize];
+            let reconstructed = previous * (1.0 - provenance.overlap) + selected * provenance.overlap;
+            assert_eq!(traced, reference);
+            assert!((traced - reconstructed).abs() < 1e-6);
+            assert_eq!(provenance.fractional, 0.0);
+        }
     }
 
     #[test]
