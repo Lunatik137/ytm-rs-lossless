@@ -18,6 +18,8 @@ use crate::stream::{self, Shared};
 
 pub use crate::stream::TrackDecoder;
 
+pub mod automation;
+pub(crate) mod candidates;
 pub mod eq;
 pub mod limiter;
 pub mod reverb;
@@ -189,9 +191,10 @@ pub struct AudioStatus {
     seq_album_next: AtomicBool,
     /// Repeat One active: AutoMix yields to gapless playback.
     repeat_one: AtomicBool,
-    /// Track key (ID) mapped by playback generation, plus cached tail/head BeatAnalysis results.
+    /// Track key (ID) mapped by playback generation, plus cached intro analysis.
     gen_keys: Mutex<HashMap<u64, String>>,
     beat_cache: Mutex<HashMap<String, crate::mix::BeatAnalysis>>,
+    mix_next_key: Mutex<Option<String>>,
     /// Audiophile Bit-Perfect mode: bypasses DSP/norm/volume/resampling & matches hardware rate.
     bit_perfect: Arc<AtomicBool>,
     /// Active hardware output sample rate, channels, and whether sample rate matched 1:1.
@@ -365,6 +368,13 @@ impl AudioStatus {
         self.repeat_one.store(repeat_one, Ordering::Relaxed);
     }
 
+    pub fn set_mix_next_key(&self, key: Option<&str>) {
+        let mut next = self.mix_next_key.lock().unwrap();
+        if next.as_deref() != key {
+            *next = key.map(str::to_owned);
+        }
+    }
+
     pub fn register_source_key(&self, generation: u64, key: String) {
         let mut map = self.gen_keys.lock().unwrap();
         if map.len() > 64 {
@@ -474,9 +484,13 @@ impl Ramp {
 /// In a fade-out's length: keep full volume and fade only over its last
 /// `QUICK_FADE_MS`, for a song that's already fading out by itself.
 const HOLD: u32 = 1 << 31;
-/// Signals an AutoMix curve (equal-power + bass-swap) in `fade_in_ms` / `fade_out`.
+/// Flags stored alongside the fade duration, shared by both decks.
 const AUTOMIX_FLAG: u32 = 1 << 30;
-const FADE_MS_MASK: u32 = !(HOLD | AUTOMIX_FLAG);
+const BASS_SWAP_FLAG: u32 = 1 << 29;
+const FILTER_SWEEP_FLAG: u32 = 1 << 28;
+const VOCAL_DUCK_SHIFT: u32 = 25;
+const VOCAL_DUCK_MASK: u32 = 0b111 << VOCAL_DUCK_SHIFT;
+const FADE_MS_MASK: u32 = !(HOLD | AUTOMIX_FLAG | BASS_SWAP_FLAG | FILTER_SWEEP_FLAG | VOCAL_DUCK_MASK);
 
 /// How long pausing fades out, and resuming fades back in, like foobar2000 and Spotify:
 /// short enough not to hold anything up, long enough not to sound cut off.
@@ -513,6 +527,14 @@ struct GaplessGate {
     tx: Sender<AudioCmd>,
 }
 
+/// Start both ramps when the incoming decoder produces its first sample.
+struct MixStart {
+    outgoing: Arc<AtomicU32>,
+    fade: u32,
+    /// Outgoing song clock, target beat and maximum wait in incoming samples.
+    beat: Option<(Arc<AtomicU64>, u64, u32)>,
+}
+
 /// Pass-through source that tracks loudness (RMS over ~23 ms windows, smoothed) and
 /// applies per-song normalization gain and crossfade ramps. `fade_out` is set by the audio
 /// thread to the fade-out length in ms (0 = keep playing, maybe with `HOLD`); a new value
@@ -545,8 +567,11 @@ struct Meter<S> {
     tail: Option<SeekTail>,
     /// Which channel of its frame the next sample out is.
     phase: usize,
-    /// Per-deck tempo handle + initial beat-match ratio for AutoMix incoming glide.
+    /// Per-deck tempo handle + initial beat-match ratio for the post-mix glide.
     deck_speed: Option<(Arc<tempo::Speed>, f32)>,
+    tempo_release: Option<(u64, u64)>,
+    mix_start: Option<MixStart>,
+    fade_in_flags: u32,
     /// Dynamic Mix EQ active during non-bit-perfect AutoMix overlaps.
     mix_eq: shared_mixer::DynamicMixEq,
     eq_tick: u32,
@@ -564,6 +589,7 @@ impl<S: rodio::Source> Meter<S> {
             fade_out, seen_out: 0, ramp: None, gate: None, aborted: false,
             pause, pause_step: 0.0, instant_step: 0.0, seen_silenced, acc: 0.0, n: 0, smooth: 0.0, spectrum: None, tail: None, phase: 0,
             deck_speed: None,
+            tempo_release: None, mix_start: None, fade_in_flags: fade_in_ms & !FADE_MS_MASK,
             mix_eq: shared_mixer::DynamicMixEq::new(eq_rate, eq_ch),
             eq_tick: 0,
         };
@@ -639,8 +665,15 @@ impl<S: rodio::Source> Iterator for Meter<S> {
         if self.aborted {
             return None;
         }
+        if let Some((clock, target, left)) = self.mix_start.as_mut().and_then(|start| start.beat.as_mut())
+            && *left > 0
+            && (*left % self.inner.channels().get() as u32 != 0 || clock.load(Ordering::Relaxed) < *target)
+        {
+            *left -= 1;
+            return Some(0.0);
+        }
         let out = self.fade_out.load(Ordering::Relaxed);
-        if out != self.seen_out {
+        if out != self.seen_out && (out & AUTOMIX_FLAG == 0 || self.phase == 0) {
             self.seen_out = out;
             let from = self.ramp.map_or(1.0, Ramp::gain);
             let len = self.samples(out & FADE_MS_MASK);
@@ -663,20 +696,39 @@ impl<S: rodio::Source> Iterator for Meter<S> {
             self.status.active_norm.store(self.cur_norm.to_bits(), Ordering::Relaxed);
         }
         let raw_sample = self.raw()?;
+        if let Some(start) = self.mix_start.take() {
+            start.outgoing.store(start.fade, Ordering::Relaxed);
+            self.status.set_mix_state(MixLifecycle::Mixing);
+        }
+        if let Some((speed, ratio)) = &self.deck_speed
+            && let Some((at, len)) = &mut self.tempo_release
+        {
+            if (*at & 255) == 0 || *at == *len {
+                let p = (*at as f32 / (*len).max(1) as f32).min(1.0);
+                let mult = crate::mix::automix_recovery_tempo_at(p, *ratio);
+                speed.sync_from(&self.status.speed, mult, (mult - 1.0).abs() >= 0.002);
+            }
+            *at += 1;
+        }
         let mut s = if bit_perfect { raw_sample } else { raw_sample * self.cur_norm };
         if let Some(ramp) = &mut self.ramp {
             if !bit_perfect {
                 match *ramp {
                     Ramp::In { at, len, automix: true } => {
                         if (self.eq_tick & 127) == 0 {
-                            self.mix_eq.update(at as f32 / len.max(1) as f32, false, true, false, 0.0, 1.0);
+                            self.mix_eq.update(at as f32 / len.max(1) as f32, false,
+                                self.fade_in_flags & BASS_SWAP_FLAG != 0, self.fade_in_flags & FILTER_SWEEP_FLAG != 0, 0.0, 1.0);
                         }
                         self.eq_tick = self.eq_tick.wrapping_add(1);
                         s = self.mix_eq.process_sample(self.phase, s);
                     }
                     Ramp::Out { at, len, automix: true, .. } => {
                         if (self.eq_tick & 127) == 0 {
-                            self.mix_eq.update(at as f32 / len.max(1) as f32, true, true, false, 0.0, 1.0);
+                            let progress = at as f32 / len.max(1) as f32;
+                            let duck = ((self.seen_out & VOCAL_DUCK_MASK) >> VOCAL_DUCK_SHIFT) as f32 * -0.5;
+                            self.mix_eq.update(progress, true,
+                                self.seen_out & BASS_SWAP_FLAG != 0, self.seen_out & FILTER_SWEEP_FLAG != 0,
+                                duck * (progress * std::f32::consts::PI).sin(), 1.0);
                         }
                         self.eq_tick = self.eq_tick.wrapping_add(1);
                         s = self.mix_eq.process_sample(self.phase, s);
@@ -690,18 +742,15 @@ impl<S: rodio::Source> Iterator for Meter<S> {
                     if *automix && ((*at & 255) == 0 || *at == 0) {
                         let p = (*at as f32 / (*len).max(1) as f32).clamp(0.001, 0.999);
                         self.status.mix_progress.store(p.to_bits(), Ordering::Relaxed);
-                        if let Some((spd, initial_ratio)) = &self.deck_speed {
-                            let mult = crate::mix::automix_tempo_at(p, *initial_ratio);
-                            spd.sync_from(&self.status.speed, mult, (mult - 1.0).abs() >= 0.002);
-                        }
                     }
                     *at += 1;
                     if *at >= *len {
                         if *automix {
                             self.status.mix_progress.store(0f32.to_bits(), Ordering::Relaxed);
                             self.status.set_mix_state(MixLifecycle::Completed);
-                            if let Some((spd, _)) = self.deck_speed.take() {
-                                spd.sync_from(&self.status.speed, 1.0, false);
+                            if self.deck_speed.is_some() {
+                                let samples_per_second = u64::from(self.inner.sample_rate().get()) * u64::from(self.inner.channels().get());
+                                self.tempo_release = Some((0, samples_per_second * 2));
                             }
                         }
                         self.ramp = None;
@@ -715,10 +764,6 @@ impl<S: rodio::Source> Iterator for Meter<S> {
                     }
                     *at += 1;
                 }
-            }
-        } else if let Some((spd, _)) = &self.deck_speed {
-            if (spd.get() - self.status.speed()).abs() >= 0.002 || spd.keeps_pitch() != self.status.speed.keeps_pitch() {
-                spd.sync_from(&self.status.speed, 1.0, false);
             }
         }
         let silenced = self.status.silenced.load(Ordering::Relaxed);
@@ -1066,6 +1111,7 @@ struct Fading {
     /// Still at full volume, waiting for the next song to start (as Morphe does): when
     /// that was asked for, and how much of this song was left then.
     waiting: Option<(Instant, Option<Duration>)>,
+    song_clock: Option<Arc<AtomicU64>>,
     /// It was already fading out by itself (its outro) when the next song was asked for.
     outro: bool,
 }
@@ -1119,6 +1165,7 @@ struct Tail {
 /// How much of a song's end is looked at for where its music ends.
 const TAIL: Duration = Duration::from_secs(30);
 const TAIL_WINDOW: Duration = Duration::from_millis(50);
+const MIX_ANALYSIS_WINDOW_MS: u32 = 10;
 /// Silence is at least this quiet (dBFS).
 const SILENT_DB: f32 = -60.0;
 /// The longest silence skipped at the start of a song crossfaded into.
@@ -1150,45 +1197,9 @@ impl Tail {
         if !from.is_zero() {
             rodio::Source::try_seek(&mut d, from).ok()?;
         }
-        let (ch, rate) = (rodio::Source::channels(&d).get() as usize, rodio::Source::sample_rate(&d).get());
-        let mut tonality = crate::mix::Tonality::new(rate);
-        let mut sv = crate::mix::SpectralVocalTracker::new(rate);
-        let n = ((TAIL_WINDOW.as_secs_f64() * rate as f64) as usize).max(1) * ch;
-        let mut lvls = Vec::new();
-        loop {
-            let mut sum = 0.0f32;
-            let mut cnt = 0usize;
-            let mut mono_acc = 0.0f32;
-            let mut ch_i = 0usize;
-            for _ in 0..n {
-                let Some(sample) = d.next() else { break };
-                sum += sample * sample;
-                cnt += 1;
-                mono_acc += sample;
-                ch_i += 1;
-                if ch_i == ch {
-                    let mono = mono_acc / ch as f32;
-                    tonality.sample(mono);
-                    sv.sample(mono);
-                    mono_acc = 0.0;
-                    ch_i = 0;
-                }
-            }
-            if cnt == 0 { break; }
-            lvls.push(10.0 * (sum / cnt as f32).max(1e-12).log10());
-        }
-        let tail = Self::measure(&lvls, TAIL_WINDOW);
-        let mut beat = crate::mix::analyze_pcm_levels(&lvls, TAIL_WINDOW.as_millis() as u32, SILENT_DB);
-        beat.key = tonality.estimate();
-        let spec = sv.finish();
-        beat.vocal_activity_mean = spec.vocal_mean;
-        beat.vocal_activity_profile = spec.vocal_profile;
-        beat.spectral_centroid_hz = spec.centroid_hz;
-        beat.low_energy_ratio = spec.low_ratio;
-        beat.mid_energy_ratio = spec.mid_ratio;
-        beat.high_energy_ratio = spec.high_ratio;
-        beat.structural_features = spec.structural_features;
-        beat.structural_step_ms = 500;
+        let (lvls, mut beat) = analyze_mix_edge(&mut d, TAIL);
+        let tail = Self::measure(&lvls, Duration::from_millis(MIX_ANALYSIS_WINDOW_MS.into()));
+        beat.slice_start_ms = from.as_millis() as u64;
         Some(TailAnalysis { tail, beat })
     }
 
@@ -1196,6 +1207,53 @@ impl Tail {
     fn outro(self, left: Duration) -> bool {
         self.fade * 2 >= left
     }
+}
+
+fn analyze_mix_edge(d: &mut impl rodio::Source, budget: Duration) -> (Vec<f32>, crate::mix::BeatAnalysis) {
+    let (ch, rate) = (d.channels().get() as usize, d.sample_rate().get());
+    let mut tonality = crate::mix::Tonality::new(rate);
+    let mut sv = crate::mix::SpectralVocalTracker::new(rate);
+    let window = Duration::from_millis(MIX_ANALYSIS_WINDOW_MS.into());
+    let mut lvls = Vec::new();
+    // At rates such as 22.05 kHz, alternate window lengths to keep analysis on the song clock.
+    let mut from_frame = 0;
+    for i in 1..=(budget.as_millis() / window.as_millis()) as u64 {
+        let next_frame = i * u64::from(rate) * u64::from(MIX_ANALYSIS_WINDOW_MS) / 1000;
+        let n = (next_frame - from_frame) as usize * ch;
+        from_frame = next_frame;
+        let mut sum = 0.0f32;
+        let mut cnt = 0usize;
+        let mut mono_acc = 0.0f32;
+        let mut ch_i = 0usize;
+        for _ in 0..n {
+            let Some(sample) = d.next() else { break };
+            sum += sample * sample;
+            cnt += 1;
+            mono_acc += sample;
+            ch_i += 1;
+            if ch_i == ch {
+                let mono = mono_acc / ch as f32;
+                tonality.sample(mono);
+                sv.sample(mono);
+                mono_acc = 0.0;
+                ch_i = 0;
+            }
+        }
+        if cnt == 0 { break; }
+        lvls.push(10.0 * (sum / cnt as f32).max(1e-12).log10());
+    }
+    let mut beat = crate::mix::analyze_pcm_levels(&lvls, MIX_ANALYSIS_WINDOW_MS, SILENT_DB);
+    beat.key = tonality.estimate();
+    let spec = sv.finish();
+    beat.vocal_activity_mean = spec.vocal_mean;
+    beat.vocal_activity_profile = spec.vocal_profile;
+    beat.spectral_centroid_hz = spec.centroid_hz;
+    beat.low_energy_ratio = spec.low_ratio;
+    beat.mid_energy_ratio = spec.mid_ratio;
+    beat.high_energy_ratio = spec.high_ratio;
+    beat.structural_features = spec.structural_features;
+    beat.structural_step_ms = 500;
+    (lvls, beat)
 }
 
 /// Where a song `length` long has its music end: its silence at the end trimmed, once known.
@@ -1262,23 +1320,18 @@ pub fn scan_head_async(status: Arc<AudioStatus>, key: String, shared: Arc<Shared
         return;
     }
     let _ = std::thread::Builder::new().name("automix-head".into()).spawn(move || {
-        for _ in 0..25 {
-            if shared.error().is_some() || shared.head_in_memory() >= Duration::from_secs(4) {
+        for _ in 0..60 {
+            if shared.error().is_some() || shared.is_complete() || shared.head_in_memory() >= Duration::from_secs(12) {
                 break;
             }
             std::thread::sleep(Duration::from_millis(80));
         }
         let avail = shared.head_in_memory();
         let budget = avail.saturating_sub(LEAD_MARGIN).min(Duration::from_secs(12));
-        if budget >= Duration::from_secs(2)
+        if budget >= Duration::from_secs(4)
             && let Ok(mut d) = stream::decoder_passive(shared, false)
         {
-            let ch = rodio::Source::channels(&d).get() as usize;
-            let rate = rodio::Source::sample_rate(&d).get();
-            let n = ((TAIL_WINDOW.as_secs_f64() * rate as f64) as usize).max(1) * ch;
-            let max_windows = (budget.as_millis() / TAIL_WINDOW.as_millis().max(1)) as usize;
-            let lvls: Vec<f32> = std::iter::from_fn(|| window_db(&mut d, n)).take(max_windows).collect();
-            let beat = crate::mix::analyze_pcm_levels(&lvls, TAIL_WINDOW.as_millis() as u32, SILENT_DB);
+            let (_, beat) = analyze_mix_edge(&mut d, budget);
             status.cache_beat(key, beat);
         }
         if status.mix_state() == MixLifecycle::Preparing {
@@ -1866,7 +1919,7 @@ fn put_in<S: rodio::Source + Send + 'static>(player: &mut Player, mixer: &Mixer,
         // Its own `norm`: a volume change sets a fading song's from its `shared`, none here,
         // which would turn the playing one's normalization off.
         let norm = Arc::new(AtomicU32::new(norm.load(Ordering::Relaxed)));
-        fading.push(Fading { player: old, shared: None, norm, out: old_out, waiting: None, outro: false });
+        fading.push(Fading { player: old, shared: None, norm, out: old_out, waiting: None, song_clock: None, outro: false });
     }
 }
 
@@ -2145,6 +2198,89 @@ fn alsa_rank(id: &str) -> Option<u8> {
     }
 }
 
+/// Optional diagnostic WAV capture tap for Windows actual playback verification.
+struct WavTap {
+    file: std::io::BufWriter<std::fs::File>,
+    data_bytes: u64,
+    samples_since_sync: usize,
+}
+
+impl WavTap {
+    fn open_from_env(channels: u16, sample_rate: u32) -> Option<Self> {
+        let path = std::env::var_os("YTM_CAPTURE_WAV")?;
+        if path.is_empty() {
+            return None;
+        }
+        Self::open_path(std::path::Path::new(&path), channels, sample_rate)
+    }
+
+    fn open_path(path: &std::path::Path, channels: u16, sample_rate: u32) -> Option<Self> {
+        use std::io::Write;
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let f = std::fs::File::create(path).ok()?;
+        let mut w = std::io::BufWriter::with_capacity(65_536, f);
+        let hdr = Self::header(channels, sample_rate, 0);
+        w.write_all(&hdr).ok()?;
+        Some(Self { file: w, data_bytes: 0, samples_since_sync: 0 })
+    }
+
+    fn header(channels: u16, sample_rate: u32, data_bytes: u32) -> [u8; 44] {
+        let ch = channels.max(1);
+        let sr = sample_rate.max(8_000);
+        let block_align = ch * 4;
+        let byte_rate = sr * u32::from(block_align);
+        let mut h = [0u8; 44];
+        h[0..4].copy_from_slice(b"RIFF");
+        h[4..8].copy_from_slice(&(36u32.saturating_add(data_bytes)).to_le_bytes());
+        h[8..12].copy_from_slice(b"WAVE");
+        h[12..16].copy_from_slice(b"fmt ");
+        h[16..20].copy_from_slice(&16u32.to_le_bytes());
+        h[20..22].copy_from_slice(&3u16.to_le_bytes()); // IEEE float
+        h[22..24].copy_from_slice(&ch.to_le_bytes());
+        h[24..28].copy_from_slice(&sr.to_le_bytes());
+        h[28..32].copy_from_slice(&byte_rate.to_le_bytes());
+        h[32..34].copy_from_slice(&block_align.to_le_bytes());
+        h[34..36].copy_from_slice(&32u16.to_le_bytes());
+        h[36..40].copy_from_slice(b"data");
+        h[40..44].copy_from_slice(&data_bytes.to_le_bytes());
+        h
+    }
+
+    fn push(&mut self, sample: f32) {
+        use std::io::Write;
+        if self.file.write_all(&sample.to_le_bytes()).is_ok() {
+            self.data_bytes += 4;
+            self.samples_since_sync += 1;
+            if self.samples_since_sync >= 96_000 {
+                self.samples_since_sync = 0;
+                let _ = self.file.flush();
+            }
+        }
+    }
+
+    fn finalize(&mut self) {
+        use std::io::{Seek, SeekFrom, Write};
+        let _ = self.file.flush();
+        let size = self.data_bytes.min(u64::from(u32::MAX - 36)) as u32;
+        let inner = self.file.get_mut();
+        if inner.seek(SeekFrom::Start(4)).is_ok() {
+            let _ = inner.write_all(&(36u32.saturating_add(size)).to_le_bytes());
+        }
+        if inner.seek(SeekFrom::Start(40)).is_ok() {
+            let _ = inner.write_all(&size.to_le_bytes());
+        }
+        let _ = inner.flush();
+    }
+}
+
+impl Drop for WavTap {
+    fn drop(&mut self) {
+        self.finalize();
+    }
+}
+
 /// Our mixer's output, as a source in the device's mixer. Never ends, so the device
 /// keeps it; gives the mixer back when the device's stream drops it.
 struct Bridge {
@@ -2166,6 +2302,7 @@ struct Bridge {
     limiter: limiter::Limiter,
     /// When on, pulls frames bit-for-bit without EQ, reverb, stereo, or limiter.
     bit_perfect: Arc<AtomicBool>,
+    tap: Option<WavTap>,
 }
 
 impl Bridge {
@@ -2176,7 +2313,8 @@ impl Bridge {
         let reverb = reverb::Reverb::new(status.reverb.clone(), rate);
         let stereo = stereo.then(|| stereo::Stereo::new(status.stereo.clone(), rate));
         let limiter = limiter::Limiter::new(status.limit.clone(), rate, channels);
-        Self { inner: Some(source), slot, frame: vec![0.0; channels.max(1) as usize], at: 0, eq, reverb, stereo, limiter, bit_perfect: status.bit_perfect.clone() }
+        let tap = WavTap::open_from_env(channels, rate);
+        Self { inner: Some(source), slot, frame: vec![0.0; channels.max(1) as usize], at: 0, eq, reverb, stereo, limiter, bit_perfect: status.bit_perfect.clone(), tap }
     }
 }
 
@@ -2191,7 +2329,11 @@ impl Iterator for Bridge {
                     *s = self.inner.as_mut().and_then(Iterator::next).unwrap_or(0.0);
                 }
             }
-            return Some(self.frame[channel]);
+            let out = self.frame[channel];
+            if let Some(tap) = &mut self.tap {
+                tap.push(out);
+            }
+            return Some(out);
         }
         if channel == 0 {
             for (c, s) in self.frame.iter_mut().enumerate() {
@@ -2208,7 +2350,11 @@ impl Iterator for Bridge {
                 }
             }
         }
-        Some(self.limiter.process(self.frame[channel], channel))
+        let out = self.limiter.process(self.frame[channel], channel);
+        if let Some(tap) = &mut self.tap {
+            tap.push(out);
+        }
+        Some(out)
     }
 }
 
@@ -2434,8 +2580,7 @@ fn run(
                 let can_analyze_stream = !s.feed || s.ext_lossless || s.dash_flac;
                 let auto_on = !bp && status.automix.load(Ordering::Relaxed);
                 let repeat_one = status.repeat_one.load(Ordering::Relaxed);
-                let seq_album = status.seq_album_next.load(Ordering::Relaxed);
-                let suppress_mix = bp || repeat_one || seq_album;
+                let suppress_mix = bp || repeat_one;
                 let mode = if auto_on {
                     crate::mix::TransitionMode::AutoMix
                 } else if status.crossfade_ms.load(Ordering::Relaxed) > 0 {
@@ -2444,11 +2589,11 @@ fn run(
                     crate::mix::TransitionMode::Off
                 };
                 let has_waiting = !suppress_mix && fading.iter().any(|f| f.waiting.is_some());
-                let remaining_a_ms = fading
-                    .iter()
-                    .find_map(|f| f.waiting)
-                    .and_then(|(at, left)| left.map(|d| d.saturating_sub(at.elapsed()).as_millis() as u32))
-                    .unwrap_or(0);
+                let end_a = music_end(length, tail_known(&tail).map(|a| a.tail));
+                let outgoing_clock = fading.iter().find(|f| f.waiting.is_some()).and_then(|f| f.song_clock.clone());
+                let remaining_a_ms = outgoing_clock.as_ref().zip(end_a).map_or(0, |(clock, end)| {
+                    end.saturating_sub(song_pos(clock)).div_f32(status.speed()).as_millis() as u32
+                });
                 let tail_beat = tail_known(&tail).map(|a| a.beat.clone());
                 let head_beat = status.cached_beat_for_gen(generation);
                 let budget_dur = if !bp && at.is_zero() && can_analyze_stream && has_waiting {
@@ -2456,18 +2601,26 @@ fn run(
                 } else {
                     Duration::ZERO
                 };
-                let plan = if has_waiting {
+                let plan_for = |tail: Option<&crate::mix::BeatAnalysis>| {
                     crate::mix::plan_automix(
                         mode,
                         status.crossfade_ms.load(Ordering::Relaxed) / 1000,
                         bp,
                         repeat_one,
-                        seq_album,
-                        tail_beat.as_ref(),
+                        false,
+                        tail,
                         head_beat.as_ref(),
-                        remaining_a_ms,
+                        if auto_on { end_a.map_or(remaining_a_ms, |end| end.as_millis() as u32) } else { remaining_a_ms },
                         budget_dur.as_millis() as u32,
                     )
+                };
+                let plan = if has_waiting {
+                    let plan = plan_for(tail_beat.as_ref());
+                    if plan.matched && (outgoing_clock.is_none() || remaining_a_ms < 2400) {
+                        plan_for(None)
+                    } else {
+                        plan
+                    }
                 } else {
                     crate::mix::AutoMixPlan {
                         kind: crate::mix::MixPlanKind::StandardCut,
@@ -2480,31 +2633,60 @@ fn run(
                 };
                 let (ch, rate) = (dec_channels as usize, dec_rate);
                 let lead = if !budget_dur.is_zero() {
-                    let silence = skip_lead(&mut decoder, ch, rate, budget_dur);
-                    let extra_target = Duration::from_millis(plan.entry_skip_ms as u64).saturating_sub(silence);
-                    if plan.matched && !extra_target.is_zero() {
-                        silence + skip_extra_frames(&mut decoder, ch, rate, extra_target.min(budget_dur.saturating_sub(silence)))
+                    if plan.matched {
+                        skip_extra_frames(&mut decoder, ch, rate, Duration::from_millis(plan.entry_skip_ms as u64))
                     } else {
-                        silence
+                        skip_lead(&mut decoder, ch, rate, budget_dur)
                     }
                 } else {
                     Duration::ZERO
                 };
-                let bpm_val = plan.effective_b_bpm.or_else(|| tail_beat.and_then(|b| b.bpm)).unwrap_or(0.0);
+                let bpm_val = tail_beat.as_ref().and_then(|b| b.bpm).unwrap_or(0.0);
                 if has_waiting && auto_on && plan.blend_ms > 0 {
                     status.mix_bpm.store(bpm_val.to_bits(), Ordering::Relaxed);
                 } else {
                     status.mix_bpm.store(0f32.to_bits(), Ordering::Relaxed);
                     status.mix_progress.store(0f32.to_bits(), Ordering::Relaxed);
                 }
-                let auto_flag = if auto_on { AUTOMIX_FLAG } else { 0 };
-                let crossfade = plan.blend_ms;
+                let beat_launch = if plan.matched {
+                    outgoing_clock.zip(tail_beat.as_ref()).and_then(|(clock, tail)| {
+                        let pos = clock.load(Ordering::Relaxed);
+                        let target = if plan.kind == crate::mix::MixPlanKind::PhraseMix {
+                            let phrase_start = (end_a?.as_millis() as u64).saturating_sub(u64::from(plan.blend_ms));
+                            if phrase_start >= pos {
+                                phrase_start
+                            } else {
+                                crate::mix::outgoing_mix_beat(tail, pos)?
+                            }
+                        } else {
+                            crate::mix::outgoing_mix_beat(tail, pos)?
+                        };
+                        let wait_ms = ((target - pos) as f32 / status.speed()).ceil() as u32 + 20;
+                        let max_samples = (u64::from(wait_ms) * u64::from(rate) / 1000) as u32 * ch as u32;
+                        Some((clock, target, max_samples))
+                    })
+                } else { None };
+                let mut crossfade = if plan.matched {
+                    (plan.blend_ms as f32 / status.speed()).round() as u32
+                } else {
+                    plan.blend_ms
+                };
+                if auto_on {
+                    if let Some((clock, target, _)) = &beat_launch {
+                        let start = song_pos(clock).max(Duration::from_millis(*target));
+                        if let Some(end) = end_a {
+                            crossfade = crossfade.min(end.saturating_sub(start).div_f32(status.speed()).as_millis() as u32);
+                        }
+                    } else if remaining_a_ms > 0 {
+                        crossfade = crossfade.min(remaining_a_ms);
+                    }
+                }
                 fade_out = Arc::new(AtomicU32::new(0));
                 norm = Arc::new(AtomicU32::new(gain.to_bits()));
                 let dec_dur_ms = rodio::Source::total_duration(&decoder).map_or(0, |d| d.as_millis() as u64);
                 song_ms = Arc::new(AtomicU64::new(0));
                 position_start = at + lead;
-                let deck_speed = if has_waiting && plan.matched && (plan.initial_tempo_ratio - 1.0).abs() >= 0.002 {
+                let deck_speed = if crossfade > 0 && beat_launch.is_some() && (plan.initial_tempo_ratio - 1.0).abs() >= 0.002 {
                     let spd = Arc::new(tempo::Speed::default());
                     spd.sync_from(&status.speed, plan.initial_tempo_ratio, true);
                     Some(spd)
@@ -2513,23 +2695,32 @@ fn run(
                 };
                 let meter_speed = deck_speed.as_ref().map(|spd| (spd.clone(), plan.initial_tempo_ratio));
                 let tempo_src = tempo::Tempo::new(decoder, deck_speed.unwrap_or_else(|| status.speed.clone()), position_start, song_ms.clone());
-                // Append B first so fading A ONLY starts attenuating once B is queued and playable.
+                let auto_flag = if auto_on && has_waiting {
+                    let profile = crate::mix::profile_for(&plan, tail_beat.as_ref(), head_beat.as_ref());
+                    AUTOMIX_FLAG
+                        | if profile.bass_swap { BASS_SWAP_FLAG } else { 0 }
+                        | if profile.filter_sweep { FILTER_SWEEP_FLAG } else { 0 }
+                        | (((-profile.vocal_duck_db * 2.0).round().clamp(0.0, 7.0) as u32) << VOCAL_DUCK_SHIFT)
+                } else { 0 };
                 let fade_flag = if has_waiting && crossfade > 0 { crossfade | auto_flag } else { 0 };
-                player.append(Meter::new(tempo_src, status.clone(), fade_flag, fade_out.clone()).with_norm(norm.clone()).with_deck_speed(meter_speed));
-                player.play();
-                let mut fade_in = 0;
-                if has_waiting && crossfade > 0 {
-                    for f in fading.iter_mut().filter(|f| f.waiting.is_some()) {
-                        fade_in = f.start(crossfade | auto_flag);
-                        log::debug!("audio: {}fade into generation {generation} over {fade_in} ms, {lead:?} skipped (matched={}, ratio={:.3})", if auto_on { "auto" } else { "cross" }, plan.matched, plan.initial_tempo_ratio);
-                    }
-                }
-                if auto_on && fade_in > 0 {
-                    status.mix_progress.store(0.001f32.to_bits(), Ordering::Relaxed);
-                    status.set_mix_state(MixLifecycle::Mixing);
+                let mut meter = Meter::new(tempo_src, status.clone(), fade_flag, fade_out.clone()).with_norm(norm.clone()).with_deck_speed(meter_speed);
+                if auto_on && fade_flag != 0
+                    && let Some(f) = fading.iter_mut().find(|f| f.waiting.is_some())
+                {
+                    f.waiting = None;
+                    meter.mix_start = Some(MixStart { outgoing: f.out.clone(), fade: fade_flag, beat: beat_launch });
+                    log::debug!("audio: {:?} into generation {generation} over {crossfade} ms, {lead:?} skipped (ratio={:.3})", plan.kind, plan.initial_tempo_ratio);
+                    status.set_mix_state(MixLifecycle::Ready);
                 } else {
-                    status.mix_progress.store(0f32.to_bits(), Ordering::Relaxed);
                     status.set_mix_state(MixLifecycle::Idle);
+                }
+                player.append(meter);
+                player.play();
+                if !auto_on && has_waiting && crossfade > 0 {
+                    for f in fading.iter_mut().filter(|f| f.waiting.is_some()) {
+                        let fade_in = f.start(crossfade);
+                        log::debug!("audio: crossfade into generation {generation} over {fade_in} ms, {lead:?} skipped");
+                    }
                 }
                 if let Some(destination::Stream::Chromecast(cast)) = &output.remote {
                     cast.track_ready();
@@ -2783,7 +2974,7 @@ fn run(
                 let outro = known.zip(end).is_some_and(|(t, e)| t.outro(e.saturating_sub(pos)));
                 log::debug!("audio: handing off from generation {current}, {left:?} left (ends {known:?}, in its outro: {outro})");
                 let old = std::mem::replace(&mut player, Player::connect_new(&output.mixer));
-                fading.push(Fading { player: old, shared: shared.take(), norm: norm.clone(), out: fade_out.clone(), waiting: Some((Instant::now(), left)), outro });
+                fading.push(Fading { player: old, shared: shared.take(), norm: norm.clone(), out: fade_out.clone(), waiting: Some((Instant::now(), left)), song_clock: Some(song_ms.clone()), outro });
                 current = 0;
                 prepared_seek = Prepared::default();
                 status.playing.store(false, Ordering::Relaxed);
@@ -2820,7 +3011,7 @@ fn run(
                     if current != 0 && !player.is_paused() && !player.empty() {
                         fade_out.store(QUICK_FADE_MS, Ordering::Relaxed);
                         let old = std::mem::replace(&mut player, Player::connect_new(&output.mixer));
-                        fading.push(Fading { player: old, shared: shared.take(), norm: norm.clone(), out: fade_out.clone(), waiting: None, outro: false });
+                        fading.push(Fading { player: old, shared: shared.take(), norm: norm.clone(), out: fade_out.clone(), waiting: None, song_clock: None, outro: false });
                     } else {
                         clear(&mut player, &output);
                     }
@@ -3178,11 +3369,25 @@ fn run(
             let seq_album = status.seq_album_next.load(Ordering::Relaxed);
             let suppress_mix = bp || repeat_one || seq_album || manual_outro == Some(current);
             let base_ms = status.crossfade_ms.load(Ordering::Relaxed);
+            let analyzed_tail = tail.as_ref().and_then(|slot| slot.get());
+            let end = music_end(length, analyzed_tail.map(|a| a.tail));
             let eff_ms = if suppress_mix {
                 0
+            } else if auto_on && end.is_some_and(|end| end.saturating_sub(pos) <= TAIL) {
+                let head = status.mix_next_key.lock().unwrap().as_deref().and_then(|key| status.cached_beat(key));
+                let plan = crate::mix::plan_automix(
+                    crate::mix::TransitionMode::AutoMix, 0, false, false, false,
+                    analyzed_tail.map(|a| &a.beat), head.as_ref(),
+                    end.map_or(0, |end| end.as_millis() as u32), MAX_LEAD.as_millis() as u32,
+                );
+                // Wake the handoff slightly early so the incoming source can wait on the beat.
+                if plan.matched {
+                    (plan.blend_ms as f32 / status.speed()).round() as u32 + 160
+                } else {
+                    plan.blend_ms
+                }
             } else if auto_on {
-                let b = tail_known(&tail).map(|a| a.beat);
-                crate::mix::automix_transition_ms(8_000, b.as_ref().map_or(0, |x| x.natural_fade_ms), b.and_then(|x| x.bpm))
+                4200
             } else {
                 base_ms
             };
@@ -3196,15 +3401,12 @@ fn run(
                 && pos + TAIL * 2 >= d
                 && s.is_complete()
             {
-                let (slot, s, st, gen_id) = (Arc::new(std::sync::OnceLock::new()), s.clone(), status.clone(), current);
+                let (slot, s) = (Arc::new(std::sync::OnceLock::new()), s.clone());
                 tail = Some(slot.clone());
                 std::thread::spawn(move || {
                     let found = Tail::scan_analysis(s, d);
                     log::debug!("audio: song ends {found:?}");
                     if let Some(t) = found {
-                        if let Some(key) = st.gen_keys.lock().unwrap().get(&gen_id).cloned() {
-                            st.cache_beat(key, t.beat.clone());
-                        }
                         let _ = slot.set(t);
                     }
                 });
@@ -3217,7 +3419,7 @@ fn run(
                 && fades
                 && !status.hushed.load(Ordering::Relaxed)
                 && !status.stop_at_end.load(Ordering::Relaxed)
-                && let Some(end) = music_end(length, tail_known(&tail).map(|a| a.tail)).or(length)
+                && let Some(end) = end
                 && pos + prepare_lead >= end
             {
                 prepare_mix_sent = true;
@@ -3228,7 +3430,7 @@ fn run(
                 && fades
                 && !status.hushed.load(Ordering::Relaxed)
                 && !status.stop_at_end.load(Ordering::Relaxed)
-                && let Some(end) = music_end(length, tail_known(&tail).map(|a| a.tail)).filter(|e| *e > crossfade * 2).or(length)
+                && let Some(end) = end.filter(|e| *e > crossfade * 2).or(length)
                 && end > crossfade * 2
                 && pos + crossfade >= end
             {
@@ -3754,6 +3956,7 @@ mod tests {
             norm: Arc::new(AtomicU32::new(1f32.to_bits())),
             out: Arc::new(AtomicU32::new(0)),
             waiting: Some((Instant::now(), Some(Duration::from_secs(left)))),
+            song_clock: None,
             outro,
         };
         // (Less a moment: the time since the handoff.)
@@ -3902,7 +4105,7 @@ mod tests {
         let slot = Arc::new(std::sync::Mutex::new(None));
         let (eq, stereo, limiter) = (eq::Eq::new(status.eq.clone(), 48_000, 2), Some(stereo::Stereo::new(status.stereo.clone(), 48_000)), limiter::Limiter::new(status.limit.clone(), 48_000, 2));
         let reverb = reverb::Reverb::new(status.reverb.clone(), 48_000);
-        let bridge = Bridge { inner: Some(source), slot: slot.clone(), frame: vec![0.0; 2], at: 0, eq, reverb, stereo, limiter, bit_perfect: status.bit_perfect.clone() };
+        let bridge = Bridge { inner: Some(source), slot: slot.clone(), frame: vec![0.0; 2], at: 0, eq, reverb, stereo, limiter, bit_perfect: status.bit_perfect.clone(), tap: None };
         let (mut eq, mut limiter) = (eq::Eq::new(status.eq.clone(), 48_000, 2), limiter::Limiter::new(status.limit.clone(), 48_000, 2));
         let want = samples.iter().enumerate().map(|(n, s)| limiter.process(eq.process(*s, n % 2), n % 2));
         assert!(bridge.take(samples.len()).map(f32::to_bits).eq(want.map(f32::to_bits)));
@@ -4195,6 +4398,28 @@ mod tests {
     }
 
     #[test]
+    fn automix_waits_for_outgoing_beat_before_consuming_incoming_pcm() {
+        use std::num::NonZero;
+        let status = Arc::new(AudioStatus::default());
+        let clock = Arc::new(AtomicU64::new(990));
+        let outgoing = Arc::new(AtomicU32::new(0));
+        let fade = 100 | AUTOMIX_FLAG | BASS_SWAP_FLAG;
+        let source = rodio::buffer::SamplesBuffer::new(NonZero::new(2).unwrap(), NonZero::new(1000).unwrap(), vec![1.0; 400]);
+        let mut meter = Meter::new(source, status.clone(), fade, Arc::new(AtomicU32::new(0)));
+        meter.mix_start = Some(MixStart { outgoing: outgoing.clone(), fade, beat: Some((clock.clone(), 1000, 40)) });
+
+        assert_eq!(meter.next(), Some(0.0));
+        clock.store(1000, Ordering::Relaxed);
+        assert_eq!(meter.next(), Some(0.0));
+        assert_eq!(outgoing.load(Ordering::Relaxed), 0);
+        assert_eq!(meter.inner.size_hint().0, 400);
+        assert_eq!(meter.next(), Some(0.0));
+        assert_eq!(outgoing.load(Ordering::Relaxed), fade);
+        assert_eq!(meter.inner.size_hint().0, 399);
+        assert!(status.is_mixing());
+    }
+
+    #[test]
     fn automix_ramp_applies_equal_power_with_headroom_and_tempo_glide() {
         use std::num::NonZero;
         // V1 AutoMix blends full-band equal-power with overlap headroom dip (no bass-swap/filter).
@@ -4207,10 +4432,10 @@ mod tests {
         };
         let status = Arc::new(AudioStatus::default());
         let deck_speed = Arc::new(tempo::Speed::default());
-        deck_speed.sync_from(&status.speed, 1.05, true);
+        deck_speed.sync_from(&status.speed, 1.04, true);
         let out_flag = Arc::new(AtomicU32::new(0));
-        let mut inc = Meter::new(hi_wave(n + 100), status.clone(), ms | AUTOMIX_FLAG, Arc::new(AtomicU32::new(0)))
-            .with_deck_speed(Some((deck_speed.clone(), 1.05)));
+        let mut inc = Meter::new(hi_wave(n + rate as usize * 2 + 1), status.clone(), ms | AUTOMIX_FLAG, Arc::new(AtomicU32::new(0)))
+            .with_deck_speed(Some((deck_speed.clone(), 1.04)));
         let mut outg = Meter::new(hi_wave(n + 100), status.clone(), 0, out_flag.clone());
         out_flag.store(ms | AUTOMIX_FLAG, Ordering::Relaxed);
         let mid_slice: Vec<(f32, f32)> = (0..n).map(|_| (inc.next().unwrap(), outg.next().unwrap())).collect();
@@ -4220,7 +4445,9 @@ mod tests {
         let out_rms = (mid.iter().map(|(_, b)| b * b).sum::<f32>() / mid.len() as f32).sqrt() / std::f32::consts::FRAC_1_SQRT_2;
         assert!((in_rms - out_rms).abs() < 0.08, "in={in_rms}, out={out_rms}");
         assert!(in_rms + out_rms < 1.30, "expected overlap headroom dip, got sum {}", in_rms + out_rms);
-        // After AutoMix ramp completes, incoming deck speed is smoothly restored back to base 1.0x.
+        // The decks stay in sync throughout the overlap. Recovery starts once A is gone.
+        assert!((deck_speed.get() - 1.04).abs() < 0.002);
+        let _ = (&mut inc).take(rate as usize * 2 + 1).count();
         assert!((deck_speed.get() - 1.0).abs() < 0.002, "expected restored 1.0x speed, got {}", deck_speed.get());
     }
 
@@ -4287,5 +4514,226 @@ mod tests {
         let mut out_a = Meter::new(src, status.clone(), 0, fade_out);
         let samples: Vec<f32> = (&mut out_a).take(50).collect();
         assert!(samples.iter().all(|&x| (x - 0.6).abs() < 1e-5), "track A must hold 1.0 gain while B is unready");
+    }
+
+    #[test]
+    fn windows_actual_playback_handoff_and_capture() {
+        if std::env::var_os("YTM_RUN_WINDOWS_VALIDATION").is_none() {
+            return;
+        }
+        use std::path::PathBuf;
+        let out_wav = std::env::var("YTM_CAPTURE_WAV")
+            .unwrap_or_else(|_| "target/automix-v2-research/windows-live-capture.wav".to_owned());
+        let report_path = std::env::var("YTM_WIN_REPORT")
+            .unwrap_or_else(|_| "target/automix-v2-research/windows-playback-validation.json".to_owned());
+        let fma_dir = PathBuf::from(r"C:\Users\Admin\AppData\Local\Temp\hybrid-mix-fma");
+        // Pick real lossless/high-rate tracks for multi-handoff validation.
+        let default_tracks = [
+            "ia-21b6134e0e218e522cb797dc6edf06cd25175eb9.flac",
+            "ia-db78fc30f0c3f08c72af5d09494575ac4c54bbc.flac",
+            "ia-a79e907b4db5950073f3bd13a12415529e037487.flac",
+            "ia-e0acc86400f567ae75e30a5da149bb9c3273d5d7.flac",
+        ];
+        let paths: Vec<PathBuf> = if let Ok(list) = std::env::var("YTM_WIN_TRACKS") {
+            list.split(';').filter(|s| !s.is_empty()).map(PathBuf::from).collect()
+        } else {
+            let mut v = Vec::new();
+            for name in default_tracks {
+                let p = fma_dir.join(name);
+                if p.exists() {
+                    v.push(p);
+                }
+            }
+            if v.len() < 2 {
+                if let Ok(rd) = std::fs::read_dir(&fma_dir) {
+                    let mut flacs: Vec<PathBuf> = rd.flatten()
+                        .map(|e| e.path())
+                        .filter(|p| p.extension().is_some_and(|e| e == "flac"))
+                        .collect();
+                    flacs.sort();
+                    v = flacs.into_iter().take(4).collect();
+                }
+            }
+            v
+        };
+        assert!(paths.len() >= 2, "Need >= 2 real audio tracks in {fma_dir:?}");
+
+        unsafe { std::env::set_var("YTM_CAPTURE_WAV", &out_wav); }
+        let (ev_tx, ev_rx) = unbounded();
+        let handle = spawn(1.0, false, Destination::default(), ev_tx, || {});
+        handle.set_transition_mode(crate::mix::TransitionMode::AutoMix, 8);
+        handle.set_normalize(Normalize::Normal);
+        handle.set_gapless(false);
+
+        let load_shared = |path: &std::path::Path| -> (Arc<Shared>, u64) {
+            let bytes = std::fs::read(path).expect("read audio file");
+            let is_flac = path.extension().is_some_and(|e| e == "flac");
+            let shared = Shared::ext_bytes(bytes, 0, is_flac);
+            let dec = stream::decoder(shared.clone(), true).expect("open decoder");
+            let dur_ms = rodio::Source::total_duration(&dec).map_or(30_000, |d| d.as_millis() as u64);
+            let s2 = Shared::ext_bytes(shared.bytes().unwrap(), dur_ms, is_flac);
+            (s2, dur_ms)
+        };
+
+        let mut transition_logs = Vec::new();
+        let start_wall = Instant::now();
+        let rounds: usize = std::env::var("YTM_WIN_ROUNDS").ok().and_then(|s| s.parse().ok()).unwrap_or(4);
+
+        // Start first track near its tail (~14s before end) so real transitions + recovery occur in bounded wall time.
+        let (s0, d0) = load_shared(&paths[0]);
+        let key0 = paths[0].file_name().unwrap().to_string_lossy().to_string();
+        let mut track_gen = 1u64;
+        handle.status.wanted_gen.store(track_gen, Ordering::Relaxed);
+        handle.status.register_source_key(track_gen, key0.clone());
+        let at0 = Duration::from_millis(d0.saturating_sub(14_000));
+        let dec0 = stream::decoder(s0.clone(), true).expect("dec0");
+        let dec0 = if !at0.is_zero() {
+            let mut d = dec0;
+            let _ = seek_decoder(&mut d, at0);
+            d
+        } else { dec0 };
+        handle.send(AudioCmd::Start { generation: track_gen, decoder: dec0, shared: s0.clone(), at: at0 });
+
+        // Wait for audio engine to open WASAPI and play ~5s before triggering handoff.
+        for r in 1..=rounds {
+            let next_path = &paths[r % paths.len()];
+            let next_key = next_path.file_name().unwrap().to_string_lossy().to_string();
+            let (sn, dn) = load_shared(next_path);
+            // Analyze head before handoff, matching production PrepareMix.
+            if let Ok(mut hd) = stream::decoder_passive(sn.clone(), false) {
+                let (_, beat) = analyze_mix_edge(&mut hd, Duration::from_secs(12));
+                handle.status.cache_beat(next_key.clone(), beat);
+            }
+            handle.status.set_mix_next_key(Some(&next_key));
+
+            // Play outgoing track until ~5.5s wall time or Ending event.
+            let step_start = Instant::now();
+            while step_start.elapsed() < Duration::from_millis(5500) {
+                if let Ok(AudioEvent::Error(e)) = ev_rx.try_recv() {
+                    panic!("Windows audio error: {e}");
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+
+            track_gen += 1;
+            handle.status.wanted_gen.store(track_gen, Ordering::Relaxed);
+            handle.status.register_source_key(track_gen, next_key.clone());
+            handle.send(AudioCmd::Handoff);
+            let dec_next = stream::decoder(sn.clone(), false).expect("dec_next");
+            handle.send(AudioCmd::Start { generation: track_gen, decoder: dec_next, shared: sn.clone(), at: Duration::ZERO });
+
+            // Observe mix lifecycle and tempo recovery for up to 11s.
+            let mut saw_mixing = false;
+            let mut saw_completed = false;
+            let mut max_prog = 0.0f32;
+            let mut mix_bpm = None;
+            let obs_start = Instant::now();
+            while obs_start.elapsed() < Duration::from_secs(11) {
+                let st = handle.status.mix_state();
+                if st == MixLifecycle::Mixing {
+                    saw_mixing = true;
+                }
+                if let Some(p) = handle.status.mix_progress() {
+                    max_prog = max_prog.max(p);
+                }
+                if mix_bpm.is_none() {
+                    mix_bpm = handle.status.mix_bpm();
+                }
+                if st == MixLifecycle::Completed || (saw_mixing && st == MixLifecycle::Idle && obs_start.elapsed() > Duration::from_secs(3)) {
+                    saw_completed = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(40));
+            }
+            // Wait ~2.5s post-handoff for tempo recovery before seeking/next round.
+            std::thread::sleep(Duration::from_millis(2500));
+            transition_logs.push(serde_json::json!({
+                "round": r,
+                "incoming": next_key,
+                "duration_ms": dn,
+                "saw_mixing": saw_mixing,
+                "saw_completed": saw_completed,
+                "max_progress": max_prog,
+                "mix_bpm": mix_bpm,
+                "hw_rate": handle.status.hw_rate.load(Ordering::Relaxed),
+                "hw_channels": handle.status.hw_channels.load(Ordering::Relaxed),
+            }));
+            // Seek near tail for next round if track is long.
+            if r < rounds && dn > 20_000 {
+                let target = Duration::from_millis(dn.saturating_sub(14_000));
+                handle.send(AudioCmd::Seek(target));
+                std::thread::sleep(Duration::from_millis(1200));
+            }
+        }
+
+        handle.send(AudioCmd::Stop);
+        std::thread::sleep(Duration::from_millis(400));
+        // Close idle device or drop handle; WavTap finalizes on Drop.
+        drop(handle);
+
+        let wav_bytes = std::fs::read(&out_wav).expect("captured Windows WAV must exist");
+        assert!(wav_bytes.len() > 44, "captured WAV empty");
+        let ch = u16::from_le_bytes([wav_bytes[22], wav_bytes[23]]) as usize;
+        let sr = u32::from_le_bytes([wav_bytes[24], wav_bytes[25], wav_bytes[26], wav_bytes[27]]);
+        let samples: Vec<f32> = wav_bytes[44..]
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        let total_frames = samples.len() / ch.max(1);
+        // Evaluate playback quality up to the final active audio frame (before intentional AudioCmd::Stop tail zeroing).
+        let first_nz = samples.iter().position(|&x| x.abs() > 1e-4).unwrap_or(samples.len());
+        let last_nz = samples.iter().rposition(|&x| x.abs() > 1e-4).unwrap_or(0);
+        let active_start_frame = first_nz / ch.max(1);
+        let active_end_frame = (last_nz / ch.max(1)).saturating_sub(sr as usize / 20);
+        let max_abs = samples.iter().copied().map(f32::abs).fold(0.0f32, f32::max);
+        let non_zero = samples.iter().filter(|&&x| x.abs() > 1e-4).count();
+        let mut max_jump = 0.0f32;
+        let mut disc_count = 0usize;
+        if active_end_frame > active_start_frame + 1 {
+            for f in (active_start_frame + 1)..active_end_frame {
+                for c in 0..ch {
+                    let d = (samples[f * ch + c] - samples[(f - 1) * ch + c]).abs();
+                    if d > max_jump { max_jump = d; }
+                    if d > 0.65 { disc_count += 1; }
+                }
+            }
+        }
+        // Check silence gaps (>100ms consecutive silence inside active playback window).
+        let mut max_sil_frames = 0usize;
+        let mut cur_sil = 0usize;
+        if active_end_frame > active_start_frame {
+            for f in active_start_frame..=active_end_frame {
+                let silent = (0..ch).all(|c| samples[f * ch + c].abs() < 1e-5);
+                if silent {
+                    cur_sil += 1;
+                    max_sil_frames = max_sil_frames.max(cur_sil);
+                } else {
+                    cur_sil = 0;
+                }
+            }
+        }
+        let report = serde_json::json!({
+            "cohort": "windows_live_wasapi_capture",
+            "wav_path": out_wav,
+            "elapsed_wall_s": start_wall.elapsed().as_secs_f64(),
+            "sample_rate_hz": sr,
+            "channels": ch,
+            "total_frames": total_frames,
+            "duration_s": total_frames as f64 / sr.max(1) as f64,
+            "non_zero_samples": non_zero,
+            "max_abs": max_abs,
+            "max_dbtp": if max_abs > 1e-9 { 20.0 * (max_abs as f64).log10() } else { -120.0 },
+            "max_sample_jump": max_jump,
+            "discontinuities_gt_0_65": disc_count,
+            "longest_mid_silence_ms": max_sil_frames as f64 * 1000.0 / sr.max(1) as f64,
+            "transitions": transition_logs,
+        });
+        if let Some(parent) = std::path::Path::new(&report_path).parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        std::fs::write(&report_path, serde_json::to_string_pretty(&report).unwrap()).unwrap();
+        assert!(non_zero > sr as usize * 5, "Expected >5s of non-zero captured audio");
+        assert!(max_abs <= 0.999, "Unexpected full-scale clipping: {max_abs}");
+        assert!(transition_logs.iter().all(|t| t["saw_mixing"].as_bool() == Some(true)));
     }
 }

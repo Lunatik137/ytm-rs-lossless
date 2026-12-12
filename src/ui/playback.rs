@@ -775,6 +775,12 @@ impl App {
                 .zip(next)
                 .is_some_and(|(curr, nxt)| crate::mix::is_sequential_album_pair(curr, nxt, self.queue.shuffled()));
         self.audio.status.set_transition_context(seq_album, repeat_one);
+        let mix_next = (self.transition_mode == crate::mix::TransitionMode::AutoMix
+            && !self.bit_perfect && !repeat_one && !seq_album)
+            .then_some(next)
+            .flatten()
+            .filter(|track| !self.hide_explicit || !track.explicit);
+        self.audio.status.set_mix_next_key(mix_next.map(|track| track.id.as_str()));
         if let Some((from_id, to_id, qv)) = self.automix_prepare.as_ref() {
             let valid = self.transition_mode == crate::mix::TransitionMode::AutoMix
                 && !self.bit_perfect

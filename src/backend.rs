@@ -2578,9 +2578,7 @@ impl Backend {
         }
         log::debug!("prefetch {video_id}");
         let shared = self.start_stream(&video_id, found?, true);
-        if self.audio.status.mix_progress().is_none() {
-            crate::audio::scan_head_async(self.audio.status.clone(), video_id.clone(), shared.clone());
-        }
+        crate::audio::scan_head_async(self.audio.status.clone(), video_id.clone(), shared.clone());
         if let Some((_, old)) = prefetched.replace((video_id, shared)) {
             old.cancel();
         }

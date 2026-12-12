@@ -837,6 +837,15 @@ pub fn estimate_bpm_with_confidence(flux: &[f32], window_ms: u32) -> (Option<f32
 
     let mean = flux.iter().copied().sum::<f32>() / flux.len() as f32;
     let centered: Vec<f32> = flux.iter().map(|v| (*v - mean).max(0.0)).collect();
+    // Spread narrow transients over adjacent 10 ms windows so the same beat
+    // still correlates when it lands on opposite sides of a window boundary.
+    let centered = if window_ms <= 10 {
+        centered.iter().enumerate().map(|(i, v)| {
+            let left = i.checked_sub(1).map_or(0.0, |j| centered[j]);
+            let right = centered.get(i + 1).copied().unwrap_or(0.0);
+            0.25 * left + 0.5 * v + 0.25 * right
+        }).collect()
+    } else { centered };
     let total_energy: f32 = centered.iter().map(|v| v * v).sum();
     if total_energy <= 1e-9 {
         return (None, 0.0, 0);
@@ -844,7 +853,7 @@ pub fn estimate_bpm_with_confidence(flux: &[f32], window_ms: u32) -> (Option<f32
 
     let mut best_lag = 0usize;
     let mut best_score = 0.0f32;
-    let mut second_score = 0.0f32;
+    let mut correlations = vec![0.0; max_lag + 1];
     for lag in min_lag..=max_lag {
         let mut dot = 0.0f32;
         let count = centered.len() - lag;
@@ -854,12 +863,10 @@ pub fn estimate_bpm_with_confidence(flux: &[f32], window_ms: u32) -> (Option<f32
         // Normalize by overlapping energy count so longer lags remain comparable.
         let scale = centered.len() as f32 / count.max(1) as f32;
         let norm = (dot / total_energy) * scale.sqrt();
+        correlations[lag] = norm;
         if norm > best_score {
-            second_score = best_score;
             best_score = norm;
             best_lag = lag;
-        } else if norm > second_score && lag.abs_diff(best_lag) > 2 {
-            second_score = norm;
         }
     }
 
@@ -867,10 +874,30 @@ pub fn estimate_bpm_with_confidence(flux: &[f32], window_ms: u32) -> (Option<f32
         return (None, best_score.clamp(0.0, 1.0), 0);
     }
 
-    // Fold onset flux modulo best_lag to pick dominant beat phase inside one period.
-    let mut phase_bins = vec![0.0f32; best_lag];
+    // Refine the autocorrelation peak between analysis windows. A rounded lag
+    // accumulates phase error over the entire outro even when the tempo is steady.
+    let offset = if best_lag > min_lag && best_lag < max_lag {
+        let (left, right) = (correlations[best_lag - 1], correlations[best_lag + 1]);
+        let curvature = left - 2.0 * best_score + right;
+        if curvature < -1e-6 { (0.5 * (left - right) / curvature).clamp(-0.5, 0.5) } else { 0.0 }
+    } else { 0.0 };
+    let mut bpm = 60_000.0 / ((best_lag as f32 + offset) * window_ms as f32);
+    while bpm < 75.0 {
+        bpm *= 2.0;
+    }
+    while bpm > 175.0 {
+        bpm *= 0.5;
+    }
+
+    // Fold against the refined period so later onsets still vote for the same phase.
+    let period = 60_000.0 / (bpm * window_ms as f32);
+    let bins = (period.round() as usize).max(2);
+    let mut phase_bins = vec![0.0f32; bins];
     for (idx, val) in centered.iter().enumerate() {
-        phase_bins[idx % best_lag] += *val;
+        let phase = (idx as f32 / period).fract() * bins as f32;
+        let bin = phase.floor() as usize;
+        phase_bins[bin % bins] += val * (1.0 - phase.fract());
+        phase_bins[(bin + 1) % bins] += val * phase.fract();
     }
     let best_phase_bin = phase_bins
         .iter()
@@ -878,15 +905,11 @@ pub fn estimate_bpm_with_confidence(flux: &[f32], window_ms: u32) -> (Option<f32
         .max_by(|a, b| a.1.total_cmp(b.1))
         .map(|(i, _)| i)
         .unwrap_or(0);
-    let beat_phase_ms = best_phase_bin as u32 * window_ms;
-
-    let mut bpm = 60_000.0 / (best_lag as f32 * window_ms as f32);
-    while bpm < 75.0 {
-        bpm *= 2.0;
-    }
-    while bpm > 175.0 {
-        bpm *= 0.5;
-    }
+    let beat_phase_ms = (best_phase_bin as f32 * period * window_ms as f32 / bins as f32).round() as u32;
+    let second_score = correlations.iter().enumerate()
+        .filter(|(lag, _)| lag.abs_diff(best_lag) > 2)
+        .map(|(_, &score)| score)
+        .fold(0.0f32, f32::max);
     let margin = (best_score - second_score).max(0.0);
     let confidence = (best_score * 0.75 + margin * 0.5).clamp(0.0, 1.0);
     (Some(bpm), confidence, beat_phase_ms)
@@ -1100,80 +1123,640 @@ pub fn profile_for(plan: &AutoMixPlan, tail_a: Option<&BeatAnalysis>, head_b: Op
     }
 }
 
-pub fn assess_phrase(a: &BeatAnalysis, b: &BeatAnalysis, ratio: f32, bpm: f32, remaining_ms: u32, max_cue_ms: u32) -> Result<AutoMixPlan, &'static str> {
-    let tail = a.rhythm.as_ref().ok_or("missing_outgoing_rhythm")?;
-    let head = b.rhythm.as_ref().ok_or("missing_incoming_rhythm")?;
-    let meter = tail.meter.ok_or("missing_outgoing_meter")?;
-    if head.meter.is_none() { return Err("missing_incoming_meter"); }
-    if Some(meter) != head.meter { return Err("meter_mismatch"); }
-    let db_conf = tail.downbeat_confidence.unwrap_or(0.0).min(head.downbeat_confidence.unwrap_or(0.0));
-    if db_conf < 0.45 { return Err("low_downbeat_confidence"); }
-    if tail.meter_confidence.min(head.meter_confidence) < 0.35 { return Err("low_meter_confidence"); }
-    let phrase_conf = tail.phrase_confidence.unwrap_or(0.0).min(head.phrase_confidence.unwrap_or(0.0));
-    if phrase_conf < 0.40 { return Err("low_phrase_confidence"); }
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PhraseCandidateDiagnostic {
+    pub outgoing_cue_ms: u32,
+    pub incoming_cue_ms: u32,
+    pub overlap_duration_ms: i32,
+    pub local_tempo_a: Option<f32>,
+    pub local_tempo_b: Option<f32>,
+    pub bar_duration_a: f32,
+    pub bar_duration_b: f32,
+    pub beat_confidence: f32,
+    pub downbeat_confidence: f32,
+    pub meter_a: Option<u32>,
+    pub meter_b: Option<u32>,
+    pub phrase_boundary_a: bool,
+    pub phrase_boundary_b: bool,
+    pub section_role_a: Option<String>,
+    pub section_role_b: Option<String>,
+    pub vocal_activity_overlap: f32,
+    pub harmonic_compatibility: f32,
+    pub energy_compatibility: f32,
+    pub content_preservation: f32,
+    pub estimated_artifacts: f32,
+    pub score_components: HashMap<String, f32>,
+    pub accepted: bool,
+    pub rejection_reason: Option<String>,
+}
 
-    let max_safe_cue = max_cue_ms.min(7500);
-    let first_early_vocal = b.vocal_activity_profile.iter().position(|&v| v >= 0.58).filter(|&idx| idx <= 3);
-    let vocal_limit = first_early_vocal
-        .map(|idx| (b.leading_silence_ms + 1200).max(idx as u32 * 500 + 300))
-        .unwrap_or(max_safe_cue);
-    let cue_win_end = max_safe_cue.min(vocal_limit).max(b.leading_silence_ms);
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PhraseSearchDiagnostics {
+    pub pair_eligible: bool,
+    pub gate_rejection_reason: Option<String>,
+    pub candidates: Vec<PhraseCandidateDiagnostic>,
+    pub bpm_a: Option<f32>,
+    pub bpm_b: Option<f32>,
+    pub tempo_ratio: f32,
+    pub effective_bpm_b: Option<f32>,
+    pub octave_factor: f32,
+    pub beat_confidence_a: f32,
+    pub beat_confidence_b: f32,
+    pub downbeat_confidence_a: f32,
+    pub downbeat_confidence_b: f32,
+    pub meter_a: Option<u32>,
+    pub meter_b: Option<u32>,
+    pub meter_confidence_a: f32,
+    pub meter_confidence_b: f32,
+    pub phrase_confidence_a: f32,
+    pub phrase_confidence_b: f32,
+    pub tail_end_ms: u32,
+    pub effective_tail_end_ms: u32,
+    pub trailing_silence_ms: u32,
+    pub leading_silence_ms: u32,
+    pub natural_fade_ms: u32,
+    pub outgoing_downbeats_ms: Vec<u32>,
+    pub incoming_downbeats_ms: Vec<u32>,
+    pub outgoing_section_changes_ms: Vec<u32>,
+    pub incoming_section_rises_ms: Vec<u32>,
+    pub selected_plan_kind: Option<String>,
+    pub selected_blend_ms: u32,
+    pub selected_entry_skip_ms: u32,
+    pub selected_tempo_ratio: f32,
+}
 
-    let mut cues: Vec<u32> = head.section_rises_ms.iter().copied().filter(|&c| c >= b.leading_silence_ms && c <= cue_win_end).collect();
-    if let Some(&db0) = head.downbeats_ms.first()
-        && b.start_rms_db.unwrap_or(-60.0) >= -28.0
-        && db0 >= b.leading_silence_ms
-        && db0 <= cue_win_end.min(b.leading_silence_ms + 900)
-        && !cues.contains(&db0)
+struct OverlapMetrics {
+    total_cost: f32,
+    vocal_overlap_term: f32,
+    chroma_conflict_term: f32,
+    bass_conflict_term: f32,
+    rms_delta_term: f32,
+    vocal_activity_overlap: f32,
+    harmonic_compatibility: f32,
+    energy_compatibility: f32,
+    bass_clash: f32,
+}
+
+pub fn diagnose_phrase_search(
+    a: &BeatAnalysis,
+    b: &BeatAnalysis,
+    remaining_ms: u32,
+    max_cue_ms: u32,
+) -> PhraseSearchDiagnostics {
+    let matched = a.bpm.zip(b.bpm).and_then(|(ba, bb)| match_bpm_ratio(ba, bb));
+    let ratio = matched.map(|(r, _)| r).unwrap_or(1.0);
+    let eff_bpm = matched.map(|(_, e)| e).or(a.bpm).unwrap_or(0.0);
+    evaluate_phrase_search(a, b, ratio, a.bpm.unwrap_or(0.0), eff_bpm, remaining_ms, max_cue_ms, true)
+        .1
+        .expect("diagnostics requested")
+}
+
+pub fn assess_phrase(
+    a: &BeatAnalysis,
+    b: &BeatAnalysis,
+    ratio: f32,
+    bpm: f32,
+    remaining_ms: u32,
+    max_cue_ms: u32,
+) -> Result<AutoMixPlan, &'static str> {
+    let eff_bpm = b.bpm
+        .and_then(|bb| match_bpm_ratio(bpm, bb).map(|(_, e)| e))
+        .unwrap_or(bpm);
+    evaluate_phrase_search(a, b, ratio, bpm, eff_bpm, remaining_ms, max_cue_ms, false).0
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_phrase_search(
+    a: &BeatAnalysis,
+    b: &BeatAnalysis,
+    ratio: f32,
+    bpm_a: f32,
+    eff_bpm: f32,
+    remaining_ms: u32,
+    max_cue_ms: u32,
+    collect_diagnostics: bool,
+) -> (Result<AutoMixPlan, &'static str>, Option<PhraseSearchDiagnostics>) {
+    let raw_bpm_a = a.bpm;
+    let raw_bpm_b = b.bpm;
+    let octave_factor = if bpm_a > 0.0 && eff_bpm > 0.0 { eff_bpm / bpm_a } else { 1.0 };
+    let tail = a.rhythm.as_ref();
+    let head = b.rhythm.as_ref();
+    let meter_a = tail.and_then(|t| t.meter);
+    let meter_b = head.and_then(|h| h.meter);
+    let db_conf_a = tail.and_then(|t| t.downbeat_confidence).unwrap_or(0.0);
+    let db_conf_b = head.and_then(|h| h.downbeat_confidence).unwrap_or(0.0);
+    let meter_conf_a = tail.map(|t| t.meter_confidence).unwrap_or(0.0);
+    let meter_conf_b = head.map(|h| h.meter_confidence).unwrap_or(0.0);
+    let phrase_conf_a = tail.and_then(|t| t.phrase_confidence).unwrap_or(0.0);
+    let phrase_conf_b = head.and_then(|h| h.phrase_confidence).unwrap_or(0.0);
+
+    let tail_len_opt = u64::from(remaining_ms).checked_sub(a.slice_start_ms).map(|v| {
+        let len = v as u32;
+        if a.slice_start_ms == 0 { len.min(16_000) } else { len }
+    });
+    let tail_end = tail_len_opt.unwrap_or(0);
+    let active_tail_end = tail_end.saturating_sub(a.trailing_silence_ms);
+
+    let key_ok = a.key.as_ref().zip(b.key.as_ref()).is_none_or(|(ka, kb)| {
+        ka.confidence < 0.12 || kb.confidence < 0.12 || ka.is_compatible(kb)
+    });
+    let beat_elig_ok = a.confidence >= 0.65
+        && b.confidence >= 0.65
+        && a.rhythm.as_ref().and_then(|r| r.drift_percent).is_none_or(|d| d < 6.0)
+        && b.rhythm.as_ref().and_then(|r| r.drift_percent).is_none_or(|d| d < 6.0)
+        && key_ok
+        && raw_bpm_a.zip(raw_bpm_b).is_some_and(|(ba, bb)| match_bpm_ratio(ba, bb).is_some());
+
+    let bar_tempo_target = if bpm_a > 0.0 { bpm_a * octave_factor } else { eff_bpm };
+    let gate_reason: Option<&'static str> = if collect_diagnostics && !beat_elig_ok {
+        Some("beat_prerequisite_rejected")
+    } else if raw_bpm_a.is_none() || raw_bpm_b.is_none() || bpm_a <= 0.0 {
+        Some("missing_tempo")
+    } else if bar_tempo_target <= 0.0 || raw_bpm_b.is_some_and(|incoming| (incoming * ratio / bar_tempo_target - 1.0).abs() > 0.05) {
+        Some("different_bar_tempo")
+    } else if tail.is_none() {
+        Some("missing_outgoing_rhythm")
+    } else if head.is_none() {
+        Some("missing_incoming_rhythm")
+    } else if meter_a.is_none() {
+        Some("missing_outgoing_meter")
+    } else if meter_b.is_none() {
+        Some("missing_incoming_meter")
+    } else if meter_a != meter_b {
+        Some("meter_mismatch")
+    } else if db_conf_a.min(db_conf_b) < 0.45 {
+        Some("low_downbeat_confidence")
+    } else if meter_conf_a.min(meter_conf_b) < 0.35 {
+        Some("low_meter_confidence")
+    } else if phrase_conf_a.min(phrase_conf_b) < 0.40 {
+        Some("low_phrase_confidence")
+    } else if tail_len_opt.is_none() {
+        Some("outgoing_end_before_analysis_slice")
+    } else {
+        None
+    };
+
+    if (gate_reason.is_some() && !collect_diagnostics) || tail.is_none() || head.is_none() || raw_bpm_a.is_none() || raw_bpm_b.is_none() || bpm_a <= 0.0 {
+        let diag = if collect_diagnostics {
+            Some(PhraseSearchDiagnostics {
+                pair_eligible: false,
+                gate_rejection_reason: gate_reason.map(str::to_owned),
+                candidates: Vec::new(),
+                bpm_a: raw_bpm_a,
+                bpm_b: raw_bpm_b,
+                tempo_ratio: ratio,
+                effective_bpm_b: (eff_bpm > 0.0).then_some(eff_bpm),
+                octave_factor,
+                beat_confidence_a: a.confidence,
+                beat_confidence_b: b.confidence,
+                downbeat_confidence_a: db_conf_a,
+                downbeat_confidence_b: db_conf_b,
+                meter_a,
+                meter_b,
+                meter_confidence_a: meter_conf_a,
+                meter_confidence_b: meter_conf_b,
+                phrase_confidence_a: phrase_conf_a,
+                phrase_confidence_b: phrase_conf_b,
+                tail_end_ms: tail_end,
+                effective_tail_end_ms: active_tail_end,
+                trailing_silence_ms: a.trailing_silence_ms,
+                leading_silence_ms: b.leading_silence_ms,
+                natural_fade_ms: a.natural_fade_ms,
+                outgoing_downbeats_ms: tail.map(|t| t.downbeats_ms.clone()).unwrap_or_default(),
+                incoming_downbeats_ms: head.map(|h| h.downbeats_ms.clone()).unwrap_or_default(),
+                outgoing_section_changes_ms: tail.map(|t| t.section_changes_ms.clone()).unwrap_or_default(),
+                incoming_section_rises_ms: head.map(|h| h.section_rises_ms.clone()).unwrap_or_default(),
+                selected_plan_kind: None,
+                selected_blend_ms: 0,
+                selected_entry_skip_ms: 0,
+                selected_tempo_ratio: ratio,
+            })
+        } else {
+            None
+        };
+        return (Err(gate_reason.unwrap_or("missing_analysis")), diag);
+    }
+
+    let tail = tail.unwrap();
+    let head = head.unwrap();
+    let bpm_b_val = raw_bpm_b.unwrap();
+    let meter = meter_a.unwrap_or(4);
+    let tolerance = (a.beat_period_ms / 4).clamp(80, 180);
+    let max_cue = max_cue_ms.min(7500);
+    let bar_duration_a = meter as f32 * 60_000.0 / bpm_a;
+    let bar_duration_b = meter_b.unwrap_or(meter) as f32 * 60_000.0 / bpm_b_val;
+
+    let mut tail_bar_intervals: Vec<f32> = tail.downbeats_ms.windows(2)
+        .map(|w| w[1].saturating_sub(w[0]) as f32)
+        .filter(|&d| d >= bar_duration_a * 0.92 && d <= bar_duration_a * 1.08)
+        .collect();
+    let observed_bar_duration_a = if tail_bar_intervals.len() >= 2 {
+        let start = tail_bar_intervals.len().saturating_sub(4);
+        let mut recent = tail_bar_intervals.split_off(start);
+        recent.sort_by(|x, y| x.total_cmp(y));
+        recent[recent.len() / 2]
+    } else {
+        bar_duration_a
+    };
+
+    let last_audible_db = tail.downbeats_ms.iter().copied().filter(|&d| d <= active_tail_end).last();
+    let mut next_bar_after_snapped = active_tail_end;
+    let snapped_end = if let Some(last_db) = last_audible_db {
+        let mut pos = last_db as f32;
+        while ((pos + observed_bar_duration_a).round() as u32) <= active_tail_end {
+            pos += observed_bar_duration_a;
+        }
+        next_bar_after_snapped = (pos + observed_bar_duration_a).round() as u32;
+        pos.round() as u32
+    } else {
+        active_tail_end
+    };
+    let mut out_anchors: Vec<u32> = Vec::with_capacity(2);
+    if active_tail_end > 0 && next_bar_after_snapped.abs_diff(active_tail_end) <= tolerance {
+        out_anchors.push(active_tail_end);
+    }
+    if snapped_end > 0 && !out_anchors.contains(&snapped_end) {
+        out_anchors.push(snapped_end);
+    }
+    if active_tail_end > 0
+        && (active_tail_end.abs_diff(snapped_end) <= tolerance * 2
+            || next_bar_after_snapped.abs_diff(active_tail_end) <= tolerance * 2)
+        && !out_anchors.contains(&active_tail_end)
     {
-        cues.push(db0);
+        out_anchors.push(active_tail_end);
     }
-    if tail.section_changes_ms.is_empty() || (head.section_rises_ms.is_empty() && cues.is_empty()) {
-        return Err("missing_section_boundary");
+    let primary_out_end = out_anchors.first().copied().unwrap_or(active_tail_end);
+
+    let bar_multiples = [1u32, 2, 4, 8, 16, 32];
+    let nominal_spans: Vec<u32> = bar_multiples.iter().map(|&b| (b as f32 * bar_duration_a).round() as u32).collect();
+    let observed_spans: Vec<u32> = bar_multiples.iter().map(|&b| (b as f32 * observed_bar_duration_a).round() as u32).collect();
+
+    let local_tempo_near = |ev: &RhythmEvidence, ms: u32, fallback: f32| -> f32 {
+        if ev.local_tempo_bpm.is_empty() { return fallback; }
+        if ev.observed_beats_ms.len() < 5 {
+            return ev.local_tempo_bpm.iter().sum::<f32>() / ev.local_tempo_bpm.len() as f32;
+        }
+        let mut best_idx = 0usize;
+        let mut best_dist = u32::MAX;
+        for k in 0..ev.local_tempo_bpm.len() {
+            let beat_idx = (k * 2 + 2).min(ev.observed_beats_ms.len() - 1);
+            let d = ev.observed_beats_ms[beat_idx].abs_diff(ms);
+            if d < best_dist { best_dist = d; best_idx = k; }
+        }
+        ev.local_tempo_bpm[best_idx]
+    };
+
+    let role_near = |ev: &RhythmEvidence, ms: u32| -> Option<String> {
+        ev.section_boundaries.iter()
+            .min_by_key(|sb| sb.time_ms.abs_diff(ms))
+            .filter(|sb| sb.time_ms.abs_diff(ms) <= tolerance)
+            .map(|sb| format!("{:?}", sb.role).to_uppercase())
+    };
+
+    let beat_conf = a.confidence.min(b.confidence);
+    let db_conf = db_conf_a.min(db_conf_b);
+    let drift_penalty = (tail.drift_percent.unwrap_or(0.0).max(head.drift_percent.unwrap_or(0.0)) / 6.0).clamp(0.0, 1.0);
+    let stretch_penalty = ((ratio - 1.0).abs() / 0.04).clamp(0.0, 1.0);
+
+    struct RawCand {
+        diag: Option<PhraseCandidateDiagnostic>,
+        passed: bool,
+        duration: u32,
+        cue: u32,
+        out_end: u32,
     }
-    if cues.is_empty() { return Err("no_unprotected_cue_in"); }
+    let mut raw_cands: Vec<RawCand> = Vec::new();
+    let mut best_idx: Option<usize> = None;
+    let mut best_cost = f32::INFINITY;
+    let mut best_tuple = (0u32, 0u32, primary_out_end);
 
-    let tail_len = if a.slice_start_ms > 0 { remaining_ms.saturating_sub(a.slice_start_ms as u32) } else { remaining_ms.min(16000) };
-    let tol_ms = ((a.beat_period_ms as f32 * 0.45).round() as u32).max(150);
-    let cap_rem = if remaining_ms > 600 { remaining_ms - 500 } else { remaining_ms };
-    let mut best: Option<(u32, u32, f64)> = None;
+    for &out_cue in &tail.downbeats_ms {
+        let ssm_boundary_a = tail.section_changes_ms.iter().any(|&boundary| boundary.abs_diff(out_cue) <= tolerance);
+        let outro_win = a.natural_fade_ms.max((bar_duration_a * 4.0).round() as u32);
+        let pre_blocks = (out_cue / 500) as usize;
+        let has_pre_vocal = a.vocal_activity_profile.iter().take(pre_blocks).any(|&v| v >= 0.45);
+        let post_slice: Vec<f32> = a.vocal_activity_profile.iter().skip(pre_blocks).copied().collect();
+        let instr_tail = !post_slice.is_empty() && (post_slice.iter().sum::<f32>() / post_slice.len() as f32) < 0.35;
+        let instrumental_outro_a = out_cue >= active_tail_end.saturating_sub(outro_win)
+            && (a.natural_fade_ms >= 2000 || (has_pre_vocal && instr_tail));
+        let is_boundary_a = ssm_boundary_a || instrumental_outro_a;
+        let role_a = role_near(tail, out_cue).or_else(|| instrumental_outro_a.then(|| "INSTRUMENTAL_TAIL".to_owned()));
+        let local_temp_a = local_tempo_near(tail, out_cue, bpm_a);
 
-    for bars in [4u32, 8, 16, 32] {
-        let dur = (bars as f32 * meter as f32 * 60_000.0 / bpm).round() as u32;
-        if !(2400..=24000).contains(&dur) || dur > cap_rem { continue; }
-        let target_offset = tail_len.saturating_sub(dur);
-        let Some(&matched_b) = tail.section_changes_ms.iter().min_by_key(|&&b_ms| target_offset.abs_diff(b_ms)) else { continue };
-        let align_err = target_offset.abs_diff(matched_b) as f64;
-        if align_err > tol_ms as f64 { continue; }
-        for &cue in &cues {
-            let v_risk = if a.vocal_activity_profile.is_empty() || b.vocal_activity_profile.is_empty() {
-                a.vocal_activity_mean.min(b.vocal_activity_mean) as f64
-            } else {
-                let steps = (dur / 500).clamp(2, 16) as usize;
-                let mut sum = 0.0f64;
-                for k in 0..steps {
-                    let ia = ((target_offset as usize + k * 500) / 500).min(a.vocal_activity_profile.len() - 1);
-                    let ib = ((cue as usize + k * 500) / 500).min(b.vocal_activity_profile.len() - 1);
-                    sum += a.vocal_activity_profile[ia].min(b.vocal_activity_profile[ib]) as f64;
+        let mut chosen_out_end = primary_out_end;
+        let mut best_anchor_err = u32::MAX;
+        let mut best_bars_count = 4u32;
+        let mut best_anchor_dur = chosen_out_end as i64 - out_cue as i64;
+        for &anchor_end in &out_anchors {
+            if anchor_end <= out_cue { continue; }
+            let dur = anchor_end - out_cue;
+            for (idx, &bars) in bar_multiples.iter().enumerate() {
+                let nom_err = nominal_spans[idx].abs_diff(dur);
+                let obs_err = observed_spans[idx].abs_diff(dur);
+                let err = nom_err.min(obs_err);
+                if err < best_anchor_err || (err == best_anchor_err && anchor_end == snapped_end) {
+                    best_anchor_err = err;
+                    best_bars_count = bars;
+                    chosen_out_end = anchor_end;
+                    best_anchor_dur = dur as i64;
                 }
-                sum / steps as f64
+            }
+        }
+        let duration_i = best_anchor_dur;
+        let duration = duration_i.max(0) as u32;
+        let bar_err = best_anchor_err;
+        let span_pref_term = match best_bars_count {
+            4 | 8 => 0.00f32,
+            2 | 16 => 0.02f32,
+            _ => 0.06f32,
+        };
+
+        for &cue in &head.downbeats_ms {
+            let local_temp_b = local_tempo_near(head, cue, bpm_b_val);
+            let first_bar = head.downbeats_ms.first() == Some(&cue)
+                && cue <= b.leading_silence_ms.saturating_add(900);
+            let is_rise = head.section_rises_ms.iter().any(|&rise| rise.abs_diff(cue) <= tolerance);
+            let is_breakdown = head.section_boundaries.iter()
+                .any(|sb| sb.time_ms.abs_diff(cue) <= tolerance && sb.role == SectionRole::Breakdown);
+            let is_boundary_b = first_bar || is_rise || is_breakdown;
+            let role_b = role_near(head, cue).or_else(|| first_bar.then(|| "FIRST_BAR".to_owned()));
+            let audible_skip = cue.saturating_sub(b.leading_silence_ms);
+
+            let pre_cue_blocks = (cue / 500) as usize;
+            let has_svd = !b.svd_vocal_profile.is_empty();
+            let crossed_vocal = if audible_skip == 0 {
+                false
+            } else if has_svd {
+                b.svd_vocal_profile.iter().take(pre_cue_blocks).any(|&v| v >= 0.58)
+            } else if first_bar && audible_skip <= b.beat_period_ms.max(300).saturating_add(100).min(900) {
+                false
+            } else {
+                b.vocal_activity_profile.iter().take(pre_cue_blocks).any(|&v| v >= 0.58)
             };
-            let dur_bonus = if (4..=8).contains(&bars) { 0.15 } else { 0.05 };
-            let score = 1.0 - (align_err / tol_ms as f64) * 0.35 - v_risk * 0.65 - (cue as f64 / 10000.0) * 0.15 + dur_bonus;
-            if best.is_none_or(|(_, _, s)| score > s) {
-                best = Some((dur, cue, score));
+
+            let pre_cue_steps = if b.structural_step_ms > 0 { (cue / b.structural_step_ms) as usize } else { 0 };
+            let crossed_music = b.structural_step_ms > 0 && b.structural_features.chunks_exact(16)
+                .take(pre_cue_steps).any(|w| w[15] > -35.0);
+            let content_protected_skip = audible_skip > 0 && (crossed_vocal || (audible_skip > 900 &&
+                (crossed_music || b.structural_features.is_empty())));
+
+            let err_term = 0.25 * bar_err as f32 / tolerance as f32;
+            let skip_term = 0.15 * audible_skip as f32 / 7500.0;
+            let local_tempo_delta = (local_temp_b * ratio / (local_temp_a * octave_factor) - 1.0).abs();
+            let local_tempo_term = (local_tempo_delta * 2.0).clamp(0.0, 0.2);
+
+            let cand_reject: Option<&'static str> = if let Some(gr) = gate_reason {
+                Some(gr)
+            } else if duration_i < 2400 {
+                Some("duration_below_2400ms")
+            } else if duration_i > 24000 {
+                Some("duration_above_24000ms")
+            } else if !is_boundary_a {
+                Some("outgoing_cue_not_section_boundary")
+            } else if bar_err > tolerance {
+                Some("duration_not_bar_multiple")
+            } else if cue < b.leading_silence_ms {
+                Some("incoming_cue_in_leading_silence")
+            } else if cue > max_cue {
+                Some("incoming_cue_exceeds_buffer")
+            } else if !is_boundary_b {
+                Some("incoming_cue_not_section_rise_or_first_bar")
+            } else if content_protected_skip && crossed_vocal {
+                Some("incoming_skip_crosses_vocal")
+            } else if content_protected_skip {
+                Some("incoming_skip_crosses_music")
+            } else {
+                None
+            };
+
+            let passed = cand_reject.is_none();
+            if !passed && !collect_diagnostics { continue; }
+
+            let metrics = if duration > 0 {
+                phrase_overlap_metrics(a, b, out_cue, cue, duration.min(24_000), ratio, key_ok)
+            } else {
+                OverlapMetrics {
+                    total_cost: 0.0, vocal_overlap_term: 0.0, chroma_conflict_term: 0.0,
+                    bass_conflict_term: 0.0, rms_delta_term: 0.0, vocal_activity_overlap: 0.0,
+                    harmonic_compatibility: if key_ok { 1.0 } else { 0.0 }, energy_compatibility: 0.5, bass_clash: 0.0,
+                }
+            };
+            let total_cost = metrics.total_cost + err_term + skip_term + span_pref_term + local_tempo_term;
+
+            if collect_diagnostics {
+                let content_pres = if content_protected_skip { 0.0 } else { (1.0 - audible_skip as f32 / 7500.0).clamp(0.0, 1.0) };
+                let artifacts = (0.45 * stretch_penalty + 0.30 * drift_penalty + 0.25 * metrics.bass_clash).clamp(0.0, 1.0);
+                let mut score_map = HashMap::new();
+                score_map.insert("vocalOverlapTerm".into(), metrics.vocal_overlap_term);
+                score_map.insert("chromaConflictTerm".into(), metrics.chroma_conflict_term);
+                score_map.insert("bassConflictTerm".into(), metrics.bass_conflict_term);
+                score_map.insert("rmsDeltaTerm".into(), metrics.rms_delta_term);
+                score_map.insert("barDurationErrorTerm".into(), err_term);
+                score_map.insert("audibleSkipTerm".into(), skip_term);
+                score_map.insert("spanPreferenceTerm".into(), span_pref_term);
+                score_map.insert("localTempoTerm".into(), local_tempo_term);
+                score_map.insert("totalCost".into(), total_cost);
+                score_map.insert("barDurationErrorMs".into(), bar_err as f32);
+                score_map.insert("audibleSkipMs".into(), audible_skip as f32);
+                score_map.insert("matchedBarsA".into(), best_bars_count as f32);
+                score_map.insert("outAnchorEndMs".into(), chosen_out_end as f32);
+
+                let diag = PhraseCandidateDiagnostic {
+                    outgoing_cue_ms: out_cue,
+                    incoming_cue_ms: cue,
+                    overlap_duration_ms: duration_i as i32,
+                    local_tempo_a: Some(local_temp_a),
+                    local_tempo_b: Some(local_temp_b),
+                    bar_duration_a,
+                    bar_duration_b,
+                    beat_confidence: beat_conf,
+                    downbeat_confidence: db_conf,
+                    meter_a,
+                    meter_b,
+                    phrase_boundary_a: is_boundary_a,
+                    phrase_boundary_b: is_boundary_b,
+                    section_role_a: role_a.clone(),
+                    section_role_b: role_b.clone(),
+                    vocal_activity_overlap: metrics.vocal_activity_overlap,
+                    harmonic_compatibility: metrics.harmonic_compatibility,
+                    energy_compatibility: metrics.energy_compatibility,
+                    content_preservation: content_pres,
+                    estimated_artifacts: artifacts,
+                    score_components: score_map,
+                    accepted: false,
+                    rejection_reason: cand_reject.map(str::to_owned),
+                };
+                let idx = raw_cands.len();
+                raw_cands.push(RawCand { diag: Some(diag), passed, duration, cue, out_end: chosen_out_end });
+                if passed && total_cost < best_cost {
+                    best_cost = total_cost;
+                    best_idx = Some(idx);
+                    best_tuple = (duration, cue, chosen_out_end);
+                }
+            } else if passed && total_cost < best_cost {
+                best_cost = total_cost;
+                best_idx = Some(0);
+                best_tuple = (duration, cue, chosen_out_end);
             }
         }
     }
-    let (dur, cue, _) = best.ok_or("no_aligned_section_within_buffer")?;
-    Ok(AutoMixPlan {
-        kind: MixPlanKind::PhraseMix,
-        blend_ms: dur,
-        entry_skip_ms: cue,
-        initial_tempo_ratio: ratio,
-        effective_b_bpm: Some(bpm),
-        matched: true,
-    })
+
+    let plan = if best_idx.is_some() && gate_reason.is_none() {
+        Some(AutoMixPlan {
+            kind: MixPlanKind::PhraseMix,
+            blend_ms: best_tuple.0,
+            entry_skip_ms: best_tuple.1,
+            initial_tempo_ratio: ratio,
+            effective_b_bpm: Some(if eff_bpm > 0.0 { eff_bpm } else { bpm_a }),
+            matched: true,
+        })
+    } else {
+        None
+    };
+    let effective_reason = gate_reason.or_else(|| if plan.is_none() { Some("no_aligned_section_within_buffer") } else { None });
+    let diag = if collect_diagnostics {
+        let final_cands = raw_cands.into_iter().enumerate().map(|(idx, item)| {
+            let mut d = item.diag.unwrap();
+            if Some(idx) == best_idx && gate_reason.is_none() {
+                d.accepted = true;
+                d.rejection_reason = None;
+            } else if item.passed {
+                d.accepted = false;
+                d.rejection_reason = Some("outscored_by_better_candidate".into());
+            }
+            d
+        }).collect();
+        Some(PhraseSearchDiagnostics {
+            pair_eligible: gate_reason.is_none(),
+            gate_rejection_reason: effective_reason.map(str::to_owned),
+            candidates: final_cands,
+            bpm_a: raw_bpm_a,
+            bpm_b: raw_bpm_b,
+            tempo_ratio: ratio,
+            effective_bpm_b: (eff_bpm > 0.0).then_some(eff_bpm),
+            octave_factor,
+            beat_confidence_a: a.confidence,
+            beat_confidence_b: b.confidence,
+            downbeat_confidence_a: db_conf_a,
+            downbeat_confidence_b: db_conf_b,
+            meter_a,
+            meter_b,
+            meter_confidence_a: meter_conf_a,
+            meter_confidence_b: meter_conf_b,
+            phrase_confidence_a: phrase_conf_a,
+            phrase_confidence_b: phrase_conf_b,
+            tail_end_ms: tail_end,
+            effective_tail_end_ms: best_tuple.2,
+            trailing_silence_ms: a.trailing_silence_ms,
+            leading_silence_ms: b.leading_silence_ms,
+            natural_fade_ms: a.natural_fade_ms,
+            outgoing_downbeats_ms: tail.downbeats_ms.clone(),
+            incoming_downbeats_ms: head.downbeats_ms.clone(),
+            outgoing_section_changes_ms: tail.section_changes_ms.clone(),
+            incoming_section_rises_ms: head.section_rises_ms.clone(),
+            selected_plan_kind: plan.map(|p| format!("{:?}", p.kind)),
+            selected_blend_ms: plan.map(|p| p.blend_ms).unwrap_or(0),
+            selected_entry_skip_ms: plan.map(|p| p.entry_skip_ms).unwrap_or(0),
+            selected_tempo_ratio: plan.map(|p| p.initial_tempo_ratio).unwrap_or(ratio),
+        })
+    } else {
+        None
+    };
+
+    (match (plan, effective_reason) {
+        (Some(p), _) => Ok(p),
+        (None, Some(err)) => Err(err),
+        (None, None) => Err("no_aligned_section_within_buffer"),
+    }, diag)
+}
+
+// Lower is better. These are ranking heuristics over local analysis, never a
+// measurement of output audio or a listener rating.
+fn phrase_overlap_cost(a: &BeatAnalysis, b: &BeatAnalysis, out_cue: u32, cue: u32, duration: u32, ratio: f32) -> f32 {
+    phrase_overlap_metrics(a, b, out_cue, cue, duration, ratio, true).total_cost
+}
+
+fn phrase_overlap_metrics(
+    a: &BeatAnalysis,
+    b: &BeatAnalysis,
+    out_cue: u32,
+    cue: u32,
+    duration: u32,
+    ratio: f32,
+    key_compatible: bool,
+) -> OverlapMetrics {
+    fn window(analysis: &BeatAnalysis, ms: u32) -> Option<&[f32]> {
+        let index = (ms.checked_div(analysis.structural_step_ms)? as usize) * 16;
+        analysis.structural_features.get(index..index + 16)
+    }
+
+    let mut vocal_term = 0.0f32;
+    let mut chroma_term = 0.0f32;
+    let mut bass_term = 0.0f32;
+    let mut rms_term = 0.0f32;
+    let mut raw_vocal = 0.0f32;
+    let mut raw_chroma_sum = 0.0f32;
+    let mut chroma_samples = 0usize;
+    let mut raw_rms_diff = 0.0f32;
+    let mut rms_samples = 0usize;
+    let mut raw_bass = 0.0f32;
+
+    for sample in 0..12 {
+        let t = (sample as f32 + 0.5) / 12.0;
+        let elapsed = duration as f32 * t;
+        let at = out_cue + elapsed as u32;
+        let bt = cue + (elapsed * ratio) as u32;
+        let vocal_a = a.vocal_activity_profile.get((at / 500) as usize).copied().unwrap_or(a.vocal_activity_mean);
+        let vocal_b = b.vocal_activity_profile.get((bt / 500) as usize).copied().unwrap_or(b.vocal_activity_mean);
+        let overlap = 4.0 * t * (1.0 - t);
+        let v_min = vocal_a.min(vocal_b);
+        raw_vocal += v_min;
+        vocal_term += 0.65 * overlap * v_min;
+        if let (Some(x), Some(y)) = (window(a, at), window(b, bt)) {
+            let dot: f32 = x[..12].iter().zip(y).map(|(l, r)| l * r).sum();
+            let norm = |w: &[f32]| w[..12].iter().map(|v| v * v).sum::<f32>();
+            let magnitude = (norm(x) * norm(y)).sqrt();
+            if magnitude > 1e-6 {
+                let sim = (dot / magnitude).clamp(0.0, 1.0);
+                raw_chroma_sum += sim;
+                chroma_samples += 1;
+                chroma_term += 0.22 * overlap * (1.0 - sim);
+            }
+            let b_min = x[12].min(y[12]);
+            raw_bass += b_min;
+            bass_term += 0.15 * overlap * b_min;
+            let rms_diff = (x[15] - y[15]).abs();
+            raw_rms_diff += rms_diff;
+            rms_samples += 1;
+            rms_term += 0.12 * overlap * (rms_diff / 18.0).min(1.0);
+        }
+    }
+    let v_mean = vocal_term / 12.0;
+    let c_mean = chroma_term / 12.0;
+    let b_mean = bass_term / 12.0;
+    let r_mean = rms_term / 12.0;
+    let chroma_compat = if chroma_samples > 0 { raw_chroma_sum / chroma_samples as f32 } else { 0.7 };
+    let harmonic_compat = if key_compatible { chroma_compat } else { chroma_compat * 0.25 };
+    let energy_compat = if rms_samples > 0 {
+        (1.0 - (raw_rms_diff / rms_samples as f32) / 18.0).clamp(0.0, 1.0)
+    } else if let (Some(out_db), Some(in_db)) = (a.end_rms_db, b.start_rms_db) {
+        (1.0 - (out_db - in_db).abs() / 18.0).clamp(0.0, 1.0)
+    } else {
+        0.5
+    };
+    OverlapMetrics {
+        total_cost: v_mean + c_mean + b_mean + r_mean,
+        vocal_overlap_term: v_mean,
+        chroma_conflict_term: c_mean,
+        bass_conflict_term: b_mean,
+        rms_delta_term: r_mean,
+        vocal_activity_overlap: (raw_vocal / 12.0).clamp(0.0, 1.0),
+        harmonic_compatibility: harmonic_compat.clamp(0.0, 1.0),
+        energy_compatibility: energy_compat,
+        bass_clash: (raw_bass / 12.0).clamp(0.0, 1.0),
+    }
 }
 
 fn select_best_fallback_plan(
@@ -1339,26 +1922,44 @@ pub fn plan_automix(
                 && let (Some(bpm_a), Some(bpm_b)) = (a.bpm, b.bpm)
                 && let Some((ratio, eff_bpm)) = match_bpm_ratio(bpm_a, bpm_b)
             {
-                if let Ok(phrase_plan) = assess_phrase(a, b, ratio, eff_bpm, remaining_a_ms, head_b_max_seek_ms) {
+                if let (Ok(phrase_plan), _) = evaluate_phrase_search(a, b, ratio, bpm_a, eff_bpm, remaining_a_ms, head_b_max_seek_ms, false) {
                     return phrase_plan;
                 }
-                let base_ms = automix_transition_ms(8_000, natural_fade, Some(eff_bpm));
-                let period = b.beat_period_ms.clamp(1, 1000);
+                let base_ms = automix_transition_ms(8_000, natural_fade, Some(bpm_a));
+                let period = b.beat_period_ms.max(1);
                 let phase_nudge = (b.beat_phase_ms % period + period - silence_skip % period) % period;
-                let entry_skip_ms = silence_skip.saturating_add(phase_nudge).min(head_b_max_seek_ms);
-                return AutoMixPlan {
-                    kind: MixPlanKind::BeatMatch,
-                    blend_ms: cap_blend(base_ms),
-                    entry_skip_ms,
-                    initial_tempo_ratio: ratio,
-                    effective_b_bpm: Some(eff_bpm),
-                    matched: true,
-                };
+                let entry_skip_ms = silence_skip.saturating_add(phase_nudge);
+                if b.beat_period_ms > 0 && entry_skip_ms <= head_b_max_seek_ms {
+                    return AutoMixPlan {
+                        kind: MixPlanKind::BeatMatch,
+                        blend_ms: cap_blend(base_ms),
+                        entry_skip_ms,
+                        initial_tempo_ratio: ratio,
+                        effective_b_bpm: Some(eff_bpm),
+                        matched: true,
+                    };
+                }
             }
 
             select_best_fallback_plan(tail_a, head_b, silence_skip, natural_fade, remaining_a_ms)
         }
     }
+}
+
+/// First beat at or after the outgoing song clock. The small tolerance absorbs
+/// decoder/resampler read-ahead when a deck is attached on the beat.
+pub fn outgoing_mix_beat(tail: &BeatAnalysis, position_ms: u64) -> Option<u64> {
+    let period = 60_000.0 / f64::from(tail.bpm.filter(|bpm| *bpm > 0.0)?);
+    let origin = tail.slice_start_ms + u64::from(tail.beat_phase_ms);
+    let elapsed = position_ms.saturating_sub(origin) as f64;
+    let phase = elapsed % period;
+    Some(if position_ms < origin {
+        origin
+    } else if phase <= 12.0 {
+        position_ms
+    } else {
+        position_ms + (period - phase).round() as u64
+    })
 }
 
 /// Lightweight 3-band spectral + decimated 12-bin Goertzel chroma structural tracker matching Kotlin.
@@ -1382,7 +1983,7 @@ pub struct SpectralVocalTracker {
     total_high_e: f64,
     vocal_blocks: Vec<f32>,
     structural_features: Vec<f32>,
-    prev_mid_ratio: f32,
+    prev_mid_ratio: Option<f32>,
 }
 
 pub struct SpectralSummary {
@@ -1424,7 +2025,7 @@ impl SpectralVocalTracker {
             total_high_e: 0.0,
             vocal_blocks: Vec::with_capacity(32),
             structural_features: Vec::with_capacity(32 * 16),
-            prev_mid_ratio: 0.0,
+            prev_mid_ratio: None,
         }
     }
 
@@ -1456,8 +2057,8 @@ impl SpectralVocalTracker {
         let mid_r = (self.block_mid_e / total) as f32;
         let low_r = (self.block_low_e / total) as f32;
         let high_r = (self.block_high_e / total) as f32;
-        let mod_flux = (mid_r - self.prev_mid_ratio).abs();
-        self.prev_mid_ratio = mid_r;
+        let mod_flux = self.prev_mid_ratio.map_or(0.0, |prev| (mid_r - prev).abs());
+        self.prev_mid_ratio = Some(mid_r);
         self.vocal_blocks.push((mid_r * 1.15 - low_r * 0.35 + mod_flux * 0.8).clamp(0.0, 1.0));
         if self.structural_features.len() < 64 * 16 {
             let mut c_e = [0.0f64; 12];
@@ -1940,18 +2541,13 @@ pub fn automix_gains(p: f32) -> (f32, f32) {
     (angle.cos() * headroom, angle.sin() * headroom)
 }
 
-/// Deck B playback speed multiplier over normalized transition progress `p` `[0..=1]`.
-/// Holds `initial_ratio` while deck A's beat dominates (`p <= 0.55`), then glides smoothly to `1.0`.
-pub fn automix_tempo_at(p: f32, initial_ratio: f32) -> f32 {
+/// Return to the original tempo after the outgoing deck has faded out.
+pub fn automix_recovery_tempo_at(p: f32, initial_ratio: f32) -> f32 {
     let r = initial_ratio.clamp(0.96, 1.04);
     if (r - 1.0).abs() < 0.002 {
         return 1.0;
     }
-    let t = p.clamp(0.0, 1.0);
-    if t <= 0.55 {
-        return r;
-    }
-    let u = ((t - 0.55) / 0.45).clamp(0.0, 1.0);
+    let u = p.clamp(0.0, 1.0);
     let smooth = u * u * (3.0 - 2.0 * u);
     r + (1.0 - r) * smooth
 }
@@ -2071,6 +2667,23 @@ mod tests {
     }
 
     #[test]
+    fn automix_aligns_noninteger_tempo_on_the_outgoing_song_clock() {
+        let bpm = 123.7;
+        let period = 60_000.0_f64 / bpm;
+        let mut flux = vec![0.0; 2990];
+        for beat in 0..60 {
+            let window = ((130.0 + f64::from(beat) * period) / 10.0).round() as usize;
+            flux[window] = 1.0;
+        }
+        let (estimated, confidence, phase) = estimate_bpm_with_confidence(&flux, 10);
+        assert!(confidence >= 0.65, "{confidence}");
+        let tail = BeatAnalysis { bpm: estimated, beat_phase_ms: phase, slice_start_ms: 90_000, ..Default::default() };
+        let expected = 90_130 + (55.0 * period).round() as u64;
+        let actual = outgoing_mix_beat(&tail, expected - 130).unwrap();
+        assert!(expected.abs_diff(actual) <= 26, "estimated {estimated:?} BPM, expected {expected}, got {actual}");
+    }
+
+    #[test]
     fn automix_plans_beatmatch_halftime_fallback_and_gapless() {
         let tail_122 = BeatAnalysis {
             bpm: Some(122.0),
@@ -2098,6 +2711,8 @@ mod tests {
         assert!(p.matched);
         assert!((p.initial_tempo_ratio - (122.0 / 126.0)).abs() < 0.002);
         assert_eq!(p.entry_skip_ms, 626);
+        let unbuffered_cue = plan_automix(TransitionMode::AutoMix, 6, false, false, false, Some(&tail_122), Some(&head_126), 16_000, 625);
+        assert!(!unbuffered_cue.matched);
 
         // Half-time / double-time: 140 BPM tail -> 71 BPM head => 70 / 71 ≈ 0.986.
         let tail_140 = BeatAnalysis { bpm: Some(140.0), confidence: 0.7, ..tail_122.clone() };
@@ -2129,10 +2744,10 @@ mod tests {
         // Overlap headroom reduces midpoint sum below unattenuated sqrt(2) ≈ 1.414.
         assert!(ga_mid + gb_mid < 1.25);
 
-        assert!((automix_tempo_at(0.30, 1.03) - 1.03).abs() < 1e-5);
-        let mid_glide = automix_tempo_at(0.775, 1.03);
+        assert!((automix_recovery_tempo_at(0.0, 1.03) - 1.03).abs() < 1e-5);
+        let mid_glide = automix_recovery_tempo_at(0.5, 1.03);
         assert!(mid_glide < 1.03 && mid_glide > 1.0);
-        assert!((automix_tempo_at(1.0, 1.03) - 1.0).abs() < 1e-5);
+        assert!((automix_recovery_tempo_at(1.0, 1.03) - 1.0).abs() < 1e-5);
     }
 
     #[test]
@@ -2209,6 +2824,32 @@ mod tests {
         let plan = plan_automix(TransitionMode::AutoMix, 5, false, false, false, Some(&tail_a), Some(&head_b), 12_000, 8_000);
         assert_eq!(plan.kind, MixPlanKind::PhraseMix);
         assert_eq!(plan.blend_ms, 6000); // 4 bars of 3/4 @ 120 BPM = 6000 ms
+    }
+
+    #[test]
+    fn phrase_search_prefers_a_downbeat_with_less_vocal_overlap() {
+        let evidence = RhythmEvidence {
+            meter: Some(4), meter_confidence: 0.9, downbeat_confidence: Some(0.9),
+            phrase_confidence: Some(0.9), ..Default::default()
+        };
+        let a = BeatAnalysis {
+            bpm: Some(120.0), beat_period_ms: 500, slice_start_ms: 100_000,
+            rhythm: Some(RhythmEvidence {
+                downbeats_ms: vec![0, 8_000], section_changes_ms: vec![60, 8_070],
+                ..evidence.clone()
+            }),
+            vocal_activity_profile: (0..32).map(|i| if i < 16 { 0.9 } else { 0.0 }).collect(),
+            ..Default::default()
+        };
+        let b = BeatAnalysis {
+            bpm: Some(120.0), beat_period_ms: 500,
+            rhythm: Some(RhythmEvidence { downbeats_ms: vec![0, 4_000], section_rises_ms: vec![4_000], ..evidence }),
+            vocal_activity_profile: vec![0.8; 32],
+            ..Default::default()
+        };
+        let best = assess_phrase(&a, &b, 1.0, 120.0, 116_000, 8_000).unwrap();
+        assert_eq!((best.blend_ms, best.entry_skip_ms), (8_000, 0));
+        assert_eq!(assess_phrase(&a, &b, 1.0, 120.0, 16_000, 8_000), Err("outgoing_end_before_analysis_slice"));
     }
 
     #[test]

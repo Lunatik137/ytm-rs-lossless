@@ -1,0 +1,93 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "AutoMix evaluator exchange v1",
+  "oneOf": [
+    {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/request"}},
+    {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/response"}}
+  ],
+  "$defs": {
+    "id": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "score": {"type": "number", "minimum": 0, "maximum": 1},
+    "frame": {"type": "integer", "minimum": 0},
+    "span": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["start_frame", "end_frame"],
+      "properties": {
+        "start_frame": {"$ref": "#/$defs/frame"},
+        "end_frame": {"$ref": "#/$defs/frame"}
+      }
+    },
+    "audio": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["path", "sample_rate_hz", "channels", "frames", "format"],
+      "properties": {
+        "path": {"type": "string", "pattern": "^audio/[a-zA-Z0-9-]+[.]wav$"},
+        "sample_rate_hz": {"type": "integer", "minimum": 1},
+        "channels": {"const": 2},
+        "frames": {"type": "integer", "minimum": 1},
+        "format": {"const": "wav_float32_le"}
+      }
+    },
+    "request": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version", "candidate_id", "capture_type", "source_a", "source_b",
+        "source_a_excerpt_start_ms", "source_b_excerpt_start_ms", "render",
+        "mix_out_source_ms", "mix_in_source_ms", "before", "transition", "after"
+      ],
+      "properties": {
+        "schema_version": {"const": 1},
+        "candidate_id": {"$ref": "#/$defs/id"},
+        "capture_type": {"enum": ["offline_production_dsp_primitives", "windows_wasapi", "android_audio_track"]},
+        "source_a": {"$ref": "#/$defs/audio"},
+        "source_b": {"$ref": "#/$defs/audio"},
+        "source_a_excerpt_start_ms": {"$ref": "#/$defs/frame"},
+        "source_b_excerpt_start_ms": {"$ref": "#/$defs/frame"},
+        "render": {"$ref": "#/$defs/audio"},
+        "mix_out_source_ms": {"$ref": "#/$defs/frame"},
+        "mix_in_source_ms": {"$ref": "#/$defs/frame"},
+        "before": {"$ref": "#/$defs/span"},
+        "transition": {"$ref": "#/$defs/span"},
+        "after": {"$ref": "#/$defs/span"}
+      }
+    },
+    "response": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version", "candidate_id", "evaluator_type", "model_version", "technical_pass",
+        "musical_quality", "dimension_scores", "pairwise_preferences", "confidence",
+        "uncertainty", "failure_timestamps_s", "diagnostic_evidence", "recommended_changes"
+      ],
+      "properties": {
+        "schema_version": {"const": 1},
+        "candidate_id": {"$ref": "#/$defs/id"},
+        "evaluator_type": {"const": "learned"},
+        "model_version": {"type": "string", "minLength": 1},
+        "technical_pass": {"type": "boolean"},
+        "musical_quality": {"$ref": "#/$defs/score"},
+        "dimension_scores": {"type": "object", "additionalProperties": {"$ref": "#/$defs/score"}},
+        "pairwise_preferences": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["other_candidate_id", "probability_preferred"],
+            "properties": {
+              "other_candidate_id": {"$ref": "#/$defs/id"},
+              "probability_preferred": {"$ref": "#/$defs/score"}
+            }
+          }
+        },
+        "confidence": {"$ref": "#/$defs/score"},
+        "uncertainty": {"$ref": "#/$defs/score"},
+        "failure_timestamps_s": {"type": "array", "items": {"type": "number", "minimum": 0}},
+        "diagnostic_evidence": {"type": "array"},
+        "recommended_changes": {"type": "array"}
+      }
+    }
+  }
+}
