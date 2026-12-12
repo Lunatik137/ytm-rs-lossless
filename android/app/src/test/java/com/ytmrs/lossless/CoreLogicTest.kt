@@ -18,6 +18,58 @@ import java.io.File
 import java.nio.file.Files
 
 class CoreLogicTest {
+    @org.junit.Test
+    fun playbackAndOfflineInterpolationHonorNonUniformKeyframePositions() {
+        val base = com.ytmrs.lossless.player.AutoMixStrategies.buildStrategyTimeline(
+            com.ytmrs.lossless.player.DjStrategy.BASS_HANDOFF, null, null
+        ).copy(eligible = true)
+        val first = base.sampledCurve.first().copy(tempoRatio = 1f)
+        val last = base.sampledCurve.last().copy(tempoRatio = 1f)
+        val knot = first.copy(normT = 0.25f, tempoRatio = 1.06f)
+        val timeline = base.copy(sampledCurve = listOf(first, knot, last))
+        assertTrue(com.ytmrs.lossless.player.PlaybackAutomation.supports(timeline))
+        val playback = com.ytmrs.lossless.player.PlaybackAutomation(timeline, 401, 48_000, 2)
+        assertEquals(1.06f, playback.tempoAt(100), 0.000001f)
+        assertEquals(1.04f, playback.tempoAt(200), 0.000001f)
+        for (frame in 0L..400L) {
+            assertEquals(
+                com.ytmrs.lossless.player.AutoMixAutomation.evaluateKeyframeAt(timeline, frame / 400f).tempoRatio,
+                playback.tempoAt(frame), 0.000001f
+            )
+        }
+        assertFalse(com.ytmrs.lossless.player.PlaybackAutomation.supports(
+            timeline.copy(sampledCurve = listOf(first, knot, knot, last))
+        ))
+        assertFalse(com.ytmrs.lossless.player.PlaybackAutomation.supports(
+            timeline.copy(sampledCurve = listOf(first, knot.copy(gainA = Float.NaN), last))
+        ))
+    }
+    @org.junit.Test
+    fun wsolaDrainsAllUnityFramesAfterEndOfInput() {
+        val channels = 2
+        val frames = 5_321
+        val input = FloatArray(frames * channels) { index ->
+            (index % 89 - 44) / 100f
+        }
+        val output = FloatArray(input.size)
+        val stretcher = com.ytmrs.lossless.player.WsolaTimeStretcher(44_100, channels)
+        assertEquals(frames, stretcher.pushInput(input, 0, frames))
+
+        var written = stretcher.pullOutput(output, 0, 256)
+        assertTrue(written > 0)
+        stretcher.finishInput()
+        while (written < frames) {
+            val produced = stretcher.pullOutput(output, written, minOf(256, frames - written))
+            if (produced == 0) break
+            written += produced
+        }
+
+        assertEquals(frames, written)
+        assertEquals(0, stretcher.pullOutput(FloatArray(channels), 0, 1))
+        for (index in input.indices) {
+            assertEquals(input[index], output[index], 0.000001f)
+        }
+    }
 
     @Test
     fun validatesFlacStreamInfoBeforeReportingHiRes() {

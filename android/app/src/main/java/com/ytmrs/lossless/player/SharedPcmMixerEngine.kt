@@ -55,7 +55,9 @@ internal class SharedPcmMixerEngine(
         val vocalDuckDb: Float,
         val outgoingTrimGain: Float,
         val incomingTrimGain: Float,
-        val echoOut: Boolean = false
+        val echoOut: Boolean = false,
+        val automation: PlaybackAutomation? = null,
+        val protectVocals: Boolean = true
     )
 
     internal inner class DeckSlot(val index: Int) {
@@ -68,6 +70,7 @@ internal class SharedPcmMixerEngine(
         @Volatile var prerollTargetFrames: Int = 72_000
         @Volatile var trimLeadingInFrames: Long = 0L
         val framesConsumedIn = AtomicLong(0L)
+        @Volatile var outputDrained = false
         val framesRenderedOut = AtomicLong(0L)
 
         // Pipeline stages owned/reconfigured under deckLock before consumption.
@@ -84,6 +87,7 @@ internal class SharedPcmMixerEngine(
             basePtsUs = Long.MIN_VALUE
             trimLeadingInFrames = 0L
             framesConsumedIn.set(0L)
+            outputDrained = false
             framesRenderedOut.set(0L)
             prerollTargetFrames = (inRate * 3 / 2).coerceIn(16_384, 192_000)
             ring.reset()
@@ -103,6 +107,7 @@ internal class SharedPcmMixerEngine(
             basePtsUs = Long.MIN_VALUE
             trimLeadingInFrames = 0L
             framesConsumedIn.set(0L)
+            outputDrained = false
             framesRenderedOut.set(0L)
             ring.reset()
             resampler?.reset()
@@ -145,6 +150,7 @@ internal class SharedPcmMixerEngine(
     private val minRingOccupancyFrames = AtomicInteger(Int.MAX_VALUE)
     private var lastTrackUnderrunCount = 0
     private val masterFrameClock = AtomicLong(0L)
+    private val outputTimestamp = ThreadLocal.withInitial { AudioTimestamp() }
     @Volatile private var postMixRecoveryStartFrame = 0L
     @Volatile private var postMixRecoveryFrames = 0L
     @Volatile private var postMixStartRatio = 1.0f
@@ -163,6 +169,8 @@ internal class SharedPcmMixerEngine(
     private val outBlock = FloatArray(BLOCK_FRAMES * CHANNELS)
     private val outShortBlock = ShortArray(BLOCK_FRAMES * CHANNELS)
     private val silenceScratch = FloatArray(BLOCK_FRAMES * CHANNELS)
+    private var automationStageIndex = 0
+    private var renderedAutomation: PlaybackAutomation? = null
     private var microRampGain = 1.0f
     private var lastWasPlaying = false
 
@@ -204,6 +212,24 @@ internal class SharedPcmMixerEngine(
     }
     fun sessionId(): Int = audioSessionId
     fun isMixing(): Boolean = activeSchedule != null
+
+    fun shouldDeferBackgroundAudioWork(): Boolean {
+        if (!playingFlag.get()) return false
+        if (activeSchedule != null) return true
+
+        val currentSlot = activeSlotIndex
+        val active = slots[currentSlot]
+        val incoming = slots[1 - currentSlot]
+        val preparing = incoming.role == DeckRole.STANDBY_PREROLL && !incoming.ring.isEos() &&
+            incoming.ring.availableToRead() < incoming.prerollTargetFrames
+        if (preparing) return true
+        if (active.ring.isEos()) return false
+
+        // Express the reserve in output time so the same threshold applies at every user speed.
+        val reserveFrames = (active.inRate * 0.75f * playbackSpeed).roundToInt()
+            .coerceAtMost(active.ring.capacityFrames / 2)
+        return active.ring.availableToRead() < reserveFrames
+    }
 
     fun configureOutputRate(preferredRate: Int, protectHeadroom: Boolean) {
         synchronized(controlLock) {
@@ -278,7 +304,9 @@ internal class SharedPcmMixerEngine(
         vocalDuckDb: Float,
         outgoingTrimGain: Float,
         incomingTrimGain: Float,
-        echoOut: Boolean = false
+        echoOut: Boolean = false,
+        timeline: TransitionTimeline? = null,
+        protectVocals: Boolean = true
     ): Boolean {
         synchronized(controlLock) {
             val active = activeSlot()
@@ -286,13 +314,16 @@ internal class SharedPcmMixerEngine(
             if (standby.role != DeckRole.STANDBY_PREROLL && standby.role != DeckRole.MIXING_INCOMING) {
                 return false
             }
-            val durationFrames = (plan.blendMs.toLong() * outputSampleRate / 1000L).coerceAtLeast(2L)
+            val durationFrames = (plan.blendMs * outputSampleRate.toDouble() / (1000.0 * playbackSpeed)).toLong().coerceAtLeast(2L)
+            val playbackAutomation = timeline?.takeIf {
+                it.durationMs == plan.blendMs && it.entrySkipMs == plan.entrySkipMs && PlaybackAutomation.supports(it)
+            }?.let { PlaybackAutomation(it, durationFrames, outputSampleRate, CHANNELS) }
             val computedLeadFrames = leadFrames.coerceAtLeast(0L)
             val startFrame = masterFrameClock.get() + computedLeadFrames
             standby.eq.reset()
             active.eq.reset()
             active.echoOut.reset()
-            if (echoOut) active.echoOut.configure(plan.effectiveBBpm)
+            if (echoOut || playbackAutomation?.timeline?.stages?.any { it.echoActive } == true) active.echoOut.configure(plan.effectiveBBpm)
             standby.stretcher?.reset()
             standby.stretcher?.setTempoRatio(plan.initialTempoRatio)
             activeSchedule = MixSchedule(
@@ -306,11 +337,13 @@ internal class SharedPcmMixerEngine(
                 vocalDuckDb = vocalDuckDb,
                 outgoingTrimGain = outgoingTrimGain,
                 incomingTrimGain = incomingTrimGain,
-                echoOut = echoOut
+                echoOut = echoOut,
+                automation = playbackAutomation,
+                protectVocals = protectVocals
             )
             standby.role = DeckRole.MIXING_INCOMING
             if (BuildConfig.DEBUG) {
-                Log.d("MixAudio", "event=shared_mixer_scheduled leadFrames=$computedLeadFrames startMasterFrame=$startFrame")
+                Log.d("MixAudio", "event=shared_mixer_scheduled leadFrames=$computedLeadFrames startMasterFrame=$startFrame durationFrames=$durationFrames timeline=${playbackAutomation?.timeline?.strategy?.name ?: "NONE"} stages=${playbackAutomation?.timeline?.stages?.size ?: 0}")
             }
             return true
         }
@@ -347,7 +380,7 @@ internal class SharedPcmMixerEngine(
 
     fun getOutputLatencyUs(): Long {
         val track = audioTrack ?: return 0L
-        val ts = AudioTimestamp()
+        val ts = checkNotNull(outputTimestamp.get())
         return if (track.getTimestamp(ts)) {
             val latencyFrames = (masterFrameClock.get() - ts.framePosition).coerceIn(0L, outputSampleRate.toLong())
             latencyFrames * 1_000_000L / outputSampleRate
@@ -543,6 +576,7 @@ internal class SharedPcmMixerEngine(
         // Pull from active deck.
         val gotA = pullDeckFrames(active, blockA, frames, speedRatio = activeSpeed)
         if (gotA == 0 && active.ring.isEos() && sched == null) {
+            active.outputDrained = true
             return 0
         }
         if (gotA < frames && !active.ring.isEos()) {
@@ -563,12 +597,13 @@ internal class SharedPcmMixerEngine(
             val needB = frames - preOffset
             val midProgress = ((baseFrame + frames / 2 - sched.startMasterFrame).toFloat() /
                 (sched.durationFrames - 1).coerceAtLeast(1)).coerceIn(0f, 1f)
-            // Keep Deck B phase-locked at initialTempoRatio across the entire audible overlap;
-            // tempo glides smoothly back to 1.0x after handoff.
-            val bRatio = if (sched.plan.matched) {
-                sched.plan.initialTempoRatio.coerceIn(0.96f, 1.04f) * playbackSpeed
-            } else {
-                playbackSpeed
+            val automation = sched.automation
+            val relativeMiddle = baseFrame + (preOffset + frames) / 2 - sched.startMasterFrame
+            val bRatio = when {
+                automation != null && sched.plan.matched ->
+                    automation.tempoAt(relativeMiddle).coerceIn(0.92f, 1.08f) * playbackSpeed
+                sched.plan.matched -> sched.plan.initialTempoRatio.coerceIn(0.96f, 1.04f) * playbackSpeed
+                else -> playbackSpeed
             }
             if (preOffset > 0) {
                 blockB.fill(0f, 0, preOffset * CHANNELS)
@@ -581,23 +616,16 @@ internal class SharedPcmMixerEngine(
                 }
             }
 
-            active.eq.update(
-                progress = midProgress,
-                outgoing = true,
-                bassSwap = sched.bassSwap,
-                filterSweep = sched.filterSweep,
-                vocalDuckDb = sched.vocalDuckDb,
-                trimGain = sched.outgoingTrimGain
-            )
-            active.echoOut.update(midProgress, sched.echoOut)
-            incoming.eq.update(
-                progress = midProgress,
-                outgoing = false,
-                bassSwap = sched.bassSwap,
-                filterSweep = sched.filterSweep,
-                vocalDuckDb = 0f,
-                trimGain = sched.incomingTrimGain
-            )
+            if (automation == null) {
+                active.eq.update(midProgress, true, sched.bassSwap, sched.filterSweep,
+                    sched.vocalDuckDb, sched.outgoingTrimGain)
+                incoming.eq.update(midProgress, false, sched.bassSwap, sched.filterSweep,
+                    0f, sched.incomingTrimGain)
+                active.echoOut.update(midProgress, sched.echoOut)
+            } else if (renderedAutomation !== automation) {
+                renderedAutomation = automation
+                automationStageIndex = 0
+            }
 
             val level = AutoMixPlanner.playbackLevel(sched.protectHeadroom)
             val isCrossfade = sched.plan.kind == MixPlanKind.CROSSFADE
@@ -605,34 +633,49 @@ internal class SharedPcmMixerEngine(
             while (f < frames) {
                 val mf = baseFrame + f
                 val idx = f * CHANNELS
+                if (automation != null && mf >= sched.startMasterFrame &&
+                    mf - sched.startMasterFrame < sched.durationFrames
+                ) {
+                    val relative = mf - sched.startMasterFrame
+                    if (relative % 64L == 0L) {
+                        automation.updateDsp(relative, active.eq, incoming.eq, active.echoOut,
+                            sched.outgoingTrimGain, sched.incomingTrimGain, sched.protectVocals)
+                    }
+                    if (BuildConfig.DEBUG && automationStageIndex < automation.timeline.stages.size &&
+                        relative >= automation.stageFrame(automationStageIndex)
+                    ) {
+                        // Only primitive state is advanced on the render thread.
+                        automationStageIndex++
+                    }
+                    if (microRampGain < 1f) microRampGain = (microRampGain + rampStep).coerceAtMost(1f)
+                    automation.mixFrame(relative, idx, CHANNELS, blockA, blockB, outBlock,
+                        active.eq, incoming.eq, active.echoOut, limiter, level, sched.protectHeadroom, microRampGain)
+                    f++
+                    continue
+                }
                 val gA: Float
                 val gB: Float
                 if (mf < sched.startMasterFrame) {
                     gA = level
                     gB = 0f
                 } else {
-                    val p = ((mf - sched.startMasterFrame).toDouble() /
+                    val progress = ((mf - sched.startMasterFrame).toDouble() /
                         (sched.durationFrames - 1).coerceAtLeast(1)).coerceIn(0.0, 1.0)
-                    val angle = p * (PI / 2.0)
-                    val headroom = if (isCrossfade) 1.0 else (1.0 - 0.14 * sin(p * PI))
-                    val rawA = if (p >= 1.0) 0f else (cos(angle) * headroom).toFloat()
+                    val angle = progress * (PI / 2.0)
+                    val headroom = if (isCrossfade) 1.0 else (1.0 - 0.14 * sin(progress * PI))
+                    val rawA = if (progress >= 1.0) 0f else (cos(angle) * headroom).toFloat()
                     val rawB = (sin(angle) * headroom).toFloat()
-                    if (sched.protectHeadroom) {
-                        val trim = level / maxOf(1f, rawA + rawB)
-                        gA = rawA * trim
-                        gB = rawB * trim
-                    } else {
-                        gA = rawA
-                        gB = rawB
-                    }
+                    val trim = if (sched.protectHeadroom) level / maxOf(1f, rawA + rawB) else 1f
+                    gA = rawA * trim
+                    gB = rawB * trim
                 }
 
                 if (microRampGain < 1f) microRampGain = (microRampGain + rampStep).coerceAtMost(1f)
                 var ch = 0
                 while (ch < CHANNELS) {
-                    val eqOutA = active.eq.processSample(ch, blockA[idx + ch])
-                    val sA = if (sched.echoOut) active.echoOut.processSample(ch, eqOutA, gA) else eqOutA * gA
-                    val sB = incoming.eq.processSample(ch, blockB[idx + ch]) * gB
+                    val eqOutA = if (automation == null) active.eq.processSample(ch, blockA[idx + ch]) else blockA[idx + ch]
+                    val sA = if (automation == null && sched.echoOut) active.echoOut.processSample(ch, eqOutA, gA) else eqOutA * gA
+                    val sB = (if (automation == null) incoming.eq.processSample(ch, blockB[idx + ch]) else blockB[idx + ch]) * gB
                     val summed = (sA + sB) * microRampGain
                     outBlock[idx + ch] = limiter.processSample(summed, ch)
                     ch++
@@ -643,7 +686,7 @@ internal class SharedPcmMixerEngine(
             masterFrameClock.set(baseFrame + frames)
             val endFrame = sched.startMasterFrame + sched.durationFrames
             val aEndedEarly = active.ring.isEos() && active.ring.availableToRead() == 0
-            if (baseFrame + frames >= endFrame || aEndedEarly) {
+            if (baseFrame + frames >= endFrame || (automation == null && aEndedEarly)) {
                 promoteIncomingLocked(sched)
             }
         } else {
@@ -677,15 +720,16 @@ internal class SharedPcmMixerEngine(
             slots[oldIndex].role = DeckRole.IDLE
             slots[oldIndex].resetForFlush(0L)
             activeSchedule = null
-            if (sched.plan.matched && abs(sched.plan.initialTempoRatio - 1.0f) >= 0.002f) {
-                postMixStartRatio = sched.plan.initialTempoRatio.coerceIn(0.96f, 1.04f)
+            val lastTempo = sched.automation?.finalTempoRatio ?: sched.plan.initialTempoRatio
+            if (sched.plan.matched && abs(lastTempo - 1.0f) >= 0.002f) {
+                postMixStartRatio = if (sched.automation == null) lastTempo.coerceIn(0.96f, 1.04f) else lastTempo.coerceIn(0.92f, 1.08f)
                 postMixRecoveryStartFrame = masterFrameClock.get()
                 postMixRecoveryFrames = (outputSampleRate * 4L).coerceAtLeast(1L)
             } else {
                 postMixRecoveryFrames = 0L
             }
             if (BuildConfig.DEBUG) {
-                Log.d("MixAudio", "event=shared_mixer_handoff newDeck=$newIndex masterFrame=${masterFrameClock.get()}")
+                Log.d("MixAudio", "event=shared_mixer_handoff renderedStages=${if (sched.automation == null) 0 else automationStageIndex} newDeck=$newIndex masterFrame=${masterFrameClock.get()}")
             }
             mainHandler.post { onMixCompleted(sched.token) }
         }
@@ -757,6 +801,11 @@ internal class SharedPcmMixerEngine(
                     if (pulled > 0) ws.pushInput(stageScratch, 0, pulled)
                 } else if (toPullIn <= 0) break
             }
+        }
+        if (slot.ring.isEos() && slot.ring.availableToRead() == 0 &&
+            (resampler == null || resampler.availableOutputFrames() == 0)
+        ) {
+            ws.finishInput()
         }
         val produced = ws.pullOutput(dst, dstFrameOffset, frames)
         slot.framesRenderedOut.addAndGet(produced.toLong())

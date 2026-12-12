@@ -323,7 +323,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
                 _ui.update { it.copy(devicePlaylists = lists) }
             }
         }
-        AudioPcmAnalyzer.initialize(getApplication()) { AutoMixDeckBridge.isMixing() }
+        AudioPcmAnalyzer.initialize(getApplication(), AutoMixDeckBridge::shouldDeferBackgroundAudioWork)
         val loadedSettings = AppSettings.load(prefs)
         AudioPcmAnalyzer.setAdvancedVocalEnabled(loadedSettings.advancedVocalProtection)
         AudioFxBridge.apply(loadedSettings)
@@ -687,7 +687,19 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
                         outgoingTrimGain = outTrim,
                         incomingTrimGain = inTrim,
                         targetActivePosUs = targetActivePosUs,
-                        echoOut = edit?.echoOut ?: techProfile.echoOut
+                        echoOut = edit?.echoOut ?: techProfile.echoOut,
+                        timeline = if (edit == null && plan.kind == MixPlanKind.PHRASE_MIX) {
+                            AutoMixStrategies.buildStrategyTimeline(
+                                strategy = DjStrategy.PHRASE_BLEND,
+                                tailA = tailBeatAnalysis,
+                                headB = headBeat,
+                                blendMsHint = plan.blendMs,
+                                entrySkipMs = plan.entrySkipMs,
+                                tempoRatio = plan.initialTempoRatio,
+                                fixedDurationMs = plan.blendMs
+                            ).takeIf { it.eligible }
+                        } else null,
+                        protectVocals = st.settings.advancedVocalProtection
                     )
                 val local = preparedLocalPcm
                 val sharedLocal = !st.settings.sharedPcmMixer && local != null && st.settings.experimentalLocalPcmMixer &&
@@ -769,7 +781,11 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
 
         prepareRetryAt = android.os.SystemClock.elapsedRealtime() + 15_000L
         prepareJob = viewModelScope.launch {
-            prefetchJob?.join()
+            if (st.settings.sharedPcmMixer && AutoMixDeckBridge.shouldDeferBackgroundAudioWork()) {
+                prefetchJob?.cancel()
+            } else {
+                prefetchJob?.join()
+            }
             val lyricsDeferred = launch {
                 runCatching { lyricsEngine.fetch(nextTrack) }.onSuccess { lyr ->
                     if (activePrepareToken == tok && _ui.value.queueVersion == tok.queueVersion) {
@@ -802,7 +818,9 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
                 }
             }
             val headBeat = if (st.settings.transitionMode == TransitionMode.AUTOMIX) {
-                scanUpcomingHead(stream, st.settings.onnxRhythmAnalysis)
+                if (!st.settings.sharedPcmMixer) {
+                    scanUpcomingHead(stream, st.settings.onnxRhythmAnalysis)
+                }
                 AudioPcmAnalyzer.cachedHead(stream.url, st.settings.onnxRhythmAnalysis)
             } else null
 
@@ -846,6 +864,16 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
                     }
                 }
             )
+
+            if (st.settings.sharedPcmMixer && st.settings.transitionMode == TransitionMode.AUTOMIX && headBeat == null) {
+                // Preroll can proceed while the head scan waits for a safe decoder window.
+                while (activePrepareToken == tok && AutoMixDeckBridge.shouldDeferBackgroundAudioWork()) {
+                    delay(75L)
+                }
+                if (activePrepareToken == tok && _ui.value.queueVersion == tok.queueVersion) {
+                    scanUpcomingHead(stream, st.settings.onnxRhythmAnalysis)
+                }
+            }
         }
     }
 
@@ -859,6 +887,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
             return
         }
         promotedToken = tok
+        prepareRetryAt = 0L
         val newDur = stream.durationMs.takeIf { it > 0L } ?: (nextTrack.effectiveDurationSec.toLong() * 1000L)
         val lyr = preparedLyrics ?: LyricsResponse()
         activePrepareToken = null

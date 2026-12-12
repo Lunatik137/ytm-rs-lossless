@@ -9,6 +9,7 @@ import com.ytmrs.lossless.data.YtmEngine
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -734,17 +735,26 @@ object AutoMixPlanner {
 }
 
 object AudioPcmAnalyzer {
+    // Keep Android thread priority local to the worker across coroutine suspension.
+    private val analysisDispatcher = java.util.concurrent.Executors.newSingleThreadExecutor { task ->
+        Thread({
+            android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND)
+            task.run()
+        }, "AutoMixPcmAnalysis").apply { isDaemon = true }
+    }.asCoroutineDispatcher()
     @Volatile private var learnedAnalyzer: BeatThisRuntime? = null
     @Volatile private var vocalSvdModel: VocalSvdModel? = null
     @Volatile private var advancedVocalEnabled: Boolean = true
     private val activeWorkers = java.util.concurrent.atomic.AtomicInteger(0)
     private val decodeMutex = Mutex()
+    @Volatile private var isAudioCriticalCheck: () -> Boolean = { false }
 
     internal fun isAnalyzing(): Boolean = activeWorkers.get() > 0 || learnedAnalyzer != null && activeWorkers.get() > 0
 
     internal fun initialize(context: android.content.Context, isAudioCritical: () -> Boolean = { false }) {
         val app = context.applicationContext
-        if (learnedAnalyzer == null) learnedAnalyzer = BeatThisRuntime(app, isAudioCritical)
+        isAudioCriticalCheck = isAudioCritical
+        if (learnedAnalyzer == null) learnedAnalyzer = BeatThisRuntime(app) { isAudioCriticalCheck() }
         if (vocalSvdModel == null) vocalSvdModel = VocalSvdModel.fromContext(app)
     }
 
@@ -827,7 +837,7 @@ object AudioPcmAnalyzer {
         onLegacy: (suspend (BeatAnalysis) -> Unit)? = null,
         capturePcm: ((LocalPcmHead) -> Unit)? = null
     ): BeatAnalysis? =
-        withContext(Dispatchers.IO) {
+        withContext(analysisDispatcher) {
             data class DecodedSlice(
                 val legacy: BeatAnalysis,
                 val levelsArray: FloatArray,
@@ -837,10 +847,9 @@ object AudioPcmAnalyzer {
                 val inference: BeatThisRuntime?
             )
             activeWorkers.incrementAndGet()
-            val prevPriority = runCatching { android.os.Process.getThreadPriority(android.os.Process.myTid()) }.getOrNull()
-            runCatching { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND) }
             try {
                 val decoded = decodeMutex.withLock {
+                    if (isAudioCriticalCheck()) return@withLock null
                     val extractor = MediaExtractor()
                     var codec: MediaCodec? = null
                     try {
@@ -904,6 +913,7 @@ object AudioPcmAnalyzer {
 
                 while (!sawOutputEos && levels.size < maxWindows) {
                     ensureActive()
+                    if (isAudioCriticalCheck()) return@withLock null
                     if (!sawInputEos) {
                         val inIdx = codec.dequeueInputBuffer(10_000L)
                         if (inIdx >= 0) {
@@ -1023,7 +1033,7 @@ object AudioPcmAnalyzer {
                         runCatching { extractor.release() }
                     }
                 } ?: return@withContext null
-                val withSvd = if (advancedVocalEnabled && decoded.monoPcm != null && decoded.monoFrames >= decoded.outputRate * 2) {
+                val withSvd = if (!isAudioCriticalCheck() && advancedVocalEnabled && decoded.monoPcm != null && decoded.monoFrames >= decoded.outputRate * 2) {
                     vocalSvdModel?.analyze(decoded.monoPcm, decoded.monoFrames, decoded.outputRate)?.let {
                         decoded.legacy.withVocalSvd(it)
                     } ?: decoded.legacy
@@ -1043,7 +1053,6 @@ object AudioPcmAnalyzer {
                 }
                 null
             } finally {
-                if (prevPriority != null) runCatching { android.os.Process.setThreadPriority(prevPriority) }
                 activeWorkers.decrementAndGet()
             }
         }
