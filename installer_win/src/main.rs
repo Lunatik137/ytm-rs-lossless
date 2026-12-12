@@ -47,7 +47,7 @@ static PAYLOAD_ZIP: &[u8] = include_bytes!("../payload.zip");
 static PAYLOAD_ZIP: &[u8] = &[];
 
 const APP_DISPLAY_NAME: &str = "Spotube";
-const APP_VERSION: &str = "0.4.6";
+const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 const UNINSTALL_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\ytm-rs-exp";
 const PROTOCOL_KEY: &str = r"Software\Classes\ytm-rs";
 const SHORTCUT_NAME: &str = "Spotube.lnk";
@@ -153,14 +153,14 @@ impl Strings {
 
     fn title(&self) -> &'static str {
         if self.vi {
-            "Cài đặt Spotube 0.4.6"
+            concat!("Cài đặt Spotube ", env!("CARGO_PKG_VERSION"))
         } else {
-            "Spotube 0.4.6 Setup"
+            concat!("Spotube ", env!("CARGO_PKG_VERSION"), " Setup")
         }
     }
 
     fn heading(&self) -> &'static str {
-        "Spotube (v0.4.6)"
+        concat!("Spotube (v", env!("CARGO_PKG_VERSION"), ")")
     }
 
     fn subtitle(&self) -> &'static str {
@@ -1107,7 +1107,7 @@ mod tests {
 
     #[test]
     fn upgrade_identity_and_version_stay_consistent() {
-        assert_eq!(APP_VERSION, "0.4.6");
+        assert_eq!(APP_VERSION, env!("CARGO_PKG_VERSION"));
         assert_eq!(UNINSTALL_KEY, r"Software\Microsoft\Windows\CurrentVersion\Uninstall\ytm-rs-exp");
         assert_eq!(PROTOCOL_KEY, r"Software\Classes\ytm-rs");
         assert!(default_install_dir().ends_with("ytm-rs-exp"));

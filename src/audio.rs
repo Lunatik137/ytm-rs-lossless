@@ -2926,8 +2926,6 @@ fn run(
                     let profile = crate::mix::profile_for(&plan, tail_beat.as_ref(), head_beat.as_ref());
                     AUTOMIX_FLAG
                         | if profile.bass_swap { BASS_SWAP_FLAG } else { 0 }
-                        | if profile.filter_sweep { FILTER_SWEEP_FLAG } else { 0 }
-                        | (((-profile.vocal_duck_db * 2.0).round().clamp(0.0, 7.0) as u32) << VOCAL_DUCK_SHIFT)
                 } else { 0 };
                 let fade_flag = if has_waiting && crossfade > 0 { crossfade | auto_flag } else { 0 };
                 let mut meter = Meter::new(tempo_src, status.clone(), fade_flag, fade_out.clone()).with_norm(norm.clone()).with_deck_speed(meter_speed);

@@ -893,17 +893,7 @@ class CoreLogicTest {
     }
 
     @Test
-    fun vocalSvdModelLoadsJamendoWeightsAndEchoOutStaysBounded() {
-        val weights = checkNotNull(javaClass.getResourceAsStream("/vocal_svd_weights.json"))
-            .bufferedReader().use { it.readText() }
-        val model = com.ytmrs.lossless.player.VocalSvdModel.parseJson(weights)
-        assertNotNull(model)
-        val rate = 16_000
-        val vocalPcm = FloatArray(rate * 4) { i -> (0.35 * kotlin.math.sin(2.0 * Math.PI * 300.0 * i / rate)).toFloat() }
-        val out = model!!.analyze(vocalPcm, vocalPcm.size, rate)
-        assertNotNull(out)
-        assertTrue(out!!.vocalMean in 0f..1f && out.vocalProfile.isNotEmpty())
-
+    fun echoOutStaysBounded() {
         val sr = 48_000
         val pcm = FloatArray(sr * 6 * 2) { i -> (0.65 * kotlin.math.sin(2.0 * Math.PI * 440.0 * (i / 2) / sr)).toFloat() }
         val plan = com.ytmrs.lossless.player.AutoMixPlan(

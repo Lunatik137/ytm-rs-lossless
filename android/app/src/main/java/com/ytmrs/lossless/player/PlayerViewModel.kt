@@ -684,8 +684,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
                 }
                 val (outTrim, inTrim) = AutoMixPlanner.loudnessMatchTrims(tailBeatAnalysis?.endRmsDb, headBeat?.startRmsDb)
                 val techProfile = AutoMixPlanner.profileFor(plan, tailBeatAnalysis, headBeat)
-                val vocalDuckDb = if (edit != null && edit.vocalDuckDb < -0.1f) edit.vocalDuckDb
-                    else if (st.settings.advancedVocalProtection) techProfile.vocalDuckDb else 0f
+                val vocalDuckDb = edit?.vocalDuckDb?.takeIf { it < -0.1f } ?: 0f
                 val targetActivePosUs = (durMs - plan.blendMs).coerceAtLeast(0L) * 1000L
                 val useSharedEngine = st.settings.sharedPcmMixer && remMs <= plan.blendMs.toLong() + 1200L &&
                     AutoMixDeckBridge.beginSharedMix(
@@ -693,12 +692,12 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
                         plan = plan,
                         leadMs = (remMs - plan.blendMs).coerceAtLeast(0L),
                         bassSwap = edit?.bassSwap ?: (techProfile.bassSwap || plan.matched || plan.kind == MixPlanKind.CROSSFADE),
-                        filterSweep = edit?.filterSweep ?: (techProfile.filterSweep || plan.kind == MixPlanKind.PHRASE_MIX),
+                        filterSweep = edit?.filterSweep ?: false,
                         vocalDuckDb = vocalDuckDb,
                         outgoingTrimGain = outTrim,
                         incomingTrimGain = inTrim,
                         targetActivePosUs = targetActivePosUs,
-                        echoOut = edit?.echoOut ?: techProfile.echoOut,
+                        echoOut = edit?.echoOut ?: false,
                         timeline = if (edit == null && plan.kind == MixPlanKind.PHRASE_MIX) {
                             AutoMixStrategies.buildStrategyTimeline(
                                 strategy = DjStrategy.PHRASE_BLEND,
@@ -710,7 +709,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
                                 fixedDurationMs = plan.blendMs
                             ).takeIf { it.eligible }
                         } else null,
-                        protectVocals = st.settings.advancedVocalProtection
+                        protectVocals = false
                     )
                 val local = preparedLocalPcm
                 val sharedLocal = !st.settings.sharedPcmMixer && local != null && st.settings.experimentalLocalPcmMixer &&
