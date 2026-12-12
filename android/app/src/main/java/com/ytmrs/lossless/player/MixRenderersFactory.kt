@@ -10,6 +10,7 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.exoplayer.audio.ForwardingAudioSink
+import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import kotlin.math.roundToInt
@@ -23,6 +24,21 @@ internal class MixRenderersFactory(
     private val useSharedMixer: () -> Boolean = { false },
     private val usePcmGain: () -> Boolean
 ) : DefaultRenderersFactory(context) {
+    init {
+        setMediaCodecSelector { mimeType, secure, tunneling ->
+            val decoders = MediaCodecSelector.DEFAULT.getDecoderInfos(mimeType, secure, tunneling)
+            if (mimeType == MimeTypes.AUDIO_FLAC && useSharedMixer() && android.os.Build.DEVICE == "r0q" &&
+                decoders.firstOrNull()?.name == "c2.sec.flac.decoder"
+            ) {
+                // S22 r0q returns invalid PCM from this decoder when the shared sink requests float output.
+                val reference = decoders.firstOrNull { it.name == "c2.android.flac.decoder" }
+                if (reference == null) decoders else listOf(reference) + decoders.filterNot { it == reference }
+            } else {
+                decoders
+            }
+        }
+    }
+
     override fun buildAudioSink(
         context: Context,
         enableFloatOutput: Boolean,
@@ -241,13 +257,16 @@ private class SharedMixerDeckSink(
         val s = slot
         return s.role == SharedPcmMixerEngine.DeckRole.ACTIVE &&
             !engine.isMixing() &&
+            s.outputDrained &&
             s.ring.isEos() &&
             s.ring.availableToRead() == 0
     }
 
     override fun hasPendingData(): Boolean {
         if (!sharedRoute) return super.hasPendingData()
-        return slot.ring.availableToRead() > 0
+        val s = slot
+        return s.ring.availableToRead() > 0 ||
+            (s.role == SharedPcmMixerEngine.DeckRole.ACTIVE && s.ring.isEos() && !s.outputDrained)
     }
 
     override fun getCurrentPositionUs(sourceEnded: Boolean): Long {
@@ -299,7 +318,10 @@ private class SharedMixerDeckSink(
     }
 
     private fun readPcmSample(buffer: ByteBuffer, offset: Int): Float = when (encoding) {
-        C.ENCODING_PCM_FLOAT -> buffer.getFloat(offset)
+        C.ENCODING_PCM_FLOAT -> {
+            val sample = buffer.getFloat(offset)
+            if (sample.isFinite()) sample else 0f
+        }
         C.ENCODING_PCM_16BIT -> buffer.getShort(offset) / 32768f
         C.ENCODING_PCM_32BIT -> buffer.getInt(offset) / 2147483648f
         C.ENCODING_PCM_24BIT -> {

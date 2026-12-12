@@ -178,6 +178,7 @@ internal class WsolaTimeStretcher(
     // Overlap-add tail from previous synthesis frame (length = halfWin).
     private val prevTail = FloatArray(halfWin * channels)
     private var nominalReadPos = 0.0
+    private var finalInputFrame = -1L
     private var lastChosenStart = 0.0
     private var initialized = false
     private var currentRatio = 1.0f
@@ -187,6 +188,7 @@ internal class WsolaTimeStretcher(
         inBaseFrame = 0L
         outFrames = 0
         nominalReadPos = 0.0
+        finalInputFrame = -1L
         lastChosenStart = 0.0
         initialized = false
         currentRatio = 1.0f
@@ -225,10 +227,27 @@ internal class WsolaTimeStretcher(
         return count
     }
 
+    fun finishInput() {
+        if (finalInputFrame < 0L) finalInputFrame = inBaseFrame + inFrames
+    }
+
+    private fun padFinalWindow(requiredFrames: Int): Boolean {
+        if (requiredFrames <= inFrames) return true
+        if (finalInputFrame < 0L || requiredFrames > inCap) return false
+        inBuf.fill(0f, inFrames * channels, requiredFrames * channels)
+        return true
+    }
+
     private fun synthesizeIfNeeded(targetFrames: Int) {
         while (outFrames < targetFrames && outFrames + halfWin <= outCap) {
+            val outputFrames = if (finalInputFrame < 0L) {
+                halfWin
+            } else {
+                kotlin.math.ceil((finalInputFrame - nominalReadPos) / currentRatio).toInt().coerceIn(0, halfWin)
+            }
+            if (outputFrames == 0) break
             if (!initialized) {
-                if (inFrames < windowSize) break
+                if (!padFinalWindow(windowSize)) break
                 // Initialize tail with windowed first half so frame 0 aligns cleanly at t = 0.
                 for (i in 0 until halfWin) {
                     val w = hann[halfWin + i]
@@ -237,11 +256,11 @@ internal class WsolaTimeStretcher(
                     }
                 }
                 // Output first halfWin directly (t = 0..halfWin-1) with unity reconstruction on start.
-                inBuf.copyInto(outBuf, outFrames * channels, 0, halfWin * channels)
-                outFrames += halfWin
+                inBuf.copyInto(outBuf, outFrames * channels, 0, outputFrames * channels)
+                outFrames += outputFrames
                 lastChosenStart = 0.0
                 // Next ideal synthesis segment starts at nominalReadPos = halfWin * currentRatio.
-                nominalReadPos = halfWin.toDouble() * currentRatio
+                nominalReadPos = outputFrames.toDouble() * currentRatio
                 initialized = true
                 continue
             }
@@ -249,14 +268,15 @@ internal class WsolaTimeStretcher(
             // Need up to nominalReadPos + searchRadius + windowSize in local buffer.
             val localIdeal = (nominalReadPos - inBaseFrame).roundToInt()
             val maxNeeded = localIdeal + searchRadius + windowSize
-            if (maxNeeded > inFrames) break
+            if (!padFinalWindow(maxNeeded)) break
 
             val idealRefLocal = (lastChosenStart + halfWin - inBaseFrame).roundToInt()
             val minStart = maxOf(0, localIdeal - searchRadius)
-            val maxStart = minOf(inFrames - windowSize, localIdeal + searchRadius)
+            // At EOS keep the nominal start when the search window needs padded lookahead.
+            val maxStart = if (maxNeeded > inFrames) localIdeal else minOf(inFrames - windowSize, localIdeal + searchRadius)
             var bestStart = localIdeal.coerceIn(minStart, maxStart)
 
-            if (abs(currentRatio - 1.0f) >= 0.001f && idealRefLocal >= 0 && idealRefLocal + halfWin <= inFrames) {
+            if (maxNeeded <= inFrames && abs(currentRatio - 1.0f) >= 0.001f && idealRefLocal >= 0 && idealRefLocal + halfWin <= inFrames) {
                 var bestCorr = Double.NEGATIVE_INFINITY
                 // Stride by 4 samples for fast correlation search (<0.1 ms per hop).
                 var cand = minStart
@@ -301,9 +321,9 @@ internal class WsolaTimeStretcher(
                     prevTail[tailIdx + ch] = inBuf[inIdx + ch] * wOut
                 }
             }
-            outFrames += halfWin
+            outFrames += outputFrames
             lastChosenStart = inBaseFrame + bestStart.toDouble()
-            nominalReadPos += halfWin.toDouble() * currentRatio
+            nominalReadPos += outputFrames.toDouble() * currentRatio
 
             // Compact old input frames safely behind both nominalReadPos and lastChosenStart.
             val safeKeep = (minOf(nominalReadPos, lastChosenStart) - inBaseFrame - searchRadius - halfWin).toInt()
@@ -442,6 +462,14 @@ internal class DynamicMixEq(
         midGain = trimGain
         highGain = highFactor * trimGain
         updateVocalBell(if (outgoing) vocalDuckDb.coerceIn(-4.5f, 0f) else 0f)
+    }
+
+    fun setBandGains(low: Float, mid: Float, high: Float) {
+        lowGain = low
+        midGain = mid
+        highGain = high
+        updateVocalBell(0f)
+        active = true
     }
 
     fun processSample(ch: Int, x: Float): Float {

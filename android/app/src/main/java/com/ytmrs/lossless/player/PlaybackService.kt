@@ -460,7 +460,9 @@ object AutoMixDeckBridge {
         outgoingTrimGain: Float = 1f,
         incomingTrimGain: Float = 1f,
         targetActivePosUs: Long = Long.MIN_VALUE,
-        echoOut: Boolean = false
+        echoOut: Boolean = false,
+        timeline: TransitionTimeline? = null,
+        protectVocals: Boolean = true
     ): Boolean {
         val p = primary ?: return false
         val sb = standby ?: return false
@@ -478,7 +480,7 @@ object AutoMixDeckBridge {
             sb.volume = 0f
             sb.play()
         }
-        val renderPosUs = p.currentPosition.coerceAtLeast(0L) * 1000L + eng.getOutputLatencyUs()
+        val renderPosUs = p.currentPosition.coerceAtLeast(0L) * 1000L + (eng.getOutputLatencyUs() * eng.playbackSpeedFactor()).toLong()
         val compensatedLeadUs = if (targetActivePosUs > 0L) {
             (targetActivePosUs - renderPosUs).coerceAtLeast(0L)
         } else {
@@ -495,7 +497,9 @@ object AutoMixDeckBridge {
                 vocalDuckDb = vocalDuckDb,
                 outgoingTrimGain = outgoingTrimGain,
                 incomingTrimGain = incomingTrimGain,
-                echoOut = echoOut
+                echoOut = echoOut,
+                timeline = timeline,
+                protectVocals = protectVocals
             )
         ) return false
         mixingToken = token
@@ -713,6 +717,9 @@ object AutoMixDeckBridge {
     }
 
     fun isMixing(): Boolean = mixingToken != null
+
+    fun shouldDeferBackgroundAudioWork(): Boolean =
+        isMixing() || (sharedMixerEnabled && mixerEngine?.shouldDeferBackgroundAudioWork() == true)
 
     fun currentPrimary(): Player? = primary
 

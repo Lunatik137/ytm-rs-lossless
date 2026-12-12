@@ -1,0 +1,108 @@
+
+# Android AutoMix playback validation
+
+**DO_NOT_RELEASE_ANDROID · PENDING_DEVICE_VALIDATION**
+
+The validation debug APK uses package `com.ytmrs.lossless.playbackvalidation`. It runs the application's normal playback queue and MediaSession. The fixture activity and PCM output tap are debug-only. The APK can coexist with the user's installed app.
+
+## Run on a device
+
+1. Enable USB debugging, connect the device, accept its ADB prompt, and get the serial with `adb devices -l`.
+2. Install the validation APK with `adb -s SERIAL install -r PATH_TO_APK`. Open the validation app to select or download local audio if using its library. Alternatively, provide a fixture directory containing media files and an `index.json` array. Each entry contains `id`, `title`, `artist`, `duration_sec` and `local_path`. Use the local filename as `local_path`. The offline resolver expects the filename stem to match `id` and accepts FLAC, MP3, M4A, WebM, Opus and TS filenames. The runner copies the files into the validation package and compares SHA-256 on the device. `--seed-from EMULATOR_SERIAL` copies an existing indexed library from a debug installation on an emulator.
+3. From the worktree run the following in PowerShell or a shell with Node.js and ADB on PATH. Supply exact fixture titles in playback order and use at least 21 queue entries. Omit `--fixture-dir` after seeding.
+
+```powershell
+$queue = (('Title A', 'Title B', 'Title C') * 7) -join '|'
+node tools/android-playback-validation.mjs run --serial SERIAL --fixture-dir PATH_TO_FIXTURES --out arm64-1.25x --fixture $queue --speed 1.25 --handoffs 20 --seconds 600
+```
+
+Repeat at 0.75, 1, 1.5 and 2× with fresh output directories. Use `--transition CROSSFADE` for Fixed Crossfade, `--onnx on` for the neural configuration, and `--route native --transition OFF --handoffs 0` for the native control. The installed build routes transition OFF to native. A shared-without-transition control requires a separate debug route override. Confirm which AutoMix strategies actually ran from the planner events.
+
+The runner stops the validation package at the end of a run and restores its preferences. For seek, skip, pause/resume and lock-screen MediaSession controls, operate the validation instance while capture is active. Record the action times in the result bundle. Use a streamed fixture for the network interruption case. For native output, `MixCaptureActivity` can request Android MediaProjection with foreground user consent. The shared mixer tap records PCM submitted to AudioTrack. Pair it with AudioTrack logs and an audible or loopback check when testing device output.
+
+## Export and inspect
+
+Send the complete run directory including `run.json`, `logcat.txt`, `cpuinfo.txt`, `summary.json` and `output.wav` where captured. The runner analyzes each run automatically. Use this command to repeat analysis after export.
+
+```powershell
+node tools/android-playback-validation.mjs analyze --log arm64-1.25x/logcat.txt --wav arm64-1.25x/output.wav --out arm64-1.25x/reanalysis.json
+```
+
+The analyzer reports cumulative missing PCM frames, incidents, handoffs, PCM frame rates, ring occupancy, AudioTrack write stalls, clipping at the PCM16 rails and the longest interior near-silence. Timestamp gaps combine AudioTrack, scheduler and HAL time. CPU process samples and scheduler traces are required to distinguish those components. The tap header can lag the captured bytes while the app is still recording. The report exposes the mismatch. Capture acceptance also requires checking continuity against the fixture and planned fades, and checking the native route on equivalent material.
+
+For scheduler evidence, add `--sched-seconds 25` to a run, and use the official Trace Processor with the included query. [Perfetto command-line analysis](https://perfetto.dev/docs/getting-started/command-line-analysis)
+
+```powershell
+trace_processor query --format csv -f tools/android-playback-scheduler.sql arm64-1.25x/scheduler.perfetto-trace
+```
+
+## Playback evidence
+
+The five archived emulator captures in `multi-speed-summary.json` each contained one handoff and 144,750 to 742,715 missing active PCM frames. The files establish starvation at all five speeds in that environment. The trend alone cannot attribute the loss to the MP3 codec.
+
+On the 2-vCPU emulator with MP3, shared mixer, ONNX off, and 2×, two handoffs completed with zero missing active PCM frames. AudioTrack recorded 71 slow writes with a maximum of 701 ms. Several early intervals had over 70,000 frames in the active ring while AudioTrack accepted about 1,900–4,600 output frames per second at 44.1 kHz. In the native 2× control with the same tracks, Media3 logged two sink underruns and AudioTrack logged a restart. The paired observations establish a separate output-pacing problem on that emulator. The host reached 100% CPU with four physical cores and eight logical processors while Gradle and other workloads were active. The dedicated AVD comparison below used a later host window.
+
+On Galaxy S22 ARM64, the recovery baseline played a 21-entry MP3 queue at 2× using Samsung's `c2.sec.mp3.decoder.mpeg`. It completed 14 handoffs, with a longest consecutive streak of two and zero missing active PCM frames. Revisions 3, 6, 9, 12, 15 and 18 advanced via end of stream. The outgoing and incoming decks alternated on each of the 14 completed handoffs. All completed handoffs landed within 457 frames of their planned end. The tap recorded 7,550,464 frames at 44.1 kHz and zero samples at the PCM16 clipping rails. The retry deadline belonged to the prior preparation and carried across successful promotions. Clearing it on successful promotion allows subsequent short tracks to prepare immediately.
+
+The native Galaxy S22 control at 2× reported five output-advancing events and zero sink underrun/restart warnings in the 32-second window. During the separate 20-second scheduler sample the ExoPlayer playback thread averaged 0.140 ms runnable wait with maximum 5.898 ms, and the MediaCodec loop averaged 0.174 ms with maximum 12.544 ms. These are scheduler wait times in a bounded trace. The native control has no WAV.
+
+### Handoff timer and resource governor build
+
+The governor defers background slice decoding and ONNX work when the active reserve is low, when incoming preroll is incomplete, or while an overlap is scheduled. The analysis decoder now runs on a dedicated background-priority worker. Its coroutine can suspend without changing the priority of shared IO workers. AudioTrack timestamp objects are reused per thread. The ring capacity and audio DSP parameters were held constant.
+
+The corrected 2× run completed 20 consecutive Safe Fade handoffs on the Galaxy S22. The handoff endpoint error was 15–508 frames. The run logged zero missing active PCM frames and zero starvation incidents. The mixer produced an average of 44,099 output frames per second across 126 approximately steady observation intervals, and reached 215,572 accepted source frames per second in a producer burst. Average runnable wait in the captured scheduler window was 0.335 ms for the shared mixer thread and 0.086 ms for the MediaCodec loop. The tap had zero clipping-rail samples. Both sample steps that the tracer flagged matched 16,384 consecutive PCM16 frames in the baseline, where the same steps were inside a render block.
+
+The corrected 1× and 1.5× runs also completed 20 consecutive handoffs each with zero missing active PCM frames. The single 1.5× block-boundary candidate matched 16,384 consecutive samples at six other positions within the repeated fixture. The first 1.25× run stayed READY with `playWhenReady=false`. Media3 filled the 262,144-frame active ring without any AudioTrack output. This startup failure yields a zero missing-frame counter because the render loop never consumed PCM.
+
+The 2-vCPU FLAC and uncompressed PCM route comparison used the same 22.05 kHz mono signal, decoded from 16-bit FLAC into WAV. The FLAC run completed both fixed crossfades (zero missing active frames). The WAV bytes were seeded under the offline resolver's supported filename convention; Media3 identified the track as `audio/raw`. That run produced 301,056 tapped frames and completed zero handoffs before timeout. The scheduler trace showed up to 469 ms runnable wait for the shared mixer in that run. A background raw codec was also created. The run cannot isolate compressed-decoder overhead. With the ONNX setting enabled on the original emulator APK, the log showed a third MP3 codec creation, 43,008 tapped frames and zero completed handoffs in the 90-second capture. That emulator capture verified the setting and codec creation. ONNX inference was verified later on ARM64.
+
+APK builds from the isolated Android source snapshot completed `:app:assembleDebug` and `:app:testDebugUnitTest` with 45 JVM tests passing. The measured handoffs and waveform evidence come from ADB runs against the debug APK.
+
+### Dedicated AVD comparison
+
+Both confirmed vCPU settings used fresh AVD storage, Android 35 x86_64, the handoff APK, the same three local MP3s, 2×, and ONNX off. In each case both handoffs completed with zero missing active frames and zero starvation incidents. Each row summarizes intervals in which output advanced. The host load differed across runs.
+
+| Guest vCPU | Output frames/s, mean | Accepted source frames/s, mean | Consumed source frames/s, mean | Active ring frames, mean | Max AudioTrack write stall |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 2 | 28,251 | 36,238 | 51,676 | 182,720 | 125 ms |
+| 4 | 38,187 | 50,622 | 72,833 | 164,080 | 150 ms |
+
+The device confirmed `0-1` and `0-3` respectively. The attempt to boot with 8 requested cores exposed `0-5`. The emulator startup log explicitly caps this build at six cores. The physical S22 offers the separate ARM64 comparison. The scheduler and output data show that missed playback deadlines and slow output can occur with a populated PCM ring.
+
+The 0.75× ARM64 run completed another 20 consecutive handoffs with zero missing active frames. Its block-boundary sample-step candidate matched 16,384 samples at a different block offset within the repeated fixture. Fixed Crossfade completed two handoffs at 2× with zero missing frames. The candidate's 32-second native control showed zero native underrun reports and zero AudioTrack restart warnings. An independent physical MediaSession run recorded pause, resume, fast-forward and next commands. Its pause and resume events match the active sink state changes. Fast-forward reached end of track and PCM subsequently resumed. The original mixed-rate FLAC attempt had zero device output after fixture launch and requires a retry.
+
+Android 15 applies its foreground-app or foreground-service requirement to audio focus requests from apps targeting API 35. The debug fixture now waits for window focus before requesting playback and logs Media3's play-intent reason. The 1.25× evidence specifically records that the player stayed READY and paused. The OS focus-denial reason was not captured in that run. [Android 15 audio focus requirements](https://developer.android.com/about/versions/15/behavior-changes-15#restrictions_on_requesting_audio_focus)
+
+Use `--reference-wav BASELINE.wav` to match sample windows around flagged boundaries. Use `--final-wav FINAL.wav` to export the identical PCM bytes with the RIFF header finalized.
+
+### Foreground retry, analysis and tail drain
+
+After the device was unlocked, the 1.25× retry reached 20 consecutive handoffs with zero missing active or incoming frames and no starvation incidents. Keyguard held window focus during the previous failure. The run harness temporarily kept the screen awake and restored the prior Android setting. APK fixture activities now keep their own window awake while visible.
+
+The runtime successfully ran Beat This inference. The first Phrase Mix fixture lacked head analysis and chose Safe Fade. The shared-mixer preparation now starts the standby deck before waiting for a safe opportunity to run the head scan. On the same pair the head confidence reached 0.862 and the live planner chose Beat Match. The handoff completed with zero missing active or incoming frames. The tested fixture did not trigger Phrase Mix or a staged timeline.
+
+At unity speed the original WSOLA control delivered 792,064 frames, versus 794,112 with WSOLA bypassed. This 2,048-frame difference was present in both the AudioTrack counter and WAV. The EOS correction gives the stretcher explicit end-of-input and waits for the mixer to finish rendering the tail before reporting EOS to Media3. The repeated test measured 794,112 frames for both routes. The 16-bit tap PCM differed by at most one LSB across the two WAVs. The JVM suite now includes 46 tests, including the tail regression.
+
+On ARM64 the first HTTP interruption test disconnected before the source began to play. In the shorter 2.2-second interruption run the app resumed on a 206 response starting at byte 338,000. The tracer recorded one 17-frame starvation incident in playback, with the next valid block approximately 995 ms later. This incident predated source EOS. The recovery test requires a streamed fixture and the loopback-capable debug APK.
+
+```powershell
+node tools/android-playback-network.mjs --serial SERIAL --apk PATH_TO_APK --fixture-dir PATH_TO_FIXTURES --title 'Local MP3 title' --out http-test --drop-after-ms 5800 --drop-for-ms 2200
+```
+
+The S22's Samsung FLAC codec advertised float PCM but produced nonfinite input. The diagnostic capture measured 16,196 invalid input samples and 440,110 invalid output samples, with 16,059 PCM16 samples at a clipping rail. The PCM tap now survives invalid samples and the validator marks those runs as failed. Worktree code prefers Android's reference FLAC decoder on the affected S22 model when the shared route would otherwise select the Samsung component and the reference decoder exists. The native route keeps Media3's default codec selection. [Media3 decoder selection API](https://developer.android.com/reference/androidx/media3/exoplayer/DefaultRenderersFactory#setMediaCodecSelector(androidx.media3.exoplayer.mediacodec.MediaCodecSelector))
+
+### Last verified APK
+
+`target/android-playback-validation/arm64-recovery-validation.apk` is a debuggable isolated-package build signed with the existing debug key. Its SHA-256 is `0A82AC0BFD2697626F810E2FB88D450FA446C9DD2F7EF8DF97AB0869CE3C9B10`. The build source is the isolated Android snapshot under `target/android-playback-validation/source/android`. The Git worktree changes include the playback implementation, the WSOLA regression test, the runner and this report. The logs and media under `target/android-playback-validation` are local test outputs.
+
+Using the reference decoder on the S22, the 44.1, 48 and 96 kHz FLAC fixture completed both crossfades with zero missing outgoing or incoming PCM frames, zero invalid samples and zero samples at the clipping rails. Media3 selected `c2.android.flac.decoder` and provided float PCM on every deck, including the 24-bit FLAC track. The independent WAV control used PCM from libFLAC, and Media3 reported `audio/raw`. It also completed both crossfades with zero missing, invalid or clipping samples. The two PCM16 taps matched every sample across 308,699 frames from the initial track before crossfade. The PCM16 taps cannot attest to 24-bit output depth after the audio pipeline.
+
+In the final HTTP loopback run the connection was interrupted for 2.2 seconds. Android resumed with a Range request and wrote 794,112 frames with zero missing PCM frames, starvation incidents, invalid samples or clipping-rail samples. The earlier short interruption recorded 17 missing frames. The longer interruption happened before playback could start. The harness removed the temporary ADB reverse binding after each test.
+
+The final drain implementation repeated 20 consecutive 2× handoffs with zero missing active or incoming frames and zero invalid PCM. Together with earlier physical sweeps, all five playback rates completed at least 20 consecutive handoffs. Each run's build, strategy, output and counters are available in its evidence directory. The release gate remains set while live Multi-stage Automation and an isolated three-decoder load comparison are outstanding. The PCM tap records audio submitted to AudioTrack. Device speaker output was not captured independently.
+
+### Final strategy coverage
+
+On the final APK, the alternate Phrase Mix pair selected `PHRASE_MIX` at 1× with a 1.027027 beat ratio and a six-second planned overlap. It completed its physical handoff with zero missing active or incoming frames and zero clipped PCM16 samples. The application also selected and completed Beat Match, Fixed Crossfade and Safe Fade in physical captures. Three simultaneously running codec contexts were observed on the S22 in the learned-analysis cases. The controlled runs did not hold all other variables constant while changing the decoder count from one to two to three.
+
+Live Multi-stage Automation remains blocked by the Android integration. The production playback call in `AutoMixDeckBridge.beginSharedMix` does not supply `TransitionTimeline` to `SharedPcmMixerEngine.scheduleMix`. The final physical Phrase Mix trace therefore reports `timeline=NONE stages=0`. The offline automation test is supplementary. The Android release markers stay at **DO_NOT_RELEASE_ANDROID · PENDING_DEVICE_VALIDATION**.

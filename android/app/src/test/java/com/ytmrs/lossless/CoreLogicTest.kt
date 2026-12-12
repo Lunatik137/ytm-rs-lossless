@@ -18,6 +18,32 @@ import java.io.File
 import java.nio.file.Files
 
 class CoreLogicTest {
+    @org.junit.Test
+    fun wsolaDrainsAllUnityFramesAfterEndOfInput() {
+        val channels = 2
+        val frames = 5_321
+        val input = FloatArray(frames * channels) { index ->
+            (index % 89 - 44) / 100f
+        }
+        val output = FloatArray(input.size)
+        val stretcher = com.ytmrs.lossless.player.WsolaTimeStretcher(44_100, channels)
+        assertEquals(frames, stretcher.pushInput(input, 0, frames))
+
+        var written = stretcher.pullOutput(output, 0, 256)
+        assertTrue(written > 0)
+        stretcher.finishInput()
+        while (written < frames) {
+            val produced = stretcher.pullOutput(output, written, minOf(256, frames - written))
+            if (produced == 0) break
+            written += produced
+        }
+
+        assertEquals(frames, written)
+        assertEquals(0, stretcher.pullOutput(FloatArray(channels), 0, 1))
+        for (index in input.indices) {
+            assertEquals(input[index], output[index], 0.000001f)
+        }
+    }
 
     @Test
     fun validatesFlacStreamInfoBeforeReportingHiRes() {
