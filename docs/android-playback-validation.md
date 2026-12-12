@@ -91,7 +91,7 @@ node tools/android-playback-network.mjs --serial SERIAL --apk PATH_TO_APK --fixt
 
 The S22's Samsung FLAC codec advertised float PCM but produced nonfinite input. The diagnostic capture measured 16,196 invalid input samples and 440,110 invalid output samples, with 16,059 PCM16 samples at a clipping rail. The PCM tap now survives invalid samples and the validator marks those runs as failed. Worktree code prefers Android's reference FLAC decoder on the affected S22 model when the shared route would otherwise select the Samsung component and the reference decoder exists. The native route keeps Media3's default codec selection. [Media3 decoder selection API](https://developer.android.com/reference/androidx/media3/exoplayer/DefaultRenderersFactory#setMediaCodecSelector(androidx.media3.exoplayer.mediacodec.MediaCodecSelector))
 
-### Last verified APK
+### Pre-Timeline recovery APK
 
 `target/android-playback-validation/arm64-recovery-validation.apk` is a debuggable isolated-package build signed with the existing debug key. Its SHA-256 is `0A82AC0BFD2697626F810E2FB88D450FA446C9DD2F7EF8DF97AB0869CE3C9B10`. The build source is the isolated Android snapshot under `target/android-playback-validation/source/android`. The Git worktree changes include the playback implementation, the WSOLA regression test, the runner and this report. The logs and media under `target/android-playback-validation` are local test outputs.
 
@@ -101,11 +101,11 @@ In the final HTTP loopback run the connection was interrupted for 2.2 seconds. A
 
 The final drain implementation repeated 20 consecutive 2× handoffs with zero missing active or incoming frames and zero invalid PCM. Together with earlier physical sweeps, all five playback rates completed at least 20 consecutive handoffs. Each run's build, strategy, output and counters are available in its evidence directory. The release gate remains set while live Multi-stage Automation and an isolated three-decoder load comparison are outstanding. The PCM tap records audio submitted to AudioTrack. Device speaker output was not captured independently.
 
-### Final strategy coverage
+### Pre-integration strategy coverage
 
 On the final APK, the alternate Phrase Mix pair selected `PHRASE_MIX` at 1× with a 1.027027 beat ratio and a six-second planned overlap. It completed its physical handoff with zero missing active or incoming frames and zero clipped PCM16 samples. The application also selected and completed Beat Match, Fixed Crossfade and Safe Fade in physical captures. Three simultaneously running codec contexts were observed on the S22 in the learned-analysis cases. The controlled runs did not hold all other variables constant while changing the decoder count from one to two to three.
 
-Live Multi-stage Automation remains blocked by the Android integration. The production playback call in `AutoMixDeckBridge.beginSharedMix` does not supply `TransitionTimeline` to `SharedPcmMixerEngine.scheduleMix`. The final physical Phrase Mix trace therefore reports `timeline=NONE stages=0`. The offline automation test is supplementary. The Android release markers stay at **DO_NOT_RELEASE_ANDROID · PENDING_DEVICE_VALIDATION**.
+Before the timeline integration below, live Multi-stage Automation was blocked at the Android bridge. The production playback call in `AutoMixDeckBridge.beginSharedMix` does not supply `TransitionTimeline` to `SharedPcmMixerEngine.scheduleMix`. The pre-integration physical Phrase Mix trace reports `timeline=NONE stages=0`. The offline automation test is supplementary. The Android release markers stay at **DO_NOT_RELEASE_ANDROID · PENDING_DEVICE_VALIDATION**.
 
 ## TransitionTimeline on physical Android
 
@@ -125,3 +125,7 @@ The live WAV comparison took 0–30%, 30–75% and 75–100% windows from each r
 ### Output pacing follow-up
 
 The archived 2-vCPU trace contains intervals with 80,514–262,144 frames in the active ring and zero newly missing active PCM frames, while AudioTrack wrote only 4,228–6,327 output frames/s at a configured 44.1 kHz. During those intervals the decoder sink accepted 22,194–78,064 source frames/s and the render path consumed 8,339–13,839 source frames/s. These intervals show output pacing under slowdown with sufficient queued PCM. In the separately bounded scheduler trace, maximum runnable delay was 27.48 ms in the mixer, 301.06 ms in the ExoPlayer playback thread and 310.53 ms in the MediaCodec loop. Codec output throughput, runnable wait and blocking AudioTrack writes are measured independently. The trace does not identify whether the remaining blocking time came from AudioFlinger, the emulator HAL or host virtualization. No new emulator load benchmark was run for this follow-up.
+
+### Physical test environment
+
+The S22 audio policy reported earpiece and speaker as available media outputs. No Bluetooth audio output or USB DAC was present. Battery observations made with USB attached reflect external power and cannot establish unplugged battery drain. The long-run harness records battery, thermal state, power state and app memory at the start and end, while the regular short runs retain the PCM tap.

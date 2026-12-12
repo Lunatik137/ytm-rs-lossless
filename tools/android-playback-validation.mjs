@@ -370,7 +370,7 @@ async function run() {
     const configured = match ? xml.replace(settingsEntry, () => entry) : xml.replace("</map>", entry + "</map>");
     const logPath = join(args.out, "logcat.txt");
     async function resourceSnapshot(label) {
-        const commands = [["battery"], ["thermalservice"], ["meminfo", packageName]];
+        const commands = [["battery"], ["thermalservice"], ["power"], ["meminfo", packageName]];
         const output = {};
         for (const parameters of commands) {
             try {
