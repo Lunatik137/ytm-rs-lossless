@@ -106,3 +106,18 @@ The final drain implementation repeated 20 consecutive 2× handoffs with zero mi
 On the final APK, the alternate Phrase Mix pair selected `PHRASE_MIX` at 1× with a 1.027027 beat ratio and a six-second planned overlap. It completed its physical handoff with zero missing active or incoming frames and zero clipped PCM16 samples. The application also selected and completed Beat Match, Fixed Crossfade and Safe Fade in physical captures. Three simultaneously running codec contexts were observed on the S22 in the learned-analysis cases. The controlled runs did not hold all other variables constant while changing the decoder count from one to two to three.
 
 Live Multi-stage Automation remains blocked by the Android integration. The production playback call in `AutoMixDeckBridge.beginSharedMix` does not supply `TransitionTimeline` to `SharedPcmMixerEngine.scheduleMix`. The final physical Phrase Mix trace therefore reports `timeline=NONE stages=0`. The offline automation test is supplementary. The Android release markers stay at **DO_NOT_RELEASE_ANDROID · PENDING_DEVICE_VALIDATION**.
+
+## TransitionTimeline on physical Android
+
+The timeline APK SHA-256 is `1C6EE4870E5FC50FA7D3ECCE9A0A94DCB8F6D30D3554968C3B39D4584458B0D0`. It was built from the isolated recovery snapshot. The V2 planner chose `PHRASE_MIX` on S22 at 1×, and the shared mixer executed all three `PHRASE_BLEND` stages over 264,600 output frames. The matched fixture run logged a handoff 20 frames after the scheduled end, zero missing frames on either deck, zero starvation incidents, zero block-boundary discontinuity candidates and zero PCM16 clipping. Beat This analysis came from the on-device cache in this run.
+
+The live WAV comparison took 0–30%, 30–75% and 75–100% windows from each run's scheduled overlap. RMS changed from −25.69 to −25.36 dBFS, −21.00 to −21.16 dBFS, and −15.65 to −15.70 dBFS, respectively. The runs used the same pair, seek, planned cue, initial ratio and overlap duration. The live overlap started at different absolute output frames. These results confirm a changed live signal. Sample-aligned parity with Rust and Kotlin offline output remains open. The matched capture, frame telemetry and per-stage report are in `target/android-playback-validation/arm64-timeline-phrase-matched`.
+
+| Capability | Evidence |
+| --- | --- |
+| Physical PCM recovery | VERIFIED on the Galaxy S22 offline fixture at five speeds, prior to the Timeline APK |
+| Production Phrase Blend | VERIFIED at 1× over three live stages on the Galaxy S22 |
+| Other selected DJ automation | Pending a selected plan that carries those strategies through the Android bridge |
+| Intelligent Looping and independent stem lanes | Unsupported by this stereo playback consumer |
+| V3 selection | Pending the desktop wire adapter and a verified independent evaluator checkpoint |
+| Technical release | DO_NOT_RELEASE_ANDROID · PENDING_DEVICE_VALIDATION |

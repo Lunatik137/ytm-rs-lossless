@@ -16,6 +16,7 @@ const options = Object.fromEntries([
     "route", "transition", "onnx", "handoffs", "log", "wav", "seed-from", "fixture-dir", "sched-seconds", "reference-wav", "final-wav", "media-keys", "seek-after-ms", "seek-to-ms", "beat-models-from", "debug-http-port",
 ].map(key => [key, { type: "string" }]));
 options["force-wsola"] = { type: "boolean" };
+options["no-tap"] = { type: "boolean" };
 const { values: args, positionals: [command] } = parseArgs({ options, allowPositionals: true });
 
 const quote = value => "'" + value.replaceAll("'", "'\\''") + "'";
@@ -280,6 +281,7 @@ async function run() {
     }
     const transition = args.transition ?? "AUTOMIX";
     const route = args.route ?? "shared";
+    const capture = route === "shared" && !args["no-tap"];
     const onnx = args.onnx ?? "off";
     if (args["force-wsola"] && (speed !== 1 || route !== "shared")) {
         throw new Error("The debug WSOLA ablation uses the shared route at 1x");
@@ -367,6 +369,18 @@ async function run() {
     const entry = '<string name="app_settings_v1">' + xmlEscape(JSON.stringify(settings)) + "</string>";
     const configured = match ? xml.replace(settingsEntry, () => entry) : xml.replace("</map>", entry + "</map>");
     const logPath = join(args.out, "logcat.txt");
+    async function resourceSnapshot(label) {
+        const commands = [["battery"], ["thermalservice"], ["meminfo", packageName]];
+        const output = {};
+        for (const parameters of commands) {
+            try {
+                output[parameters[0]] = shell("dumpsys", ...parameters);
+            } catch (error) {
+                output[parameters[0]] = { error: error.message };
+            }
+        }
+        await writeFile(join(args.out, "resources-" + label + ".json"), JSON.stringify(output, null, 2));
+    }
     const clock = shell("date", quote("+%m-%d %H:%M:%S.000"));
     let logger, output, closed;
     let perfetto;
@@ -383,7 +397,7 @@ async function run() {
         await writeFile(join(args.out, "run.json"), JSON.stringify({
             packageName, abi, emulator: guest, onlineCpus: cores, speed, route, transition, onnx,
             targetHandoffs: target, durationLimitSeconds: seconds, fixtureTitles,
-            forceWsola: !!args["force-wsola"], seek: hasSeek ? { afterMs: seekAfter, targetMs: seekTarget } : null,
+            capture, forceWsola: !!args["force-wsola"], seek: hasSeek ? { afterMs: seekAfter, targetMs: seekTarget } : null,
         }, null, 2));
         output = createWriteStream(logPath, { flags: "wx" });
         logger = spawn(args.adb ?? "adb", ["-s", args.serial, "logcat", "-T", clock, "-v", "threadtime", "-s", ...tags],
@@ -406,7 +420,7 @@ async function run() {
             ...(httpPort ? ["--ei", "httpFixturePort", String(httpPort)] : []),
             ...(args["force-wsola"] ? ["--ez", "forceWsolaAtUnity", "true"] : []),
             ...(hasSeek ? ["--ei", "seekAfterMs", String(seekAfter), "--ei", "seekToMs", String(seekTarget)] : []),
-            ...(route === "shared" ? ["--es", "tapWavPath", path] : []));
+            ...(capture ? ["--es", "tapWavPath", path] : []));
         if (started.includes("Error:")) throw new Error(started);
         console.log(started);
         if (schedSeconds) {
@@ -417,11 +431,16 @@ async function run() {
         }
         const startTime = Date.now();
         const deadline = startTime + seconds * 1000;
+        let startResources = false;
         while (Date.now() < deadline && !fatal && logger.exitCode === null && (target === 0 || handoffs < target)) {
             if (route === "shared" && !guest && fixtureStartedAt &&
                 Date.now() - fixtureStartedAt > 30000 && !outputHasFrames) {
                 console.error("Fixture started but AudioTrack wrote no PCM for 30 seconds");
                 break;
+            }
+            if (!startResources && args["no-tap"] && outputHasFrames) {
+                startResources = true;
+                await resourceSnapshot("start");
             }
             const next = actionList[actions.length];
             if (next && Date.now() >= startTime + next.atSeconds * 1000) {
@@ -438,7 +457,8 @@ async function run() {
             await delay(1000);
         }
         await writeFile(join(args.out, "cpuinfo.txt"), shell("dumpsys", "cpuinfo"));
-        if (route === "shared") {
+        if (args["no-tap"]) await resourceSnapshot("end");
+        if (capture) {
             try {
                 wav = appFile(args.serial, packageName, "files/" + wavName);
                 await writeFile(join(args.out, "output.wav"), wav);
@@ -478,7 +498,7 @@ async function run() {
     if (route === "shared" && (result.missingFrames !== 0 || result.starvationIncidents !== 0 ||
         (result.incomingMissingFrames ?? 0) !== 0 || (result.invalidInputPcmSamples ?? 0) !== 0 ||
         (result.invalidOutputPcmSamples ?? 0) !== 0 ||
-        !result.writtenFrames || !result.wav?.frames || result.wav.clippedSamples > 0)) process.exitCode = 1;
+        !result.writtenFrames || (capture && (!result.wav?.frames || result.wav.clippedSamples > 0)))) process.exitCode = 1;
 }
 
 if (command === "run") {
