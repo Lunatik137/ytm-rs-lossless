@@ -1,13 +1,10 @@
 name: Release
 
 on:
-  push:
-    tags:
-      - 'v*'
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Existing release tag to build & stage (e.g. v0.4.5)'
+        description: 'Version to build from main and stage for verification (e.g. v0.4.7)'
         required: true
         type: string
 
@@ -24,7 +21,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
+          ref: ${{ github.sha }}
           fetch-depth: 0
 
       - id: ver
@@ -32,14 +29,11 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REQUESTED_TAG: ${{ inputs.tag }}
         run: |
-          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
-            TAG="$REQUESTED_TAG"
-          elif [[ "${{ github.ref }}" == refs/tags/* ]]; then
-            TAG="${{ github.ref_name }}"
-          else
-            echo "Release workflow must run from a v* tag or explicit workflow_dispatch tag input." >&2
+          if [[ "$GITHUB_REF" != "refs/heads/main" ]]; then
+            echo "Stage official releases from main." >&2
             exit 1
           fi
+          TAG="$REQUESTED_TAG"
 
           if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.]+)?$ ]]; then
             echo "Invalid semver tag: '$TAG'" >&2
@@ -47,9 +41,11 @@ jobs:
           fi
           VER="${TAG#v}"
 
-          # Verify the checked-out commit actually carries this tag and prevent overwriting published releases.
-          git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null || { echo "Tag ${TAG} not found in git." >&2; exit 1; }
           SHA="$(git rev-parse HEAD)"
+          if TAG_SHA="$(git rev-parse -q --verify "refs/tags/${TAG}^{commit}")" && [[ "$TAG_SHA" != "$SHA" ]]; then
+            echo "Existing tag ${TAG} targets another commit." >&2
+            exit 1
+          fi
 
           if EXISTING_DRAFT="$(gh release view "$TAG" --json isDraft --jq '.isDraft' 2>/dev/null)"; then
             if [[ "$EXISTING_DRAFT" == "false" ]]; then
@@ -309,6 +305,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ needs.meta.outputs.tag }}
+          target_commitish: ${{ needs.meta.outputs.sha }}
           name: Spotube ${{ needs.meta.outputs.tag }} (Windows / Android)
           draft: true
           generate_release_notes: false
