@@ -129,3 +129,9 @@ The archived 2-vCPU trace contains intervals with 80,514–262,144 frames in the
 ### Physical test environment
 
 The S22 audio policy reported earpiece and speaker as available media outputs. No Bluetooth audio output or USB DAC was present. Battery observations made with USB attached reflect external power and cannot establish unplugged battery drain. The long-run harness records battery, thermal state, power state and app memory at the start and end, while the regular short runs retain the PCM tap.
+
+### Timeline APK five-speed physical regression
+
+The same Timeline APK completed 20 consecutive handoffs at each of 0.75×, 1×, 1.25×, 1.5× and 2×. Across the 100 handoffs the runner recorded zero missing active or incoming PCM frames, zero starvation incidents and zero clipping-rail samples. This sequence exercised the V2 fallback while the independent physical run exercised all three Phrase Blend stages. At each flagged block-boundary step, the analyzer found 16,384 identical frames at a different block position in the earlier capture or a repeated passage, which attributes the flag to block alignment. The script-produced summary is under the validation output root as timeline-speed-summary.json.
+
+A descriptive codec-state analysis also found one 1.005-second window with three running MediaCodec threads. During it the full active ring held 262,144 frames and output advanced at about 42,285 frames/s with no newly missing frames. Encoder and analysis activity were not independently assigned in the observation. The controlled decoder-count / ONNX / background-analysis / WSOLA factorial remains unverified.
