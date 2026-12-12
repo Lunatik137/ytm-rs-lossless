@@ -162,6 +162,23 @@ object AutoMixAutomation {
         return t * t * (3f - 2f * t)
     }
 
+    internal fun segmentAt(curve: List<AutomationKeyframe>, progress: Float): Int {
+        val last = curve.lastIndex
+        if (last == 0 || progress >= curve[last].normT) return last
+        val estimate = (progress * last).toInt().coerceIn(0, last - 1)
+        if (progress >= curve[estimate].normT && progress < curve[estimate + 1].normT) return estimate
+        var lower = 0
+        var upper = last
+        while (upper - lower > 1) {
+            val mid = (lower + upper) ushr 1
+            if (progress < curve[mid].normT) upper = mid else lower = mid
+        }
+        return lower
+    }
+
+    internal fun fractionBetween(left: AutomationKeyframe, right: AutomationKeyframe, progress: Float): Float =
+        if (left === right) 0f else ((progress - left.normT) / (right.normT - left.normT)).coerceIn(0f, 1f)
+
     fun evaluateKeyframeAt(tl: TransitionTimeline, normT: Float): AutomationKeyframe {
         val t = normT.coerceIn(0f, 1f)
         val curve = tl.sampledCurve
@@ -188,13 +205,10 @@ object AutoMixAutomation {
                 stemB = StemLaneGains.UNITY
             )
         }
-        val last = curve.size - 1
-        val pos = t * last
-        val i0 = pos.toInt().coerceIn(0, last)
-        val i1 = (i0 + 1).coerceAtMost(last)
-        val frac = (pos - i0).coerceIn(0f, 1f)
+        val i0 = segmentAt(curve, t)
         val a = curve[i0]
-        val b = curve[i1]
+        val b = curve[minOf(i0 + 1, curve.lastIndex)]
+        val frac = fractionBetween(a, b, t)
         fun lerp(x: Float, y: Float): Float = x + (y - x) * frac
         return AutomationKeyframe(
             normT = t,

@@ -316,9 +316,7 @@ internal class SharedPcmMixerEngine(
             }
             val durationFrames = (plan.blendMs * outputSampleRate.toDouble() / (1000.0 * playbackSpeed)).toLong().coerceAtLeast(2L)
             val playbackAutomation = timeline?.takeIf {
-                it.eligible && it.sampledCurve.isNotEmpty() &&
-                    it.durationMs == plan.blendMs && it.entrySkipMs == plan.entrySkipMs &&
-                    it.stages.none { stage -> stage.loopBarsA > 0 }
+                it.durationMs == plan.blendMs && it.entrySkipMs == plan.entrySkipMs && PlaybackAutomation.supports(it)
             }?.let { PlaybackAutomation(it, durationFrames, outputSampleRate, CHANNELS) }
             val computedLeadFrames = leadFrames.coerceAtLeast(0L)
             val startFrame = masterFrameClock.get() + computedLeadFrames
