@@ -8,6 +8,9 @@ Branch `codex/automix-v3-rc` combines Windows engine commit `4759ca5` and Androi
 - Android. The shared frame-clock path accepts the matched Phrase Blend for the current media pair. Unsupported strategies keep the existing V2 route. Turn off **Shared PCM Mixer** in transition settings to use the older playback route, or set the transition to **Off** for native playback.
 - Learned ranking. Search and bounded mutation use the existing versioned offline contract. Evaluator V1 remains shadow-only and neural stem separation remains off. No checkpoint has approval for learned optimization. Keep Batch 06/07 available, and preserve the independent expert and technical approval gate. No Human MOS was produced.
 
+## Review artifacts
+
+The Windows portable ZIP uses the release profile with `-C lto=thin -C opt-level=1 -C codegen-units=8` on the application crate to link the cached LLVM bitcode. It includes the MinGW runtime DLLs and WebView2Loader. The packaged executable opened WASAPI at 48 kHz and decoded the local FLAC with PATH restricted to the Windows system directories. The GNU linker reported duplicate non-default manifests. The startup result applies to this machine. The developer-profile build supplied the longer ON and OFF captures. The signed Android APK uses the normal release build. Both deliverables and their SHA-256 manifest are under `target/rc/`.
 ## Verification scope
 
 The Windows unit and mixing harness checks cover the gain law, lifecycle cancellation, bit-perfect bypass, seek and pause. The two-handoff WASAPI harness capture reports a peak of −1.00 dBTP and no detected jumps greater than 0.65. It uses real local files and the Windows output engine. The application provider path, selected Phrase Blend at actual output and sample-level relative deck alignment still lack Windows production evidence. The normal Windows scan does not populate the downbeat and phrase evidence required for deterministic Phrase Mix.
