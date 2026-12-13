@@ -15,10 +15,14 @@ android {
         if (customAppIdSuffix.isNotEmpty()) {
             applicationIdSuffix = customAppIdSuffix
         }
+        // A validation install is launched explicitly via adb. It must not
+        // masquerade as a second copy of the signed app in the launcher.
+        manifestPlaceholders["launcherCategory"] = if (customAppIdSuffix == ".playbackvalidation")
+            "android.intent.category.DEFAULT" else "android.intent.category.LAUNCHER"
         minSdk = 26
         targetSdk = 35
-        versionCode = 49
-        versionName = "0.4.9"
+        versionCode = 50
+        versionName = "0.4.10"
     }
 
     val releaseKeystorePath = System.getenv("ANDROID_KEYSTORE_PATH")

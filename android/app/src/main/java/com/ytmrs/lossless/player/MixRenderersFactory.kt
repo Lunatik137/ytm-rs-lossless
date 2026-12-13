@@ -8,6 +8,7 @@ import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.DefaultRenderersFactory
+import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
 import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.exoplayer.audio.ForwardingAudioSink
 import java.nio.ByteBuffer
@@ -23,6 +24,19 @@ internal class MixRenderersFactory(
     private val useSharedMixer: () -> Boolean = { false },
     private val usePcmGain: () -> Boolean
 ) : DefaultRenderersFactory(context) {
+    init {
+        // Samsung's c2.sec.flac.decoder can accept a float PCM configuration
+        // yet produce corrupt samples without a decoder exception. Prefer the
+        // platform software FLAC decoder on both decks, retaining fallback.
+        setMediaCodecSelector { mime, secure, tunneling ->
+            val codecs = MediaCodecSelector.DEFAULT.getDecoderInfos(mime, secure, tunneling)
+            if (mime == MimeTypes.AUDIO_FLAC && codecs.any { it.name.startsWith("c2.sec.flac.") }) {
+                codecs.sortedBy { if (it.name.startsWith("c2.sec.flac.")) 1 else 0 }
+            } else codecs
+        }
+        setEnableDecoderFallback(true)
+    }
+
     override fun buildAudioSink(
         context: Context,
         enableFloatOutput: Boolean,

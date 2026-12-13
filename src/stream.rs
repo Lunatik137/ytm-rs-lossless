@@ -394,6 +394,30 @@ impl Shared {
         self.inner.lock().unwrap().windowed
     }
 
+    /// Allow background workers to cross the normal startup boundary before the
+    /// deck starts. Four blocks are only 832 KiB (about 7 s of CD-quality FLAC).
+    /// Budget for up to 8 s of cue skip and 20 wall-clock seconds including the blend.
+    /// Do not make playback or the audio thread wait for this larger target.
+    pub(crate) fn reserve_mix_head(&self, speed: f32) {
+        let ms = 8_000 + (20_000.0 * speed.clamp(0.75, 2.0)) as u64;
+        let target = match &self.segments {
+            Some(starts) => starts.partition_point(|&s| s < ms as f64 / 1000.0),
+            None if self.duration_ms > 0 => {
+                let bytes = (u128::from(self.total) * u128::from(ms.min(self.duration_ms))
+                    / u128::from(self.duration_ms)) as u64;
+                block_count(bytes)
+            }
+            None => return,
+        };
+        let mut inner = self.inner.lock().unwrap();
+        let next = target.min(AHEAD).min(inner.blocks.len());
+        if next > inner.limit {
+            inner.limit = next;
+            drop(inner);
+            self.changed.notify_waiters();
+        }
+    }
+
     /// How much of the song's start is in memory, unbroken: reading that far won't wait
     /// on the download. (Estimated from its bytes, outside HLS.)
     pub fn head_in_memory(&self) -> Duration {
@@ -587,7 +611,16 @@ impl Shared {
         (inner.fetched, inner.blocks.len(), self.total)
     }
 
-    /// Block `idx`'s first byte in a file.
+    /// Simulate an origin serving all currently allowed ranges.
+    #[cfg(test)]
+    pub(crate) fn fill_allowed_ranges(&self, bytes: &Bytes) {
+        while let Claim::Block(i) = self.claim() {
+            let (a, b) = self.range(i);
+            self.put(i, bytes.slice(a as usize..=b as usize));
+        }
+    }
+
+    /// Block endpoints, inclusive.
     fn range(&self, idx: usize) -> (u64, u64) {
         (block_start(idx), block_start(idx + 1).min(self.total) - 1)
     }
@@ -2134,6 +2167,29 @@ mod tests {
         dfla[16] = 0x80;
         dfla[30..34].copy_from_slice(&v24.to_be_bytes());
         assert_eq!(super::parse_flac_streaminfo(&dfla), Some((96_000, 2, 24)));
+    }
+
+    #[test]
+    fn automix_prefetch_crosses_eight_seconds_before_reader_opens() {
+        let s = super::Shared::ext_flac_feed(25 * 1024 * 1024, 200_000, true);
+        let old = s.inner.lock().unwrap().limit;
+        s.reserve_mix_head(1.0);
+        let mut count = 0;
+        while let super::Claim::Block(i) = s.claim() {
+            s.put(i, bytes::Bytes::from_static(b"x"));
+            count += 1;
+        }
+        assert!(count > old && count <= super::AHEAD);
+        assert!(s.head_in_memory() >= std::time::Duration::from_secs(28));
+        assert_eq!(s.inner.lock().unwrap().readers, 0);
+        assert!(!s.is_complete());
+        let fast = super::Shared::ext_flac_feed(100 * 1024 * 1024, 100_000, true);
+        fast.reserve_mix_head(2.0);
+        assert_eq!(fast.inner.lock().unwrap().limit, super::AHEAD);
+        let full = super::Shared::new(100 * 1024 * 1024, 200_000, None, false, false);
+        full.reserve_mix_head(1.0);
+        let inner = full.inner.lock().unwrap();
+        assert_eq!(inner.limit, inner.blocks.len());
     }
 
     #[test]

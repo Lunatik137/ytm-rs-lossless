@@ -246,6 +246,10 @@ impl AudioStatus {
         }
     }
 
+    pub(crate) fn automix_lookahead(&self) -> bool {
+        self.automix.load(Ordering::Relaxed) && !self.bit_perfect.load(Ordering::Relaxed)
+    }
+
     pub fn speed(&self) -> f32 {
         self.speed.get()
     }
@@ -4876,6 +4880,18 @@ mod tests {
             let next_path = &paths[r % paths.len()];
             let next_key = next_path.file_name().unwrap().to_string_lossy().to_string();
             let (sn, dn) = load_shared(next_path);
+            // Replay a range-backed handoff without any external service. Withhold
+            // every post-prefetch response for the first 16 s of incoming playback.
+            let delayed = std::env::var_os("YTM_WIN_DELAYED_RANGES").is_some();
+            let mut held = None;
+            let sn = if delayed {
+                let bytes = bytes::Bytes::from(sn.bytes().unwrap());
+                let staged = Shared::ext_flac_feed(bytes.len() as u64, dn, true);
+                staged.reserve_mix_head(1.0);
+                staged.fill_allowed_ranges(&bytes);
+                held = Some(bytes);
+                staged
+            } else { sn };
             // Analyze head before handoff, matching production PrepareMix.
             if let Ok(mut hd) = stream::decoder_passive(sn.clone(), false) {
                 let (_, beat) = analyze_mix_edge(&mut hd, Duration::from_secs(12));
@@ -4896,6 +4912,13 @@ mod tests {
             handle.status.wanted_gen.store(track_gen, Ordering::Relaxed);
             handle.status.register_source_key(track_gen, next_key.clone());
             handle.send(AudioCmd::Handoff);
+            if let Some(bytes) = held {
+                let buffer = sn.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_secs(16));
+                    buffer.fill_allowed_ranges(&bytes);
+                });
+            }
             let dec_next = stream::decoder(sn.clone(), false).expect("dec_next");
             handle.send(AudioCmd::Start { generation: track_gen, decoder: dec_next, shared: sn.clone(), at: Duration::ZERO });
 
@@ -4922,11 +4945,25 @@ mod tests {
                 }
                 std::thread::sleep(Duration::from_millis(40));
             }
-            // Wait ~2.5s post-handoff for tempo recovery before seeking/next round.
-            std::thread::sleep(Duration::from_millis(2500));
+            if delayed {
+                let mut last = handle.status.position();
+                let mut changed = Instant::now();
+                while obs_start.elapsed() < Duration::from_secs(21) {
+                    std::thread::sleep(Duration::from_millis(100));
+                    let now = handle.status.position();
+                    if now > last { changed = Instant::now(); }
+                    assert!(changed.elapsed() < Duration::from_secs(1), "playback stalled at {now:?}");
+                    last = now;
+                }
+                assert!(last >= Duration::from_secs(18), "only reached {last:?}");
+            } else {
+                std::thread::sleep(Duration::from_millis(2500));
+            }
             transition_logs.push(serde_json::json!({
                 "round": r,
                 "incoming": next_key,
+                "delayed_ranges": delayed,
+                "post_handoff_position_ms": handle.status.position().as_millis(),
                 "duration_ms": dn,
                 "saw_mixing": saw_mixing,
                 "saw_completed": saw_completed,
