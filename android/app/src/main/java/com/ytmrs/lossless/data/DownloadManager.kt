@@ -27,6 +27,34 @@ class DownloadManager internal constructor(
         http
     )
 
+    private val transferClient = http.newBuilder()
+        .readTimeout(20, java.util.concurrent.TimeUnit.SECONDS)
+        .connectTimeout(15, java.util.concurrent.TimeUnit.SECONDS)
+        .build()
+
+    internal fun validFlac(file: File): Boolean = runCatching {
+        if (file.length() <= 42) return false
+        val header = ByteArray(42)
+        file.inputStream().use { java.io.DataInputStream(it).readFully(header) }
+        val info = java.nio.ByteBuffer.wrap(header).getInt(18)
+        header.decodeToString(0, 4) == "fLaC" && (header[4].toInt() and 127) == 0 &&
+            header[5] == 0.toByte() && header[6] == 0.toByte() && header[7] == 34.toByte() &&
+            (info ushr 12) > 0 && ((info ushr 4) and 31) >= 3
+    }.getOrDefault(false)
+
+    fun available(id: String, strict: Boolean): Boolean {
+        val file = getLocalFile(id) ?: return false
+        return !strict || (file.extension == "flac" && validFlac(file))
+    }
+
+    private fun register(id: String, call: Call) {
+        activeCalls[id] = call
+        if (id in cancelledIds) {
+            call.cancel()
+            throw CancellationException("Đã hủy")
+        }
+    }
+
     private val indexFile = File(dir, "index.json")
     private val mutex = Mutex()
     private val activeCalls = ConcurrentHashMap<String, Call>()
@@ -76,12 +104,15 @@ class DownloadManager internal constructor(
     suspend fun download(
         track: TrackItem,
         audio: ResolvedAudio,
+        strict: Boolean = false,
+        onBytes: (Long, Long) -> Unit = { _, _ -> },
         onProgress: (Float) -> Unit = {}
     ): File = withContext(Dispatchers.IO) {
         cancelledIds.remove(track.id)
+        coroutineContext.ensureActive()
         if (audio.isLocal) {
             val existing = getLocalFile(track.id)
-            if (existing != null) {
+            if (existing != null && (!strict || validFlac(existing))) {
                 onProgress(1f)
                 return@withContext existing
             }
@@ -93,20 +124,21 @@ class DownloadManager internal constructor(
             audio.codec.contains("OPUS", ignoreCase = true) -> "webm"
             else -> "m4a"
         }
+        check(!strict || ext == "flac") { "Không có FLAC" }
         val target = File(dir, "${safeId(track.id)}.$ext")
         val tmp = File(dir, "${safeId(track.id)}.$ext.part")
         if (tmp.exists()) tmp.delete()
 
         try {
             if (audio.isHls) {
-                downloadHlsSegments(track.id, audio.url, tmp, onProgress)
+                downloadHlsSegments(track.id, audio.url, tmp, onBytes, onProgress)
             } else {
                 val req = Request.Builder()
                     .url(audio.url)
                     .header("User-Agent", YtmEngine.VISIONOS_UA)
                     .build()
-                val call = http.newCall(req)
-                activeCalls[track.id] = call
+                val call = transferClient.newCall(req)
+                register(track.id, call)
 
                 call.execute().use { resp ->
                     if (!resp.isSuccessful) {
@@ -117,7 +149,7 @@ class DownloadManager internal constructor(
                     val buf = ByteArray(32 * 1024)
                     var written = 0L
                     var lastEmit = 0L
-                    onProgress(0.01f)
+                    onProgress(if (total > 0L) 0f else -1f)
                     body.byteStream().use { input ->
                         FileOutputStream(tmp).use { out ->
                             while (true) {
@@ -130,13 +162,10 @@ class DownloadManager internal constructor(
                                 out.write(buf, 0, read)
                                 written += read
                                 val now = System.currentTimeMillis()
-                                if (now - lastEmit >= 65L) {
+                                if (now - lastEmit >= 350L) {
                                     lastEmit = now
-                                    val pct = if (total > 0L) {
-                                        (written.toFloat() / total.toFloat()).coerceIn(0.01f, 0.99f)
-                                    } else {
-                                        (written.toFloat() / (written.toFloat() + 2_500_000f)).coerceIn(0.02f, 0.92f)
-                                    }
+                                    onBytes(written, total)
+                                    val pct = if (total > 0L) (written.toFloat() / total).coerceIn(0f, 0.99f) else -1f
                                     onProgress(pct)
                                 }
                             }
@@ -151,21 +180,21 @@ class DownloadManager internal constructor(
                 tmp.delete()
                 error("Tệp tải xuống quá nhỏ")
             }
-            // Remove older format variants for this track
-            for (oldExt in listOf("flac", "m4a", "webm", "mp3", "opus", "ts")) {
-                val f = File(dir, "${safeId(track.id)}.$oldExt")
-                if (f != target && f.exists()) f.delete()
-            }
-            if (target.exists()) target.delete()
-            if (!tmp.renameTo(target)) {
-                tmp.copyTo(target, overwrite = true)
-                tmp.delete()
-            }
-
-            mutex.withLock {
-                val current = readIndexLocked().filterNot { it.id == track.id }.toMutableList()
-                current.add(0, track.copy(localPath = target.absolutePath))
-                writeIndexLocked(current)
+            if (ext == "flac") check(validFlac(tmp)) { "Dữ liệu không phải FLAC" }
+            coroutineContext.ensureActive()
+            onBytes(tmp.length(), tmp.length())
+            withContext(kotlinx.coroutines.NonCancellable) {
+                java.nio.file.Files.move(tmp.toPath(), target.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+                // Remove older format variants for this track
+                for (oldExt in listOf("flac", "m4a", "webm", "mp3", "opus", "ts")) {
+                    val f = File(dir, "${safeId(track.id)}.$oldExt")
+                    if (f != target && f.exists()) f.delete()
+                }
+                mutex.withLock {
+                    val current = readIndexLocked().filterNot { it.id == track.id }.toMutableList()
+                    current.add(0, track.copy(localPath = target.absolutePath))
+                    writeIndexLocked(current)
+                }
             }
             onProgress(1f)
             target
@@ -191,6 +220,7 @@ class DownloadManager internal constructor(
         trackId: String,
         manifestUrl: String,
         outFile: File,
+        onBytes: (Long, Long) -> Unit,
         onProgress: (Float) -> Unit
     ) {
         var playlistUrl = manifestUrl
@@ -236,13 +266,15 @@ class DownloadManager internal constructor(
             addAll(segments)
         }
         val buf = ByteArray(16 * 1024)
+        var written = 0L
+        var lastEmit = 0L
         FileOutputStream(outFile).use { out ->
             allUrls.forEachIndexed { idx, segUrl ->
                 coroutineContext.ensureActive()
                 if (cancelledIds.contains(trackId)) throw CancellationException("Đã huỷ tải xuống")
                 val req = Request.Builder().url(segUrl).header("User-Agent", YtmEngine.VISIONOS_UA).build()
-                val call = http.newCall(req)
-                activeCalls[trackId] = call
+                val call = transferClient.newCall(req)
+                register(trackId, call)
                 call.execute().use { resp ->
                     if (!resp.isSuccessful) error("HLS segment HTTP ${resp.code}")
                     val body = resp.body ?: return@use
@@ -253,6 +285,12 @@ class DownloadManager internal constructor(
                             val r = input.read(buf)
                             if (r < 0) break
                             out.write(buf, 0, r)
+                            written += r
+                            val now = System.currentTimeMillis()
+                            if (now - lastEmit >= 350) {
+                                onBytes(written, -1)
+                                lastEmit = now
+                            }
                         }
                     }
                 }
@@ -263,8 +301,8 @@ class DownloadManager internal constructor(
 
     private fun fetchText(trackId: String, url: String): String {
         val req = Request.Builder().url(url).header("User-Agent", YtmEngine.VISIONOS_UA).build()
-        val call = http.newCall(req)
-        activeCalls[trackId] = call
+        val call = transferClient.newCall(req)
+        register(trackId, call)
         return call.execute().use { resp ->
             if (!resp.isSuccessful) error("Manifest HTTP ${resp.code}")
             resp.body?.string().orEmpty()

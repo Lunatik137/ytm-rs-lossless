@@ -106,3 +106,11 @@ ui-custom-order = Custom order
 ui-newest-first = Newest first
 ui-oldest-first = Oldest first
 ui-recent = Recent
+
+ui-download-parallel = Parallel tracks
+ui-download-strict = FLAC only (overrides format)
+ui-download-pause = Pause
+ui-download-resume = Resume
+ui-download-paused = Paused
+ui-download-breakdown = Entries received: { $received } · Duplicate entries: { $duplicates } · Already saved: { $saved }
+ui-download-source-note = Only entries returned by the source can be counted. The sidebar may show a different total.

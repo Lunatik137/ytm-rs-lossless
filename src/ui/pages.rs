@@ -1369,6 +1369,8 @@ fn download_run(ui: &mut Ui, r: &crate::backend::DownloadRun, thumbs: &[crate::m
     use crate::backend::DownloadTrackStatus;
     ui.push_id(&r.key, |ui| {
         let cancel = download_run_card(ui, r, thumbs, width);
+        ui.small(tr!("ui-download-breakdown", received = r.tracks.len() + r.duplicates, duplicates = r.duplicates, saved = r.skipped))
+            .on_hover_text(crate::tr!("ui-download-source-note"));
         if focused {
             ui.scroll_to_cursor(Some(egui::Align::Center));
         }
@@ -1387,6 +1389,13 @@ fn download_run(ui: &mut Ui, r: &crate::backend::DownloadRun, thumbs: &[crate::m
                             };
                             ui.horizontal(|ui| {
                                 ui.label(RichText::new(status).color(theme::text_dim()));
+                                if matches!(track.status, DownloadTrackStatus::Downloading | DownloadTrackStatus::Saved | DownloadTrackStatus::Failed) {
+                                    if track.status == DownloadTrackStatus::Downloading {
+                                        ui.ctx().request_repaint_after(std::time::Duration::from_millis(400));
+                                    }
+                                    let meter = track.meter.lock().unwrap();
+                                    if !meter.is_empty() { ui.small(meter.as_str()); }
+                                }
                                 ui.add(egui::Label::new(track.title.as_ref()).truncate());
                             });
                         }
@@ -1419,7 +1428,9 @@ fn download_run_card(ui: &mut Ui, r: &crate::backend::DownloadRun, thumbs: &[cra
     let saved = r.tracks.iter().filter(|t| t.status == Saved).count();
     let failed = r.tracks.iter().filter(|t| t.status == Failed).count();
     let counts = tr!("ui-download-saved-count", done = saved, total = total);
-    let status = if r.cancelled && !r.finished() {
+    let status = if r.paused {
+        crate::tr!("ui-download-paused").to_owned()
+    } else if r.cancelled && !r.finished() {
         crate::tr!("ui-stopping").to_owned()
     } else if r.cancelled {
         crate::tr!("ui-download-cancelled").to_owned()
@@ -1712,6 +1723,16 @@ fn library(app: &mut App, ui: &mut Ui, tab: LibTab, now: f64) {
             list(ui, &rows, &app.liked, up, true, plain, ListCtx { sel: &mut app.selection, find: &app.find, drag: &mut app.row_drag, movable: false, page: &app.page, own: false }, &mut app.actions);
         }
         LibTab::Downloads => {
+            ui.horizontal_wrapped(|ui| {
+                let mut limit = crate::backend::download_limit();
+                let mut strict = crate::backend::strict_flac();
+                ui.label(crate::tr!("ui-download-parallel"));
+                let changed = ui.add(egui::Slider::new(&mut limit, 2..=6)).changed();
+                if ui.checkbox(&mut strict, crate::tr!("ui-download-strict")).changed() || changed {
+                    crate::backend::download_options(limit, strict);
+                    app.backend.schedule_downloads(None);
+                }
+            });
             let mut focused_shown = false;
             for (heading, runs) in [
                 (crate::tr!("ui-download-active"), &app.download_runs),
@@ -1727,6 +1748,12 @@ fn library(app: &mut App, ui: &mut Ui, tab: LibTab, now: f64) {
                     let width = ui.available_width();
                     if download_run(ui, run, run_thumbs(app, &run.key), width, focused) {
                         app.actions.push(Action::CancelDownload(run.key.clone()));
+                    }
+                    if !run.finished() && !run.cancelled {
+                        let label = if run.paused { crate::tr!("ui-download-resume") } else { crate::tr!("ui-download-pause") };
+                        if ui.button(label).clicked() {
+                            app.backend.schedule_downloads(Some((&run.key, !run.paused)));
+                        }
                     }
                     if run.finished() && (run.cancelled || !run.failed.is_empty())
                         && let Some(request) = &run.retry

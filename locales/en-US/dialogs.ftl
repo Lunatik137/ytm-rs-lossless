@@ -1,8 +1,8 @@
 ### Dialog titles, buttons and explanatory text.
 
 dialog-stop-download-title = Cancel download?
-dialog-stop-download-body = Waiting tracks will be canceled. Tracks already downloading will finish, and saved tracks will stay on this device.
-dialog-stop-kept-download-body = Waiting tracks will be canceled and automatic downloads for this playlist will stop. Tracks already downloading will finish, and saved tracks will stay on this device.
+dialog-stop-download-body = Stops pending and active downloads. Saved tracks and transfers needed by other playlists are kept.
+dialog-stop-kept-download-body = Stops pending and active downloads. Saved tracks and transfers needed by other playlists are kept. Automatic downloads for this playlist will also stop.
 dialog-continue-download = Keep downloading
 dialog-clear-cache-title = Clear cache?
 dialog-cache-freed-size = This frees up { $size }.

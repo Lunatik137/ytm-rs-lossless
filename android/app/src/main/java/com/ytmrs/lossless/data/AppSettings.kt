@@ -36,6 +36,8 @@ enum class EqPreset(val label: String, val bandMillibels: List<Int>) {
 @Serializable
 data class AppSettings(
     // 1. Listening - Playback
+    val parallelDownloads: Int = 2,
+    val strictFlac: Boolean = false,
     val qualityMode: AudioQualityMode = AudioQualityMode.AUTO_LOSSLESS,
     val pinnedSource: AudioSourceId? = null,
     val autoplay: Boolean = true,
@@ -88,6 +90,7 @@ data class AppSettings(
     val autoInstallUpdates: Boolean = false
 ) {
     fun clamped(): AppSettings = copy(
+        parallelDownloads = parallelDownloads.coerceIn(2, 6),
         pinnedSource = if (qualityMode == AudioQualityMode.YTM_ONLY) null else pinnedSource?.takeIf {
             it != AudioSourceId.AUTO && it != AudioSourceId.YOUTUBE && it != AudioSourceId.OFFLINE
         },

@@ -38,6 +38,19 @@ fun DownloadsScreen(state: AppUiState, vm: PlayerViewModel) {
             contentPadding = PaddingValues(start = 16.dp, top = 8.dp, end = 16.dp, bottom = 148.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
+            item {
+                val limit = state.settings.parallelDownloads
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("Tải đồng thời", Modifier.weight(1f))
+                    TextButton(enabled = limit > 2, onClick = { vm.setDownloadOptions(limit - 1, state.settings.strictFlac) }) { Text("−") }
+                    Text("$limit bài")
+                    TextButton(enabled = limit < 6, onClick = { vm.setDownloadOptions(limit + 1, state.settings.strictFlac) }) { Text("+") }
+                }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("Chỉ tải FLAC", Modifier.weight(1f))
+                    Switch(checked = state.settings.strictFlac, onCheckedChange = { vm.setDownloadOptions(limit, it) })
+                }
+            }
             for ((heading, batches) in listOf("Đang tải" to active, "Gần đây" to recent)) {
                 if (batches.isEmpty()) continue
                 item { Text(heading, style = MaterialTheme.typography.titleMedium) }
@@ -56,6 +69,7 @@ fun DownloadsScreen(state: AppUiState, vm: PlayerViewModel) {
                                     Column(Modifier.weight(1f)) {
                                         Text(batch.title, fontWeight = FontWeight.SemiBold, maxLines = 2, overflow = TextOverflow.Ellipsis)
                                         val summary = when {
+                                            batch.paused -> "Đã tạm dừng"
                                             batch.stopping && batch.active -> "Đang dừng"
                                             batch.stopping -> "Đã hủy"
                                             failed > 0 -> "$failed bài lỗi"
@@ -67,11 +81,18 @@ fun DownloadsScreen(state: AppUiState, vm: PlayerViewModel) {
                                     }
                                     Icon(if (open) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore, contentDescription = if (open) "Thu gọn" else "Xem danh sách bài")
                                 }
+                                Text("Nhận từ nguồn: ${batch.tracks.size + batch.duplicates} · Trùng ID: ${batch.duplicates} · Đã có trên máy: ${batch.existing}",
+                                    style = MaterialTheme.typography.bodySmall)
                                 if (batch.active) {
                                     Spacer(Modifier.height(8.dp))
                                     LinearProgressIndicator(progress = { completed.toFloat() / batch.tracks.size }, modifier = Modifier.fillMaxWidth())
                                     if (!batch.stopping) {
-                                        TextButton(onClick = { vm.requestCancelCollectionDownload(batch.key) }) { Text("Hủy tải xuống") }
+                                        Row {
+                                            TextButton(onClick = { vm.pauseCollection(batch.key, !batch.paused) }) {
+                                                Text(if (batch.paused) "Tiếp tục" else "Tạm dừng")
+                                            }
+                                            TextButton(onClick = { vm.requestCancelCollectionDownload(batch.key) }) { Text("Hủy tải xuống") }
+                                        }
                                     }
                                 } else if (batch.stopping || failed > 0) {
                                     TextButton(onClick = { vm.retryCollectionDownload(batch.key) }) { Text("Tải lại bài còn thiếu") }
@@ -93,7 +114,12 @@ fun DownloadsScreen(state: AppUiState, vm: PlayerViewModel) {
                             }
                             ListItem(
                                 headlineContent = { Text(track.title, maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                                supportingContent = { Text(label) }
+                                supportingContent = {
+                                    val details = state.transferDetails[track.id]?.takeIf {
+                                        status == CollectionTrackStatus.DOWNLOADING || status == CollectionTrackStatus.SAVED || status == CollectionTrackStatus.FAILED
+                                    }
+                                    Text(if (details == null) label else "$label · $details")
+                                }
                             )
                         }
                     }
@@ -118,7 +144,7 @@ fun DownloadsScreen(state: AppUiState, vm: PlayerViewModel) {
         AlertDialog(
             onDismissRequest = { vm.requestCancelCollectionDownload(null) },
             title = { Text("Hủy tải xuống?") },
-            text = { Text("Các bài đang chờ của “${candidate.title}” sẽ bị hủy. Bài đang tải sẽ chạy xong và các bài đã lưu vẫn còn trên thiết bị.") },
+            text = { Text("Dừng cả bài đang chờ và đang tải của “${candidate.title}”. Giữ bài đã lưu và bài playlist khác vẫn cần.") },
             dismissButton = {
                 TextButton(onClick = { vm.requestCancelCollectionDownload(null) }) { Text("Tiếp tục tải") }
             },

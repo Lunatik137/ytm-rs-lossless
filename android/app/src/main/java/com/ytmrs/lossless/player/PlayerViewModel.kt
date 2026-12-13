@@ -31,6 +31,7 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import androidx.annotation.OptIn
@@ -66,9 +67,27 @@ data class CollectionDownload(
     val title: String,
     val tracks: List<TrackItem>,
     val statuses: List<CollectionTrackStatus>,
+    val paused: Boolean = false,
+    val duplicates: Int = 0,
+    val existing: Int = 0,
     val stopping: Boolean = false
 ) {
     val active get() = statuses.any { it == CollectionTrackStatus.WAITING || it == CollectionTrackStatus.DOWNLOADING }
+}
+
+internal fun pendingDownloads(
+    singles: Map<String, TrackItem>,
+    batches: List<CollectionDownload>
+): LinkedHashMap<String, TrackItem> {
+    val pending = LinkedHashMap(singles)
+    for (batch in batches.asReversed()) {
+        if (batch.paused || batch.stopping) continue
+        batch.tracks.forEachIndexed { i, t ->
+            if (batch.statuses[i] == CollectionTrackStatus.WAITING || batch.statuses[i] == CollectionTrackStatus.DOWNLOADING)
+                pending.putIfAbsent(t.id, t)
+        }
+    }
+    return pending
 }
 
 data class AppUiState(
@@ -103,6 +122,7 @@ data class AppUiState(
     val recentPlaylistIds: List<String> = emptyList(),
     val accountPlaylistCreation: AccountPlaylistCreation? = null,
     val downloadedTracks: List<TrackItem> = emptyList(),
+    val transferDetails: Map<String, String> = emptyMap(),
     val downloadProgress: Map<String, Float> = emptyMap(),
     val downloadsOpen: Boolean = false,
     val collectionDownloads: List<CollectionDownload> = emptyList(),
@@ -260,7 +280,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     private val _pendingInstallConfirmIntent = MutableStateFlow<android.content.Intent?>(null)
     val pendingInstallConfirmIntent: StateFlow<android.content.Intent?> = _pendingInstallConfirmIntent.asStateFlow()
     private val downloadJobs = HashMap<String, Job>()
-    private var collectionDownloadWorker: Job? = null
+    private val singles = linkedMapOf<String, TrackItem>()
     private val playSeq = AtomicLong(0L)
     private var activePlaySeq = 0L
     private var activePrepareToken: MixPrepareToken? = null
@@ -2538,22 +2558,24 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     fun downloadCollection(detail: CollectionDetail) {
         val tracks = detail.tracks.distinctBy { it.id }
         if (tracks.isEmpty()) return
-        enqueueCollectionDownload(detail.downloadKey, detail.title, tracks)
+        enqueueCollectionDownload(detail.downloadKey, detail.title, tracks, detail.tracks.size - tracks.size)
     }
 
     fun retryCollectionDownload(key: String) {
         val batch = _ui.value.collectionDownloads.firstOrNull { it.key == key && !it.active } ?: return
-        enqueueCollectionDownload(key, batch.title, batch.tracks)
+        enqueueCollectionDownload(key, batch.title, batch.tracks, batch.duplicates)
     }
 
-    private fun enqueueCollectionDownload(key: String, title: String, tracks: List<TrackItem>) {
+    private fun enqueueCollectionDownload(key: String, title: String, tracks: List<TrackItem>, duplicates: Int) {
         _ui.update { state ->
             if (state.collectionDownloads.any { it.key == key && it.active }) {
                 return@update state.copy(downloadsOpen = true, focusedDownload = key)
             }
-            val batch = CollectionDownload(key, title, tracks, tracks.map {
-                if (downloadManager.isDownloaded(it.id)) CollectionTrackStatus.SAVED else CollectionTrackStatus.WAITING
-            })
+            val statuses = tracks.map {
+                if (downloadManager.available(it.id, state.settings.strictFlac)) CollectionTrackStatus.SAVED else CollectionTrackStatus.WAITING
+            }
+            val batch = CollectionDownload(key, title, tracks, statuses, duplicates = duplicates,
+                existing = statuses.count { it == CollectionTrackStatus.SAVED })
             val others = state.collectionDownloads.filterNot { it.key == key }
             state.copy(
                 downloadsOpen = true,
@@ -2562,20 +2584,58 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
                 collectionDownloads = listOf(batch) + others.filter { it.active } + others.filterNot { it.active }.take(9)
             )
         }
-        if (collectionDownloadWorker?.isActive == true) return
-        collectionDownloadWorker = viewModelScope.launch {
-            while (true) {
-                val batch = _ui.value.collectionDownloads.lastOrNull { !it.stopping && CollectionTrackStatus.WAITING in it.statuses }
-                    ?: break
-                val index = batch.statuses.indexOf(CollectionTrackStatus.WAITING)
-                val track = batch.tracks[index]
-                updateCollectionDownload(batch.key) { it.withStatus(index, CollectionTrackStatus.DOWNLOADING) }
-                val job = downloadJobs[track.id] ?: startTrackDownload(track, notify = false)
-                job?.join()
-                val status = if (downloadManager.isDownloaded(track.id)) CollectionTrackStatus.SAVED else CollectionTrackStatus.FAILED
-                updateCollectionDownload(batch.key) { it.withStatus(index, status) }
+        pumpDownloads()
+    }
+
+    fun setDownloadOptions(limit: Int, strict: Boolean) {
+        updateSettings { it.copy(parallelDownloads = limit.coerceIn(2, 6), strictFlac = strict) }
+        pumpDownloads()
+    }
+
+    // Main-thread scheduler. One physical task per ID, even for overlapping lists.
+    private fun pumpDownloads() {
+        val pending = pendingDownloads(singles, _ui.value.collectionDownloads)
+        for ((id, job) in downloadJobs.toMap()) {
+            if (id !in pending && job.isActive) {
+                job.cancel()
+                downloadManager.cancel(id)
             }
         }
+        for ((id, track) in pending) {
+            if (id in downloadJobs) {
+                if (downloadJobs[id]?.isActive == true) markTransfer(id, CollectionTrackStatus.DOWNLOADING)
+                continue
+            }
+            if (downloadJobs.values.count { it.isActive } >= _ui.value.settings.parallelDownloads) break
+            if (downloadManager.available(id, _ui.value.settings.strictFlac)) {
+                singles.remove(id)
+                markTransfer(id, CollectionTrackStatus.SAVED)
+            } else {
+                markTransfer(id, CollectionTrackStatus.DOWNLOADING)
+                startTrackDownload(track, notify = id in singles)
+            }
+        }
+    }
+
+    private fun markTransfer(id: String, status: CollectionTrackStatus) {
+        _ui.update { state ->
+            state.copy(collectionDownloads = state.collectionDownloads.map { batch ->
+                val i = batch.tracks.indexOfFirst { it.id == id }
+                if (i < 0 || batch.stopping ||
+                    (batch.paused && status != CollectionTrackStatus.SAVED) ||
+                    batch.statuses[i] !in listOf(CollectionTrackStatus.WAITING, CollectionTrackStatus.DOWNLOADING)) batch
+                else batch.withStatus(i, status)
+            })
+        }
+    }
+
+    fun pauseCollection(key: String, paused: Boolean) {
+        updateCollectionDownload(key) { batch ->
+            batch.copy(paused = paused, statuses = batch.statuses.map {
+                if (paused && it == CollectionTrackStatus.DOWNLOADING) CollectionTrackStatus.WAITING else it
+            })
+        }
+        pumpDownloads()
     }
 
     private fun CollectionDownload.withStatus(index: Int, status: CollectionTrackStatus) =
@@ -2595,10 +2655,11 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         val key = _ui.value.cancelCollectionDownload ?: return
         requestCancelCollectionDownload(null)
         updateCollectionDownload(key) { batch ->
-            if (!batch.active) batch else batch.copy(stopping = true, statuses = batch.statuses.map {
-                if (it == CollectionTrackStatus.WAITING) CollectionTrackStatus.CANCELLED else it
+            if (!batch.active) batch else batch.copy(stopping = true, paused = false, statuses = batch.statuses.map {
+                if (it == CollectionTrackStatus.WAITING || it == CollectionTrackStatus.DOWNLOADING) CollectionTrackStatus.CANCELLED else it
             })
         }
+        pumpDownloads()
     }
 
     fun downloadTrack(track: TrackItem) {
@@ -2606,55 +2667,102 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
             requestCancelDownload(track)
             return
         }
-        startTrackDownload(track, notify = true)
+        singles[track.id] = track
+        pumpDownloads()
     }
 
-    private fun startTrackDownload(track: TrackItem, notify: Boolean): Job? {
-        if (downloadManager.isDownloaded(track.id)) return null
-        _ui.update { it.copy(downloadProgress = it.downloadProgress + (track.id to -1f), error = null) }
+    private suspend fun downloadWithFallback(track: TrackItem) {
+        val settings = _ui.value.settings
+        val tried = mutableSetOf<String>()
+        var failure: Exception? = null
+        fun detail(value: String) {
+            _ui.update { it.copy(transferDetails = it.transferDetails + (track.id to value)) }
+        }
+        suspend fun attempt(audio: ResolvedAudio): Boolean {
+            kotlinx.coroutines.currentCoroutineContext().ensureActive()
+            if (audio.isLocal || audio.url.isBlank() || !tried.add(audio.url)) return false
+            if (settings.strictFlac && (!audio.lossless || audio.isHls)) return false
+            if (settings.qualityMode == AudioQualityMode.YTM_ONLY && audio.sourceId != AudioSourceId.YOUTUBE) return false
+            val name = audio.sourceLabel.ifBlank { audio.sourceId.label }
+            detail(name)
+            _ui.update { it.copy(downloadProgress = it.downloadProgress + (track.id to -1f)) }
+            var prev = 0L
+            var last = System.nanoTime()
+            return try {
+                downloadManager.download(track, audio, strict = settings.strictFlac, onBytes = { bytes, total ->
+                    val now = System.nanoTime()
+                    val speed = (bytes - prev) * 1e9 / (now - last).coerceAtLeast(1) / 1024
+                    val size = if (total > 0) "/%.1f".format(total / 1048576.0) else ""
+                    val rate = if (total == bytes) "" else " · %.0f KiB/s".format(speed)
+                    detail("$name · %.1f".format(bytes / 1048576.0) + size + " MiB$rate")
+                    prev = bytes
+                    last = now
+                }) { frac ->
+                    _ui.update { it.copy(downloadProgress = it.downloadProgress + (track.id to frac)) }
+                }
+                true
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                kotlinx.coroutines.currentCoroutineContext().ensureActive()
+                failure = e
+                false
+            }
+        }
+
+        val active = _ui.value.activeAudio?.takeIf { _ui.value.currentTrack?.id == track.id }
+        if (active != null && attempt(active)) return
+        val primary = runCatching { losslessResolver.resolve(track, settings) }.getOrNull()
+        kotlinx.coroutines.currentCoroutineContext().ensureActive()
+        if (primary != null) {
+            for (audio in listOf(primary.selected) + primary.candidates) if (attempt(audio)) return
+        }
+        if (settings.qualityMode != AudioQualityMode.YTM_ONLY) {
+            val alternatives = losslessResolver.probeAllSources(track, settings)
+            for (audio in listOf(alternatives.selected) + alternatives.candidates) if (attempt(audio)) return
+        }
+        throw failure ?: IllegalStateException(if (settings.strictFlac) "Không có FLAC hợp lệ" else "Không có nguồn tải")
+    }
+
+    private fun startTrackDownload(track: TrackItem, notify: Boolean) {
+        val id = track.id
+        _ui.update { it.copy(downloadProgress = it.downloadProgress + (id to -1f),
+            transferDetails = it.transferDetails - id, error = null) }
         val job = viewModelScope.launch(start = CoroutineStart.LAZY) {
-            runCatching {
-                val active = _ui.value.activeAudio?.takeIf {
-                    _ui.value.currentTrack?.id == track.id && !it.isLocal && it.url.isNotBlank()
-                }
-                val resolved = active ?: losslessResolver.resolve(track, _ui.value.settings).selected
-                downloadManager.download(track, resolved) { frac ->
-                    _ui.update { st ->
-                        if (track.id in st.downloadProgress) {
-                            st.copy(downloadProgress = st.downloadProgress + (track.id to frac))
-                        } else st
-                    }
-                }
-            }.onSuccess {
-                downloadJobs.remove(track.id)
+            try {
+                downloadWithFallback(track)
                 refreshDownloads()
-                _ui.update { st ->
-                    st.copy(
-                        downloadProgress = st.downloadProgress - track.id,
-                        cancelDownloadCandidate = if (st.cancelDownloadCandidate?.id == track.id) null else st.cancelDownloadCandidate,
-                        statusMessage = if (notify) "Đã tải xong: ${track.title}" else st.statusMessage
-                    )
-                }
-                if (notify) launch {
-                    delay(2800)
-                    _ui.update { st ->
-                        if (st.statusMessage?.contains(track.title) == true) st.copy(statusMessage = null) else st
+                markTransfer(id, CollectionTrackStatus.SAVED)
+                if (notify) {
+                    val message = "Đã tải xong: ${track.title}"
+                    _ui.update { it.copy(statusMessage = message) }
+                    viewModelScope.launch {
+                        delay(2800)
+                        _ui.update { if (it.statusMessage == message) it.copy(statusMessage = null) else it }
                     }
                 }
-            }.onFailure { e ->
-                downloadJobs.remove(track.id)
-                _ui.update { st ->
-                    st.copy(
-                        downloadProgress = st.downloadProgress - track.id,
-                        cancelDownloadCandidate = if (st.cancelDownloadCandidate?.id == track.id) null else st.cancelDownloadCandidate,
-                        error = if (!notify || e is CancellationException) st.error else "Tải xuống thất bại: ${e.message ?: "lỗi kết nối"}"
-                    )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (isActive) {
+                    markTransfer(id, CollectionTrackStatus.FAILED)
+                    val reason = if (_ui.value.settings.strictFlac) "Không tải được FLAC hợp lệ" else "Đã thử các nguồn khả dụng"
+                    _ui.update { it.copy(transferDetails = it.transferDetails + (id to reason)) }
+                    if (notify) _ui.update { it.copy(error = "Tải xuống thất bại: ${e.message}") }
                 }
             }
         }
-        downloadJobs[track.id] = job
+        downloadJobs[id] = job
+        job.invokeOnCompletion {
+            viewModelScope.launch {
+                downloadJobs.remove(id)
+                singles.remove(id)
+                _ui.update { st -> st.copy(downloadProgress = st.downloadProgress - id,
+                    cancelDownloadCandidate = st.cancelDownloadCandidate?.takeUnless { it.id == id }) }
+                pumpDownloads()
+            }
+        }
         job.start()
-        return job
     }
 
     fun requestCancelDownload(track: TrackItem) {
@@ -2669,8 +2777,10 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
 
     fun confirmCancelDownload() {
         val track = _ui.value.cancelDownloadCandidate ?: return
-        downloadManager.cancel(track.id)
+        singles.remove(track.id)
+        markTransfer(track.id, CollectionTrackStatus.CANCELLED)
         downloadJobs[track.id]?.cancel()
+        downloadManager.cancel(track.id)
         _ui.update { st ->
             st.copy(
                 cancelDownloadCandidate = null,
@@ -2952,6 +3062,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     override fun onCleared() {
+        downloadJobs.keys.toList().forEach { downloadManager.cancel(it) }
         AutoMixDeckBridge.setOnPrimaryEnded(null)
         AutoMixDeckBridge.setQueueNavigation(null)
         connectivity.unregisterNetworkCallback(radioNetworkCallback)

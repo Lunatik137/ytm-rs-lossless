@@ -612,6 +612,17 @@ impl Shared {
         self.done.send_replace(true);
     }
 
+    pub(crate) fn transfer_progress(&self) -> (u64, u64, usize) {
+        let inner = self.inner.lock().unwrap();
+        let bytes = inner.blocks.iter().flatten().map(|b| b.len() as u64).sum();
+        let percent = if self.total == 0 {
+            inner.fetched * 100 / inner.blocks.len().max(1)
+        } else {
+            (bytes * 100 / self.total) as usize
+        };
+        (bytes, self.total, percent)
+    }
+
     /// Current download progress: `(fetched_blocks, total_blocks, total_bytes)`.
     pub fn buffer_progress(&self) -> (usize, usize, u64) {
         let inner = self.inner.lock().unwrap();

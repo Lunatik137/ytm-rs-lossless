@@ -1,8 +1,8 @@
 ### Dialog titles, buttons and explanatory text.
 
 dialog-stop-download-title = Hủy tải xuống?
-dialog-stop-download-body = Các bài đang chờ sẽ bị hủy. Bài đang tải sẽ chạy xong và các bài đã lưu vẫn còn trên thiết bị.
-dialog-stop-kept-download-body = Các bài đang chờ sẽ bị hủy và tính năng tự tải của playlist này sẽ tắt. Bài đang tải sẽ chạy xong và các bài đã lưu vẫn còn trên thiết bị.
+dialog-stop-download-body = Dừng cả bài đang chờ và đang tải. Giữ bài đã lưu và bài playlist khác vẫn cần.
+dialog-stop-kept-download-body = Dừng cả bài đang chờ và đang tải. Giữ bài đã lưu và bài playlist khác vẫn cần. Tự tải cho playlist này cũng sẽ tắt.
 dialog-continue-download = Tiếp tục tải
 dialog-clear-cache-title = Xóa bộ nhớ đệm?
 dialog-cache-freed-size = Điều này giải phóng { $size }.

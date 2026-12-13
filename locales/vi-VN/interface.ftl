@@ -102,3 +102,11 @@ ui-custom-order = Đơn hàng tùy chỉnh
 ui-newest-first = Mới nhất đầu tiên
 ui-oldest-first = Cũ nhất đầu tiên
 ui-recent = Gần đây
+
+ui-download-parallel = Số bài tải đồng thời
+ui-download-strict = Chỉ FLAC (ưu tiên hơn định dạng đã chọn)
+ui-download-pause = Tạm dừng
+ui-download-resume = Tiếp tục
+ui-download-paused = Đã tạm dừng
+ui-download-breakdown = Số mục nhận được: { $received } · Trùng ID: { $duplicates } · Đã có trên máy: { $saved }
+ui-download-source-note = Chỉ đếm các mục nguồn trả về. Tổng ở thanh bên có thể khác.

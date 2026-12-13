@@ -305,7 +305,7 @@ pub fn is_lossless_file(path: &Path) -> bool {
 
 /// Whether an existing downloaded file should be upgraded to `.flac` under the current setting.
 pub fn needs_flac_upgrade(path: &Path) -> bool {
-    format() == FileFormat::Flac && !is_flac(path)
+    (format() == FileFormat::Flac || crate::backend::strict_flac()) && !is_flac(path)
 }
 
 /// For songs downloaded from now on; those downloaded already stay as they are.

@@ -1069,6 +1069,10 @@ impl App {
         if app_icon != crate::appicon::DEFAULT {
             crate::appicon::sync_shortcuts(app_icon, backend.data_dir());
         }
+        crate::backend::download_options(
+            get("download_limit").and_then(|v| v.parse().ok()).unwrap_or(2),
+            get("strict_flac").as_deref() == Some("1"),
+        );
         let dl_fmt = {
             let fmt_v2 = get("download_format_v").is_some_and(|v| v == "2");
             let raw = get("download_format").unwrap_or_default();
@@ -2794,6 +2798,8 @@ impl eframe::App for App {
         storage.set_string("download_lyrics", crate::downloads::file_lyrics().key().to_owned());
         storage.set_string("download_format", crate::downloads::format().key().to_owned());
         storage.set_string("download_format_v", "2".to_owned());
+        storage.set_string("download_limit", crate::backend::download_limit().to_string());
+        storage.set_string("strict_flac", usize::from(crate::backend::strict_flac()).to_string());
         storage.set_string("download_opus_only", b(crate::downloads::opus_only()));
         storage.set_string("spotify_recent_searches", serde_json::to_string(&self.spotify_ui.recent_searches).unwrap_or_default());
         storage.set_string("recent_playlists", serde_json::to_string(&self.recent_playlists).unwrap_or_default());

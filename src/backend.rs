@@ -874,6 +874,57 @@ pub async fn like_many(
 /// Songs of an album or playlist downloaded at once (each over `stream::WORKERS`
 /// connections, behind the playing song).
 const DOWNLOADS_AT_ONCE: usize = 2;
+static LIMIT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(DOWNLOADS_AT_ONCE);
+static STRICT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn download_limit() -> usize { LIMIT.load(std::sync::atomic::Ordering::Relaxed) }
+pub fn strict_flac() -> bool { STRICT.load(std::sync::atomic::Ordering::Relaxed) }
+pub fn download_options(limit: usize, strict: bool) {
+    LIMIT.store(limit.clamp(2, 6), std::sync::atomic::Ordering::Relaxed);
+    STRICT.store(strict, std::sync::atomic::Ordering::Relaxed);
+}
+
+type Meter = Arc<std::sync::Mutex<String>>;
+tokio::task_local! { static DOWNLOAD_METER: Meter; }
+fn report_transfer(message: String) {
+    let _ = DOWNLOAD_METER.try_with(|meter| *meter.lock().unwrap() = message);
+}
+
+async fn monitor_transfer(shared: &Shared, source: &str, work: impl Future<Output = ()>) -> bool {
+    use std::time::{Duration, Instant};
+    // A streaming HTTP 200 feeder can outlive the caller. Wake its cancellation
+    // branch even when the worker future is dropped between network reads.
+    struct CancelOnDrop<'a>(Option<&'a Shared>);
+    impl Drop for CancelOnDrop<'_> {
+        fn drop(&mut self) { if let Some(s) = self.0 { s.cancel(); } }
+    }
+    let mut guard = CancelOnDrop(Some(shared));
+    let mut last = Instant::now();
+    let mut previous = 0;
+    let mut tick = tokio::time::interval(Duration::from_millis(400));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    tokio::pin!(work);
+    loop {
+        let done = tokio::select! {
+            () = &mut work => true,
+            _ = tick.tick() => false,
+        };
+        let (bytes, total, percent) = shared.transfer_progress();
+        let elapsed = last.elapsed();
+        let speed = bytes.saturating_sub(previous) as f64 / elapsed.as_secs_f64().max(0.001);
+        if bytes > previous {
+            previous = bytes;
+            last = Instant::now();
+        } else if !done && elapsed >= Duration::from_secs(20) {
+            return false;
+        }
+        let size = if total == 0 { String::new() } else { format!("/{:.1}", total as f64 / 1048576.) };
+        let rate = if done { String::new() } else { format!(" · {:.0} KiB/s", speed / 1024.) };
+        report_transfer(format!("{source} · {percent}% · {:.1}{size} MiB{rate}", bytes as f64 / 1048576.));
+        if done { guard.0 = None; return true; }
+    }
+}
+
 
 /// One automatic download request, until the backend queues it or asks for confirmation.
 #[derive(Clone)]
@@ -917,6 +968,7 @@ pub struct DownloadTrack {
     pub id: Arc<str>,
     pub title: Arc<str>,
     pub status: DownloadTrackStatus,
+    pub meter: Meter,
 }
 
 /// An album, playlist or selection being downloaded.
@@ -938,6 +990,8 @@ pub struct DownloadRun {
     pub failed_ids: Vec<String>,
     pub cancelled: bool,
     pub tracks: Vec<DownloadTrack>,
+    pub paused: bool,
+    pub duplicates: usize,
     pub retry: Option<Arc<DownloadRequest>>,
     /// Only a playlist kept downloaded catching up wants it, not the listener: it starts
     /// without a word, and ends with one only when there's news (see `on_download_runs`).
@@ -959,7 +1013,7 @@ impl DownloadRun {
 }
 
 /// Songs waiting to download, one queue for every run, worked through by up to
-/// `DOWNLOADS_AT_ONCE` tasks.
+/// the configured number of workers.
 #[derive(Default)]
 struct DownloadQueue {
     waiting: std::collections::VecDeque<Track>,
@@ -969,6 +1023,7 @@ struct DownloadQueue {
     /// Unfinished runs.
     runs: Vec<DownloadRun>,
     workers: usize,
+    active: std::collections::HashMap<String, (Track, tokio::task::AbortHandle, Meter)>,
     /// Songs being saved now, by any download.
     saving: std::collections::HashSet<String>,
     /// Selections queued this session, for their keys.
@@ -1048,7 +1103,7 @@ impl DownloadQueue {
             if let Some(&i) = known.get(track.id.as_str()) {
                 run.tracks[i].status = status;
             } else {
-                run.tracks.push(DownloadTrack { id: Arc::from(track.id.as_str()), title: Arc::from(track.title.as_str()), status });
+                run.tracks.push(DownloadTrack { id: Arc::from(track.id.as_str()), title: Arc::from(track.title.as_str()), status, meter: self.active.get(&track.id).map(|x| x.2.clone()).unwrap_or_default() });
             }
         }
     }
@@ -1072,7 +1127,9 @@ impl DownloadQueue {
 
     /// The next song to download, or none: then the worker asking stops.
     fn next(&mut self) -> Option<Track> {
-        let next = self.waiting.pop_front();
+        let next = if self.workers > download_limit() { None } else {
+            self.waiting.iter().position(|t| self.ready(&t.id)).and_then(|i| self.waiting.remove(i))
+        };
         if let Some(track) = &next {
             if let Some(keys) = self.wanted.get(&track.id) {
                 for run in self.runs.iter_mut().filter(|r| keys.contains(&r.key)) {
@@ -1089,7 +1146,8 @@ impl DownloadQueue {
 
     /// How many more workers to start for the songs waiting.
     fn more_workers(&mut self) -> usize {
-        let start = DOWNLOADS_AT_ONCE.min(self.workers + self.waiting.len()).saturating_sub(self.workers);
+        let start = self.waiting.iter().filter(|t| self.ready(&t.id))
+            .take(download_limit().saturating_sub(self.workers)).count();
         self.workers += start;
         start
     }
@@ -1114,30 +1172,42 @@ impl DownloadQueue {
         }
     }
 
-    /// Stop the run `key`: its waiting songs are dropped (unless another run wants them
-    /// too); the ones downloading now finish. False when there's no such run.
-    fn cancel(&mut self, key: &str) -> bool {
-        let mut dropped = 0;
-        let DownloadQueue { waiting, wanted, .. } = self;
-        waiting.retain(|t| {
-            let Some(keys) = wanted.get_mut(&t.id) else { return true };
-            let before = keys.len();
-            keys.retain(|k| k != key);
-            dropped += before - keys.len();
-            let keep = !keys.is_empty();
-            if !keep {
-                wanted.remove(&t.id);
+    fn ready(&self, id: &str) -> bool {
+        self.wanted.get(id).is_some_and(|keys| self.runs.iter().any(|r| !r.paused && keys.contains(&r.key)))
+    }
+
+    fn suspend_unused(&mut self) {
+        let stop: Vec<_> = self.active.keys().filter(|id| !self.ready(id)).cloned().collect();
+        for id in stop {
+            let (track, task, _) = self.active.remove(&id).unwrap();
+            task.abort();
+            if let Some(keys) = self.wanted.get(&id) {
+                for r in self.runs.iter_mut().filter(|r| keys.contains(&r.key)) {
+                    if let Some(row) = r.tracks.iter_mut().find(|t| t.id.as_ref() == id) {
+                        row.status = DownloadTrackStatus::Waiting;
+                    }
+                }
+                self.waiting.push_front(track);
             }
-            keep
-        });
+        }
+    }
+
+    fn cancel(&mut self, key: &str) -> bool {
         let Some(run) = self.runs.iter_mut().find(|r| r.key == key) else { return false };
-        run.total -= dropped;
+        self.wanted.retain(|_, keys| {
+            keys.retain(|k| k != key);
+            !keys.is_empty()
+        });
+        self.waiting.retain(|t| self.wanted.contains_key(&t.id));
+        run.total = run.done;
         run.cancelled = true;
+        run.paused = false;
         for row in &mut run.tracks {
-            if row.status == DownloadTrackStatus::Waiting {
+            if matches!(row.status, DownloadTrackStatus::Waiting | DownloadTrackStatus::Downloading) {
                 row.status = DownloadTrackStatus::Cancelled;
             }
         }
+        self.suspend_unused();
         true
     }
 }
@@ -1173,7 +1243,19 @@ pub fn is_downloaded(t: &Track) -> bool {
     crate::downloads::path(&t.id).is_some() || (t.music_video && crate::downloads::song_for(&t.id).is_some())
 }
 
+fn valid_flac(data: &[u8]) -> bool {
+    data.len() >= 42 && data.starts_with(b"fLaC") && data[4] & 127 == 0
+        && data[5..8] == [0, 0, 34] && stream::parse_flac_streaminfo(data).is_some()
+}
+
+fn stored_flac(path: &std::path::Path) -> bool {
+    use std::io::Read;
+    let mut header = [0; 42];
+    std::fs::File::open(path).and_then(|mut f| f.read_exact(&mut header)).is_ok() && valid_flac(&header)
+}
+
 fn is_downloaded_for_run(t: &Track, upgrade_flac: bool) -> bool {
+    if strict_flac() { return crate::downloads::file_for(t).is_some_and(|p| stored_flac(&p)); }
     if upgrade_flac {
         crate::downloads::file_for(t).is_some_and(|p| crate::downloads::is_lossless_file(&p))
     } else {
@@ -3325,6 +3407,11 @@ impl Backend {
     }
 
     async fn resolve_spotify_yt_fallback(&self, sp_video_id: &str, want: Want) -> anyhow::Result<(Source, ResolvedStream)> {
+        let id = self.spotify_download_id(sp_video_id).await?;
+        self.resolve(&id, want).await
+    }
+
+    async fn spotify_download_id(&self, sp_video_id: &str) -> anyhow::Result<String> {
         let track = self
             .track_meta(sp_video_id)
             .ok_or_else(|| anyhow::anyhow!("missing Spotify track metadata for playback fallback"))?;
@@ -3352,7 +3439,7 @@ impl Backend {
             .map(|(_, track)| track)
             .ok_or_else(|| anyhow::anyhow!("no matching YouTube Music recording for {query}"))?;
         log::info!("spotify fallback: matched \"{}\" -> yt:{}", query, matched.id);
-        self.resolve(&matched.id, want).await
+        Ok(matched.id)
     }
 
     async fn resolve_ext_stream(&self, video_id: &str, ahead: bool) -> (Option<Found>, Vec<crate::ext::ResolveTraceStep>) {
@@ -3562,11 +3649,12 @@ impl Backend {
                 self.rt.spawn(async move {
                     stream::stream_200_into_shared(feeder, initial, resp).await;
                 });
-                let wait_buf = shared.clone();
-                let _ = tokio::task::spawn_blocking(move || {
-                    wait_buf.warm_head(std::time::Duration::from_millis(450));
-                })
-                .await;
+                if DOWNLOAD_METER.try_with(|_| ()).is_err() {
+                    let wait_buf = shared.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        wait_buf.warm_head(std::time::Duration::from_millis(450));
+                    }).await;
+                }
                 log::info!(
                     "stream {video_id}: {} bytes streaming {} from {} ({})",
                     total,
@@ -3714,7 +3802,8 @@ impl Backend {
     /// extension responds with a segmented DASH MPD, falling back to segmented fMP4 FLAC only
     /// when no raw `.flac` stream is available.
     async fn resolve_ext_download(&self, t: &Track, ahead: Option<stream::Ahead>) -> Option<(Vec<u8>, u64)> {
-        if let Some(cached) = self.cached_flac_bytes(&t.id).await {
+        if let Some(cached) = self.cached_flac_bytes(&t.id).await && valid_flac(&cached.0) {
+            report_transfer(format!("Cache · 100% · {:.1} MiB", cached.0.len() as f64 / 1048576.));
             return Some(cached);
         }
         if matches!(self.ext.source_mode(), crate::ext::SourceMode::NativeOnly) {
@@ -3774,22 +3863,26 @@ impl Backend {
                         lossless: true,
                         ..Default::default()
                     };
-                    match self.probe_direct_ext(&t.id, &url, &resolved.headers, duration_ms, false, info).await {
+                    report_transfer(resolved.provider.clone());
+                    let probe = self.probe_direct_ext(&t.id, &url, &resolved.headers, duration_ms, false, info);
+                    match tokio::time::timeout(std::time::Duration::from_secs(20), probe).await
+                        .unwrap_or_else(|_| Err(anyhow::anyhow!("probe timeout"))) {
                         Ok(Found::Ext(shared, Some((media, headers)))) => {
-                            stream::download_behind_with_headers(self.http(), media, String::new(), shared.clone(), None, ahead.clone(), headers).await;
+                            let work = stream::download_behind_with_headers(self.http(), media, String::new(), shared.clone(), None, ahead.clone(), headers);
+                            monitor_transfer(&shared, &resolved.provider, work).await;
                             if shared.error().is_none()
                                 && let Some(bytes) = shared.bytes()
-                                && bytes.starts_with(b"fLaC")
+                                && valid_flac(&bytes)
                             {
                                 log::info!("download {}: fetched {} bytes true FLAC via {} ({})", t.id, bytes.len(), resolved.provider, ext_name);
                                 return Some((bytes, duration_ms));
                             }
                         }
                         Ok(Found::Saved(shared)) => {
-                            shared.finished().await;
+                            monitor_transfer(&shared, &resolved.provider, shared.finished()).await;
                             if shared.error().is_none()
                                 && let Some(bytes) = shared.bytes()
-                                && bytes.starts_with(b"fLaC")
+                                && valid_flac(&bytes)
                             {
                                 log::info!("download {}: fetched {} bytes true FLAC via {} ({})", t.id, bytes.len(), resolved.provider, ext_name);
                                 return Some((bytes, duration_ms));
@@ -3824,7 +3917,7 @@ impl Backend {
             }
             if !urls.is_empty() {
                 let shared = Shared::segmented_dash_flac(starts, duration_ms, false);
-                stream::download_behind_with_headers(
+                let work = stream::download_behind_with_headers(
                     self.http(),
                     stream::Media::Segments(urls),
                     String::new(),
@@ -3832,8 +3925,8 @@ impl Backend {
                     None,
                     ahead,
                     resolved.headers,
-                )
-                .await;
+                );
+                monitor_transfer(&shared, &resolved.provider, work).await;
                 if shared.error().is_none()
                     && let Some(bytes) = shared.bytes()
                 {
@@ -3858,47 +3951,61 @@ impl Backend {
             }
             tokio::time::sleep(std::time::Duration::from_millis(250)).await;
         };
+        let strict = strict_flac();
         let fmt = crate::downloads::format();
         let ahead: Option<stream::Ahead> = behind_player.then(|| {
             let current = self.current.clone();
             Arc::new(move || current.lock().unwrap().as_ref().map(|(_, s)| s.clone())) as stream::Ahead
         });
         let upgrading = match reuse_download(&t.id, for_video.clone()).await {
-            Some(path) if allow_upgrade && crate::downloads::needs_flac_upgrade(&path) => Some(path),
+            Some(path) if (strict && !stored_flac(&path)) || (allow_upgrade && crate::downloads::needs_flac_upgrade(&path)) => Some(path),
             Some(path) => return Ok((path, false)),
             None => None,
         };
         let (audio, duration_ms, loudness) = if let Some(existing) = upgrading {
             match self.resolve_ext_download(t, ahead.clone()).await {
                 Some((bytes, ext_dur_ms)) if bytes.starts_with(b"fLaC") => (bytes, ext_dur_ms, None),
+                _ if strict => anyhow::bail!("FLAC unavailable"),
                 _ => return Ok((existing, false)),
             }
-        } else if fmt == crate::downloads::FileFormat::Flac
+        } else if (strict || fmt == crate::downloads::FileFormat::Flac)
             && let Some((bytes, ext_dur_ms)) = self.resolve_ext_download(t, ahead.clone()).await
         {
             (bytes, ext_dur_ms, None)
         } else {
+            anyhow::ensure!(!strict, "FLAC unavailable");
             let opus = fmt == crate::downloads::FileFormat::Opus;
             let want = if opus { Want::Opus } else { Want::Aac };
-            let (source, s) = if t.id.starts_with("sp:") {
-                self.resolve_spotify_yt_fallback(&t.id, want).await?
-            } else {
-                self.resolve(&t.id, want).await?
-            };
-            log::info!("download {}: {} bytes from {source:?}", t.id, s.size);
-            anyhow::ensure!(!opus || s.opus || !crate::downloads::opus_only(), "this song has no Opus stream, and downloads are set to skip it");
-            anyhow::ensure!(s.starts.is_none(), "downloads need the file stream");
-            // Saved as a tagged .m4a or .opus, which a feed's MP3 isn't.
-            anyhow::ensure!(!matches!(s.media, stream::Media::Feed(_)), "episodes of podcasts added by RSS can't be downloaded");
-            let shared = s.buffer(false);
-            let refresh = Some(self.refresher(source, &t.id, &s));
-            stream::download_behind(self.http(), s.media, s.user_agent, shared.clone(), refresh, ahead).await;
-            if let Some(e) = shared.error() {
-                anyhow::bail!("{e}");
+            let id = if t.id.starts_with("sp:") {
+                self.spotify_download_id(&t.id).await?
+            } else { t.id.clone() };
+            let (first, initial) = tokio::time::timeout(std::time::Duration::from_secs(45), self.resolve(&id, want)).await??;
+            let mut initial = Some(initial);
+            let mut fetched = None;
+            let mut tried = Vec::new();
+            for source in [first, Source::VisionOs, Source::IosProducer] {
+                if tried.contains(&source) { continue; }
+                tried.push(source);
+                let s = if let Some(stream) = initial.take() { stream } else {
+                    let probe = self.resolve_from(source, &id, want);
+                    let Ok(Ok(stream)) = tokio::time::timeout(std::time::Duration::from_secs(20), probe).await else { continue };
+                    stream
+                };
+                anyhow::ensure!(!matches!(s.media, stream::Media::Feed(_)), "RSS download unavailable");
+                if s.starts.is_some() || (opus && !s.opus && crate::downloads::opus_only()) { continue; }
+                let shared = s.buffer(false);
+                let refresh = Some(self.refresher(source, &id, &s));
+                let work = stream::download_behind(self.http(), s.media, s.user_agent, shared.clone(), refresh, ahead.clone());
+                if monitor_transfer(&shared, &format!("YouTube · {source:?}"), work).await
+                    && shared.error().is_none() && let Some(bytes) = shared.bytes()
+                {
+                    fetched = Some((bytes, shared.duration_ms, shared.loudness_db));
+                    break;
+                }
             }
-            let bytes = shared.bytes().ok_or_else(|| anyhow::anyhow!("the download stopped early"))?;
-            (bytes, shared.duration_ms, shared.loudness_db)
+            fetched.ok_or_else(|| anyhow::anyhow!("No compatible download source completed"))?
         };
+        anyhow::ensure!(!strict || valid_flac(&audio), "Invalid FLAC");
         let cover = match model::pick(&t.thumbs, 120).map(|u| sized(u, 1200)) {
             Some(url) => async { self.http().get(url).send().await?.error_for_status()?.bytes().await }.await.ok().map(|b| b.to_vec()),
             None => None,
@@ -3911,7 +4018,11 @@ impl Backend {
                 Err(e) => log::debug!("download {}: no play count: {e:#}", t.id),
             }
         }
-        let path = tokio::task::spawn_blocking(move || crate::downloads::save(&t, &audio, duration_ms, loudness, cover, for_video, folder.as_ref())).await??;
+        let path = tokio::task::spawn_blocking(move || {
+            // The blocking write may finish after the async caller is cancelled.
+            let _claim = _saving;
+            crate::downloads::save(&t, &audio, duration_ms, loudness, cover, for_video, folder.as_ref())
+        }).await??;
         Ok((path, true))
     }
 
@@ -3936,11 +4047,12 @@ impl Backend {
         };
         let upgrade_flac = kept.is_none() && crate::downloads::format() == crate::downloads::FileFormat::Flac;
         // Each song once. Looking for their files is disk work.
-        let (listed, todo) = tokio::task::spawn_blocking(move || {
+        let original_count = tracks.len();
+        let (listed, todo, tracks) = tokio::task::spawn_blocking(move || {
             let mut seen = std::collections::HashSet::new();
-            let listed: Vec<Track> = tracks.into_iter().filter(|t| seen.insert(t.id.clone())).collect();
+            let listed: Vec<Track> = tracks.iter().filter(|t| seen.insert(t.id.clone())).cloned().collect();
             let todo: Vec<Track> = listed.iter().filter(|t| !is_downloaded_for_run(t, upgrade_flac)).cloned().collect();
-            (listed, todo)
+            (listed, todo, tracks)
         })
         .await?;
         let skipped = listed.len() - todo.len();
@@ -3960,12 +4072,15 @@ impl Backend {
             return Ok(None);
         }
         if !confirmed && new > LARGE_DOWNLOAD {
-            return Ok(Some(Resp::ConfirmDownload { target, title, count: new, tracks: listed, kept }));
+            return Ok(Some(Resp::ConfirmDownload { target, title, count: new, tracks, kept }));
         }
         let (key, queued) = q.add(key, title, listed.len(), todo, folder, kept.is_some());
         q.record_tracks(&key, &listed);
+        if let Some(run) = q.runs.iter_mut().find(|r| r.key == key) {
+            run.duplicates = original_count.saturating_sub(listed.len());
+        }
         if kept.is_none() && let Some(run) = q.runs.iter_mut().find(|r| r.key == key) {
-            run.retry = Some(Arc::new(DownloadRequest { target, tracks: listed }));
+            run.retry = Some(Arc::new(DownloadRequest { target, tracks }));
         }
         log::info!("download {key}: {queued} songs queued, {skipped} downloaded already");
         for _ in 0..q.more_workers() {
@@ -3981,28 +4096,37 @@ impl Backend {
     /// Download queued songs, one after another, until none are left.
     async fn download_worker(&self) {
         loop {
-            let next = {
+            let (t, task) = {
                 let mut q = self.batch.lock().unwrap();
-                q.next().map(|t| {
-                    let folder = q.folder_for(&t.id);
-                    let allow_upgrade = q.allows_flac_upgrade(&t.id);
-                    let _ = self.tx.send(q.snapshot());
-                    self.wake();
-                    (t, folder, allow_upgrade)
-                })
+                let Some(t) = q.next() else { return };
+                let folder = q.folder_for(&t.id);
+                let allow_upgrade = q.allows_flac_upgrade(&t.id);
+                let (this, song) = (self.clone(), t.clone());
+                let meter = Meter::default();
+                let task = tokio::spawn(DOWNLOAD_METER.scope(meter.clone(), async move {
+                    this.download_listed(&song, folder, allow_upgrade).await
+                }));
+                for r in &mut q.runs {
+                    if let Some(row) = r.tracks.iter_mut().find(|row| row.id.as_ref() == t.id) {
+                        row.meter = meter.clone();
+                    }
+                }
+                q.active.insert(t.id.clone(), (t.clone(), task.abort_handle(), meter));
+                let _ = self.tx.send(q.snapshot());
+                (t, task)
             };
-            let Some((t, folder, allow_upgrade)) = next else { return };
-            // On a task of its own, so a panic in it fails this song, not the whole queue.
-            let (this, song) = (self.clone(), t.clone());
-            let result = tokio::spawn(async move { this.download_listed(&song, folder, allow_upgrade).await }).await.unwrap_or_else(|e| Err(anyhow::anyhow!("{e}")));
+            self.wake();
+            let id = task.id();
+            let result = task.await.unwrap_or_else(|e| Err(anyhow::anyhow!("{e}")));
+            let mut q = self.batch.lock().unwrap();
+            if q.active.get(&t.id).is_none_or(|job| job.1.id() != id) { continue; }
+            q.active.remove(&t.id);
             if let Err(e) = &result {
                 log::warn!("download {}: {e:#}", t.id);
             }
-            {
-                let mut q = self.batch.lock().unwrap();
-                q.finish(&t, &result);
-                let _ = self.tx.send(q.snapshot());
-            }
+            q.finish(&t, &result);
+            let _ = self.tx.send(q.snapshot());
+            drop(q);
             self.wake();
         }
     }
@@ -4022,6 +4146,7 @@ impl Backend {
         };
         // Its song is downloaded already: the video plays that file too (unless upgrading to FLAC).
         if let Some(p) = reuse_download(&song.id, for_video.clone()).await
+            && (!strict_flac() || stored_flac(&p))
             && !(allow_upgrade && crate::downloads::needs_flac_upgrade(&p))
         {
             return Ok(false);
@@ -4031,13 +4156,28 @@ impl Backend {
             return Ok(false);
         }
         // Its lyrics too, for offline: before the next song, so a long run doesn't pile them up.
-        let found = self.lyrics_for(&song).await.sources.len();
+        let found = tokio::time::timeout(std::time::Duration::from_secs(10), self.lyrics_for(&song))
+            .await.map_or(0, |lyrics| lyrics.sources.len());
         log::info!("download {}: lyrics from {found} source(s) kept", song.id);
         Ok(true)
     }
 
-    /// Stop downloading the run `key`: its waiting songs are dropped (unless another run
-    /// wants them too), and the ones downloading now finish.
+    pub fn schedule_downloads(&self, pause: Option<(&str, bool)>) {
+        let mut q = self.batch.lock().unwrap();
+        if q.runs.is_empty() { return; }
+        if let Some((key, paused)) = pause {
+            if let Some(r) = q.runs.iter_mut().find(|r| r.key == key) { r.paused = paused; }
+            q.suspend_unused();
+        }
+        for _ in 0..q.more_workers() {
+            let this = self.clone();
+            self.spawn(async move { this.download_worker().await });
+        }
+        let _ = self.tx.send(q.snapshot());
+        drop(q);
+        self.wake();
+    }
+
     pub fn cancel_downloads(&self, key: &str) {
         {
             let mut q = self.batch.lock().unwrap();
@@ -4698,11 +4838,11 @@ mod download_queue_tests {
         q.more_workers();
         let current = q.next().unwrap();
         assert!(q.cancel("A"));
-        assert_eq!(run(&q, "A").tracks.iter().map(|t| t.status).collect::<Vec<_>>(), [Saved, Downloading, Cancelled]);
+        assert_eq!(run(&q, "A").tracks.iter().map(|t| t.status).collect::<Vec<_>>(), [Saved, Cancelled, Cancelled]);
         assert_eq!(run(&q, "B").tracks[0].status, Waiting);
         q.finish(&current, &Ok::<_, ()>(true));
         assert!(run(&q, "A").finished());
-        assert_eq!(run(&q, "A").tracks[1].status, Saved);
+        assert_eq!(run(&q, "A").tracks[1].status, Cancelled);
         assert_eq!(q.next().unwrap().id, "shared");
         assert_eq!(run(&q, "B").tracks[0].status, Downloading);
     }
@@ -4791,14 +4931,14 @@ mod download_queue_tests {
         let mut q = DownloadQueue::default();
         q.add(Some("A".into()), "A".into(), 3, songs(&["1", "2", "3"]), None, false);
         q.add(Some("B".into()), "B".into(), 1, songs(&["3"]), None, false);
-        // 1 is on its way: it finishes.
+        // A late completion must not revive a cancelled run.
         let one = q.next().unwrap();
         assert!(q.cancel("A"));
         assert!(!q.cancel("nothing"));
         assert_eq!(waiting(&q), ["3"]);
         assert_eq!(q.wanted["3"], ["B"]);
         let a = run(&q, "A");
-        assert_eq!((a.total, a.done, a.cancelled), (1, 0, true));
+        assert_eq!((a.total, a.done, a.cancelled), (0, 0, true));
         q.finish(&one, &Ok::<_, ()>(true));
         assert!(run(&q, "A").finished());
 
@@ -4832,6 +4972,49 @@ mod download_queue_tests {
         // A's waiting songs dropped: B's is the folder now.
         q.cancel("A");
         assert_eq!(q.folder_for("2"), folder("B"));
+    }
+
+    #[test]
+    fn paused_run_does_not_block_the_next_playlist() {
+        let mut q = DownloadQueue::default();
+        q.add(Some("A".into()), "A".into(), 1, songs(&["1"]), None, false);
+        q.add(Some("B".into()), "B".into(), 1, songs(&["2"]), None, false);
+        q.runs[0].paused = true;
+        assert_eq!(q.more_workers(), 1);
+        assert_eq!(q.next().unwrap().id, "2");
+        assert!(q.next().is_none());
+        q.runs[0].paused = false;
+        assert_eq!(q.more_workers(), 1);
+        assert_eq!(q.next().unwrap().id, "1");
+    }
+
+    #[tokio::test]
+    async fn active_download_survives_only_while_an_unpaused_list_wants_it() {
+        let mut q = DownloadQueue::default();
+        for key in ["A", "B"] {
+            q.add(Some(key.into()), key.into(), 1, songs(&["1"]), None, false);
+        }
+        let t = q.next().unwrap();
+        let task = tokio::spawn(std::future::pending::<()>());
+        q.active.insert(t.id.clone(), (t, task.abort_handle(), Meter::default()));
+        q.cancel("A");
+        assert_eq!(q.active.len(), 1);
+        q.runs[1].paused = true;
+        q.suspend_unused();
+        assert!(tokio::time::timeout(std::time::Duration::from_secs(1), task).await.unwrap().unwrap_err().is_cancelled());
+        assert_eq!(waiting(&q), ["1"]);
+        q.cancel("B");
+        assert!(q.waiting.is_empty());
+    }
+
+    #[tokio::test]
+    async fn dropping_monitor_interrupts_stalled_transfer() {
+        let stream = Shared::ext_flac_feed(8192, 1000, false);
+        let blocked = monitor_transfer(&stream, "test", std::future::pending());
+        assert!(tokio::time::timeout(std::time::Duration::from_millis(50), blocked).await.is_err());
+        assert!(stream.is_cancelled());
+        assert!(!valid_flac(&[0; 500]));
+        assert!(!valid_flac(b"fLaC"));
     }
 
     #[test]
