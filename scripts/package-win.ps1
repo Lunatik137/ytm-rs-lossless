@@ -78,8 +78,13 @@ Add-Type -AssemblyName System.IO.Compression.FileSystem
 $PortZip = Join-Path $DistDir "Spotube-portable-$Version-win64.zip"
 $PayZip  = Join-Path $RepoRoot "installer_win\payload.zip"
 Remove-Item $PortZip, $PayZip -Force -ErrorAction SilentlyContinue
-[IO.Compression.ZipFile]::CreateFromDirectory($StagePort, $PortZip, [IO.Compression.CompressionLevel]::Optimal, $false)
-[IO.Compression.ZipFile]::CreateFromDirectory($StagePay, $PayZip, [IO.Compression.CompressionLevel]::Optimal, $false)
+$zipLevel = if ([Enum]::GetNames([IO.Compression.CompressionLevel]) -contains 'SmallestSize') {
+    [IO.Compression.CompressionLevel]::SmallestSize
+} else {
+    [IO.Compression.CompressionLevel]::Optimal
+}
+[IO.Compression.ZipFile]::CreateFromDirectory($StagePort, $PortZip, $zipLevel, $false)
+[IO.Compression.ZipFile]::CreateFromDirectory($StagePay, $PayZip, $zipLevel, $false)
 
 Write-Host "==> Building Windows Installer..." -ForegroundColor Cyan
 Push-Location (Join-Path $RepoRoot "installer_win")
@@ -104,7 +109,7 @@ $SrcZip = Join-Path $DistDir "ytm-rs-lossless-$Version-source.zip"
 Remove-Item $SrcZip -Force -ErrorAction SilentlyContinue
 if (Get-Command git -ErrorAction SilentlyContinue) {
     $ErrorActionPreference = "Continue"
-    git -C $RepoRoot archive --format=zip --prefix="ytm-rs-lossless-$Version/" -o $SrcZip HEAD
+    git -C $RepoRoot archive -9 --format=zip --prefix="ytm-rs-lossless-$Version/" -o $SrcZip HEAD
     $arcEc = $LASTEXITCODE
     $ErrorActionPreference = "Stop"
     if ($arcEc -ne 0) { throw "git archive source zip failed ($arcEc)" }

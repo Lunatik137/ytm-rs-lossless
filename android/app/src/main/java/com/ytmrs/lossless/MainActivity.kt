@@ -25,6 +25,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -54,6 +55,7 @@ class MainActivity : ComponentActivity() {
         setContent {
             val vm: PlayerViewModel = viewModel()
             val state by vm.ui.collectAsState()
+            val screenState = rememberSaveableStateHolder()
             val pendingInstallIntent by vm.pendingInstallConfirmIntent.collectAsState()
             val context = LocalContext.current
             val lifecycleOwner = LocalLifecycleOwner.current
@@ -108,6 +110,7 @@ class MainActivity : ComponentActivity() {
                     state.sourceSheetOpen ||
                     state.detailTrack != null ||
                     state.nowPlayingOpen ||
+                    state.downloadsOpen ||
                     state.collectionDetail != null ||
                     (state.tab == MainTab.SETTINGS && state.settingsSection != null)
             ) {
@@ -116,6 +119,7 @@ class MainActivity : ComponentActivity() {
                     state.sourceSheetOpen -> vm.openSourceSwitcher(false)
                     state.detailTrack != null -> vm.openTrackDetail(null)
                     state.nowPlayingOpen -> vm.setNowPlayingOpen(false)
+                    state.downloadsOpen -> vm.closeDownloads()
                     state.collectionDetail != null -> vm.closeCollection()
                     state.tab == MainTab.SETTINGS && state.settingsSection != null -> vm.openSettingsSection(null)
                 }
@@ -146,19 +150,27 @@ class MainActivity : ComponentActivity() {
                     Column(modifier = Modifier.fillMaxSize()) {
                         PlatformTopBar(state, vm)
                         Box(modifier = Modifier.weight(1f)) {
-                            when (state.tab) {
-                                MainTab.HOME -> HomeScreen(state, vm)
-                                MainTab.SEARCH -> SearchScreen(state, vm)
-                                MainTab.LIBRARY -> LibraryScreen(state, vm)
-                                MainTab.SETTINGS -> SettingsScreen(state, vm)
-                            }
-                            androidx.compose.animation.AnimatedVisibility(
-                                visible = state.collectionDetail != null,
-                                enter = fadeIn(tween(200)) + slideInVertically(tween(240)) { it / 6 },
-                                exit = fadeOut(tween(180)) + slideOutVertically(tween(200)) { it / 6 }
-                            ) {
-                                state.collectionDetail?.let { detail ->
-                                    CollectionDetailScreen(detail, state, vm)
+                            if (state.downloadsOpen) {
+                                screenState.SaveableStateProvider("downloads") {
+                                    DownloadsScreen(state, vm)
+                                }
+                            } else {
+                                screenState.SaveableStateProvider("browse") {
+                                    when (state.tab) {
+                                        MainTab.HOME -> HomeScreen(state, vm)
+                                        MainTab.SEARCH -> SearchScreen(state, vm)
+                                        MainTab.LIBRARY -> LibraryScreen(state, vm)
+                                        MainTab.SETTINGS -> SettingsScreen(state, vm)
+                                    }
+                                    androidx.compose.animation.AnimatedVisibility(
+                                        visible = state.collectionDetail != null,
+                                        enter = fadeIn(tween(200)) + slideInVertically(tween(240)) { it / 6 },
+                                        exit = fadeOut(tween(180)) + slideOutVertically(tween(200)) { it / 6 }
+                                    ) {
+                                        state.collectionDetail?.let { detail ->
+                                            CollectionDetailScreen(detail, state, vm)
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -182,7 +194,7 @@ class MainActivity : ComponentActivity() {
                             )
                             tabs.forEach { (tab, label, icon) ->
                                 NavigationBarItem(
-                                    selected = state.tab == tab && state.collectionDetail == null,
+                                    selected = state.tab == tab && state.collectionDetail == null && !state.downloadsOpen,
                                     onClick = {
                                         focusManager.clearFocus(force = true)
                                         keyboardController?.hide()

@@ -4,14 +4,22 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.ArrowForward
+import androidx.compose.material.icons.automirrored.rounded.Redo
+import androidx.compose.material.icons.automirrored.rounded.Undo
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.ytmrs.lossless.player.BeatAnalysis
 import com.ytmrs.lossless.player.PlayerViewModel
 import com.ytmrs.lossless.player.StudioMixConfig
@@ -23,7 +31,7 @@ import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 
 @Composable
-internal fun StudioDialog(vm: PlayerViewModel, initial: Int, last: Int, dismiss: () -> Unit) {
+internal fun StudioDialog(vm: PlayerViewModel, initial: Int, last: Int, accent: Color, dismiss: () -> Unit) {
     var index by remember { mutableIntStateOf(initial) }
     key(index) {
         var pair by remember { mutableStateOf<StudioPair?>(null) }
@@ -66,14 +74,23 @@ internal fun StudioDialog(vm: PlayerViewModel, initial: Int, last: Int, dismiss:
 
         AlertDialog(
             onDismissRequest = dismiss,
-            title = { Text("Studio Mix Editor") },
+            containerColor = Color(0xFF14161F),
+            titleContentColor = Color.White,
+            textContentColor = Color.White,
+            shape = RoundedCornerShape(20.dp),
+            title = { Text("Chỉnh chuyển tiếp", fontSize = 19.sp, fontWeight = FontWeight.SemiBold) },
             text = {
                 Column(Modifier.verticalScroll(rememberScrollState())) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        TextButton(enabled = index > 0 && preview == null, onClick = { index-- }) { Text("Cặp trước") }
-                        TextButton(enabled = index < last && preview == null, onClick = { index++ }) { Text("Cặp sau") }
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        IconButton(enabled = index > 0 && preview == null, onClick = { index-- }) {
+                            Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Cặp trước")
+                        }
+                        Text("${index + 1} / ${last + 1}", color = Color.White.copy(alpha = 0.72f), fontSize = 12.sp)
+                        IconButton(enabled = index < last && preview == null, onClick = { index++ }) {
+                            Icon(Icons.AutoMirrored.Rounded.ArrowForward, contentDescription = "Cặp sau")
+                        }
                         Spacer(Modifier.weight(1f))
-                        TextButton(
+                        IconButton(
                             enabled = undoStack.isNotEmpty() && preview == null,
                             onClick = {
                                 if (undoStack.isNotEmpty()) {
@@ -81,8 +98,8 @@ internal fun StudioDialog(vm: PlayerViewModel, initial: Int, last: Int, dismiss:
                                     config = undoStack.removeAt(undoStack.lastIndex)
                                 }
                             }
-                        ) { Text("Undo") }
-                        TextButton(
+                        ) { Icon(Icons.AutoMirrored.Rounded.Undo, contentDescription = "Hoàn tác") }
+                        IconButton(
                             enabled = redoStack.isNotEmpty() && preview == null,
                             onClick = {
                                 if (redoStack.isNotEmpty()) {
@@ -90,10 +107,11 @@ internal fun StudioDialog(vm: PlayerViewModel, initial: Int, last: Int, dismiss:
                                     config = redoStack.removeAt(redoStack.lastIndex)
                                 }
                             }
-                        ) { Text("Redo") }
+                        ) { Icon(Icons.AutoMirrored.Rounded.Redo, contentDescription = "Làm lại") }
                     }
+                    HorizontalDivider(Modifier.padding(bottom = 12.dp), color = Color.White.copy(alpha = 0.10f))
                     error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
-                    if (loaded == null && error == null) CircularProgressIndicator()
+                    if (loaded == null && error == null) CircularProgressIndicator(color = accent)
                     if (loaded != null && editedPlan != null) {
                         Text(loaded.titleA, style = MaterialTheme.typography.titleSmall)
                         val tailLenMs = minOf(16000L, loaded.durationMs).toFloat().coerceAtLeast(1000f)
@@ -140,7 +158,7 @@ internal fun StudioDialog(vm: PlayerViewModel, initial: Int, last: Int, dismiss:
                         )
 
                         Spacer(Modifier.height(6.dp))
-                        Text("Transition Presets", style = MaterialTheme.typography.labelMedium)
+                        Text("Kiểu chuyển tiếp", style = MaterialTheme.typography.labelMedium)
                         Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                             StudioPreset.entries.forEach { preset ->
                                 FilterChip(

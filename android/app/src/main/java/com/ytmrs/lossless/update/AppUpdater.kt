@@ -419,6 +419,8 @@ object AppUpdater {
         }
 
     fun commitPackageInstallerSession(context: Context, apkFile: File, autoInstall: Boolean): Int {
+        // Validate again after any trip through Android's install-permission settings.
+        verifyDownloadedApk(context, apkFile).getOrThrow()
         val installer = context.packageManager.packageInstaller
         val params = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL).apply {
             setAppPackageName(context.packageName)

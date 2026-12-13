@@ -785,7 +785,7 @@ fn np_content(app: &mut App, ui: &mut Ui, content: Rect, track: &crate::model::T
             NpTab::Lyrics => lyrics_panel(app, &mut rui, r, now, centered),
             NpTab::Related => super::related::panel(app, &mut rui, now),
             NpTab::Comments => super::comments::panel(app, &mut rui),
-            _ => super::shell::queue_list(app, &mut rui, "np"),
+            _ => super::shell::np_queue_panel(app, &mut rui),
         }
     }
 }
@@ -1655,7 +1655,7 @@ fn video_stage(app: &mut App, ui: &mut Ui, content: Rect, track: &crate::model::
             let now = q.ctx().input(|i| i.time);
             super::related::panel(app, &mut q, now);
         } else {
-            super::shell::queue_list(app, &mut q, "np");
+            super::shell::np_queue_panel(app, &mut q);
         }
     }
 }

@@ -10,7 +10,6 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.exoplayer.audio.ForwardingAudioSink
-import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import kotlin.math.roundToInt
@@ -24,21 +23,6 @@ internal class MixRenderersFactory(
     private val useSharedMixer: () -> Boolean = { false },
     private val usePcmGain: () -> Boolean
 ) : DefaultRenderersFactory(context) {
-    init {
-        setMediaCodecSelector { mimeType, secure, tunneling ->
-            val decoders = MediaCodecSelector.DEFAULT.getDecoderInfos(mimeType, secure, tunneling)
-            if (mimeType == MimeTypes.AUDIO_FLAC && useSharedMixer() && android.os.Build.DEVICE == "r0q" &&
-                decoders.firstOrNull()?.name == "c2.sec.flac.decoder"
-            ) {
-                // S22 r0q returns invalid PCM from this decoder when the shared sink requests float output.
-                val reference = decoders.firstOrNull { it.name == "c2.android.flac.decoder" }
-                if (reference == null) decoders else listOf(reference) + decoders.filterNot { it == reference }
-            } else {
-                decoders
-            }
-        }
-    }
-
     override fun buildAudioSink(
         context: Context,
         enableFloatOutput: Boolean,
@@ -68,6 +52,8 @@ private class SharedMixerDeckSink(
     private val protectHeadroom: () -> Boolean
 ) : ForwardingAudioSink(delegate) {
     private val slot get() = engine.slot(slotIndex)
+    private val tracer get() = engine.lifecycleTracer()
+    private val deckCounters get() = tracer.deck(slotIndex)
     private var sinkListener: AudioSink.Listener? = null
     private var sharedRoute = false
     private var encoding = C.ENCODING_INVALID
@@ -75,7 +61,10 @@ private class SharedMixerDeckSink(
     private var channels = 2
     private var bytesPerSample = 0
     private var notifiedAdvancing = false
+    private var reportedEnded = false
     private var playing = false
+    @Volatile private var outputStreamOffsetUs = 0L
+    private var requestedPlaybackParameters = PlaybackParameters.DEFAULT
 
     // Pre-allocated stereo float scratch for zero-alloc decoding to ring buffer.
     private val convertScratch = FloatArray(16_384 * 2)
@@ -109,6 +98,7 @@ private class SharedMixerDeckSink(
         sharedRoute = canShare
         if (!canShare) {
             super.configure(inputFormat, specifiedBufferSize, outputChannels)
+            super.setPlaybackParameters(requestedPlaybackParameters)
             return
         }
         encoding = inputFormat.pcmEncoding
@@ -116,8 +106,10 @@ private class SharedMixerDeckSink(
         rate = inputFormat.sampleRate
         channels = inputFormat.channelCount
         notifiedAdvancing = false
+        reportedEnded = false
         val cueUs = if (slot.role == SharedPcmMixerEngine.DeckRole.STANDBY_PREROLL) slot.targetCueUs else 0L
         if (slot.role == SharedPcmMixerEngine.DeckRole.ACTIVE) {
+            engine.setPlaybackSpeed(requestedPlaybackParameters.speed)
             engine.configureOutputRate(rate, protectHeadroom())
         }
         slot.configureInput(rate, channels, engine.outputRate(), cueUs)
@@ -132,6 +124,16 @@ private class SharedMixerDeckSink(
             super.play()
             return
         }
+        deckCounters.playEvents.incrementAndGet()
+        deckCounters.producerState.set(PcmLifecycleTracer.ProducerState.PLAYING.code)
+        tracer.record(
+            slotIndex,
+            slot.deckGenId,
+            PcmLifecycleTracer.EventKind.SINK_PLAY,
+            slot.role.ordinal.toLong(),
+            slot.ring.availableToRead().toLong(),
+            if (slot.ring.isEos()) 1L else 0L
+        )
         if (com.ytmrs.lossless.BuildConfig.DEBUG) {
             android.util.Log.d("MixAudio", "event=sink_play slot=$slotIndex role=${slot.role} ring=${slot.ring.availableToRead()}")
         }
@@ -146,6 +148,16 @@ private class SharedMixerDeckSink(
             super.pause()
             return
         }
+        deckCounters.pauseEvents.incrementAndGet()
+        deckCounters.producerState.set(PcmLifecycleTracer.ProducerState.PAUSED.code)
+        tracer.record(
+            slotIndex,
+            slot.deckGenId,
+            PcmLifecycleTracer.EventKind.SINK_PAUSE,
+            slot.role.ordinal.toLong(),
+            slot.ring.availableToRead().toLong(),
+            0L
+        )
         if (com.ytmrs.lossless.BuildConfig.DEBUG) {
             android.util.Log.d("MixAudio", "event=sink_pause slot=$slotIndex role=${slot.role}")
         }
@@ -165,8 +177,19 @@ private class SharedMixerDeckSink(
 
         val s = slot
         val role = s.role
+        deckCounters.sinkReceivedFrames.addAndGet(totalFrames.toLong())
+        deckCounters.lastPresentationTimeUs.set(presentationTimeUs)
         if (role == SharedPcmMixerEngine.DeckRole.IDLE) {
             // Drain silently if a stopped deck still flushes one last buffer.
+            deckCounters.producerState.set(PcmLifecycleTracer.ProducerState.IDLE_DRAIN.code)
+            tracer.record(
+                slotIndex,
+                s.deckGenId,
+                PcmLifecycleTracer.EventKind.SINK_HANDLE_BUFFER_IDLE_DRAIN,
+                totalFrames.toLong(),
+                presentationTimeUs,
+                0L
+            )
             buffer.position(buffer.limit())
             return true
         }
@@ -175,13 +198,14 @@ private class SharedMixerDeckSink(
         if ((role == SharedPcmMixerEngine.DeckRole.STANDBY_PREROLL || role == SharedPcmMixerEngine.DeckRole.MIXING_INCOMING) &&
             s.basePtsUs == Long.MIN_VALUE && s.targetCueUs > 0L
         ) {
+            val cuePtsUs = outputStreamOffsetUs + s.targetCueUs
             val endUs = presentationTimeUs + totalFrames.toLong() * 1_000_000L / rate
-            if (endUs <= s.targetCueUs) {
+            if (endUs <= cuePtsUs) {
                 buffer.position(buffer.limit())
                 return true
             }
-            if (presentationTimeUs < s.targetCueUs) {
-                val skipFrames = ((s.targetCueUs - presentationTimeUs) * rate / 1_000_000L).toInt()
+            if (presentationTimeUs < cuePtsUs) {
+                val skipFrames = ((cuePtsUs - presentationTimeUs) * rate / 1_000_000L).toInt()
                     .coerceIn(0, totalFrames - 1)
                 if (skipFrames > 0) {
                     buffer.position(buffer.position() + skipFrames * frameBytes)
@@ -203,12 +227,20 @@ private class SharedMixerDeckSink(
         ptsUs: Long
     ): Boolean {
         if (role == SharedPcmMixerEngine.DeckRole.STANDBY_PREROLL &&
-            s.ring.availableToRead() >= s.prerollTargetFrames
+            s.ring.availableToRead() >= s.prerollCapFrames
         ) {
+            deckCounters.sinkBackpressureEvents.incrementAndGet()
+            deckCounters.sinkLastBackpressureReason.set(1)
+            deckCounters.producerState.set(PcmLifecycleTracer.ProducerState.BACKPRESSURED.code)
             return false
         }
         val maxWrite = minOf(availableFrames, s.ring.availableToWrite(), convertScratch.size / 2)
-        if (maxWrite <= 0) return false
+        if (maxWrite <= 0) {
+            deckCounters.sinkBackpressureEvents.incrementAndGet()
+            deckCounters.sinkLastBackpressureReason.set(2)
+            deckCounters.producerState.set(PcmLifecycleTracer.ProducerState.BACKPRESSURED.code)
+            return false
+        }
 
         val order = buffer.order()
         buffer.order(ByteOrder.LITTLE_ENDIAN)
@@ -236,6 +268,24 @@ private class SharedMixerDeckSink(
         val written = s.ring.write(convertScratch, 0, maxWrite)
         if (written > 0) {
             buffer.position(buffer.position() + written * frameBytes)
+            deckCounters.sinkAcceptedFrames.addAndGet(written.toLong())
+            deckCounters.ringWrittenFrames.addAndGet(written.toLong())
+            deckCounters.ringOccupancyFrames.set(s.ring.availableToRead())
+            deckCounters.lastSinkAcceptMonoNs.set(System.nanoTime())
+            deckCounters.producerState.set(
+                if (playing) PcmLifecycleTracer.ProducerState.PLAYING.code
+                else PcmLifecycleTracer.ProducerState.CONFIGURED.code
+            )
+            if (deckCounters.sinkAcceptedFrames.get() <= written.toLong()) {
+                tracer.record(
+                    slotIndex,
+                    s.deckGenId,
+                    PcmLifecycleTracer.EventKind.SINK_HANDLE_BUFFER_ACCEPT,
+                    written.toLong(),
+                    ptsUs,
+                    role.ordinal.toLong()
+                )
+            }
             if (!notifiedAdvancing && role == SharedPcmMixerEngine.DeckRole.ACTIVE) {
                 notifiedAdvancing = true
                 sinkListener?.onPositionAdvancing(SystemClock.elapsedRealtime())
@@ -249,47 +299,78 @@ private class SharedMixerDeckSink(
             super.playToEndOfStream()
             return
         }
+        val firstEos = !slot.ring.isEos()
         slot.ring.markEos()
+        if (firstEos) {
+            deckCounters.eosEvents.incrementAndGet()
+            deckCounters.producerState.set(PcmLifecycleTracer.ProducerState.EOS.code)
+            tracer.record(
+                slotIndex,
+                slot.deckGenId,
+                PcmLifecycleTracer.EventKind.SINK_EOS,
+                slot.ring.availableToRead().toLong(),
+                deckCounters.sinkAcceptedFrames.get(),
+                0L
+            )
+        }
     }
 
     override fun isEnded(): Boolean {
         if (!sharedRoute) return super.isEnded()
         val s = slot
-        return s.role == SharedPcmMixerEngine.DeckRole.ACTIVE &&
-            !engine.isMixing() &&
-            s.outputDrained &&
-            s.ring.isEos() &&
-            s.ring.availableToRead() == 0
+        val drained = s.ring.isEos() && s.ring.availableToRead() == 0
+        val ended = drained && (
+            s.role == SharedPcmMixerEngine.DeckRole.IDLE ||
+                (s.role == SharedPcmMixerEngine.DeckRole.ACTIVE && !engine.isMixing())
+            )
+        if (ended && !reportedEnded) {
+            reportedEnded = true
+            tracer.record(slotIndex, s.deckGenId, PcmLifecycleTracer.EventKind.SINK_IS_ENDED_TRUE, 0L, 0L, 0L)
+        }
+        return ended
     }
 
     override fun hasPendingData(): Boolean {
         if (!sharedRoute) return super.hasPendingData()
-        val s = slot
-        return s.ring.availableToRead() > 0 ||
-            (s.role == SharedPcmMixerEngine.DeckRole.ACTIVE && s.ring.isEos() && !s.outputDrained)
+        return slot.ring.availableToRead() > 0
     }
 
     override fun getCurrentPositionUs(sourceEnded: Boolean): Long {
         if (!sharedRoute) return super.getCurrentPositionUs(sourceEnded)
         val s = slot
         if (s.role == SharedPcmMixerEngine.DeckRole.STANDBY_PREROLL) {
-            return s.targetCueUs
+            if (s.basePtsUs != Long.MIN_VALUE) return s.basePtsUs
+            return if (outputStreamOffsetUs > 0L) outputStreamOffsetUs + s.targetCueUs
+            else AudioSink.CURRENT_POSITION_NOT_SET
         }
         if (s.basePtsUs == Long.MIN_VALUE) {
             return AudioSink.CURRENT_POSITION_NOT_SET
         }
-        return (s.currentPositionUs() - engine.getOutputLatencyUs()).coerceAtLeast(0L)
+        val bufferedSourceUs = (engine.getOutputLatencyUs() * engine.playbackSpeedFactor()).toLong()
+        return (s.currentPositionUs() - bufferedSourceUs).coerceAtLeast(s.basePtsUs)
     }
 
     override fun setPlaybackParameters(playbackParameters: PlaybackParameters) {
+        requestedPlaybackParameters = playbackParameters
         if (!sharedRoute) {
             super.setPlaybackParameters(playbackParameters)
             return
         }
+        tracer.record(
+            slotIndex,
+            slot.deckGenId,
+            PcmLifecycleTracer.EventKind.SINK_PARAMS,
+            (playbackParameters.speed * 1000f).roundToInt().toLong(),
+            slot.role.ordinal.toLong(),
+            0L
+        )
         if (slot.role == SharedPcmMixerEngine.DeckRole.ACTIVE) {
             engine.setPlaybackSpeed(playbackParameters.speed)
         }
     }
+
+    override fun getPlaybackParameters(): PlaybackParameters =
+        if (sharedRoute) requestedPlaybackParameters else super.getPlaybackParameters()
 
     override fun setVolume(volume: Float) {
         if (!sharedRoute) {
@@ -298,30 +379,129 @@ private class SharedMixerDeckSink(
         // In SharedMixer mode, per-deck gains and headroom are managed inside SharedPcmMixerEngine.
     }
 
+    override fun setAudioAttributes(audioAttributes: androidx.media3.common.AudioAttributes) {
+        tracer.record(
+            slotIndex,
+            slot.deckGenId,
+            PcmLifecycleTracer.EventKind.SINK_AUDIO_ATTRS,
+            if (sharedRoute) 1L else 0L,
+            slot.role.ordinal.toLong(),
+            0L
+        )
+        if (!sharedRoute) {
+            super.setAudioAttributes(audioAttributes)
+        }
+    }
+
+    override fun setAudioSessionId(audioSessionId: Int) {
+        if (!sharedRoute) {
+            super.setAudioSessionId(audioSessionId)
+        }
+    }
+
+    override fun setAuxEffectInfo(auxEffectInfo: androidx.media3.common.AuxEffectInfo) {
+        if (!sharedRoute) {
+            super.setAuxEffectInfo(auxEffectInfo)
+        }
+    }
+
+    override fun setSkipSilenceEnabled(skipSilenceEnabled: Boolean) {
+        if (!sharedRoute) {
+            super.setSkipSilenceEnabled(skipSilenceEnabled)
+        }
+    }
+
+    override fun setOutputStreamOffsetUs(outputStreamOffsetUs: Long) {
+        this.outputStreamOffsetUs = outputStreamOffsetUs
+        if (!sharedRoute) {
+            super.setOutputStreamOffsetUs(outputStreamOffsetUs)
+            return
+        }
+        tracer.record(
+            slotIndex,
+            slot.deckGenId,
+            PcmLifecycleTracer.EventKind.SINK_STREAM_OFFSET,
+            outputStreamOffsetUs,
+            slot.role.ordinal.toLong(),
+            0L
+        )
+    }
+
+    override fun handleDiscontinuity() {
+        if (!sharedRoute) {
+            super.handleDiscontinuity()
+            return
+        }
+        tracer.record(
+            slotIndex,
+            slot.deckGenId,
+            PcmLifecycleTracer.EventKind.SINK_DISCONTINUITY,
+            slot.role.ordinal.toLong(),
+            slot.ring.availableToRead().toLong(),
+            0L
+        )
+    }
+
     override fun flush() {
         if (!sharedRoute) {
             super.flush()
             return
         }
         notifiedAdvancing = false
+        reportedEnded = false
+        deckCounters.flushEvents.incrementAndGet()
+        deckCounters.producerState.set(PcmLifecycleTracer.ProducerState.FLUSHED.code)
+        tracer.record(
+            slotIndex,
+            slot.deckGenId,
+            PcmLifecycleTracer.EventKind.SINK_FLUSH,
+            slot.role.ordinal.toLong(),
+            slot.ring.availableToRead().toLong(),
+            0L
+        )
         slot.resetForFlush(if (slot.role == SharedPcmMixerEngine.DeckRole.STANDBY_PREROLL) slot.targetCueUs else 0L)
     }
 
     override fun reset() {
         playing = false
         notifiedAdvancing = false
+        reportedEnded = false
+        outputStreamOffsetUs = 0L
         if (!sharedRoute) {
             super.reset()
             return
         }
+        deckCounters.resetEvents.incrementAndGet()
+        deckCounters.producerState.set(PcmLifecycleTracer.ProducerState.RESET.code)
+        tracer.record(
+            slotIndex,
+            slot.deckGenId,
+            PcmLifecycleTracer.EventKind.SINK_RESET,
+            slot.role.ordinal.toLong(),
+            slot.ring.availableToRead().toLong(),
+            0L
+        )
         slot.resetForFlush(0L)
     }
 
-    private fun readPcmSample(buffer: ByteBuffer, offset: Int): Float = when (encoding) {
-        C.ENCODING_PCM_FLOAT -> {
-            val sample = buffer.getFloat(offset)
-            if (sample.isFinite()) sample else 0f
+    override fun release() {
+        if (!sharedRoute) {
+            super.release()
+            return
         }
+        deckCounters.releaseEvents.incrementAndGet()
+        tracer.record(
+            slotIndex,
+            slot.deckGenId,
+            PcmLifecycleTracer.EventKind.SINK_RELEASE,
+            slot.role.ordinal.toLong(),
+            0L,
+            0L
+        )
+    }
+
+    private fun readPcmSample(buffer: ByteBuffer, offset: Int): Float = when (encoding) {
+        C.ENCODING_PCM_FLOAT -> buffer.getFloat(offset)
         C.ENCODING_PCM_16BIT -> buffer.getShort(offset) / 32768f
         C.ENCODING_PCM_32BIT -> buffer.getInt(offset) / 2147483648f
         C.ENCODING_PCM_24BIT -> {

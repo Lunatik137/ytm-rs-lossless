@@ -1,8 +1,10 @@
 package com.ytmrs.lossless.ui
 
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.graphics.Color
 import com.ytmrs.lossless.data.PlatformMode
 import com.ytmrs.lossless.data.ThemePreset
@@ -54,7 +56,10 @@ fun YtmRsTheme(
         onSurfaceVariant = AppColors.TextSecondary
     )
     MaterialTheme(
-        colorScheme = scheme,
-        content = content
-    )
+        colorScheme = scheme
+    ) {
+        CompositionLocalProvider(LocalContentColor provides AppColors.TextPrimary) {
+            content()
+        }
+    }
 }

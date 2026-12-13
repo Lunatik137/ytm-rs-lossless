@@ -18,6 +18,7 @@ import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.okhttp.OkHttpDataSource
+import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.session.MediaSession
@@ -163,6 +164,67 @@ object AutoMixDeckBridge {
 
     internal fun stabilitySnapshot(): SharedPcmMixerEngine.StabilityTelemetry? = mixerEngine?.stabilityTelemetry()
 
+    internal fun lifecycleTracer(): PcmLifecycleTracer? = mixerEngine?.lifecycleTracer()
+
+    private var lastTraceFlushMs = 0L
+    private var lastLoggedIncidents = 0
+
+    internal fun pollTraceEvents(force: Boolean = false, reason: String = "tick") {
+        val eng = mixerEngine ?: return
+        val tr = eng.lifecycleTracer()
+        val now = android.os.SystemClock.elapsedRealtime()
+        val incidents = tr.independentStarvationIncidents.get()
+        if (!force && incidents == lastLoggedIncidents && now - lastTraceFlushMs < 1000L) return
+        lastTraceFlushMs = now
+        lastLoggedIncidents = incidents
+
+        val events = tr.drainEvents(256)
+        for (ev in events) {
+            android.util.Log.d(
+                "MixTrace",
+                "{\"type\":\"ev\",\"seq\":${ev.seq},\"tMs\":${String.format(java.util.Locale.US, "%.3f", ev.relMs)}," +
+                    "\"slot\":${ev.slot},\"gen\":${ev.genId},\"kind\":\"${ev.kind}\"," +
+                    "\"a0\":${ev.arg0},\"a1\":${ev.arg1},\"a2\":${ev.arg2}}"
+            )
+        }
+        val activeIdx = deckSlots[primary] ?: 0
+        val role0 = eng.slot(0).role.name
+        val role1 = eng.slot(1).role.name
+        syncExoCounters(tr)
+        val snap = tr.snapshotJson(activeIdx, eng.outputRate(), role0, role1)
+        val exoInfo = buildExoSnapshotJson()
+        android.util.Log.d("MixTrace", "{\"type\":\"snap\",\"reason\":\"$reason\",\"mixer\":$snap,\"exo\":$exoInfo}")
+    }
+
+    private fun syncExoCounters(tr: PcmLifecycleTracer) {
+        for (deck in listOfNotNull(primary, standby)) {
+            val slotIdx = deckSlots[deck] ?: continue
+            val c = deck.audioDecoderCounters ?: continue
+            c.ensureUpdated()
+            val d = tr.deck(slotIdx)
+            d.decoderInputBuffers.set(c.queuedInputBufferCount.toLong())
+            d.decoderOutputBuffers.set(c.renderedOutputBufferCount.toLong())
+            d.decoderSkippedBuffers.set(c.skippedOutputBufferCount.toLong())
+            d.decoderDroppedBuffers.set(c.droppedBufferCount.toLong())
+        }
+    }
+
+    private fun buildExoSnapshotJson(): String {
+        fun one(label: String, p: ExoPlayer?): String {
+            if (p == null) return "\"$label\":null"
+            val slotIdx = deckSlots[p] ?: -1
+            val c = p.audioDecoderCounters
+            c?.ensureUpdated()
+            return "\"$label\":{\"slot\":$slotIdx,\"state\":${p.playbackState},\"pwr\":${p.playWhenReady}," +
+                "\"playing\":${p.isPlaying},\"supp\":${p.playbackSuppressionReason}," +
+                "\"pos\":${p.currentPosition},\"bufPos\":${p.bufferedPosition},\"bufDur\":${p.totalBufferedDuration}," +
+                "\"spd\":${p.playbackParameters.speed}," +
+                "\"decIn\":${c?.queuedInputBufferCount ?: -1},\"decOut\":${c?.renderedOutputBufferCount ?: -1}," +
+                "\"decSkip\":${c?.skippedOutputBufferCount ?: -1},\"decDrop\":${c?.droppedBufferCount ?: -1}}"
+        }
+        return "{${one("primary", primary)},${one("standby", standby)}}"
+    }
+
     internal class QueueAwareSessionPlayer(
         private val deck: ExoPlayer,
         private val canNext: () -> Boolean = { hasNextItem },
@@ -263,6 +325,11 @@ object AutoMixDeckBridge {
 
     private val standbyListener = object : Player.Listener {
         override fun onPlaybackStateChanged(playbackState: Int) {
+            if (com.ytmrs.lossless.BuildConfig.DEBUG) {
+                val sb = standby
+                val slotIdx = sb?.let { deckSlots[it] } ?: -1
+                android.util.Log.d("MixTrace", "{\"type\":\"standby_state\",\"slot\":$slotIdx,\"state\":$playbackState,\"pwr\":${sb?.playWhenReady},\"supp\":${sb?.playbackSuppressionReason}}")
+            }
             if (playbackState == Player.STATE_READY && preparedToken != null && !preparedReady) {
                 preparedReady = true
                 playbackMetric("prepare_ready", "elapsedMs", android.os.SystemClock.elapsedRealtime() - prepareStartedMs)
@@ -320,7 +387,20 @@ object AutoMixDeckBridge {
             }
         }
 
+        override fun onPlaybackSuppressionReasonChanged(playbackSuppressionReason: Int) {
+            if (com.ytmrs.lossless.BuildConfig.DEBUG) {
+                val deck = primary
+                val slotIdx = deck?.let { deckSlots[it] } ?: -1
+                android.util.Log.d("MixTrace", "{\"type\":\"primary_suppression\",\"slot\":$slotIdx,\"supp\":$playbackSuppressionReason,\"pwr\":${deck?.playWhenReady},\"playing\":${deck?.isPlaying}}")
+            }
+        }
+
         override fun onIsPlayingChanged(isPlaying: Boolean) {
+            if (com.ytmrs.lossless.BuildConfig.DEBUG) {
+                val deck = primary
+                val slotIdx = deck?.let { deckSlots[it] } ?: -1
+                android.util.Log.d("MixTrace", "{\"type\":\"primary_playing\",\"slot\":$slotIdx,\"playing\":$isPlaying,\"pwr\":${deck?.playWhenReady},\"state\":${deck?.playbackState},\"supp\":${deck?.playbackSuppressionReason}}")
+            }
             val active = primary ?: return
             val secondary = standby ?: return
             if (mixingToken != null && sharedOverlap == null && !usingSharedEngineMix) {
@@ -352,6 +432,11 @@ object AutoMixDeckBridge {
         deckSlots[deckB] = 1
         mixerEngine = engine
         engine.activateSlot(0)
+        pendingDebugTapPath?.let { path ->
+            if (com.ytmrs.lossless.BuildConfig.DEBUG && path.isNotBlank()) {
+                engine.enableDebugOutputTap(java.io.File(path))
+            }
+        }
         deckA.addListener(primaryListener)
         deckB.addListener(standbyListener)
         deckA.volume = AutoMixPlanner.playbackLevel(protectHeadroom)
@@ -461,20 +546,13 @@ object AutoMixDeckBridge {
         incomingTrimGain: Float = 1f,
         targetActivePosUs: Long = Long.MIN_VALUE,
         echoOut: Boolean = false,
-        timeline: TransitionTimeline? = null,
-        protectVocals: Boolean = true
+        timeline: TransitionTimeline? = null
     ): Boolean {
         val p = primary ?: return false
         val sb = standby ?: return false
         val eng = mixerEngine ?: return false
         if (!sharedMixerEnabled || !isStandbyReadyFor(token) || plan.blendMs <= 0) return false
         if (p.playbackState != Player.STATE_READY && !p.isPlaying) return false
-        // Admit the verified timeline only for the same resolved deck pair.
-        // The mixer still runs the current V2 plan if the timeline is absent.
-        val selectedTimeline = timeline?.takeIf {
-            it.strategy == DjStrategy.PHRASE_BLEND && plan.kind == MixPlanKind.PHRASE_MIX &&
-                p.currentMediaItem?.mediaId == token.fromId && sb.currentMediaItem?.mediaId == token.toId
-        }
         val slotIdx = deckSlots[sb] ?: return false
         val standbySlot = eng.slot(slotIdx)
         if (standbySlot.role == SharedPcmMixerEngine.DeckRole.IDLE) {
@@ -486,13 +564,14 @@ object AutoMixDeckBridge {
             sb.volume = 0f
             sb.play()
         }
-        val renderPosUs = p.currentPosition.coerceAtLeast(0L) * 1000L + (eng.getOutputLatencyUs() * eng.playbackSpeedFactor()).toLong()
+        val speed = eng.playbackSpeedFactor()
+        val renderPosUs = p.currentPosition.coerceAtLeast(0L) * 1000L + (eng.getOutputLatencyUs() * speed).toLong()
         val compensatedLeadUs = if (targetActivePosUs > 0L) {
             (targetActivePosUs - renderPosUs).coerceAtLeast(0L)
         } else {
             leadMs.coerceAtLeast(0L) * 1000L
         }
-        val leadFrames = ((compensatedLeadUs.toDouble() * eng.outputRate()) / (1_000_000.0 * eng.playbackSpeedFactor())).toLong()
+        val leadFrames = ((compensatedLeadUs.toDouble() * eng.outputRate()) / (1_000_000.0 * speed)).toLong()
         if (!eng.scheduleMix(
                 token = token,
                 plan = plan,
@@ -504,8 +583,11 @@ object AutoMixDeckBridge {
                 outgoingTrimGain = outgoingTrimGain,
                 incomingTrimGain = incomingTrimGain,
                 echoOut = echoOut,
-                timeline = selectedTimeline,
-                protectVocals = protectVocals
+                timeline = timeline?.takeIf {
+                    it.strategy == DjStrategy.PHRASE_BLEND && plan.kind == MixPlanKind.PHRASE_MIX &&
+                        p.currentMediaItem?.mediaId == token.fromId && sb.currentMediaItem?.mediaId == token.toId &&
+                        it.durationMs == plan.blendMs && it.entrySkipMs == plan.entrySkipMs && PlaybackAutomation.supports(it)
+                }
             )
         ) return false
         mixingToken = token
@@ -634,6 +716,16 @@ object AutoMixDeckBridge {
         val s = session ?: return
         val attrs = audioAttrs
         val wasSharedMix = usingSharedEngineMix
+        val newSlotIdx = deckSlots[newActive] ?: -1
+        val oldSlotIdx = deckSlots[oldActive] ?: -1
+        if (wasSharedMix) {
+            mixerEngine?.lifecycleTracer()?.let { tr ->
+                if (newSlotIdx in 0..1) {
+                    tr.record(newSlotIdx, tr.deck(newSlotIdx).generationId.get(), PcmLifecycleTracer.EventKind.BRIDGE_SWAP_BEGIN, oldSlotIdx.toLong(), newActive.playbackState.toLong(), if (newActive.playWhenReady) 1L else 0L)
+                }
+            }
+            pollTraceEvents(force = true, reason = "swap_pre")
+        }
 
         oldActive.removeListener(primaryListener)
         newActive.removeListener(standbyListener)
@@ -679,6 +771,14 @@ object AutoMixDeckBridge {
         activePlan = null
         preparedToken = null
         preparedReady = false
+        if (wasSharedMix) {
+            mixerEngine?.lifecycleTracer()?.let { tr ->
+                if (newSlotIdx in 0..1) {
+                    tr.record(newSlotIdx, tr.deck(newSlotIdx).generationId.get(), PcmLifecycleTracer.EventKind.BRIDGE_SWAP_END, oldSlotIdx.toLong(), newActive.playbackState.toLong(), if (newActive.playWhenReady) 1L else 0L)
+                }
+            }
+            pollTraceEvents(force = true, reason = "swap_post")
+        }
     }
 
     fun cancelMix(baseSpeed: Float) {
@@ -724,8 +824,21 @@ object AutoMixDeckBridge {
 
     fun isMixing(): Boolean = mixingToken != null
 
-    fun shouldDeferBackgroundAudioWork(): Boolean =
-        isMixing() || (sharedMixerEnabled && mixerEngine?.shouldDeferBackgroundAudioWork() == true)
+    @Volatile private var pendingDebugTapPath: String? = null
+
+    fun isActiveDeckLowWater(): Boolean =
+        sharedMixerEnabled && (mixerEngine?.isActiveDeckLowWater() == true)
+
+    fun isActiveDeckHealthyForBackgroundWork(): Boolean =
+        !sharedMixerEnabled || (mixerEngine?.isActiveDeckHealthyForBackgroundWork() ?: true)
+
+    fun setDebugOutputTapPath(path: String?) {
+        if (!com.ytmrs.lossless.BuildConfig.DEBUG) return
+        pendingDebugTapPath = path?.takeIf { it.isNotBlank() }
+        val eng = mixerEngine ?: return
+        if (path.isNullOrBlank()) eng.disableDebugOutputTap()
+        else eng.enableDebugOutputTap(java.io.File(path))
+    }
 
     fun currentPrimary(): Player? = primary
 
@@ -738,6 +851,7 @@ object AutoMixDeckBridge {
         standby?.release()
         mixerEngine?.shutdown()
         mixerEngine = null
+        pendingDebugTapPath = null
         deckSlots.clear()
         pcmDecks.values.forEach { it.overlap = null }
         pcmDecks.clear()
@@ -794,11 +908,16 @@ class PlaybackService : MediaSessionService() {
             isAnalysisActive = { AudioPcmAnalyzer.isAnalyzing() }
         )
 
+        fun buildLoadControl() = DefaultLoadControl.Builder()
+            .setBufferDurationsMs(15_000, 45_000, 750, 1_500)
+            .build()
+
         val deckA = ExoPlayer.Builder(
             this,
             MixRenderersFactory(this, pcmA, engine, 0, AutoMixDeckBridge::usesSharedMixer, AutoMixDeckBridge::usesPcmGain)
         )
             .setMediaSourceFactory(mediaSourceFactory)
+            .setLoadControl(buildLoadControl())
             .setAudioAttributes(attrs, true)
             .setHandleAudioBecomingNoisy(true)
             .build()
@@ -808,13 +927,14 @@ class PlaybackService : MediaSessionService() {
             MixRenderersFactory(this, pcmB, engine, 1, AutoMixDeckBridge::usesSharedMixer, AutoMixDeckBridge::usesPcmGain)
         )
             .setMediaSourceFactory(mediaSourceFactory)
+            .setLoadControl(buildLoadControl())
             .setAudioAttributes(attrs, false)
             .setHandleAudioBecomingNoisy(false)
             .build()
 
         if (com.ytmrs.lossless.BuildConfig.DEBUG) {
-            deckA.addAnalyticsListener(MixAudioMetrics("A"))
-            deckB.addAnalyticsListener(MixAudioMetrics("B"))
+            deckA.addAnalyticsListener(MixAudioMetrics("A", 0) { AutoMixDeckBridge.lifecycleTracer() })
+            deckB.addAnalyticsListener(MixAudioMetrics("B", 1) { AutoMixDeckBridge.lifecycleTracer() })
         }
         AudioFxBridge.attachSession(deckA.audioSessionId)
         val callback = object : MediaSession.Callback {

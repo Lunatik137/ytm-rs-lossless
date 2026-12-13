@@ -1550,7 +1550,9 @@ pub struct RowOpts {
 
 /// A song row's height with the space to the next.
 pub fn row_height(ui: &Ui) -> f32 {
-    crate::preset::active().app.row_look.height + ui.spacing().item_spacing.y
+    let height = crate::preset::active().app.row_look.height;
+    let queue = ui.data(|d| d.get_temp::<bool>(egui::Id::unique("in-queue")).unwrap_or(false));
+    (if queue { height.min(54.0) } else { height }) + ui.spacing().item_spacing.y
 }
 
 /// A long list of song rows: only the ones on screen are built; the rest is empty space
@@ -1585,11 +1587,26 @@ pub fn visible_rows_gap(ui: &mut Ui, n: usize, after: usize, gap: f32, mut row: 
 
 /// Song row: cover (or index), title, artists, album, duration. Click plays.
 pub fn track_row(ui: &mut Ui, t: &Track, o: &RowOpts, acts: &mut Vec<Action>) -> Response {
+    track_row_with_handle(ui, t, o, acts, false)
+}
+
+pub fn queue_handle_rect(row: Rect) -> Rect {
+    Rect::from_center_size(pos2(row.right() - 52.0, row.center().y), vec2(30.0, row.height()))
+}
+
+pub fn track_row_with_handle(ui: &mut Ui, t: &Track, o: &RowOpts, acts: &mut Vec<Action>, handle: bool) -> Response {
     let in_queue;
-    let rl = match ui.data(|d| d.get_temp::<bool>(egui::Id::unique("in-queue"))).filter(|on| *on).map(|_| crate::preset::active().app.queue_look) {
+    let queue = ui.data(|d| d.get_temp::<bool>(egui::Id::unique("in-queue")).unwrap_or(false));
+    let rl = match queue.then(|| crate::preset::active().app.queue_look) {
         Some(q) => {
             let base = &crate::preset::active().app.row_look;
-            in_queue = crate::preset::RowLook { thumb_radius: q.thumb_radius.or(base.thumb_radius), radius: q.radius.unwrap_or(base.radius), pad: q.pad.unwrap_or(base.pad), hover_border: q.hover_border.unwrap_or(base.hover_border), image_zoom: q.image_zoom.unwrap_or(base.image_zoom), image_dim: q.image_dim.unwrap_or(base.image_dim), ..base.clone() };
+            in_queue = crate::preset::RowLook {
+                height: base.height.min(54.0), thumb_px: base.thumb_px.min(38.0),
+                thumb_radius: q.thumb_radius.or(base.thumb_radius), radius: q.radius.unwrap_or(base.radius),
+                pad: q.pad.unwrap_or(base.pad), hover_border: q.hover_border.unwrap_or(base.hover_border),
+                image_zoom: q.image_zoom.unwrap_or(base.image_zoom), image_dim: q.image_dim.unwrap_or(base.image_dim),
+                ..base.clone()
+            };
             &in_queue
         }
         None => &crate::preset::active().app.row_look,
@@ -1604,11 +1621,12 @@ pub fn track_row(ui: &mut Ui, t: &Track, o: &RowOpts, acts: &mut Vec<Action>) ->
     let (rating, show_rating, dimmed) = super::ratings::row(ui, t, o.liked, hovered && like_on_hover);
     let rating = rating.filter(|r| show_rating && (*r != SongRating::Indifferent || like_on_hover));
     let opacity = if dimmed { 0.58 } else { 1.0 };
-    let dur_w = 52.0;
+    let dur_w = if queue { 28.0 } else { 52.0 };
     let rating_w = if show_rating { 28.0 } else { 0.0 };
     // Picking: the cover (left 54 px) plays, the rest of the row picks.
     let hit_left = if o.pick && o.number.is_none() { rect.left() + 54.0 } else { rect.left() };
-    let hit_rect = Rect::from_min_max(pos2(hit_left, rect.top()), pos2(rect.right() - 42.0, rect.bottom()));
+    let trailing = if handle { 32.0 } else { 0.0 };
+    let hit_rect = Rect::from_min_max(pos2(hit_left, rect.top()), pos2(rect.right() - 42.0 - trailing, rect.bottom()));
     let resp = named(ui.interact(hit_rect, base.id.with("play"), Sense::click()), &song_name(&t.title, t.explicit)).on_hover_cursor(egui::CursorIcon::PointingHand);
     let h = theme::anim_bool(ui.ctx(), base.id.with("h"), hovered, 0.15);
     // Grows or shrinks on the row's own place, the list around it staying put.
@@ -1682,7 +1700,7 @@ pub fn track_row(ui: &mut Ui, t: &Track, o: &RowOpts, acts: &mut Vec<Action>) ->
         }
         x += rl.thumb_px + 14.0;
     }
-    let right = rect.right() - 41.0 - rl.pad;
+    let right = rect.right() - 41.0 - rl.pad - trailing;
     let dim = theme::with_alpha(theme::text_dim(), rl.byline_alpha * opacity);
     let text_right = right - dur_w - rating_w;
     let avail = text_right - x;
@@ -1704,6 +1722,12 @@ pub fn track_row(ui: &mut Ui, t: &Track, o: &RowOpts, acts: &mut Vec<Action>) ->
         (false, Some(p), None) => Some(format!("{} \u{2022} {p}", t.artist_line())),
         (false, _, _) => Some(t.artist_line()),
     };
+    let sub = if queue && let (Some(line), Some(duration)) = (&sub, t.duration) {
+        let duration = super::fmt_time(duration);
+        Some(if line.is_empty() { duration } else { format!("{line} · {duration}") })
+    } else {
+        sub
+    };
     // Who added it first: in a narrow queue the end of the line is cut off.
     let sub = match (sub, &o.added) {
         (Some(s), Some(by)) if !s.is_empty() => Some(format!("{by} • {s}")),
@@ -1718,9 +1742,9 @@ pub fn track_row(ui: &mut Ui, t: &Track, o: &RowOpts, acts: &mut Vec<Action>) ->
     if marked {
         download_mark(ui, x, if sub.is_some() { cy + 10.0 } else { cy }, opacity);
     }
-    title_at(ui, pos2(title_x, title_y), &t.title, t.explicit, theme::semibold(14.5), title_col, title_room);
+    title_at(ui, pos2(title_x, title_y), &t.title, t.explicit, theme::semibold(if queue { 14.0 } else { 14.5 }), title_col, title_room);
     if let Some(sub) = &sub {
-        linked_text(ui, pos2(x + mark_w, cy + 2.0), sub, &t.artists, theme::regular(13.0), dim, title_w - mark_w, acts);
+        linked_text(ui, pos2(x + mark_w, cy + 2.0), sub, &t.artists, theme::regular(if queue { 12.0 } else { 13.0 }), dim, title_w - mark_w, acts);
     }
     if let (Some(px), Some(p)) = (plays_x, &plays) {
         ui.painter().text(pos2(px, cy), Align2::LEFT_CENTER, p, theme::regular(13.5), dim);
@@ -1800,7 +1824,7 @@ pub fn track_row(ui: &mut Ui, t: &Track, o: &RowOpts, acts: &mut Vec<Action>) ->
             }
         }
         None => {
-            if let Some(d) = t.duration {
+            if !queue && let Some(d) = t.duration {
                 digits_at(ui, pos2(right, cy), &super::fmt_time(d), theme::regular(13.0), dim);
             }
         }

@@ -177,6 +177,12 @@ impl App {
             .collect()
     }
 
+    pub(super) fn record_recent_playlist(&mut self, id: String) {
+        self.recent_playlists.retain(|recent| *recent != id);
+        self.recent_playlists.insert(0, id);
+        self.recent_playlists.truncate(12);
+    }
+
     /// The sidebar's and Library's playlist cards ("Suko • 4 tracks") count what YouTube
     /// Music last listed, which lags behind edits. Once a playlist is in whole here, or
     /// edited here, its cards count what it has, as its page does.

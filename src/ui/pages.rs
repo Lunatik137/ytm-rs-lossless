@@ -39,6 +39,9 @@ pub fn page(app: &mut App, ui: &mut Ui, now: f64) {
     // Each page (each album, each search) keeps its own scroll position.
     // A search's Show all too, so closing it goes back to where the results were.
     let mut area = egui::ScrollArea::vertical().id_salt(("page", &page, app.search_all_shown())).auto_shrink(false);
+    if page == Page::Library(LibTab::Downloads) && now == app.page_changed {
+        area = area.vertical_scroll_offset(0.0);
+    }
     // At the window's right edge: clear of where it resizes the window.
     ui.spacing_mut().scroll.bar_outer_margin += super::titlebar::edge_inset();
     // Dev hook: YTM_SCROLL=<px> pins the page scroll, for screenshots of lower sections.
@@ -1259,12 +1262,10 @@ fn collection(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
                                 acts.push(Action::SaveCollection(save_id, !saved));
                             }
                     }
-                    if let Some((.., true)) = run {
-                        // Cancelled: the songs on their way finish first.
-                        pill(ui, crate::tr!("ui-stopping"), None, false);
-                    } else if let Some((done, total, _)) = run {
-                        if pill(ui, &tr!("ui-download-progress", done = done, total = total), Some(icon::X), false).on_hover_text(crate::tr!("ui-cancel-download")).clicked() {
-                            acts.push(Action::CancelDownload(id.to_owned()));
+                    if let Some((done, total, stopping)) = run {
+                        let label = if stopping { crate::tr!("ui-stopping").to_owned() } else { tr!("ui-download-progress", done = done, total = total) };
+                        if pill(ui, &label, Some(icon::DOWNLOAD), false).on_hover_text(crate::tr!("ui-download-view-progress")).clicked() {
+                            acts.push(Action::ViewDownload(id.to_owned()));
                         }
                     } else if downloaded {
                         let tip = if c.is_show() { tr!("ui-all-episodes-downloaded") } else { tr!("ui-all-downloaded") };
@@ -1363,9 +1364,40 @@ fn run_thumbs<'a>(app: &'a App, key: &str) -> &'a [crate::model::Thumb] {
         .map_or(&[], |c| &c.thumbs)
 }
 
-/// A download of many songs in Library › Downloads: its cover (veiled as it goes), its
-/// name, how far it's got, and a button to cancel it. True when cancelled.
-fn download_run(ui: &mut Ui, r: &crate::backend::DownloadRun, thumbs: &[crate::model::Thumb], width: f32) -> bool {
+/// A download in progress or a recent result. True when the stop button is pressed.
+fn download_run(ui: &mut Ui, r: &crate::backend::DownloadRun, thumbs: &[crate::model::Thumb], width: f32, focused: bool) -> bool {
+    use crate::backend::DownloadTrackStatus;
+    ui.push_id(&r.key, |ui| {
+        let cancel = download_run_card(ui, r, thumbs, width);
+        if focused {
+            ui.scroll_to_cursor(Some(egui::Align::Center));
+        }
+        egui::CollapsingHeader::new(crate::tr!("ui-download-show-tracks"))
+            .open(focused.then_some(true))
+            .show(ui, |ui| {
+                egui::ScrollArea::vertical().id_salt("tracks").max_height(300.0).auto_shrink([false, true]).show_rows(
+                    ui, 22.0, r.tracks.len(), |ui, range| {
+                        for track in &r.tracks[range] {
+                            let status = match track.status {
+                                DownloadTrackStatus::Waiting => crate::tr!("ui-download-waiting"),
+                                DownloadTrackStatus::Downloading => crate::tr!("ui-download-working"),
+                                DownloadTrackStatus::Saved => crate::tr!("ui-download-saved"),
+                                DownloadTrackStatus::Failed => crate::tr!("ui-download-failed"),
+                                DownloadTrackStatus::Cancelled => crate::tr!("ui-download-cancelled"),
+                            };
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(status).color(theme::text_dim()));
+                                ui.add(egui::Label::new(track.title.as_ref()).truncate());
+                            });
+                        }
+                    },
+                );
+            });
+        cancel
+    }).inner
+}
+
+fn download_run_card(ui: &mut Ui, r: &crate::backend::DownloadRun, thumbs: &[crate::model::Thumb], width: f32) -> bool {
     let (rect, _) = ui.allocate_exact_size(vec2(width, 64.0), Sense::hover());
     let p = ui.painter();
     p.rect_filled(rect, 10.0, theme::glass(0.04));
@@ -1379,16 +1411,34 @@ fn download_run(ui: &mut Ui, r: &crate::backend::DownloadRun, thumbs: &[crate::m
     }
     let close = Rect::from_center_size(pos2(rect.right() - 26.0, rect.center().y), Vec2::splat(32.0));
     let x = img.right() + 14.0;
-    let w = close.left() - 14.0 - x;
+    let w = (close.left() - 14.0 - x).max(0.0);
     let title = if r.title.is_empty() { crate::tr!("ui-selected-songs") } else { &r.title };
     widgets::text_at(ui, pos2(x, rect.top() + 11.0), title, theme::semibold(14.0), theme::text(), w);
-    widgets::text_at(ui, pos2(x, rect.top() + 30.0), &if r.cancelled { crate::tr!("ui-stopping").to_owned() } else { tr!("ui-download-count-progress", done = r.done, total = r.total) }, theme::regular(12.5), theme::text_dim(), w);
+    use crate::backend::DownloadTrackStatus::{Downloading, Failed, Saved};
+    let total = r.tracks.len();
+    let saved = r.tracks.iter().filter(|t| t.status == Saved).count();
+    let failed = r.tracks.iter().filter(|t| t.status == Failed).count();
+    let counts = tr!("ui-download-saved-count", done = saved, total = total);
+    let status = if r.cancelled && !r.finished() {
+        crate::tr!("ui-stopping").to_owned()
+    } else if r.cancelled {
+        crate::tr!("ui-download-cancelled").to_owned()
+    } else if failed > 0 {
+        tr!("ui-download-failed-count", count = failed)
+    } else if r.finished() {
+        crate::tr!("ui-download-complete").to_owned()
+    } else if r.tracks.iter().any(|t| t.status == Downloading) {
+        crate::tr!("ui-download-working").to_owned()
+    } else {
+        crate::tr!("ui-download-waiting").to_owned()
+    };
+    widgets::text_at(ui, pos2(x, rect.top() + 30.0), &format!("{status} · {counts}"), theme::regular(12.5), theme::text_dim(), w);
     let bar = Rect::from_min_size(pos2(x, rect.bottom() - 12.0), vec2(w, 3.0));
-    let f = theme::anim(ui.ctx(), ("download-run-bar", &r.key), r.done as f32 / r.total.max(1) as f32, 0.4);
+    let f = theme::anim(ui.ctx(), ("download-run-bar", &r.key), (saved + failed) as f32 / total.max(1) as f32, 0.4);
     let accent = ui.ctx().data(|d| d.get_temp::<Color32>(egui::Id::unique("accent"))).unwrap_or(theme::RED);
     p.rect_filled(bar, 1.5, theme::glass(0.1));
     p.rect_filled(Rect::from_min_size(bar.min, vec2(w * f, bar.height())), 1.5, accent);
-    if r.cancelled {
+    if r.cancelled || r.finished() {
         return false;
     }
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(close));
@@ -1579,24 +1629,28 @@ fn artist(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
 // ------------------------------------------------------------------ library
 
 fn library(app: &mut App, ui: &mut Ui, tab: LibTab, now: f64) {
-    page_title(ui, tr!("nav-library"));
+    page_title(ui, if tab == LibTab::Downloads { tab.label() } else { tr!("nav-library") });
     ui.add_space(12.0);
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing.x = 10.0;
-        let podcasts = app.show_podcasts;
-        for t in LibTab::ALL.into_iter().filter(|t| podcasts || *t != LibTab::Podcasts) {
-            if chip(ui, t.label(), tab == t).clicked() {
-                // Tabs swap in place (no history entry); the current one refreshes.
-                if tab == t {
-                    app.refresh();
-                } else {
-                    app.page = Page::Library(t);
-                    app.page_loaded();
+    if tab != LibTab::Downloads {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 10.0;
+            let podcasts = app.show_podcasts;
+            for t in LibTab::ALL.into_iter().filter(|t| podcasts || *t != LibTab::Podcasts) {
+                if chip(ui, t.label(), tab == t).clicked() {
+                    if t == LibTab::Downloads {
+                        app.go(Page::Library(t));
+                    } else if tab == t {
+                        app.refresh();
+                    } else {
+                        // Library tabs swap in place without a history entry.
+                        app.page = Page::Library(t);
+                        app.page_loaded();
+                    }
                 }
             }
-        }
-    });
-    ui.add_space(12.0);
+        });
+        ui.add_space(12.0);
+    }
     // Downloads are on this computer; the rest is the account's.
     if !app.logged_in && tab != LibTab::Downloads {
         ui.add_space(10.0);
@@ -1658,6 +1712,34 @@ fn library(app: &mut App, ui: &mut Ui, tab: LibTab, now: f64) {
             list(ui, &rows, &app.liked, up, true, plain, ListCtx { sel: &mut app.selection, find: &app.find, drag: &mut app.row_drag, movable: false, page: &app.page, own: false }, &mut app.actions);
         }
         LibTab::Downloads => {
+            let mut focused_shown = false;
+            for (heading, runs) in [
+                (crate::tr!("ui-download-active"), &app.download_runs),
+                (crate::tr!("ui-download-recent"), &app.recent_download_runs),
+            ] {
+                if runs.is_empty() {
+                    continue;
+                }
+                ui.heading(heading);
+                for run in runs {
+                    let focused = app.download_focus.as_deref() == Some(run.key.as_str());
+                    focused_shown |= focused;
+                    let width = ui.available_width();
+                    if download_run(ui, run, run_thumbs(app, &run.key), width, focused) {
+                        app.actions.push(Action::CancelDownload(run.key.clone()));
+                    }
+                    if run.finished() && (run.cancelled || !run.failed.is_empty())
+                        && let Some(request) = &run.retry
+                        && pill(ui, crate::tr!("ui-download-retry-missing"), Some(icon::DOWNLOAD), false).clicked()
+                    {
+                        app.actions.push(Action::DownloadMany(request.target.clone(), run.title.clone(), Some(request.tracks.clone())));
+                    }
+                    ui.add_space(8.0);
+                }
+            }
+            if focused_shown {
+                app.download_focus = None;
+            }
             if super::offline_playlists::draw(app, ui, &rows) {
                 return;
             }
@@ -1679,25 +1761,6 @@ fn library(app: &mut App, ui: &mut Ui, tab: LibTab, now: f64) {
                     find_box_right(ui, &mut app.find, &mut app.selection, &app.page, songs);
                 }
             });
-            // Side by side, as many to a line as fit at 280 wide or more.
-            let mut cancel = None;
-            let (gap, full) = (8.0, ui.available_width());
-            let cols = (((full + gap) / (280.0 + gap)).floor() as usize).max(1);
-            let w = (full - gap * (cols - 1) as f32) / cols as f32;
-            for line in app.download_runs.chunks(cols) {
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = gap;
-                    for r in line {
-                        if download_run(ui, r, run_thumbs(app, &r.key), w) {
-                            cancel = Some(r.key.clone());
-                        }
-                    }
-                });
-            }
-            if let Some(key) = cancel {
-                app.actions.push(Action::CancelDownload(key));
-            }
             ui.add_space(6.0);
             ui.label(
                 RichText::new(crate::tr!("nav-offline-downloads"))

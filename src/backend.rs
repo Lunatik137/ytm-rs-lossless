@@ -648,8 +648,11 @@ pub enum Resp {
     SpotifyCollection(Result<crate::spotify::SpotifyCollection, String>),
     SpotifyArtist(Result<crate::spotify::SpotifyArtistPage, String>),
     SpotifyLiked { track_id: String, like: bool, ok: Result<(), String> },
-    SpotifyPlaylistCreated(Result<crate::spotify::SpotifyCard, String>),
-    SpotifyAddedToPlaylist(Result<(), String>),
+    SpotifyPlaylistCreated {
+        result: Result<crate::spotify::SpotifyCard, String>,
+        add_error: Option<String>,
+    },
+    SpotifyAddedToPlaylist { playlist_id: String, result: Result<(), String> },
     SpotifyPlaylistMoved { playlist_id: String, shown: Vec<String>, from: usize, gap: usize, result: Result<(), String> },
     StoreRepoResult(Result<usize, String>),
     StoreInstalled(Result<String, String>),
@@ -900,6 +903,22 @@ impl KeptDownload {
 /// More songs than this to download in one go are asked about first.
 pub const LARGE_DOWNLOAD: usize = 100;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DownloadTrackStatus {
+    Waiting,
+    Downloading,
+    Saved,
+    Failed,
+    Cancelled,
+}
+
+#[derive(Clone, Debug)]
+pub struct DownloadTrack {
+    pub id: Arc<str>,
+    pub title: Arc<str>,
+    pub status: DownloadTrackStatus,
+}
+
 /// An album, playlist or selection being downloaded.
 #[derive(Clone, Debug, Default)]
 pub struct DownloadRun {
@@ -918,11 +937,19 @@ pub struct DownloadRun {
     /// Their ids, in the same order: queued again, the run tries them again.
     pub failed_ids: Vec<String>,
     pub cancelled: bool,
+    pub tracks: Vec<DownloadTrack>,
+    pub retry: Option<Arc<DownloadRequest>>,
     /// Only a playlist kept downloaded catching up wants it, not the listener: it starts
     /// without a word, and ends with one only when there's news (see `on_download_runs`).
     pub quiet: bool,
     /// The album's or playlist's own folder its songs go in (the setting's on).
     pub folder: Option<crate::downloads::ListFolder>,
+}
+
+#[derive(Debug)]
+pub struct DownloadRequest {
+    pub target: Option<Target>,
+    pub tracks: Vec<Track>,
 }
 
 impl DownloadRun {
@@ -1005,6 +1032,27 @@ impl DownloadQueue {
         (key, queued)
     }
 
+    fn record_tracks(&mut self, key: &str, listed: &[Track]) {
+        let Some(run) = self.runs.iter_mut().find(|r| r.key == key) else { return };
+        let known: std::collections::HashMap<_, _> = run.tracks.iter().enumerate().map(|(i, t)| (t.id.clone(), i)).collect();
+        let waiting: std::collections::HashSet<_> = self.waiting.iter().map(|t| t.id.as_str()).collect();
+        let failed: std::collections::HashSet<_> = run.failed_ids.iter().map(String::as_str).collect();
+        for track in listed {
+            let status = if self.wanted.get(&track.id).is_some_and(|keys| keys.iter().any(|k| k == key)) {
+                if waiting.contains(track.id.as_str()) { DownloadTrackStatus::Waiting } else { DownloadTrackStatus::Downloading }
+            } else if failed.contains(track.id.as_str()) {
+                DownloadTrackStatus::Failed
+            } else {
+                DownloadTrackStatus::Saved
+            };
+            if let Some(&i) = known.get(track.id.as_str()) {
+                run.tracks[i].status = status;
+            } else {
+                run.tracks.push(DownloadTrack { id: Arc::from(track.id.as_str()), title: Arc::from(track.title.as_str()), status });
+            }
+        }
+    }
+
     /// Tracks that still need to be requested by this run. A track queued by a different
     /// run still needs this run added as a listener to its job.
     fn count_new(&self, key: Option<&str>, tracks: &[Track]) -> usize {
@@ -1025,7 +1073,15 @@ impl DownloadQueue {
     /// The next song to download, or none: then the worker asking stops.
     fn next(&mut self) -> Option<Track> {
         let next = self.waiting.pop_front();
-        if next.is_none() {
+        if let Some(track) = &next {
+            if let Some(keys) = self.wanted.get(&track.id) {
+                for run in self.runs.iter_mut().filter(|r| keys.contains(&r.key)) {
+                    if let Some(row) = run.tracks.iter_mut().find(|t| t.id.as_ref() == track.id) {
+                        row.status = DownloadTrackStatus::Downloading;
+                    }
+                }
+            }
+        } else {
             self.workers -= 1;
         }
         next
@@ -1044,6 +1100,9 @@ impl DownloadQueue {
         for key in self.wanted.remove(&t.id).unwrap_or_default() {
             let Some(run) = self.runs.iter_mut().find(|r| r.key == key) else { continue };
             run.done += 1;
+            if let Some(row) = run.tracks.iter_mut().find(|row| row.id.as_ref() == t.id) {
+                row.status = if result.is_ok() { DownloadTrackStatus::Saved } else { DownloadTrackStatus::Failed };
+            }
             match result {
                 Ok(true) => run.saved += 1,
                 Ok(false) => run.skipped += 1,
@@ -1074,6 +1133,11 @@ impl DownloadQueue {
         let Some(run) = self.runs.iter_mut().find(|r| r.key == key) else { return false };
         run.total -= dropped;
         run.cancelled = true;
+        for row in &mut run.tracks {
+            if row.status == DownloadTrackStatus::Waiting {
+                row.status = DownloadTrackStatus::Cancelled;
+            }
+        }
         true
     }
 }
@@ -2361,20 +2425,24 @@ impl Backend {
                     Resp::SpotifyLiked { track_id, like, ok: res }
                 }
                 Req::SpotifyCreatePlaylist { name, description, public, tracks } => {
-                    Resp::SpotifyPlaylistCreated(
-                        self.spotify
-                            .create_playlist(&name, &description, public, &tracks)
-                            .await
-                            .map_err(|e| format!("{e:#}")),
-                    )
+                    let mut result = self.spotify.create_playlist(&name, &description, public, &[])
+                        .await.map_err(|e| format!("{e:#}"));
+                    let mut add_error = None;
+                    if !tracks.is_empty()
+                        && let Ok(card) = &mut result
+                        && let crate::spotify::SpotifyCardKind::Playlist(id) = &card.kind
+                    {
+                        match self.spotify.add_to_playlist(id, &tracks).await {
+                            Ok(()) => card.tracks_count = Some(tracks.len()),
+                            Err(e) => add_error = Some(format!("{e:#}")),
+                        }
+                    }
+                    Resp::SpotifyPlaylistCreated { result, add_error }
                 }
                 Req::SpotifyAddToPlaylist { playlist_id, track_ids } => {
-                    Resp::SpotifyAddedToPlaylist(
-                        self.spotify
-                            .add_to_playlist(&playlist_id, &track_ids)
-                            .await
-                            .map_err(|e| format!("{e:#}")),
-                    )
+                    let result = self.spotify.add_to_playlist(&playlist_id, &track_ids)
+                        .await.map_err(|e| format!("{e:#}"));
+                    Resp::SpotifyAddedToPlaylist { playlist_id, result }
                 }
                 Req::SpotifyMoveInPlaylist { playlist_id, shown, from, gap } => {
                     let result = self.spotify.move_playlist_item(&playlist_id, &shown, from, gap)
@@ -3884,6 +3952,10 @@ impl Backend {
             return Ok(Some(Resp::ConfirmDownload { target, title, count: new, tracks: listed, kept }));
         }
         let (key, queued) = q.add(key, title, listed.len(), todo, folder, kept.is_some());
+        q.record_tracks(&key, &listed);
+        if kept.is_none() && let Some(run) = q.runs.iter_mut().find(|r| r.key == key) {
+            run.retry = Some(Arc::new(DownloadRequest { target, tracks: listed }));
+        }
         log::info!("download {key}: {queued} songs queued, {skipped} downloaded already");
         for _ in 0..q.more_workers() {
             let this = self.clone();
@@ -3903,6 +3975,8 @@ impl Backend {
                 q.next().map(|t| {
                     let folder = q.folder_for(&t.id);
                     let allow_upgrade = q.allows_flac_upgrade(&t.id);
+                    let _ = self.tx.send(q.snapshot());
+                    self.wake();
                     (t, folder, allow_upgrade)
                 })
             };
@@ -4599,6 +4673,27 @@ mod download_queue_tests {
 
     fn waiting(q: &DownloadQueue) -> Vec<&str> {
         q.waiting.iter().map(|t| t.id.as_str()).collect()
+    }
+
+    #[test]
+    fn cancelling_a_run_marks_only_its_waiting_tracks_cancelled() {
+        use DownloadTrackStatus::*;
+        let mut q = DownloadQueue::default();
+        let listed = songs(&["saved", "running", "shared"]);
+        q.add(Some("A".into()), "A".into(), 3, listed[1..].to_vec(), None, false);
+        q.record_tracks("A", &listed);
+        q.add(Some("B".into()), "B".into(), 1, songs(&["shared"]), None, false);
+        q.record_tracks("B", &listed[2..]);
+        q.more_workers();
+        let current = q.next().unwrap();
+        assert!(q.cancel("A"));
+        assert_eq!(run(&q, "A").tracks.iter().map(|t| t.status).collect::<Vec<_>>(), [Saved, Downloading, Cancelled]);
+        assert_eq!(run(&q, "B").tracks[0].status, Waiting);
+        q.finish(&current, &Ok::<_, ()>(true));
+        assert!(run(&q, "A").finished());
+        assert_eq!(run(&q, "A").tracks[1].status, Saved);
+        assert_eq!(q.next().unwrap().id, "shared");
+        assert_eq!(run(&q, "B").tracks[0].status, Downloading);
     }
 
     #[test]

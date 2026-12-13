@@ -2,6 +2,7 @@ package com.ytmrs.lossless.ui
 
 import android.os.Build
 import androidx.compose.animation.core.*
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.animateScrollBy
@@ -12,6 +13,10 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.KeyboardArrowDown
+import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -37,6 +42,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.ytmrs.lossless.data.AppSettings
 import com.ytmrs.lossless.data.LyricLine
+import com.ytmrs.lossless.data.LyricSourceId
 import com.ytmrs.lossless.data.LyricWord
 import com.ytmrs.lossless.data.LyricsResponse
 import kotlinx.coroutines.delay
@@ -58,11 +64,15 @@ fun KaraokeLyricsView(
     translating: Boolean,
     onSeekMs: (Long) -> Unit,
     onUpdateSettings: ((AppSettings) -> AppSettings) -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    availableLyrics: List<LyricsResponse> = emptyList(),
+    onSelectLyricsSource: (LyricSourceId) -> Unit = {},
+    onOpenLyricsSettings: () -> Unit = {}
 ) {
     val listState = rememberLazyListState()
     val scope = rememberCoroutineScope()
     var userScrolledAway by remember { mutableStateOf(false) }
+    var showSourcePicker by remember { mutableStateOf(false) }
 
     // Drift-free 60-120fps Choreographer clock (continuous loop, phase-locked to ExoPlayer)
     var smoothPosMs by remember { mutableLongStateOf(positionMs) }
@@ -179,14 +189,42 @@ fun KaraokeLyricsView(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Text(
-                    text = lyrics.source?.let { "Lời bài hát · $it" } ?: "Lời bài hát",
-                    color = Color.White,
-                    fontSize = 15.5.sp,
-                    fontWeight = FontWeight.Bold,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
+                Surface(
+                    shape = RoundedCornerShape(50),
+                    color = Color.White.copy(alpha = 0.08f),
+                    border = BorderStroke(1.dp, Color.White.copy(alpha = 0.12f)),
+                    modifier = Modifier.clickable { showSourcePicker = true }
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 11.dp, vertical = 5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Text(
+                            text = lyrics.source ?: "Nguồn lời bài hát",
+                            color = Color.White,
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false)
+                        )
+                        if (availableLyrics.size > 1) {
+                            Text(
+                                text = "(${availableLyrics.size})",
+                                color = palette.glow,
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                        Icon(
+                            imageVector = Icons.Rounded.KeyboardArrowDown,
+                            contentDescription = "Chọn nguồn lời bài hát",
+                            tint = Color.White.copy(alpha = 0.8f),
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
+                }
                 if (translating) {
                     CircularProgressIndicator(color = palette.primary, strokeWidth = 2.dp, modifier = Modifier.size(14.dp))
                 }
@@ -370,19 +408,36 @@ fun KaraokeLyricsView(
                 }
 
                 !lyrics.plain.isNullOrBlank() -> {
+                    val plainLines = remember(lyrics.plain) { lyrics.plain.lines() }
+                    val plainTrLines = remember(lyrics.plainTranslation) { lyrics.plainTranslation?.lines().orEmpty() }
                     LazyColumn(
                         modifier = Modifier.fillMaxSize(),
-                        contentPadding = PaddingValues(top = 24.dp, bottom = 52.dp)
+                        contentPadding = PaddingValues(top = 24.dp, bottom = 52.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
-                        item {
-                            Text(
-                                text = lyrics.plain,
-                                color = Color.White.copy(alpha = 0.9f),
-                                fontSize = (17f * settings.lyricsTextScale).sp,
-                                lineHeight = (28f * settings.lyricsTextScale).sp,
-                                textAlign = if (settings.lyricsCentered) TextAlign.Center else TextAlign.Start,
-                                modifier = Modifier.fillMaxWidth()
-                            )
+                        itemsIndexed(plainLines) { idx, rawLine ->
+                            val trLine = plainTrLines.getOrNull(idx)?.takeIf { it.isNotBlank() }
+                            Column(modifier = Modifier.fillMaxWidth()) {
+                                Text(
+                                    text = rawLine,
+                                    color = Color.White.copy(alpha = 0.92f),
+                                    fontSize = (17f * settings.lyricsTextScale).sp,
+                                    lineHeight = (26f * settings.lyricsTextScale).sp,
+                                    textAlign = if (settings.lyricsCentered) TextAlign.Center else TextAlign.Start,
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                                if (trLine != null) {
+                                    Spacer(Modifier.height(2.dp))
+                                    Text(
+                                        text = trLine,
+                                        color = palette.glow.copy(alpha = 0.88f),
+                                        fontSize = (13.5f * settings.lyricsTextScale).sp,
+                                        fontWeight = FontWeight.Medium,
+                                        textAlign = if (settings.lyricsCentered) TextAlign.Center else TextAlign.Start,
+                                        modifier = Modifier.fillMaxWidth()
+                                    )
+                                }
+                            }
                         }
                     }
                 }
@@ -463,6 +518,112 @@ fun KaraokeLyricsView(
                 }
             }
         }
+    }
+
+    if (showSourcePicker) {
+        AlertDialog(
+            onDismissRequest = { showSourcePicker = false },
+            containerColor = Color(0xFF14161F),
+            titleContentColor = Color.White,
+            textContentColor = Color.White,
+            shape = RoundedCornerShape(20.dp),
+            title = {
+                Text("Nguồn lời bài hát", color = Color.White, fontWeight = FontWeight.Bold)
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (availableLyrics.isEmpty()) {
+                        Text(
+                            text = "Chưa có nguồn lời bài hát khả dụng cho bài này.",
+                            color = AppColors.TextSecondary,
+                            fontSize = 13.sp
+                        )
+                    } else {
+                        availableLyrics.forEach { cand ->
+                            val sid = cand.sourceId
+                            val selected = (sid != null && sid == lyrics.sourceId) ||
+                                (sid == null && cand.source == lyrics.source)
+                            val syncTag = when {
+                                cand.isWordSynced -> "Theo từ"
+                                cand.lines.any { !it.instrumental && it.startMs > 0L } -> "Theo dòng"
+                                else -> "Văn bản"
+                            }
+                            Surface(
+                                shape = RoundedCornerShape(14.dp),
+                                color = if (selected) palette.primary.copy(alpha = 0.18f) else Color.White.copy(alpha = 0.06f),
+                                border = BorderStroke(
+                                    1.dp,
+                                    if (selected) palette.primary.copy(alpha = 0.55f) else Color.White.copy(alpha = 0.08f)
+                                ),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable {
+                                        if (sid != null) onSelectLyricsSource(sid)
+                                        showSourcePicker = false
+                                    }
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column(Modifier.weight(1f)) {
+                                        Text(
+                                            text = cand.source ?: sid?.label ?: "Nguồn lời",
+                                            color = Color.White,
+                                            fontSize = 14.sp,
+                                            fontWeight = FontWeight.SemiBold
+                                        )
+                                        Text(
+                                            text = syncTag,
+                                            color = AppColors.TextSecondary,
+                                            fontSize = 12.sp
+                                        )
+                                    }
+                                    if (selected) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.CheckCircle,
+                                            contentDescription = null,
+                                            tint = palette.primary,
+                                            modifier = Modifier.size(20.dp)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = Color.White.copy(alpha = 0.06f),
+                        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.08f)),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable {
+                                showSourcePicker = false
+                                onOpenLyricsSettings()
+                            }
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(Icons.Rounded.Tune, contentDescription = null, tint = palette.glow, modifier = Modifier.size(18.dp))
+                            Text(
+                                text = "Sắp xếp & bật/tắt nguồn lời bài hát",
+                                color = Color.White,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Medium
+                            )
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showSourcePicker = false }) {
+                    Text("Đóng", color = palette.glow)
+                }
+            }
+        )
     }
 }
 

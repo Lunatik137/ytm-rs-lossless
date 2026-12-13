@@ -28,7 +28,7 @@ enum class AudioSourceId(val key: String, val label: String) {
     NETEASE("netease", "NetEase (FLAC / 320k)"),
     QQ_MUSIC("qq_music", "QQ Music (FLAC / 320k)"),
     JIOSAAVN("jiosaavn", "JioSaavn (320k HQ)"),
-    YOUTUBE("youtube", "YouTube Music Direct"),
+    YOUTUBE("youtube", "Chỉ dùng YouTube Music"),
     OFFLINE("offline", "Offline (Đã tải)")
 }
 
@@ -141,6 +141,14 @@ data class CollectionDetail(
 )
 
 @Serializable
+enum class LyricSourceId(val key: String, val label: String, val syncDesc: String) {
+    UNISON("unison", "Unison", "Theo từ / Đồng bộ"),
+    NETEASE("netease", "NetEase Cloud Music", "Theo từ / Đồng bộ"),
+    LRCLIB("lrclib", "LRCLIB", "Theo dòng / Văn bản"),
+    YOUTUBE("youtube", "YouTube Music", "Văn bản gốc")
+}
+
+@Serializable
 data class LyricWord(
     @SerialName("start_ms") val startMs: Long = 0L,
     @SerialName("dur_ms") val durMs: Long = 0L,
@@ -164,7 +172,14 @@ data class LyricsResponse(
     val lines: List<LyricLine> = emptyList(),
     val plain: String? = null,
     val source: String? = null,
-    @SerialName("is_word_synced") val isWordSynced: Boolean = false
+    @SerialName("is_word_synced") val isWordSynced: Boolean = false,
+    @SerialName("source_id") val sourceId: LyricSourceId? = null,
+    @SerialName("plain_translation") val plainTranslation: String? = null
+)
+
+data class LyricsBundle(
+    val selected: LyricsResponse = LyricsResponse(),
+    val available: List<LyricsResponse> = emptyList()
 )
 
 data class ResolvedAudio(

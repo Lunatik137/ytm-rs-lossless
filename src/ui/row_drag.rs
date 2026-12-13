@@ -23,6 +23,7 @@ pub struct RowDrag {
     from: usize,
     track: Track,
     entry: Option<String>,
+    queue_version: Option<u64>,
     /// The frame its list last showed it: a list that went away ended the drag.
     seen: u64,
 }
@@ -78,14 +79,10 @@ pub fn grip(ui: &mut Ui, drag: &mut Option<RowDrag>, list: Id, i: usize, t: &Tra
     grip_track(ui, drag, list, i, t, None);
 }
 
-pub fn grip_entry(ui: &mut Ui, drag: &mut Option<RowDrag>, list: Id, i: usize, entry: &Entry) {
-    grip_track(ui, drag, list, i, &entry.track, entry.jam_id());
-}
-
 fn grip_track(ui: &mut Ui, drag: &mut Option<RowDrag>, list: Id, i: usize, t: &Track, entry: Option<&str>) {
     let id = list.with(("grip", i));
-    let finger = finger(ui);
     let rect = Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), row_height(ui)));
+    let finger = finger(ui);
     // A finger's first swipe after the mouse came down on a grip still there from it, and
     // egui gave it the press: the grip stays for that swipe, and scrolls as a shelf does.
     if finger && ui.ctx().is_being_dragged(id) {
@@ -97,13 +94,44 @@ fn grip_track(ui: &mut Ui, drag: &mut Option<RowDrag>, list: Id, i: usize, t: &T
         let grip = ui.interact(rect, id, Sense::DRAG);
         let held = drag.as_ref().is_some_and(|d| d.list == list && d.from == i);
         if grip.dragged_by(egui::PointerButton::Primary) && !held && ui.input(|input| input.pointer.is_decidedly_dragging()) {
-            *drag = Some(RowDrag { list, from: i, track: t.clone(), entry: entry.map(str::to_owned), seen: ui.ctx().cumulative_frame_nr() });
+            *drag = Some(RowDrag { list, from: i, track: t.clone(), entry: entry.map(str::to_owned), queue_version: None, seen: ui.ctx().cumulative_frame_nr() });
         }
     }
     // The picked-up row stays dimmed in its old place.
     if drag.as_ref().is_some_and(|d| d.list == list && d.from == i) {
         ui.multiply_opacity(0.35);
     }
+}
+
+pub fn queue_handle(ui: &Ui, drag: &mut Option<RowDrag>, list: Id, i: usize, entry: &Entry, version: u64, rect: Rect) {
+    let response = ui.interact(rect, list.with(("grip", i)), Sense::drag())
+        .on_hover_cursor(egui::CursorIcon::Grab)
+        .on_hover_text(crate::tr!("ui-reorder-queue"));
+    if response.drag_started_by(egui::PointerButton::Primary) {
+        *drag = Some(RowDrag { list, from: i, track: entry.track.clone(), entry: entry.jam_id().map(str::to_owned), queue_version: Some(version), seen: ui.ctx().cumulative_frame_nr() });
+    }
+    let ink = if theme::light() { theme::text() } else { egui::Color32::WHITE };
+    for y in [-2.5, 2.5] {
+        ui.painter().line_segment(
+            [rect.center() + vec2(-6.0, y), rect.center() + vec2(6.0, y)],
+            egui::Stroke::new(1.7, ink),
+        );
+    }
+}
+
+pub fn check_queue_version(drag: &mut Option<RowDrag>, version: u64) {
+    if drag.as_ref().and_then(|d| d.queue_version).is_some_and(|v| v != version) {
+        *drag = None;
+    }
+}
+
+pub fn queue_preview(ui: &Ui, drag: &Option<RowDrag>, list: Id, rows: Rows) -> Option<(usize, usize)> {
+    let d = drag.as_ref().filter(|d| d.list == list)?;
+    let width = ui.clip_rect().x_range();
+    let pos = ui.input(|i| i.pointer.latest_pos()).filter(|p| p.x >= width.min - SIDE_MARGIN && p.x <= width.max + SIDE_MARGIN)?;
+    let gap = rows.gap_at(pos.y, row_height(ui));
+    let target = if gap > d.from { gap - 1 } else { gap };
+    Some((d.from, target))
 }
 
 /// Whether the pointer is a finger, as last seen (see `note_pointer`). egui gives a press
@@ -301,9 +329,9 @@ fn edge_speed(y: f32, top: f32, bottom: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::{SCROLL_EDGE, SCROLL_SPEED, edge_speed, gap_at};
-    use super::{Dropped, Over, RowDrag, Rows, carry, feedback, grip, note_pointer, receive, target};
+    use super::{Dropped, Over, RowDrag, Rows, carry, feedback, grip, note_pointer, queue_handle, receive, target};
     use crate::model::Track;
-    use crate::ui::widgets::{RowOpts, row_height, track_row, visible_rows};
+    use crate::ui::widgets::{RowOpts, queue_handle_rect, row_height, track_row_with_handle, visible_rows};
     use egui::{Event, Modifiers, PointerButton, Pos2, Rect, RawInput, pos2, vec2};
 
     const WIDTH: f32 = 800.0;
@@ -330,6 +358,8 @@ mod tests {
         dropped: Vec<Dropped>,
         /// Rows can change order; otherwise they're only carried out of the list.
         reorder: bool,
+        handles: bool,
+        handle_x: f32,
         /// A place that takes songs, built before the list as the sidebar is.
         target: Option<Rect>,
         held: bool,
@@ -344,7 +374,7 @@ mod tests {
         fn new(n: usize) -> Self {
             let ctx = egui::Context::default();
             crate::theme::install_fonts(&ctx, "", &[]);
-            let mut list = Self { ctx, songs: (0..n).map(song).collect(), drag: None, lowest: 0, shown: true, time: 0.0, at: Pos2::ZERO, top: 0.0, row: 0.0, offset: 0.0, clicked: vec![], dropped: vec![], reorder: true, target: None, held: false, landed: vec![], inbox: None, received: vec![] };
+            let mut list = Self { ctx, songs: (0..n).map(song).collect(), drag: None, lowest: 0, shown: true, time: 0.0, at: Pos2::ZERO, top: 0.0, row: 0.0, offset: 0.0, clicked: vec![], dropped: vec![], reorder: true, handles: false, handle_x: 0.0, target: None, held: false, landed: vec![], inbox: None, received: vec![] };
             list.frame(vec![]);
             list.frame(vec![]);
             list
@@ -386,10 +416,18 @@ mod tests {
                     let mut acts = Vec::new();
                     let (songs, drag, clicked) = (&self.songs, &mut self.drag, &mut self.clicked);
                     visible_rows(ui, songs.len(), |ui, i| {
-                        grip(ui, drag, id, i, &songs[i]);
+                        let row = Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), row_height(ui) - ui.spacing().item_spacing.y));
+                        if !self.handles {
+                            grip(ui, drag, id, i, &songs[i]);
+                        }
                         let o = RowOpts { number: None, show_album: false, plays_col: false, current: false, playing: false, accent: egui::Color32::RED, time: 0.0, liked: false, added: None, pick: false, selected: None, remove: None, queue_remove: None };
-                        if track_row(ui, &songs[i], &o, &mut acts).clicked() {
+                        if track_row_with_handle(ui, &songs[i], &o, &mut acts, self.handles).clicked() {
                             clicked.push(i);
+                        }
+                        if self.handles {
+                            let grip = queue_handle_rect(row);
+                            self.handle_x = grip.center().x;
+                            queue_handle(ui, drag, id, i, &songs[i].clone().into(), 1, grip);
                         }
                     });
                     if !self.reorder {
@@ -502,7 +540,7 @@ mod tests {
     #[test]
     fn a_drag_left_behind_by_another_list_doesnt_block_a_new_one() {
         let mut l = List::new(40);
-        l.drag = Some(RowDrag { list: egui::Id::unique("gone"), from: 0, track: song(0), entry: None, seen: 0 });
+        l.drag = Some(RowDrag { list: egui::Id::unique("gone"), from: 0, track: song(0), entry: None, queue_version: None, seen: 0 });
         l.pick_up(1, 300.0);
         l.glide_to(l.on_row(5, 300.0));
         l.button(false);
@@ -823,6 +861,29 @@ mod tests {
         assert!(l.drag.is_some());
     }
 
+
+    #[test]
+    fn queue_handle_reorders_in_both_directions_without_playing_the_row() {
+        let mut list = List::new(8);
+        list.handles = true;
+        list.frame(vec![]);
+        list.frame(vec![]);
+        let x = list.handle_x;
+        list.pick_up(1, x);
+        list.glide_to(list.on_row(4, x) + vec2(0.0, 12.0));
+        list.button(false);
+        let down = list.dropped.pop().expect("queue handle dropped below");
+        assert_eq!((down.from, down.gap), (1, 5));
+        list.pick_up(4, x);
+        list.glide_to(list.on_row(1, x) - vec2(0.0, 12.0));
+        list.button(false);
+        let up = list.dropped.pop().expect("queue handle dropped above");
+        assert_eq!((up.from, up.gap), (4, 1));
+        assert!(list.clicked.is_empty());
+        list.pick_up(2, 150.0);
+        list.button(false);
+        assert_eq!(list.clicked, [2]);
+    }
 
     #[test]
     fn the_nearest_gap_counts() {

@@ -3,16 +3,26 @@ package com.ytmrs.lossless.ui
 import android.app.Activity
 import android.provider.Settings
 import android.view.WindowManager
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.snap
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.scrollBy
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -24,6 +34,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.draw.scale
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
@@ -33,27 +44,47 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.unit.LayoutDirection
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
 import com.ytmrs.lossless.data.ThemePreset
+import com.ytmrs.lossless.data.TrackItem
 import com.ytmrs.lossless.data.TransitionMode
 import com.ytmrs.lossless.data.YtmEngine
 import com.ytmrs.lossless.player.AppUiState
+import com.ytmrs.lossless.player.EnergyJourney
 import com.ytmrs.lossless.player.QueueRepeat
 import com.ytmrs.lossless.player.PlayerViewModel
 import kotlin.math.PI
+import kotlin.math.abs
 import kotlin.math.roundToInt
 import kotlin.math.sin
 
 private enum class NpTab { PLAYER, UP_NEXT, LYRICS }
+
+private val UpNextRowHeight = 54.dp
+private val UpNextEndPadding = 8.dp
+
+private class QueueDrag(val from: Int, val startY: Float, val rowTop: Int, val rowHeight: Int) {
+    var pointerY by mutableFloatStateOf(startY)
+    var scroll by mutableFloatStateOf(0f)
+
+    fun target(last: Int): Int =
+        (from + ((pointerY - startY + scroll) / rowHeight).roundToInt()).coerceIn(0, last)
+}
 
 @Composable
 private fun MixingArtwork(
@@ -181,50 +212,83 @@ fun NowPlayingSheet(
     val tab = tabs[pagerState.currentPage]
     var draggingFraction by remember { mutableStateOf<Float?>(null) }
     var showStudio by remember(state.queueVersion) { mutableStateOf(false) }
-    if (showStudio && state.queueIndex < state.queue.lastIndex) StudioDialog(vm, state.queueIndex.coerceAtLeast(0), state.queue.lastIndex - 1) { showStudio = false }
+    if (showStudio && state.queueIndex < state.queue.lastIndex) {
+        StudioDialog(vm, state.queueIndex.coerceAtLeast(0), state.queue.lastIndex - 1, accent) { showStudio = false }
+    }
     var showSmartQueue by remember(state.queueVersion) { mutableStateOf(false) }
     var queueLocks by remember(state.queueVersion) { mutableStateOf(emptySet<Int>()) }
-    var journey by remember { mutableStateOf(com.ytmrs.lossless.player.EnergyJourney.BALANCED) }
+    var journey by remember { mutableStateOf(EnergyJourney.BALANCED) }
     if (showSmartQueue) {
         val initial = (state.queueIndex + 1..minOf(state.queue.lastIndex, state.queueIndex + 16)).toList()
         val proposal = state.smartQueuePreview?.takeIf { state.smartQueueRevision == state.queueVersion }
         val close = { vm.dismissSmartPreview(); showSmartQueue = false }
-        AlertDialog(onDismissRequest = close, title = { Text("Xếp thứ tự theo nhạc") },
+        AlertDialog(
+            onDismissRequest = close,
+            containerColor = Color(0xFF14161F),
+            titleContentColor = Color.White,
+            textContentColor = Color.White,
+            shape = RoundedCornerShape(20.dp),
+            title = { Text("Xếp thứ tự theo nhạc", fontSize = 19.sp, fontWeight = FontWeight.SemiBold) },
             text = {
-                Column {
-                    Text(if (proposal != null && proposal == initial) "Thứ tự hiện tại phù hợp với dữ liệu đo được."
-                        else "Đánh dấu bài cần giữ vị trí. Ứng dụng phân tích các bài đã tải trên máy.")
-                    com.ytmrs.lossless.player.EnergyJourney.entries.forEach { profile ->
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            RadioButton(selected = journey == profile, enabled = !state.smartQueueBusy, onClick = {
-                                vm.dismissSmartPreview()
-                                journey = profile
-                            })
-                            Text(profile.label)
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        if (proposal != null && proposal == initial) "Thứ tự hiện tại phù hợp với dữ liệu đo được."
+                        else "Đánh dấu bài cần giữ vị trí. Ứng dụng phân tích các bài đã tải trên máy.",
+                        color = Color.White.copy(alpha = 0.70f),
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                    Row(
+                        Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        EnergyJourney.entries.forEach { profile ->
+                            FilterChip(
+                                selected = journey == profile,
+                                enabled = !state.smartQueueBusy,
+                                onClick = {
+                                    vm.dismissSmartPreview()
+                                    journey = profile
+                                },
+                                label = { Text(profile.label, maxLines = 1) },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    labelColor = Color.White,
+                                    selectedLabelColor = Color.White,
+                                    selectedContainerColor = accent.copy(alpha = 0.25f)
+                                )
+                            )
                         }
                     }
-                    LazyColumn(modifier = Modifier.heightIn(max = 360.dp)) {
-                        items((proposal ?: initial).size) { i ->
-                            val index = (proposal ?: initial)[i]
-                            Row(verticalAlignment = Alignment.CenterVertically) {
+                    HorizontalDivider(color = Color.White.copy(alpha = 0.10f))
+                    val shown = proposal ?: initial
+                    LazyColumn(modifier = Modifier.heightIn(max = 248.dp)) {
+                        items(shown.size) { i ->
+                            val index = shown[i]
+                            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                                 Checkbox(checked = index in queueLocks || index == initial.first(),
                                     enabled = index != initial.first() && !state.smartQueueBusy,
+                                    colors = CheckboxDefaults.colors(checkedColor = accent),
                                     onCheckedChange = { checked ->
                                         vm.dismissSmartPreview()
                                         queueLocks = if (checked) queueLocks + index else queueLocks - index
                                     })
-                                Text(state.queue[index].title, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Column(Modifier.weight(1f)) {
+                                    val item = state.queue[index]
+                                    Text(item.title, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    Text(item.artist, color = Color.White.copy(alpha = 0.60f), fontSize = 11.sp,
+                                        maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                }
                             }
                         }
                     }
                 }
-            }, dismissButton = { TextButton(onClick = close) { Text("Đóng") } },
+            }, dismissButton = { TextButton(onClick = close) { Text("Đóng", color = Color.White.copy(alpha = 0.72f)) } },
             confirmButton = {
-                if (proposal != null) TextButton(enabled = proposal != initial && !state.isMixing, onClick = {
+                val buttonColors = ButtonDefaults.buttonColors(containerColor = Color.White, contentColor = Color(0xFF14161F))
+                if (proposal != null) Button(colors = buttonColors, enabled = proposal != initial && !state.isMixing, onClick = {
                     vm.applySmartQueue()
                     showSmartQueue = false
                 }) { Text("Áp dụng") }
-                else TextButton(enabled = !state.smartQueueBusy, onClick = { vm.previewSmartQueue(queueLocks, journey) }) {
+                else Button(colors = buttonColors, enabled = !state.smartQueueBusy, onClick = { vm.previewSmartQueue(queueLocks, journey) }) {
                     Text(if (state.smartQueueBusy) "Đang phân tích…" else "Xem trước")
                 }
             })
@@ -618,92 +682,182 @@ fun NowPlayingSheet(
                     }
 
                     NpTab.UP_NEXT -> {
-                        Column(
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .padding(horizontal = 20.dp)
-                        ) {
-                            Spacer(Modifier.height(8.dp))
+                        val queueListState = rememberLazyListState()
+                        LaunchedEffect(state.currentTrack?.id, tab) {
+                            if (tab == NpTab.UP_NEXT && state.queueIndex in state.queue.indices) {
+                                queueListState.animateScrollToItem((state.queueIndex - 1).coerceAtLeast(0))
+                            }
+                        }
+                        val canStudio = state.queueIndex in 0 until state.queue.lastIndex &&
+                            !state.shuffleEnabled &&
+                            state.settings.transitionMode == TransitionMode.AUTOMIX
+                        val canSmartQueue = !state.shuffleEnabled && state.queue.lastIndex - state.queueIndex >= 3
+                        val canUndoSmart = canSmartQueue && state.smartUndoRevision == state.queueVersion
+
+                        Column(modifier = Modifier.fillMaxSize()) {
+                            Spacer(Modifier.height(6.dp))
                             Row(
-                                modifier = Modifier.fillMaxWidth(),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 16.dp),
                                 horizontalArrangement = Arrangement.SpaceBetween,
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
-                                Text(
-                                    text = "Tiếp theo (${state.queue.size})",
-                                    color = Color.White,
-                                    fontSize = 18.sp,
-                                    fontWeight = FontWeight.Bold
-                                )
                                 Row(
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Text(
+                                        text = "Tiếp theo",
+                                        color = Color.White,
+                                        fontSize = 18.sp,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                    if (state.queue.isNotEmpty()) {
+                                        Surface(
+                                            shape = RoundedCornerShape(50),
+                                            color = Color.White.copy(alpha = 0.10f)
+                                        ) {
+                                            Text(
+                                                text = "${(state.queueIndex + 1).coerceAtLeast(1)}/${state.queue.size}",
+                                                color = Color.White.copy(alpha = 0.80f),
+                                                fontSize = 11.5.sp,
+                                                fontWeight = FontWeight.Medium,
+                                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                                            )
+                                        }
+                                    }
+                                }
+                                Row(
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
-                                    IconButton(onClick = { vm.toggleShuffle() }, modifier = Modifier.size(34.dp)) {
+                                    IconButton(onClick = { vm.toggleShuffle() }, modifier = Modifier.size(36.dp)) {
                                         Icon(
                                             Icons.Rounded.Shuffle,
                                             contentDescription = "Trộn bài",
-                                            tint = if (state.shuffleEnabled) accent else Color.White.copy(alpha = 0.6f),
-                                            modifier = Modifier.size(19.dp)
+                                            tint = if (state.shuffleEnabled) accent else Color.White.copy(alpha = 0.78f),
+                                            modifier = Modifier.size(20.dp)
                                         )
                                     }
-                                    IconButton(onClick = { vm.cycleRepeat() }, modifier = Modifier.size(34.dp)) {
+                                    IconButton(onClick = { vm.cycleRepeat() }, modifier = Modifier.size(36.dp)) {
                                         Icon(
                                             if (state.repeatOne) Icons.Rounded.RepeatOne else Icons.Rounded.Repeat,
                                             contentDescription = state.repeat.label,
-                                            tint = if (state.repeat != QueueRepeat.OFF) accent else Color.White.copy(alpha = 0.6f),
-                                            modifier = Modifier.size(19.dp)
+                                            tint = if (state.repeat != QueueRepeat.OFF) accent else Color.White.copy(alpha = 0.78f),
+                                            modifier = Modifier.size(20.dp)
                                         )
                                     }
                                     val amOn = state.settings.transitionMode == TransitionMode.AUTOMIX
-                                    FeatureChip(
-                                        text = "AutoMix",
-                                        active = amOn,
-                                        accent = accent
+                                    Surface(
+                                        shape = RoundedCornerShape(50),
+                                        color = if (amOn) accent.copy(alpha = 0.28f) else Color.White.copy(alpha = 0.10f),
+                                        border = BorderStroke(
+                                            1.dp,
+                                            if (amOn) accent.copy(alpha = 0.55f) else Color.White.copy(alpha = 0.14f)
+                                        ),
+                                        modifier = Modifier.clickable { vm.toggleAutoMixFromUpNext() }
                                     ) {
-                                        vm.toggleAutoMixFromUpNext()
+                                        Text(
+                                            text = "AutoMix",
+                                            color = Color.White,
+                                            fontSize = 11.5.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            modifier = Modifier.padding(horizontal = 11.dp, vertical = 5.dp)
+                                        )
                                     }
                                 }
                             }
-                            Spacer(Modifier.height(10.dp))
-                            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                                Column(Modifier.weight(1f)) {
-                                    Text("Tự động phát", color = Color.White)
-                                    Text("Thêm bài tương tự khi hết hàng chờ", color = Color.LightGray, fontSize = 13.sp)
-                                }
-                                Switch(checked = state.settings.autoplay, onCheckedChange = { enabled ->
-                                    vm.updateSettings { it.copy(autoplay = enabled) }
-                                })
-                            }
-                            if (state.queueIndex in 0 until state.queue.lastIndex && !state.shuffleEnabled &&
-                                state.settings.transitionMode == TransitionMode.AUTOMIX) {
-                                TextButton(enabled = !state.isMixing, onClick = { showStudio = true }) { Text("Chỉnh chuyển tiếp") }
-                            }
-                            if (!state.shuffleEnabled && state.queue.lastIndex - state.queueIndex >= 3) {
-                                Row {
-                                    TextButton(enabled = !state.isMixing, onClick = { showSmartQueue = true }) { Text("Xếp thứ tự theo nhạc") }
-                                    if (state.smartUndoRevision == state.queueVersion) {
-                                        TextButton(enabled = !state.isMixing, onClick = { vm.applySmartQueue(undo = true) }) { Text("Hoàn tác") }
+
+                            Spacer(Modifier.height(8.dp))
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = Color.White.copy(alpha = 0.07f),
+                                border = BorderStroke(1.dp, Color.White.copy(alpha = 0.08f)),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 16.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(start = 12.dp, end = 6.dp, top = 4.dp, bottom = 4.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column(Modifier.weight(1f)) {
+                                        Text(
+                                            text = "Tự động phát",
+                                            color = Color.White,
+                                            fontSize = 13.5.sp,
+                                            fontWeight = FontWeight.SemiBold
+                                        )
+                                        Text(
+                                            text = "Thêm bài tương tự khi hết hàng chờ",
+                                            color = Color.White.copy(alpha = 0.60f),
+                                            fontSize = 11.5.sp,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
                                     }
-                                }
-                            }
-                            LazyColumn(modifier = Modifier.weight(1f)) {
-                                if (state.loadingRecommendations) item {
-                                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
-                                    Text("Đang tìm bài tiếp theo", modifier = Modifier.padding(12.dp))
-                                }
-                                itemsIndexed(state.queue) { idx, item ->
-                                    TrackRow(
-                                        track = item,
-                                        highlight = idx == state.queueIndex,
-                                        accent = accent,
-                                        trailingIcon = {
-                                            QueueMoveHandle(idx, state.queue.lastIndex, state.queueVersion, vm::moveQueueTrack)
+                                    Switch(
+                                        checked = state.settings.autoplay,
+                                        onCheckedChange = { enabled ->
+                                            vm.updateSettings { it.copy(autoplay = enabled) }
                                         },
-                                        onClick = { vm.playQueue(state.queue, idx) }
+                                        colors = SwitchDefaults.colors(
+                                            checkedThumbColor = Color.White,
+                                            checkedTrackColor = accent,
+                                            uncheckedThumbColor = Color.White.copy(alpha = 0.85f),
+                                            uncheckedTrackColor = Color.White.copy(alpha = 0.18f),
+                                            uncheckedBorderColor = Color.Transparent
+                                        ),
+                                        modifier = Modifier.scale(0.84f)
                                     )
                                 }
                             }
+
+                            if (canStudio || canSmartQueue) {
+                                Spacer(Modifier.height(8.dp))
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .horizontalScroll(rememberScrollState())
+                                        .padding(horizontal = 10.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(2.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    if (canStudio) {
+                                        QueueActionChip(
+                                            text = "Chỉnh chuyển tiếp",
+                                            icon = Icons.Rounded.Tune,
+                                            active = false,
+                                            enabled = !state.isMixing,
+                                            accent = accent
+                                        ) { showStudio = true }
+                                    }
+                                    if (canSmartQueue) {
+                                        QueueActionChip(
+                                            text = "Xếp thứ tự theo nhạc",
+                                            icon = Icons.Rounded.AutoAwesome,
+                                            active = false,
+                                            enabled = !state.isMixing,
+                                            accent = accent
+                                        ) { showSmartQueue = true }
+                                    }
+                                    if (canUndoSmart) {
+                                        QueueActionChip(
+                                            text = "Hoàn tác",
+                                            icon = Icons.Rounded.Undo,
+                                            active = true,
+                                            enabled = !state.isMixing,
+                                            accent = accent
+                                        ) { vm.applySmartQueue(undo = true) }
+                                    }
+                                }
+                            }
+
+                            Spacer(Modifier.height(6.dp))
+                            UpNextList(state, vm, queueListState, accent, reduceMotion, Modifier.weight(1f))
                         }
                     }
 
@@ -721,7 +875,14 @@ fun NowPlayingSheet(
                             onUpdateSettings = { vm.updateSettings(it) },
                             modifier = Modifier
                                 .fillMaxSize()
-                                .padding(horizontal = 20.dp)
+                                .padding(horizontal = 20.dp),
+                            availableLyrics = state.availableLyrics,
+                            onSelectLyricsSource = vm::selectLyricsSource,
+                            onOpenLyricsSettings = {
+                                onDismiss()
+                                vm.selectTab(com.ytmrs.lossless.data.MainTab.SETTINGS)
+                                vm.openSettingsSection("lyrics")
+                            }
                         )
                     }
                 }
@@ -817,6 +978,251 @@ private fun MixingGlassBadge(
                 maxLines = 1
             )
         }
+    }
+}
+
+@Composable
+private fun QueueActionChip(
+    text: String,
+    icon: ImageVector,
+    active: Boolean,
+    enabled: Boolean,
+    accent: Color,
+    onClick: () -> Unit
+) {
+    TextButton(
+        onClick = onClick,
+        enabled = enabled,
+        contentPadding = PaddingValues(horizontal = 8.dp),
+        colors = ButtonDefaults.textButtonColors(
+            contentColor = if (active) accent else Color.White.copy(alpha = 0.88f),
+            disabledContentColor = Color.White.copy(alpha = 0.38f)
+        )
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                modifier = Modifier.size(16.dp)
+            )
+            Text(
+                text = text,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1
+            )
+        }
+    }
+}
+
+@Composable
+private fun UpNextList(
+    state: AppUiState,
+    vm: PlayerViewModel,
+    listState: LazyListState,
+    accent: Color,
+    reduceMotion: Boolean,
+    modifier: Modifier
+) {
+    val rtl = LocalLayoutDirection.current == LayoutDirection.Rtl
+    val last = state.queue.lastIndex
+    var drag by remember(state.queueVersion) { mutableStateOf<QueueDrag?>(null) }
+    val active = drag
+    LaunchedEffect(active) {
+        if (active == null) return@LaunchedEffect
+        while (true) {
+            withFrameNanos { }
+            val height = listState.layoutInfo.viewportSize.height
+            val edge = active.rowHeight.toFloat()
+            val up = (1f - active.pointerY / edge).coerceIn(0f, 1f)
+            val down = (1f - (height - active.pointerY) / edge).coerceIn(0f, 1f)
+            if (up != down) active.scroll += listState.scrollBy((down - up) * edge * 0.16f)
+        }
+    }
+    Box(modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp))) {
+        LazyColumn(
+            state = listState,
+            modifier = Modifier.fillMaxSize().pointerInput(state.queueVersion, rtl) {
+                if (last < 1) return@pointerInput
+                val end = UpNextEndPadding.toPx()
+                val handle = QueueHandleSize.toPx()
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                    val x = if (rtl) down.position.x else size.width - down.position.x
+                    if (x < end || x > end + handle) return@awaitEachGesture
+                    val info = listState.layoutInfo
+                    val y = down.position.y + info.viewportStartOffset
+                    val item = info.visibleItemsInfo.firstOrNull { y >= it.offset && y < it.offset + it.size }
+                        ?: return@awaitEachGesture
+                    if (item.index !in 0..last) return@awaitEachGesture
+                    down.consume()
+                    val moving = QueueDrag(item.index, down.position.y, item.offset - info.viewportStartOffset, item.size)
+                    try {
+                        while (true) {
+                            val change = awaitPointerEvent(PointerEventPass.Initial).changes.firstOrNull { it.id == down.id }
+                                ?: break
+                            if (!change.pressed) {
+                                if (drag != null && !change.isConsumed) vm.moveQueueTrack(item.index, moving.target(last))
+                                change.consume()
+                                break
+                            }
+                            if (change.isConsumed) break
+                            moving.pointerY = change.position.y
+                            if (drag == null && abs(moving.pointerY - moving.startY) >= viewConfiguration.touchSlop) {
+                                drag = moving
+                            }
+                            change.consume()
+                        }
+                    } finally {
+                        drag = null
+                    }
+                }
+            },
+            contentPadding = PaddingValues(top = 2.dp, bottom = 12.dp)
+        ) {
+            itemsIndexed(state.queue) { idx, item ->
+                val target = active?.target(last)
+                val shift = when {
+                    active == null || target == null -> 0f
+                    idx > active.from && idx <= target -> -active.rowHeight.toFloat()
+                    idx < active.from && idx >= target -> active.rowHeight.toFloat()
+                    else -> 0f
+                }
+                val offset by animateFloatAsState(
+                    shift,
+                    if (reduceMotion || active == null) snap() else tween(140),
+                    label = "Queue row offset"
+                )
+                QueueTrackRow(
+                    track = item,
+                    isCurrent = idx == state.queueIndex,
+                    isPlaying = state.isPlaying,
+                    accent = accent,
+                    modifier = Modifier.graphicsLayer {
+                        translationY = offset
+                        alpha = if (active?.from == idx) 0.25f else 1f
+                    },
+                    trailingHandle = { QueueDragGrip(idx, last, vm::moveQueueTrack) },
+                    onClick = { vm.playQueue(state.queue, idx) }
+                )
+            }
+            if (state.loadingRecommendations) item {
+                LinearProgressIndicator(
+                    color = accent,
+                    trackColor = Color.White.copy(alpha = 0.12f),
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp)
+                )
+                Text(
+                    "Đang tìm bài tiếp theo…",
+                    color = Color.White.copy(alpha = 0.72f),
+                    fontSize = 12.sp,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)
+                )
+            }
+        }
+        if (active != null) {
+            QueueTrackRow(
+                track = state.queue[active.from],
+                isCurrent = active.from == state.queueIndex,
+                isPlaying = state.isPlaying,
+                accent = accent,
+                modifier = Modifier.offset { IntOffset(0, (active.rowTop + active.pointerY - active.startY).roundToInt()) }
+                    .padding(horizontal = 4.dp)
+                    .shadow(8.dp, RoundedCornerShape(8.dp))
+                    .background(Color(0xFF272932), RoundedCornerShape(8.dp))
+                    .clearAndSetSemantics {},
+                trailingHandle = {
+                    Box(Modifier.size(QueueHandleSize), contentAlignment = Alignment.Center) {
+                        Icon(Icons.Rounded.DragHandle, contentDescription = null, tint = Color.White, modifier = Modifier.size(22.dp))
+                    }
+                }
+            )
+        }
+    }
+}
+
+@Composable
+private fun QueueTrackRow(
+    track: TrackItem,
+    isCurrent: Boolean,
+    isPlaying: Boolean,
+    accent: Color,
+    modifier: Modifier = Modifier,
+    trailingHandle: @Composable () -> Unit,
+    onClick: (() -> Unit)? = null
+) {
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .heightIn(min = UpNextRowHeight)
+            .clip(RoundedCornerShape(8.dp))
+            .background(if (isCurrent) Color.White.copy(alpha = 0.11f) else Color.Transparent)
+            .then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier)
+            .padding(start = 16.dp, end = UpNextEndPadding),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Box(
+            modifier = Modifier
+                .size(40.dp)
+                .clip(RoundedCornerShape(6.dp))
+                .background(Color(0xFF20222A)),
+            contentAlignment = Alignment.Center
+        ) {
+            AsyncImage(
+                model = YtmEngine.upscaleThumb(track.thumb, 160),
+                contentDescription = null,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize()
+            )
+            if (isCurrent) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(Color.Black.copy(alpha = 0.45f)),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = if (isPlaying) Icons.Rounded.GraphicEq else Icons.Rounded.PlayArrow,
+                        contentDescription = null,
+                        tint = Color.White,
+                        modifier = Modifier.size(22.dp)
+                    )
+                }
+            }
+        }
+        Spacer(Modifier.width(12.dp))
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = track.title,
+                color = if (isCurrent) accent else Color.White,
+                fontSize = 14.sp,
+                lineHeight = 18.sp,
+                fontWeight = FontWeight.Medium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Spacer(Modifier.height(1.dp))
+            val subtitle = buildString {
+                append(track.artist)
+                if (track.effectiveDurationSec > 0) {
+                    append(" · ")
+                    append(fmtMs(track.effectiveDurationSec * 1000L))
+                }
+            }
+            Text(
+                text = subtitle,
+                color = Color.White.copy(alpha = 0.64f),
+                fontSize = 12.sp,
+                lineHeight = 16.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+        Spacer(Modifier.width(4.dp))
+        trailingHandle()
     }
 }
 

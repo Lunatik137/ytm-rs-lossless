@@ -671,13 +671,22 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
     } else {
         nav(ui, icon::HOUSE, crate::tr!("settings-home"), Page::Home, p == Page::Home, &mut go_to);
         nav(ui, icon::COMPASS, crate::tr!("nav-explore"), Page::Explore, matches!(p, Page::Explore | Page::Mood(_)), &mut go_to);
-        nav(ui, icon::LIBRARY, crate::tr!("nav-library"), Page::Library(LibTab::Playlists), matches!(p, Page::Library(_)), &mut go_to);
+        nav(ui, icon::LIBRARY, crate::tr!("nav-library"), Page::Library(LibTab::Playlists), matches!(p, Page::Library(t) if t != LibTab::Downloads), &mut go_to);
         let jam_label = match app.jam.member_count() {
             n if app.jam.active() && n > 0 => crate::tr!("jam-listening-count", count = n),
             _ => crate::tr!("nav-listen-together").to_owned(),
         };
         nav(ui, icon::USERS, &jam_label, Page::Jam, p == Page::Jam, &mut go_to);
     }
+
+    let downloads = Page::Library(LibTab::Downloads);
+    let label = if app.download_runs.is_empty() {
+        crate::tr!("settings-downloads").to_owned()
+    } else {
+        crate::tr!("ui-download-sidebar-count", count = app.download_runs.len())
+    };
+    let selected = p == downloads;
+    nav(ui, icon::DOWNLOAD, &label, downloads, selected, &mut go_to);
 
     ui.add_space(14.0);
     let (line, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
@@ -2984,15 +2993,7 @@ pub fn queue_drawer(app: &mut App, ui: &mut Ui) {
                 app.queue_open = false;
             }
             // Left of Close, with more in the queue than the song playing.
-            if app.queue.entries.len() > usize::from(app.queue.index.is_some()) && icon_button(ui, icon::TRASH_2, 15.0, crate::tr!("ui-clear-queue"), false).clicked() {
-                app.actions.push(Action::QueueClear);
-            }
-            // Left of Clear queue, signed in: all of it into a new playlist or one of yours.
-            let can_save_queue = (app.logged_in || (app.backend.spotify().has_cookie() && app.queue.entries.iter().any(|e| e.track.id.starts_with("sp:"))))
-                && !app.queue.entries.is_empty();
-            if can_save_queue && icon_button(ui, icon::LIST_PLUS, 15.0, crate::tr!("ui-save-queue"), false).clicked() {
-                app.actions.push(Action::AddToPlaylist(app.queue.songs_once()));
-            }
+            queue_header_actions(app, ui);
             // The heading last, in what's left: a long translation is cut short, not drawn under the buttons.
             ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                 let label = crate::tr!("ui-up-next");
@@ -3006,35 +3007,88 @@ pub fn queue_drawer(app: &mut App, ui: &mut Ui) {
         });
     });
     ui.add_space(6.0);
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 6.0;
-        let accent = app.accent_color();
-        if queue_mix_chip(ui, crate::tr!("ui-shuffle"), app.queue.shuffled(), accent).clicked() {
-            app.toggle_shuffle();
-        }
-        let (rep_label, rep_on) = match app.queue.repeat {
-            Repeat::Off => (crate::tr!("ui-repeat"), false),
-            Repeat::All => (crate::tr!("ui-repeat"), true),
-            Repeat::One => ("1", true),
-        };
-        if queue_mix_chip(ui, rep_label, rep_on, accent).clicked() {
-            app.queue.repeat = app.queue.repeat.next();
-            app.sync_transition_context();
-        }
-        let automix_on = !app.bit_perfect && app.transition_mode == crate::mix::TransitionMode::AutoMix;
-        let am_resp = queue_mix_chip(ui, "AutoMix", automix_on, accent)
-            .on_hover_text(if automix_on { "AutoMix: Bật (nhấn để tắt)" } else { "AutoMix: Tắt (nhấn để bật)" });
-        if am_resp.clicked() && !app.bit_perfect {
-            let next_mode = if automix_on {
-                crate::mix::TransitionMode::Off
-            } else {
-                crate::mix::TransitionMode::AutoMix
-            };
-            app.set_transition_mode(next_mode);
-        }
-    });
+    queue_playback_chips(app, ui, 0.0);
     ui.add_space(8.0);
     queue_list(app, ui, "drawer");
+}
+
+/// Up Next header + playback chips + queue list for the Now Playing side panel, matching the drawer.
+pub fn np_queue_panel(app: &mut App, ui: &mut Ui) {
+    let (queue_upper, pad) = {
+        let q = &app.look().app;
+        (q.queue_upper, q.queue_look.side_pad)
+    };
+    ui.horizontal(|ui| {
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if pad > 0.0 {
+                ui.add_space(pad);
+            }
+            queue_header_actions(app, ui);
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                if pad > 0.0 {
+                    ui.add_space(pad);
+                }
+                let label = crate::tr!("ui-up-next");
+                let (label, size) = if queue_upper { (label.to_uppercase(), 13.0) } else { (label.to_owned(), 20.0) };
+                let font = theme::bold(size);
+                let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), ui.fonts_mut(|f| f.row_height(&font))), Sense::hover());
+                resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &label));
+                text_at(ui, r.min, &label, font, theme::text(), r.width());
+            });
+        });
+    });
+    ui.add_space(6.0);
+    queue_playback_chips(app, ui, pad);
+    ui.add_space(8.0);
+    queue_list(app, ui, "np");
+}
+
+/// Clear and Save-to-playlist icon buttons shared by the queue drawer and Now Playing panel.
+fn queue_header_actions(app: &mut App, ui: &mut Ui) {
+    if app.queue.entries.len() > usize::from(app.queue.index.is_some()) && icon_button(ui, icon::TRASH_2, 15.0, crate::tr!("ui-clear-queue"), false).clicked() {
+        app.actions.push(Action::QueueClear);
+    }
+    let can_save_queue = (app.logged_in || (app.backend.spotify().has_cookie() && app.queue.entries.iter().any(|e| e.track.id.starts_with("sp:"))))
+        && !app.queue.entries.is_empty();
+    if can_save_queue && icon_button(ui, icon::LIST_PLUS, 15.0, crate::tr!("ui-save-queue"), false).clicked() {
+        app.actions.push(Action::AddToPlaylist(app.queue.songs_once()));
+    }
+}
+
+/// Shuffle, Repeat, and AutoMix chips shared by the queue drawer and Now Playing panel.
+fn queue_playback_chips(app: &mut App, ui: &mut Ui, pad: f32) {
+    ui.horizontal(|ui| {
+        if pad > 0.0 {
+            ui.add_space(pad);
+        }
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(6.0, 5.0);
+            let accent = app.accent_color();
+            if queue_mix_chip(ui, crate::tr!("ui-shuffle"), app.queue.shuffled(), accent).clicked() {
+                app.toggle_shuffle();
+            }
+            let (rep_label, rep_on) = match app.queue.repeat {
+                Repeat::Off => (crate::tr!("ui-repeat"), false),
+                Repeat::All => (crate::tr!("ui-repeat"), true),
+                Repeat::One => ("1", true),
+            };
+            if queue_mix_chip(ui, rep_label, rep_on, accent).clicked() {
+                app.queue.repeat = app.queue.repeat.next();
+                app.sync_transition_context();
+            }
+            let automix_on = !app.bit_perfect && app.transition_mode == crate::mix::TransitionMode::AutoMix;
+            let am_resp = queue_mix_chip(ui, "AutoMix", automix_on, accent)
+                .on_hover_text(if automix_on { "AutoMix: Bật (nhấn để tắt)" } else { "AutoMix: Tắt (nhấn để bật)" });
+            if am_resp.clicked() && !app.bit_perfect {
+                let next_mode = if automix_on {
+                    crate::mix::TransitionMode::Off
+                } else {
+                    crate::mix::TransitionMode::AutoMix
+                };
+                app.set_transition_mode(next_mode);
+            }
+        });
+    });
 }
 
 /// "Play similar songs automatically". A long translation wraps: one wider than Up next
@@ -3153,7 +3207,6 @@ fn playing_from(app: &mut App, ui: &mut Ui) {
 pub fn queue_list(app: &mut App, ui: &mut Ui, salt: &str) {
     let rows = super::pages::Rows::new(app, ui.input(|i| i.time));
     let q = app.look().app.queue_look;
-    let differs = q.thumb_radius.is_some() || q.radius.is_some() || q.pad.is_some() || q.hover_border.is_some() || q.image_zoom.is_some() || q.image_dim.is_some();
     if app.queue.entries.is_empty() {
         ui.label(egui::RichText::new(crate::tr!("ui-empty-queue")).color(theme::text_dim()));
         return;
@@ -3171,12 +3224,12 @@ pub fn queue_list(app: &mut App, ui: &mut Ui, salt: &str) {
     // A new current song (or a new queue) brings it back to the top of the list.
     let mut area = egui::ScrollArea::vertical().id_salt(("queue", salt)).auto_shrink(false);
     let shown = egui::Id::unique(("queue-at", salt));
-    let at = (app.queue.index, app.queue.current().map(|t| t.id.clone()));
-    if ui.data(|d| d.get_temp::<(Option<usize>, Option<String>)>(shown)).as_ref() != Some(&at) {
+    ui.data_mut(|d| d.insert_temp(egui::Id::unique("in-queue"), true));
+    let at = app.queue.current().map(|t| t.id.clone());
+    if ui.data(|d| d.get_temp::<Option<String>>(shown)).as_ref() != Some(&at) {
         ui.data_mut(|d| d.insert_temp(shown, at));
         area = area.vertical_scroll_offset(start as f32 * widgets::row_height(ui));
     }
-    ui.data_mut(|d| d.insert_temp(egui::Id::unique("in-queue"), differs));
     area.show(ui, |ui| {
         let accent = app.accent_color();
         let (queue_state, liked, acts, has_current, drag) = (&app.queue, &app.liked, &mut app.actions, app.queue.index.is_some(), &mut app.row_drag);
@@ -3185,16 +3238,18 @@ pub fn queue_list(app: &mut App, ui: &mut Ui, salt: &str) {
         // queue, and songs dragged in from other lists land where they're let go; in a jam,
         // by the host.
         let (list, movable) = (egui::Id::unique(("queue", salt)), !app.jam.guest());
+        let handle = movable && queue.len() > 1;
+        row_drag::check_queue_version(drag, queue_state.version);
         let gap = if has_current { q.current_gap } else { 0.0 };
         // The songs below the current one are `gap` lower.
         let top = ui.cursor().top();
+        let drag_rows = row_drag::Rows { top, first: 0, lowest: 0, end: queue.len(), accent, spaced: (gap > 0.0).then_some((start, gap)) };
+        let preview = row_drag::queue_preview(ui, drag, list, drag_rows);
         widgets::visible_rows_gap(ui, queue.len(), start, gap, |ui, i| {
             let entry = &queue[i];
             let t = &entry.track;
             let current = i == start && has_current;
-            if movable && !current {
-                row_drag::grip_entry(ui, drag, list, i, entry);
-            }
+            let row = Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), widgets::row_height(ui) - ui.spacing().item_spacing.y));
             let queue_remove = (!current && drag.is_none()).then_some(i);
             // A jam's songs say who added them, and Smart shuffle's say so.
             let added = match entry.jam.as_ref().and_then(|j| j.by.as_deref()) {
@@ -3202,16 +3257,33 @@ pub fn queue_list(app: &mut App, ui: &mut Ui, salt: &str) {
                 None => queue_state.is_mixed(&t.id).then(|| crate::tr!("settings-smart-shuffle").to_owned()),
             };
             let o = widgets::RowOpts { current, added, queue_remove, ..rows.opts(liked, t, None, false) };
-            if widgets::track_row(ui, t, &o, acts).clicked() {
+            let mut render = |ui: &mut Ui| {
+                if preview.is_some_and(|(from, _)| from == i) {
+                    ui.multiply_opacity(0.35);
+                }
+                let clicked = widgets::track_row_with_handle(ui, t, &o, acts, handle).clicked();
+                if handle && ui.is_rect_visible(row) {
+                    row_drag::queue_handle(ui, drag, list, i, entry, queue_state.version, widgets::queue_handle_rect(row));
+                }
+                clicked
+            };
+            let clicked = if let Some((from, to)) = preview {
+                let direction = if from < i && i <= to { -1.0 } else if to <= i && i < from { 1.0 } else { 0.0 };
+                let offset = theme::anim(ui.ctx(), (list, "reorder", i), direction * widgets::row_height(ui), 0.14);
+                ui.with_visual_transform(egui::emath::TSTransform::from_translation(vec2(0.0, offset)), render).inner
+            } else {
+                theme::anim(ui.ctx(), (list, "reorder", i), 0.0, 0.0);
+                render(ui)
+            };
+            if clicked {
                 // The playing row pauses/resumes instead of doing nothing.
                 acts.push(if current { Action::TogglePlay } else { Action::QueueJump(i) });
             }
         });
-        let rows = row_drag::Rows { top, first: 0, lowest: 0, end: queue.len(), accent, spaced: (gap > 0.0).then_some((start, gap)) };
-        if let Some(d) = row_drag::feedback(ui, drag, list, rows) {
+        if let Some(d) = row_drag::feedback(ui, drag, list, drag_rows) {
             acts.push(Action::QueueMove { from: d.from, gap: d.gap, id: d.id, entry: d.entry });
         }
-        if movable && let Some((gap, track)) = row_drag::receive(ui, drag, list, rows) {
+        if movable && let Some((gap, track)) = row_drag::receive(ui, drag, list, drag_rows) {
             acts.push(Action::QueueInsert { gap, track });
         }
     });

@@ -938,7 +938,11 @@ impl SpotifyService {
     }
 
     async fn playlist_pathfinder_only(&self, client: &base::Client, id: &str, limit: usize) -> Result<SpotifyCollection> {
-        let p = client.raw_playlist(id, 0, limit).await?;
+        self.playlist_pathfinder(client, id, limit, false).await
+    }
+
+    async fn playlist_pathfinder(&self, client: &base::Client, id: &str, limit: usize, all: bool) -> Result<SpotifyCollection> {
+        let mut p = client.raw_playlist(id, 0, limit).await?;
         let title = p["name"].as_str().unwrap_or("Playlist").trim().to_owned();
         let subtitle = p["ownerV2"]["data"]["name"]
             .as_str()
@@ -951,8 +955,21 @@ impl SpotifyService {
             .and_then(|arr| arr.first())
             .and_then(|x| pick_pf_sources(&x["sources"]));
 
+        let mut total = p["content"]["totalCount"].as_u64().map(|n| n as usize);
+        let mut items = p["content"]["items"].as_array_mut().map(std::mem::take).unwrap_or_default();
+        let mut last_size = items.len();
+        while all && last_size > 0 && total.map_or(last_size == limit, |total| items.len() < total) {
+            let mut next = client.raw_playlist(id, items.len(), limit).await?;
+            total = next["content"]["totalCount"].as_u64().map(|n| n as usize).or(total);
+            let rows = next["content"]["items"].as_array_mut().map(std::mem::take).unwrap_or_default();
+            anyhow::ensure!(rows.as_slice() != &items[items.len() - last_size..], "Spotify returned the same playlist page twice");
+            last_size = rows.len();
+            anyhow::ensure!(last_size > 0 || total.is_none_or(|total| items.len() >= total), "Spotify returned an incomplete playlist");
+            items.extend(rows);
+        }
+
         let mut tracks = Vec::new();
-        for item in p["content"]["items"].as_array().into_iter().flatten() {
+        for item in &items {
             let wrapper = if item["itemV2"].is_object() {
                 &item["itemV2"]
             } else if item["item"].is_object() {
@@ -970,7 +987,7 @@ impl SpotifyService {
             }
         }
 
-        let has_all_visible_entries = p["content"]["items"].as_array().is_some_and(|items| items.len() == tracks.len());
+        let has_all_visible_entries = items.len() == tracks.len();
         let owner_data = &p["ownerV2"]["data"];
         let owner = [owner_data["uri"].as_str(), p["ownerV2"]["_uri"].as_str(), p["ownerV2"]["uri"].as_str()]
             .into_iter().flatten().find_map(|uri| uri.strip_prefix("spotify:user:"))
@@ -1000,16 +1017,17 @@ impl SpotifyService {
 
     pub async fn playlist(&self, id: &str) -> Result<SpotifyCollection> {
         let (client, _) = self.connect(false).await?;
-        if let Ok(mut col) = self.playlist_pathfinder_only(&client, id, 100).await
-            && !col.tracks.is_empty()
-        {
-            self.remember_tracks(&col.tracks);
-            self.refresh_contains(&col.tracks).await;
-            if col.art.is_none() {
-                col.art = col.tracks.iter().find_map(|t| t.art.clone());
+        let pathfinder = match self.playlist_pathfinder(&client, id, 100, true).await {
+            Ok(mut col) if !col.tracks.is_empty() => {
+                self.remember_tracks(&col.tracks);
+                self.refresh_contains(&col.tracks).await;
+                if col.art.is_none() {
+                    col.art = col.tracks.iter().find_map(|t| t.art.clone());
+                }
+                return Ok(col);
             }
-            return Ok(col);
-        }
+            result => result,
+        };
 
         let url = format!("https://api.spotify.com/v1/playlists/{id}");
         if let Ok(v) = self.web_get_raw(&client, &url).await {
@@ -1017,14 +1035,20 @@ impl SpotifyService {
             let owner = v["owner"]["display_name"].as_str().unwrap_or("Spotify").to_owned();
             let description = clean_spotify_html(v["description"].as_str().unwrap_or_default());
             let art = pick_web_image(&v["images"]);
-            let items = v["items"]["items"].as_array().or_else(|| v["tracks"]["items"].as_array());
-            let tracks: Vec<SpotifyTrack> = items
-                .into_iter()
-                .flatten()
-                .filter_map(|it| parse_web_track(it.get("item").unwrap_or(&it["track"])))
-                .collect();
-            let can_reorder = items.is_some_and(|items| items.len() == tracks.len()) &&
-                self.owns_playlist(&client, v["owner"]["id"].as_str()).await;
+            let initial = if v["items"].is_object() { &v["items"] } else { &v["tracks"] };
+            let mut page = initial.clone();
+            let mut seen = std::collections::HashSet::new();
+            let mut count = 0;
+            let mut tracks = Vec::new();
+            loop {
+                let rows = page["items"].as_array().map(Vec::as_slice).unwrap_or_default();
+                count += rows.len();
+                tracks.extend(rows.iter().filter_map(|it| parse_web_track(it.get("item").unwrap_or(&it["track"]))));
+                let Some(next) = page["next"].as_str() else { break };
+                anyhow::ensure!(next.starts_with("https://api.spotify.com/v1/") && seen.insert(next.to_owned()), "Invalid Spotify playlist continuation");
+                page = self.web_get_raw(&client, next).await?;
+            }
+            let can_reorder = count == tracks.len() && self.owns_playlist(&client, v["owner"]["id"].as_str()).await;
             self.remember_tracks(&tracks);
             self.refresh_contains(&tracks).await;
             return Ok(SpotifyCollection {
@@ -1039,7 +1063,7 @@ impl SpotifyService {
             });
         }
 
-        self.playlist_pathfinder_only(&client, id, 100).await
+        pathfinder
     }
 
     pub async fn album(&self, id: &str) -> Result<SpotifyCollection> {

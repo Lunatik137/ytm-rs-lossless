@@ -141,16 +141,37 @@ internal class BeatThisRuntime(
                 val heapBefore = Debug.getNativeHeapAllocatedSize()
                 val inferStart = SystemClock.elapsedRealtime()
                 val inferCpu = Debug.threadCpuTimeNanos()
+                val preempted = java.util.concurrent.atomic.AtomicBoolean(false)
                 val grid = OrtSession.RunOptions().use { options ->
                     synchronized(guard) {
                         if (!continuation.isActive) return@execute
                         activeRun = options
                     }
+                    val monitorStop = java.util.concurrent.atomic.AtomicBoolean(false)
+                    val monitor = Thread({
+                        while (!monitorStop.get()) {
+                            if (!continuation.isActive || isAudioCritical()) {
+                                if (isAudioCritical()) preempted.set(true)
+                                runCatching { options.setTerminate(true) }
+                                break
+                            }
+                            try { Thread.sleep(80L) } catch (_: InterruptedException) { break }
+                        }
+                    }, "BeatThisWatchdog").apply { isDaemon = true; start() }
                     try {
                         infer(models, input, options)
                     } finally {
+                        monitorStop.set(true)
+                        monitor.interrupt()
                         synchronized(guard) { activeRun = null }
                     }
+                }
+                if (preempted.get()) {
+                    retryAfterMs = SystemClock.elapsedRealtime() + 1_500L
+                    diagnostics = diagnostics.copy(fallbacks = diagnostics.fallbacks + 1)
+                    if (BuildConfig.DEBUG) Log.d("BeatThis", "event=fallback reason=audio_critical_preempt")
+                    if (continuation.isActive) continuation.resume(null)
+                    return@execute
                 }
                 if (!continuation.isActive) {
                     if (BuildConfig.DEBUG) Log.d("BeatThis", "event=cancelled elapsedMs=${SystemClock.elapsedRealtime() - start}")
@@ -183,9 +204,11 @@ internal class BeatThisRuntime(
                 continuation.resume(grid)
             } catch (error: Exception) {
                 if (continuation.isActive) {
-                    retryAfterMs = SystemClock.elapsedRealtime() + 30_000
+                    val msg = error.message.orEmpty()
+                    val wasTerminated = isAudioCritical() || msg.contains("terminate", ignoreCase = true)
+                    retryAfterMs = SystemClock.elapsedRealtime() + if (wasTerminated) 1_500L else 30_000L
                     diagnostics = diagnostics.copy(fallbacks = diagnostics.fallbacks + 1)
-                    if (BuildConfig.DEBUG) Log.d("BeatThis", "event=fallback reason=${error.javaClass.simpleName}")
+                    if (BuildConfig.DEBUG) Log.d("BeatThis", "event=fallback reason=${if (wasTerminated) "audio_critical_preempt" else error.javaClass.simpleName}")
                     continuation.resume(null)
                 } else {
                     if (BuildConfig.DEBUG) Log.d("BeatThis", "event=cancelled reason=${error.javaClass.simpleName}")

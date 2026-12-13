@@ -20,6 +20,8 @@ import com.ytmrs.lossless.ui.ArtworkPalette
 import com.ytmrs.lossless.ui.basePaletteFor
 import com.ytmrs.lossless.ui.extractArtworkPalette
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -30,6 +32,7 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import androidx.annotation.OptIn
 import androidx.media3.common.util.UnstableApi
 import kotlinx.serialization.encodeToString
@@ -52,6 +55,21 @@ data class AccountPlaylistCreation(
     val completed: Boolean = false,
     val error: String? = null
 )
+
+enum class CollectionTrackStatus { WAITING, DOWNLOADING, SAVED, FAILED, CANCELLED }
+
+internal val CollectionDetail.downloadKey: String
+    get() = "$platform:$kind:$id"
+
+data class CollectionDownload(
+    val key: String,
+    val title: String,
+    val tracks: List<TrackItem>,
+    val statuses: List<CollectionTrackStatus>,
+    val stopping: Boolean = false
+) {
+    val active get() = statuses.any { it == CollectionTrackStatus.WAITING || it == CollectionTrackStatus.DOWNLOADING }
+}
 
 data class AppUiState(
     val platform: PlatformMode = PlatformMode.YOUTUBE,
@@ -82,9 +100,14 @@ data class AppUiState(
     val spotifyLibrary: SpotifyLibraryResponse = SpotifyLibraryResponse(),
     val collectionDetail: CollectionDetail? = null,
     val devicePlaylists: List<CollectionDetail> = emptyList(),
+    val recentPlaylistIds: List<String> = emptyList(),
     val accountPlaylistCreation: AccountPlaylistCreation? = null,
     val downloadedTracks: List<TrackItem> = emptyList(),
     val downloadProgress: Map<String, Float> = emptyMap(),
+    val downloadsOpen: Boolean = false,
+    val collectionDownloads: List<CollectionDownload> = emptyList(),
+    val focusedDownload: String? = null,
+    val cancelCollectionDownload: String? = null,
 
     // Search & live suggestions (isolated per platform)
     val searchQuery: String = "",
@@ -122,6 +145,8 @@ data class AppUiState(
     val qualityBadge: String = "",
     val sourceLabel: String = "",
     val lyrics: LyricsResponse = LyricsResponse(),
+    val availableLyrics: List<LyricsResponse> = emptyList(),
+    val pinnedLyricsSource: LyricSourceId? = null,
     val translatingLyrics: Boolean = false,
     val nowPlayingOpen: Boolean = false,
     val shuffleEnabled: Boolean = false,
@@ -175,12 +200,15 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     private val spotify = SpotifyEngine(http, prefs)
     private val downloadManager = DownloadManager(app, http)
     private val losslessResolver = LosslessResolver(ytm, downloadManager, http)
-    private val lyricsEngine = LyricsEngine(http)
+    private val lyricsEngine = LyricsEngine(http, ytm, app.cacheDir)
 
-    private val _ui = MutableStateFlow(AppUiState())
+    private val _ui = MutableStateFlow(AppUiState(
+        recentPlaylistIds = prefs.getString("recent_playlist_ids", null)?.split('\n').orEmpty()
+    ))
     val ui: StateFlow<AppUiState> = _ui.asStateFlow()
 
     private var controller: MediaController? = null
+    private val controllerReady = CompletableDeferred<MediaController>()
     private var homeJob: Job? = null
     private var suggestJob: Job? = null
     private var searchJob: Job? = null
@@ -232,6 +260,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     private val _pendingInstallConfirmIntent = MutableStateFlow<android.content.Intent?>(null)
     val pendingInstallConfirmIntent: StateFlow<android.content.Intent?> = _pendingInstallConfirmIntent.asStateFlow()
     private val downloadJobs = HashMap<String, Job>()
+    private var collectionDownloadWorker: Job? = null
     private val playSeq = AtomicLong(0L)
     private var activePlaySeq = 0L
     private var activePrepareToken: MixPrepareToken? = null
@@ -239,6 +268,8 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     private var preparedNextIdx: Int = -1
     private var preparedStream: ResolvedAudio? = null
     private var preparedLyrics: LyricsResponse? = null
+    private var preparedLyricsBundle: LyricsBundle? = null
+    private val lyricsPins = HashMap<String, LyricSourceId>()
     private var tailScanTrackKey: String? = null
     private var tailBeatAnalysis: BeatAnalysis? = null
     private var promotedToken: MixPrepareToken? = null
@@ -323,7 +354,9 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
                 _ui.update { it.copy(devicePlaylists = lists) }
             }
         }
-        AudioPcmAnalyzer.initialize(getApplication(), AutoMixDeckBridge::shouldDeferBackgroundAudioWork)
+        AudioPcmAnalyzer.initialize(getApplication()) {
+            AutoMixDeckBridge.isMixing() || AutoMixDeckBridge.isActiveDeckLowWater()
+        }
         val loadedSettings = AppSettings.load(prefs)
         AudioPcmAnalyzer.setAdvancedVocalEnabled(loadedSettings.advancedVocalProtection)
         AudioFxBridge.apply(loadedSettings)
@@ -501,6 +534,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
                             }
                         }
                     })
+                    controllerReady.complete(mc)
                 }
             },
             MoreExecutors.directExecutor()
@@ -547,6 +581,9 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
                         ) dispatchTrackEnded()
                         if (active.isPlaying || (awaitingRadioAtEnd && active.playWhenReady)) extendRadioQueue()
                         tickAutoMixCoordinator(_ui.value, pos, dur)
+                        if (com.ytmrs.lossless.BuildConfig.DEBUG && _ui.value.settings.sharedPcmMixer) {
+                            AutoMixDeckBridge.pollTraceEvents()
+                        }
                     } else if (AutoMixDeckBridge.isMixing()) {
                         tickAutoMixCoordinator(st, 0L, st.durationMs)
                     }
@@ -585,7 +622,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
 
         val curr = st.currentTrack ?: return
         val mode = st.settings.transitionMode
-        if (mode == TransitionMode.OFF || st.repeatOne || st.sleepAfterCurrentTrack || !st.isPlaying || durMs <= 6_000L) {
+        if (st.repeatOne || st.sleepAfterCurrentTrack || !st.isPlaying || durMs <= 6_000L) {
             return
         }
         val remMs = (durMs - posMs).coerceAtLeast(0L)
@@ -596,53 +633,53 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         }
         if (manualOutroVersion == st.queueVersion && remMs <= 12_000L) return
 
-        // Start before standby preroll. The audio governor can temporarily preempt a scan after seek.
-        val stream = st.activeAudio
-        val tailKey = stream?.url?.takeIf { it.isNotBlank() } ?: curr.id
-        if (stream != null && !stream.isHls && remMs <= 45_000L && tailScanTrackKey != tailKey) {
-            tailScanJob?.cancel()
-            tailScanTrackKey = tailKey
-            val version = st.queueVersion
-            val deadline = android.os.SystemClock.elapsedRealtime() + (remMs / st.settings.playbackSpeed).toLong() - 5_500L
-            tailScanJob = viewModelScope.launch {
-                var attempts = 0
-                while (tailScanTrackKey == tailKey && _ui.value.queueVersion == version &&
-                    attempts < 4 && android.os.SystemClock.elapsedRealtime() < deadline) {
-                    if (!AutoMixDeckBridge.shouldDeferBackgroundAudioWork()) {
-                        attempts++
-                        val result = AudioPcmAnalyzer.analyzeTail(tailKey, stream.url, durMs, stream.isHls,
-                            st.settings.onnxRhythmAnalysis) { legacy ->
-                            if (tailScanTrackKey == tailKey && _ui.value.queueVersion == version &&
-                                tailBeatAnalysis?.rhythm == null) tailBeatAnalysis = legacy
-                        }
-                        if (tailScanTrackKey != tailKey || _ui.value.queueVersion != version) return@launch
-                        if (result != null) {
-                            tailBeatAnalysis = result
-                            if (result.rhythm != null || !st.settings.onnxRhythmAnalysis) return@launch
-                        }
-                    }
-                    kotlinx.coroutines.delay(750L)
-                }
-            }
-        }
-
         val nextIdx = if (st.repeat == QueueRepeat.PLAYLIST && st.queueIndex == st.queue.lastIndex && st.queue.size > 1) 0 else st.queueIndex + 1
-        if (st.shuffleEnabled || nextIdx !in st.queue.indices) return
-        val nextTrack = st.queue[nextIdx]
-        val sequentialAlbum = AutoMixPlanner.isSequentialAlbumPair(curr, nextTrack, st.shuffleEnabled)
-        val tok = MixPrepareToken(curr.id, nextTrack.id, st.queueVersion)
+        val nextTrack = st.queue.getOrNull(nextIdx)?.takeIf { !st.shuffleEnabled }
+        val sequentialAlbum = nextTrack != null && AutoMixPlanner.isSequentialAlbumPair(curr, nextTrack, st.shuffleEnabled)
+        val tok = nextTrack?.let { MixPrepareToken(curr.id, it.id, st.queueVersion) }
 
-        if (mode == TransitionMode.AUTOMIX && (sequentialAlbum || remMs > AutoMixPlanner.PREPARE_LEAD_MS) && prefetchedToken != tok) {
+        // Gate background prefetch + head decode until playback has settled and the active ring buffer
+        // has healthy headroom above realtime consumption, preventing decoder/ONNX CPU starvation post-handoff.
+        val deckHealthy = AutoMixDeckBridge.isActiveDeckHealthyForBackgroundWork()
+        val settled = posMs >= 12_000L || (durMs <= 45_000L && posMs >= 4_000L)
+        val inPrefetchWindow = deckHealthy && settled && remMs <= 45_000L &&
+            (mode == TransitionMode.OFF || sequentialAlbum || remMs > AutoMixPlanner.PREPARE_LEAD_MS)
+        if (nextTrack != null && tok != null && inPrefetchWindow && prefetchedToken != tok) {
             prefetchJob?.cancel()
             prefetchedToken = tok
             prefetchJob = viewModelScope.launch {
                 val resolved = runCatching { losslessResolver.resolve(nextTrack, st.settings) }.getOrNull()
-                if (prefetchedToken == tok && _ui.value.queueVersion == tok.queueVersion && !sequentialAlbum) {
+                if (mode == TransitionMode.AUTOMIX && !sequentialAlbum &&
+                    prefetchedToken == tok && _ui.value.queueVersion == tok.queueVersion
+                ) {
                     resolved?.selected?.let { scanUpcomingHead(it, st.settings.onnxRhythmAnalysis) }
                 }
             }
         }
+        if (mode == TransitionMode.OFF) {
+            return
+        }
 
+        // Tail PCM scan (~30s before end) off main & UI threads once active ring has headroom.
+        val tailKey = st.activeAudio?.url?.takeIf { it.isNotBlank() } ?: curr.id
+        if (deckHealthy && remMs <= 30_000L && tailScanTrackKey != tailKey) {
+            tailScanTrackKey = tailKey
+            val stream = st.activeAudio
+            if (stream != null && !stream.isHls) {
+                tailScanJob?.cancel()
+                tailScanJob = viewModelScope.launch {
+                    val scanned = AudioPcmAnalyzer.analyzeTail(tailKey, stream.url, durMs, stream.isHls,
+                        st.settings.onnxRhythmAnalysis) { legacy ->
+                        if (tailScanTrackKey == tailKey) tailBeatAnalysis = legacy
+                    }
+                    if (tailScanTrackKey == tailKey) {
+                        tailBeatAnalysis = scanned
+                    }
+                }
+            }
+        }
+
+        if (nextTrack == null || tok == null) return
         if (sequentialAlbum && mode == TransitionMode.AUTOMIX) return
         if (remMs <= AutoMixPlanner.PREPARE_LEAD_MS && activePrepareToken != tok && android.os.SystemClock.elapsedRealtime() >= prepareRetryAt && st.abLoopStartMs == null) {
             prepareUpcomingTrackB(tok, nextIdx, nextTrack, st)
@@ -675,7 +712,9 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
             } else proposed
             if (!AutoMixDeckBridge.alignStandbyCue(tok, plan.entrySkipMs.toLong())) return
             activePlan = plan
-            if (st.settings.sharedPcmMixer && plan.blendMs > 0 && remMs <= plan.blendMs.toLong() + 3500L) {
+            // Prime as soon as the cue is aligned. The standby sink caps its
+            // ring at the preroll target and remains silent until handoff.
+            if (st.settings.sharedPcmMixer && plan.blendMs > 0) {
                 AutoMixDeckBridge.prerollStandbyPcm(tok, plan.entrySkipMs.toLong())
             }
             if (plan.blendMs > 0 && remMs <= plan.blendMs.toLong() + 1800L) {
@@ -684,20 +723,20 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
                 }
                 val (outTrim, inTrim) = AutoMixPlanner.loudnessMatchTrims(tailBeatAnalysis?.endRmsDb, headBeat?.startRmsDb)
                 val techProfile = AutoMixPlanner.profileFor(plan, tailBeatAnalysis, headBeat)
-                val vocalDuckDb = edit?.vocalDuckDb?.takeIf { it < -0.1f } ?: 0f
-                val targetActivePosUs = (durMs - plan.blendMs).coerceAtLeast(0L) * 1000L
+                val vocalDuckDb = if (edit != null && edit.vocalDuckDb < -0.1f) edit.vocalDuckDb
+                    else if (st.settings.advancedVocalProtection) techProfile.vocalDuckDb else 0f
+                val targetActivePosUs = (durMs - (tailBeatAnalysis?.trailingSilenceMs ?: 0) - plan.blendMs).coerceAtLeast(0L) * 1000L
                 val useSharedEngine = st.settings.sharedPcmMixer && remMs <= plan.blendMs.toLong() + 1200L &&
                     AutoMixDeckBridge.beginSharedMix(
                         token = tok,
                         plan = plan,
                         leadMs = (remMs - plan.blendMs).coerceAtLeast(0L),
                         bassSwap = edit?.bassSwap ?: (techProfile.bassSwap || plan.matched || plan.kind == MixPlanKind.CROSSFADE),
-                        filterSweep = edit?.filterSweep ?: false,
+                        filterSweep = edit?.filterSweep ?: (techProfile.filterSweep || plan.kind == MixPlanKind.PHRASE_MIX),
                         vocalDuckDb = vocalDuckDb,
                         outgoingTrimGain = outTrim,
                         incomingTrimGain = inTrim,
                         targetActivePosUs = targetActivePosUs,
-                        echoOut = edit?.echoOut ?: false,
                         timeline = if (edit == null && plan.kind == MixPlanKind.PHRASE_MIX) {
                             AutoMixStrategies.buildStrategyTimeline(
                                 strategy = DjStrategy.PHRASE_BLEND,
@@ -709,7 +748,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
                                 fixedDurationMs = plan.blendMs
                             ).takeIf { it.eligible }
                         } else null,
-                        protectVocals = false
+                        echoOut = edit?.echoOut ?: techProfile.echoOut
                     )
                 val local = preparedLocalPcm
                 val sharedLocal = !st.settings.sharedPcmMixer && local != null && st.settings.experimentalLocalPcmMixer &&
@@ -744,9 +783,6 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
                             .put("unstableTempo", gate.unstableTempo)
                             .put("tailConfidence", tailBeatAnalysis?.confidence)
                             .put("headConfidence", headBeat?.confidence)
-                            .put("phraseRejection", tailBeatAnalysis?.let { tail ->
-                                headBeat?.let { AutoMixPlanner.phraseRejection(tail, it, durMs, 8000) }
-                            })
                             .put("cueMs", plan.entrySkipMs)
                             .put("overlapMs", plan.blendMs).toString())
                     }
@@ -787,6 +823,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         preparedNextIdx = nextIdx
         preparedStream = null
         preparedLyrics = null
+        preparedLyricsBundle = null
         preparedLocalPcm = null
         localPcmJob?.cancel()
         promotedToken = null
@@ -794,15 +831,14 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
 
         prepareRetryAt = android.os.SystemClock.elapsedRealtime() + 15_000L
         prepareJob = viewModelScope.launch {
-            if (st.settings.sharedPcmMixer && AutoMixDeckBridge.shouldDeferBackgroundAudioWork()) {
-                prefetchJob?.cancel()
-            } else {
-                prefetchJob?.join()
-            }
+            prefetchJob?.join()
             val lyricsDeferred = launch {
-                runCatching { lyricsEngine.fetch(nextTrack) }.onSuccess { lyr ->
+                runCatching {
+                    lyricsEngine.fetchAll(nextTrack, st.settings, lyricsPins[nextTrack.id])
+                }.onSuccess { bundle ->
                     if (activePrepareToken == tok && _ui.value.queueVersion == tok.queueVersion) {
-                        preparedLyrics = lyr
+                        preparedLyricsBundle = bundle
+                        preparedLyrics = bundle.selected
                     }
                 }
             }
@@ -831,9 +867,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
                 }
             }
             val headBeat = if (st.settings.transitionMode == TransitionMode.AUTOMIX) {
-                if (!st.settings.sharedPcmMixer) {
-                    scanUpcomingHead(stream, st.settings.onnxRhythmAnalysis)
-                }
+                scanUpcomingHead(stream, st.settings.onnxRhythmAnalysis)
                 AudioPcmAnalyzer.cachedHead(stream.url, st.settings.onnxRhythmAnalysis)
             } else null
 
@@ -877,16 +911,6 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
                     }
                 }
             )
-
-            if (st.settings.sharedPcmMixer && st.settings.transitionMode == TransitionMode.AUTOMIX && headBeat == null) {
-                // Preroll can proceed while the head scan waits for a safe decoder window.
-                while (activePrepareToken == tok && AutoMixDeckBridge.shouldDeferBackgroundAudioWork()) {
-                    delay(75L)
-                }
-                if (activePrepareToken == tok && _ui.value.queueVersion == tok.queueVersion) {
-                    scanUpcomingHead(stream, st.settings.onnxRhythmAnalysis)
-                }
-            }
         }
     }
 
@@ -900,13 +924,14 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
             return
         }
         promotedToken = tok
-        prepareRetryAt = 0L
         val newDur = stream.durationMs.takeIf { it > 0L } ?: (nextTrack.effectiveDurationSec.toLong() * 1000L)
-        val lyr = preparedLyrics ?: LyricsResponse()
+        val bundle = preparedLyricsBundle
+        val lyr = preparedLyrics ?: bundle?.selected ?: LyricsResponse()
         activePrepareToken = null
         activePlan = null
         preparedStream = null
         preparedLyrics = null
+        preparedLyricsBundle = null
         tailScanTrackKey = null
         tailBeatAnalysis = null
         preparedLocalPcm = null
@@ -928,6 +953,8 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
                 qualityBadge = stream.qualityBadge(),
                 sourceLabel = stream.sourceLabel,
                 lyrics = lyr,
+                availableLyrics = bundle?.available.orEmpty(),
+                pinnedLyricsSource = lyricsPins[nextTrack.id],
                 mixState = MixLifecycleState.COMPLETED,
                 mixProgress = null,
                 mixBpm = null,
@@ -936,12 +963,20 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
             )
         }
         refreshArtworkPalette(nextTrack.thumb)
-        if (lyr.lines.isEmpty()) {
+        if (lyr.lines.isEmpty() && lyr.plain.isNullOrBlank()) {
             viewModelScope.launch {
-                runCatching { lyricsEngine.fetch(nextTrack) }.onSuccess { fetched ->
+                runCatching {
+                    lyricsEngine.fetchAll(nextTrack, _ui.value.settings, lyricsPins[nextTrack.id])
+                }.onSuccess { fetchedBundle ->
                     if (_ui.value.currentTrack?.id == nextTrack.id) {
-                        _ui.update { it.copy(lyrics = fetched) }
-                        applyTranslationIfNeeded(nextTrack.id, fetched, _ui.value.settings.lyricsTranslateLang)
+                        _ui.update {
+                            it.copy(
+                                lyrics = fetchedBundle.selected,
+                                availableLyrics = fetchedBundle.available,
+                                pinnedLyricsSource = lyricsPins[nextTrack.id]
+                            )
+                        }
+                        applyTranslationIfNeeded(nextTrack.id, fetchedBundle.selected, _ui.value.settings.lyricsTranslateLang)
                     }
                 }
             }
@@ -968,6 +1003,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         preparedNextIdx = -1
         preparedStream = null
         preparedLyrics = null
+        preparedLyricsBundle = null
         promotedToken = null
         AutoMixDeckBridge.cancelMix(_ui.value.settings.playbackSpeed)
         _ui.update {
@@ -1134,6 +1170,11 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
             prefetchJob?.cancel()
             prefetchedToken = null
         }
+        if (prev.qualityMode != next.qualityMode || prev.pinnedSource != next.pinnedSource) {
+            cancelMixState()
+            prefetchJob?.cancel()
+            prefetchedToken = null
+        }
         if (prev.autoplay != next.autoplay) {
             radioJob?.cancel()
             radioVersion = -1L
@@ -1147,6 +1188,8 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
             }
         }
         if (prev.playbackSpeed != next.playbackSpeed) {
+            // Pending cues and overlap frames were computed for the old speed.
+            cancelMixState()
             controller?.setPlaybackSpeed(next.playbackSpeed)
         }
         _ui.update { st ->
@@ -1166,6 +1209,60 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         }
         if (prev.lyricsTranslateLang != next.lyricsTranslateLang) {
             applyTranslationIfNeeded(_ui.value.currentTrack?.id, _ui.value.lyrics, next.lyricsTranslateLang)
+        }
+        if (prev.lyricsSourceOrder != next.lyricsSourceOrder || prev.disabledLyricsSources != next.disabledLyricsSources) {
+            val track = _ui.value.currentTrack
+            if (track != null) {
+                viewModelScope.launch {
+                    runCatching {
+                        lyricsEngine.fetchAll(track, next, lyricsPins[track.id])
+                    }.onSuccess { bundle ->
+                        if (_ui.value.currentTrack?.id == track.id) {
+                            _ui.update {
+                                it.copy(
+                                    lyrics = bundle.selected,
+                                    availableLyrics = bundle.available,
+                                    pinnedLyricsSource = lyricsPins[track.id]
+                                )
+                            }
+                            applyTranslationIfNeeded(track.id, bundle.selected, _ui.value.settings.lyricsTranslateLang)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fun selectLyricsSource(sourceId: LyricSourceId) {
+        val st = _ui.value
+        val track = st.currentTrack ?: return
+        val enabled = st.settings.lyricsSourceOrder.filter { it !in st.settings.disabledLyricsSources }
+        if (enabled.firstOrNull() == sourceId) {
+            lyricsPins.remove(track.id)
+        } else {
+            lyricsPins[track.id] = sourceId
+        }
+        val existing = st.availableLyrics.firstOrNull { it.sourceId == sourceId }
+        if (existing != null) {
+            _ui.update { it.copy(lyrics = existing, pinnedLyricsSource = lyricsPins[track.id]) }
+            applyTranslationIfNeeded(track.id, existing, st.settings.lyricsTranslateLang)
+        } else {
+            viewModelScope.launch {
+                runCatching {
+                    lyricsEngine.fetchAll(track, st.settings, lyricsPins[track.id])
+                }.onSuccess { bundle ->
+                    if (_ui.value.currentTrack?.id == track.id) {
+                        _ui.update {
+                            it.copy(
+                                lyrics = bundle.selected,
+                                availableLyrics = bundle.available,
+                                pinnedLyricsSource = lyricsPins[track.id]
+                            )
+                        }
+                        applyTranslationIfNeeded(track.id, bundle.selected, _ui.value.settings.lyricsTranslateLang)
+                    }
+                }
+            }
         }
     }
 
@@ -1203,6 +1300,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
             val fallbackPal = basePaletteFor(to, it.settings.themePreset)
             it.copy(
                 platform = to,
+                downloadsOpen = false,
                 loadingHome = false,
                 searchQuery = "",
                 loadingSearch = false,
@@ -1220,7 +1318,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
 
     fun selectTab(tab: MainTab) {
         collectionJob?.cancel()
-        _ui.update { it.copy(tab = tab, collectionDetail = null, loadingCollection = false, error = null) }
+        _ui.update { it.copy(tab = tab, downloadsOpen = false, collectionDetail = null, loadingCollection = false, error = null) }
         when (tab) {
             MainTab.HOME -> loadHomeIfNeeded()
             MainTab.LIBRARY -> {
@@ -1473,35 +1571,70 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private fun saveDevicePlaylist(playlist: CollectionDetail) {
-        val lists = _ui.value.devicePlaylists.filterNot { it.id == playlist.id } + playlist
+        val current = _ui.value.devicePlaylists
+        val idx = current.indexOfFirst { it.id == playlist.id }
+        val lists = if (idx >= 0) current.toMutableList().apply { set(idx, playlist) }
+        else listOf(playlist) + current
         prefs.edit().putString("device_playlists", cacheJson.encodeToString(lists)).apply()
         _ui.update { st -> st.copy(devicePlaylists = lists,
             collectionDetail = if (st.collectionDetail?.id == playlist.id) playlist else st.collectionDetail) }
     }
 
-    fun addToDevicePlaylist(track: TrackItem, name: String) {
-        val title = name.trim()
-        if (title.isEmpty()) return
+    fun createDevicePlaylist(track: TrackItem, name: String) {
+        val title = name.trim().takeIf { it.isNotEmpty() } ?: return
         val platform = if (track.isSpotify) PlatformMode.SPOTIFY else PlatformMode.YOUTUBE
-        val playlist = _ui.value.devicePlaylists.firstOrNull { it.platform == platform && it.title == title }
-            ?: CollectionDetail(id = "device:" + java.util.UUID.randomUUID(), kind = "playlist", title = title,
-                platform = platform, thumb = track.thumb)
-        saveDevicePlaylist(playlist.copy(tracks = playlist.tracks + track))
-        _ui.update { it.copy(statusMessage = "Đã thêm vào " + title) }
+        val playlist = CollectionDetail(
+            id = "device:" + java.util.UUID.randomUUID(), kind = "playlist", title = title,
+            platform = platform, thumb = track.thumb, tracks = listOf(track)
+        )
+        saveDevicePlaylist(playlist)
+        playlistSaved(playlist.id, "Đã tạo và thêm bài vào " + title)
+    }
+
+    fun addToDevicePlaylist(track: TrackItem, id: String) {
+        val platform = if (track.isSpotify) PlatformMode.SPOTIFY else PlatformMode.YOUTUBE
+        val playlist = _ui.value.devicePlaylists.firstOrNull { it.platform == platform && it.id == id } ?: return
+        if (playlist.tracks.any { it.id == track.id }) {
+            _ui.update { it.copy(statusMessage = "Bài hát đã có trong " + playlist.title) }
+            return
+        }
+        saveDevicePlaylist(playlist.copy(thumb = playlist.thumb ?: track.thumb, tracks = playlist.tracks + track))
+        playlistSaved(id, "Đã thêm vào " + playlist.title)
+    }
+
+    private fun playlistSaved(id: String, message: String) {
+        val recent = (listOf(id) + _ui.value.recentPlaylistIds.filterNot { it == id }).take(12)
+        prefs.edit().putString("recent_playlist_ids", recent.joinToString("\n")).apply()
+        _ui.update { it.copy(recentPlaylistIds = recent, statusMessage = message) }
     }
 
     fun addToAccountPlaylist(track: TrackItem, card: CardItem) {
-        if (playlistWrite?.isActive == true) return
+        if (playlistWrite?.isActive == true) {
+            _ui.update { it.copy(statusMessage = "Đang lưu thay đổi playlist khác, hãy thử lại...") }
+            return
+        }
         playlistWrite = viewModelScope.launch {
             runCatching {
                 if (track.isSpotify) spotify.editPlaylist(card.id, track)
-                else ytm.editPlaylist(card.id, buildJsonObject {
-                    put("action", "ACTION_ADD_VIDEO")
-                    put("addedVideoId", track.id.removePrefix("yt:"))
-                })
+                else {
+                    val videoId = track.id.removePrefix("yt:")
+                    require(!track.isSpotify && videoId.matches(Regex("[A-Za-z0-9_-]{11}"))) {
+                        "Bài hát chưa có mã YouTube Music hợp lệ"
+                    }
+                    ytm.editPlaylist(card.id, buildJsonObject {
+                        put("action", "ACTION_ADD_VIDEO")
+                        put("addedVideoId", videoId)
+                    })
+                }
             }.onSuccess {
-                _ui.update { it.copy(statusMessage = "Đã thêm vào " + card.title) }
-            }.onFailure { err -> _ui.update { it.copy(statusMessage = err.message) } }
+                _ui.update { st ->
+                    val detail = st.collectionDetail?.takeIf { it.id == card.id }?.let { cur ->
+                        if (cur.tracks.any { it.id == track.id }) cur else cur.copy(tracks = cur.tracks + track)
+                    } ?: st.collectionDetail
+                    st.copy(collectionDetail = detail)
+                }
+                playlistSaved(card.id, "Đã thêm vào " + card.title)
+            }.onFailure { err -> _ui.update { it.copy(statusMessage = err.message ?: "Không thể thêm vào playlist") } }
         }
     }
 
@@ -1537,16 +1670,14 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
                 val card = created ?: if (track.isSpotify) spotify.createPlaylist(title) else ytm.createPlaylist(title, track)
                 created = card
                 check(auth() == authAtStart) { "Phiên đăng nhập đã thay đổi" }
-                if (initial.created == null) rememberAccountPlaylist(card, track.isSpotify)
+                if (initial.created == null) rememberAccountPlaylist(card, track.isSpotify, track.thumb)
                 if (track.isSpotify && (initial.created == null || !spotify.firstPlaylistTrackMatches(card.id, track))) {
                     check(auth() == authAtStart) { "Phiên đăng nhập đã thay đổi" }
                     spotify.editPlaylist(card.id, track)
                 }
                 check(auth() == authAtStart) { "Phiên đăng nhập đã thay đổi" }
-                _ui.update {
-                    it.copy(accountPlaylistCreation = initial.copy(created = card, completed = true),
-                        statusMessage = "Đã tạo và thêm bài vào " + card.title)
-                }
+                playlistSaved(card.id, "Đã tạo và thêm bài vào " + card.title)
+                _ui.update { it.copy(accountPlaylistCreation = initial.copy(created = card, completed = true)) }
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Exception) {
@@ -1556,17 +1687,21 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    private fun rememberAccountPlaylist(card: CardItem, isSpotify: Boolean) {
+    private fun rememberAccountPlaylist(card: CardItem, isSpotify: Boolean, fallbackThumb: String? = null) {
         val current = _ui.value
+        val enriched = card.copy(
+            thumb = card.thumb ?: fallbackThumb,
+            subtitle = card.subtitle.ifBlank { "1 bài hát" }
+        )
         if (isSpotify) {
             val library = current.spotifyLibrary.copy(
-                playlists = listOf(card) + current.spotifyLibrary.playlists.filterNot { it.id == card.id }
+                playlists = listOf(enriched) + current.spotifyLibrary.playlists.filterNot { it.id == enriched.id }
             )
             prefs.edit().putString("cache_sp_lib", cacheJson.encodeToString(library)).apply()
             _ui.update { it.copy(spotifyLibrary = library) }
         } else {
             val library = current.ytmLibrary.copy(
-                playlists = listOf(card) + current.ytmLibrary.playlists.filterNot { it.id == card.id }
+                playlists = listOf(enriched) + current.ytmLibrary.playlists.filterNot { it.id == enriched.id }
             )
             prefs.edit().putString("cache_ytm_lib", cacheJson.encodeToString(library)).apply()
             _ui.update { it.copy(ytmLibrary = library) }
@@ -1574,6 +1709,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun movePlaylistTrack(id: String, from: Int, to: Int) {
+        if (from == to) return
         val playlist = _ui.value.collectionDetail?.takeIf { it.id == id } ?: return
         if (from !in playlist.tracks.indices || to !in playlist.tracks.indices) return
         val tracks = playlist.tracks.toMutableList()
@@ -1588,8 +1724,10 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
             runCatching {
                 if (playlist.platform == PlatformMode.SPOTIFY) spotify.editPlaylist(id, from = from, to = to, rows = playlist.tracks)
                 else {
-                    val later = requireNotNull(playlist.tracks[maxOf(from, to)].playlistEntryId)
-                    val earlier = requireNotNull(playlist.tracks[minOf(from, to)].playlistEntryId)
+                    val later = playlist.tracks[maxOf(from, to)].playlistEntryId
+                        ?: error("Hãy tải lại playlist trước khi sắp xếp thứ tự")
+                    val earlier = playlist.tracks[minOf(from, to)].playlistEntryId
+                        ?: error("Hãy tải lại playlist trước khi sắp xếp thứ tự")
                     ytm.editPlaylist(id, buildJsonObject {
                         put("action", "ACTION_MOVE_VIDEO_BEFORE")
                         put("setVideoId", later)
@@ -1597,7 +1735,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
                     })
                 }
             }.onSuccess { _ui.update { if (it.collectionDetail == playlist) it.copy(collectionDetail = changed) else it } }
-                .onFailure { err -> _ui.update { it.copy(statusMessage = err.message) } }
+                .onFailure { err -> _ui.update { it.copy(statusMessage = err.message ?: "Không thể đổi vị trí bài hát") } }
         }
     }
 
@@ -1956,10 +2094,35 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         _ui.update { it.copy(statusMessage = null) }
     }
 
-    fun switchActiveSource(sourceId: AudioSourceId) {
-        if (_ui.value.currentTrack == null) return
+    fun setPlaybackSourceMode(mode: AudioQualityMode, pinned: AudioSourceId? = null) {
+        val cleanPinned = if (mode == AudioQualityMode.YTM_ONLY) null else pinned?.takeIf {
+            it != AudioSourceId.AUTO && it != AudioSourceId.YOUTUBE && it != AudioSourceId.OFFLINE
+        }
+        updateSettings { it.copy(qualityMode = mode, pinnedSource = cleanPinned) }
+        if (_ui.value.currentTrack == null) {
+            _ui.update { it.copy(activeSourceOverride = AudioSourceId.AUTO) }
+            return
+        }
         val resumeMs = _ui.value.positionMs.takeIf { it > 1500L } ?: 0L
-        playCurrent(sourceOverride = sourceId, seekToMsOnReady = resumeMs)
+        val override = when {
+            mode == AudioQualityMode.YTM_ONLY -> AudioSourceId.YOUTUBE
+            cleanPinned != null -> cleanPinned
+            else -> AudioSourceId.AUTO
+        }
+        playCurrent(sourceOverride = override, seekToMsOnReady = resumeMs)
+    }
+
+    fun switchActiveSource(sourceId: AudioSourceId) {
+        when (sourceId) {
+            AudioSourceId.AUTO -> setPlaybackSourceMode(AudioQualityMode.AUTO_LOSSLESS, null)
+            AudioSourceId.YOUTUBE -> setPlaybackSourceMode(AudioQualityMode.YTM_ONLY, null)
+            AudioSourceId.OFFLINE -> {
+                if (_ui.value.currentTrack == null) return
+                val resumeMs = _ui.value.positionMs.takeIf { it > 1500L } ?: 0L
+                playCurrent(sourceOverride = AudioSourceId.OFFLINE, seekToMsOnReady = resumeMs)
+            }
+            else -> setPlaybackSourceMode(AudioQualityMode.AUTO_LOSSLESS, sourceId)
+        }
     }
 
     fun probeCurrentTrackSources(force: Boolean = false) {
@@ -2031,6 +2194,8 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
                 availableSources = if (seekToMsOnReady > 0L) it.availableSources else emptyList(),
                 resolveTrace = if (seekToMsOnReady > 0L) it.resolveTrace else emptyList(),
                 lyrics = if (keepLyrics) it.lyrics else LyricsResponse(),
+                availableLyrics = if (keepLyrics) it.availableLyrics else emptyList(),
+                pinnedLyricsSource = lyricsPins[track.id],
                 abLoopStartMs = if (seekToMsOnReady > 0L) it.abLoopStartMs else null,
                 abLoopEndMs = if (seekToMsOnReady > 0L) it.abLoopEndMs else null,
                 error = null
@@ -2044,16 +2209,34 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         playJob = viewModelScope.launch {
             if (!keepLyrics) {
                 launch {
-                    runCatching { lyricsEngine.fetch(track) }.onSuccess { lyr ->
+                    runCatching {
+                        lyricsEngine.fetchAll(track, _ui.value.settings, lyricsPins[track.id])
+                    }.onSuccess { bundle ->
                         if (activePlaySeq == mySeq && _ui.value.currentTrack?.id == track.id) {
-                            _ui.update { it.copy(lyrics = lyr) }
-                            applyTranslationIfNeeded(track.id, lyr, _ui.value.settings.lyricsTranslateLang)
+                            _ui.update {
+                                it.copy(
+                                    lyrics = bundle.selected,
+                                    availableLyrics = bundle.available,
+                                    pinnedLyricsSource = lyricsPins[track.id]
+                                )
+                            }
+                            applyTranslationIfNeeded(track.id, bundle.selected, _ui.value.settings.lyricsTranslateLang)
                         }
                     }
                 }
             }
 
             val settings = _ui.value.settings
+            val mc = controller ?: withTimeoutOrNull(10_000L) { controllerReady.await() }
+            if (mc == null) {
+                if (activePlaySeq == mySeq) {
+                    _ui.update {
+                        it.copy(isResolving = false, isBuffering = false, qualityBadge = "",
+                            error = "Không kết nối được với trình phát")
+                    }
+                }
+                return@launch
+            }
             runCatching { losslessResolver.resolve(track, settings, sourceOverride) }
                 .recoverCatching { failure ->
                     if (failure is CancellationException || !retryResolution || !isActive || mySeq != activePlaySeq) throw failure
@@ -2090,15 +2273,13 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
                     if (stream.isHls) {
                         itemBuilder.setMimeType(MimeTypes.APPLICATION_M3U8)
                     }
-                    controller?.let { mc ->
-                        mc.setMediaItem(itemBuilder.build())
-                        mc.setPlaybackSpeed(_ui.value.settings.playbackSpeed)
-                        mc.prepare()
-                        if (seekToMsOnReady > 0L) {
-                            mc.seekTo(seekToMsOnReady)
-                        }
-                        mc.play()
+                    mc.setMediaItem(itemBuilder.build())
+                    mc.setPlaybackSpeed(_ui.value.settings.playbackSpeed)
+                    mc.prepare()
+                    if (seekToMsOnReady > 0L) {
+                        mc.seekTo(seekToMsOnReady)
                     }
+                    mc.play()
                 }
                 .onFailure { e ->
                     if (activePlaySeq != mySeq) return@onFailure
@@ -2116,25 +2297,48 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
 
     private fun applyTranslationIfNeeded(trackId: String?, base: LyricsResponse, lang: String) {
         translateJob?.cancel()
-        if (trackId == null || base.lines.isEmpty() || lang == "off") {
-            if (lang == "off" && base.lines.any { it.translation != null }) {
+        val hasLines = base.lines.isNotEmpty()
+        val hasPlain = !base.plain.isNullOrBlank()
+        if (trackId == null || (!hasLines && !hasPlain) || lang == "off") {
+            if (lang == "off" && (base.lines.any { it.translation != null } || base.plainTranslation != null)) {
                 _ui.update { st ->
                     st.copy(
                         translatingLyrics = false,
-                        lyrics = st.lyrics.copy(lines = st.lyrics.lines.map { it.copy(translation = null) })
+                        lyrics = st.lyrics.copy(
+                            lines = st.lyrics.lines.map { it.copy(translation = null) },
+                            plainTranslation = null
+                        )
                     )
                 }
+            } else {
+                _ui.update { it.copy(translatingLyrics = false) }
             }
             return
         }
+        val cacheKey = "${trackId}_${base.sourceId?.key ?: base.source.orEmpty()}"
         translateJob = viewModelScope.launch {
             _ui.update { it.copy(translatingLyrics = true) }
-            val translated = runCatching { lyricsEngine.translateLines(base.lines, lang) }.getOrNull()
-            _ui.update { st ->
-                if (st.currentTrack?.id == trackId && translated != null) {
-                    st.copy(translatingLyrics = false, lyrics = st.lyrics.copy(lines = translated))
-                } else {
-                    st.copy(translatingLyrics = false)
+            if (hasLines) {
+                val translated = runCatching {
+                    lyricsEngine.translateLines(base.lines, lang, cacheKey)
+                }.getOrNull()
+                _ui.update { st ->
+                    if (st.currentTrack?.id == trackId && st.lyrics.sourceId == base.sourceId && translated != null) {
+                        st.copy(translatingLyrics = false, lyrics = st.lyrics.copy(lines = translated))
+                    } else {
+                        st.copy(translatingLyrics = false)
+                    }
+                }
+            } else {
+                val plainTr = runCatching {
+                    lyricsEngine.translatePlain(base.plain.orEmpty(), lang, cacheKey)
+                }.getOrNull()
+                _ui.update { st ->
+                    if (st.currentTrack?.id == trackId && st.lyrics.sourceId == base.sourceId) {
+                        st.copy(translatingLyrics = false, lyrics = st.lyrics.copy(plainTranslation = plainTr))
+                    } else {
+                        st.copy(translatingLyrics = false)
+                    }
                 }
             }
         }
@@ -2318,14 +2522,93 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    fun openDownloads() {
+        _ui.update { it.copy(downloadsOpen = true) }
+        refreshDownloads()
+    }
+
+    fun closeDownloads() {
+        _ui.update { it.copy(downloadsOpen = false, cancelCollectionDownload = null) }
+    }
+
+    fun downloadCollection(detail: CollectionDetail) {
+        val tracks = detail.tracks.distinctBy { it.id }
+        if (tracks.isEmpty()) return
+        enqueueCollectionDownload(detail.downloadKey, detail.title, tracks)
+    }
+
+    fun retryCollectionDownload(key: String) {
+        val batch = _ui.value.collectionDownloads.firstOrNull { it.key == key && !it.active } ?: return
+        enqueueCollectionDownload(key, batch.title, batch.tracks)
+    }
+
+    private fun enqueueCollectionDownload(key: String, title: String, tracks: List<TrackItem>) {
+        _ui.update { state ->
+            if (state.collectionDownloads.any { it.key == key && it.active }) {
+                return@update state.copy(downloadsOpen = true, focusedDownload = key)
+            }
+            val batch = CollectionDownload(key, title, tracks, tracks.map {
+                if (downloadManager.isDownloaded(it.id)) CollectionTrackStatus.SAVED else CollectionTrackStatus.WAITING
+            })
+            val others = state.collectionDownloads.filterNot { it.key == key }
+            state.copy(
+                downloadsOpen = true,
+                focusedDownload = key,
+                cancelCollectionDownload = null,
+                collectionDownloads = listOf(batch) + others.filter { it.active } + others.filterNot { it.active }.take(9)
+            )
+        }
+        if (collectionDownloadWorker?.isActive == true) return
+        collectionDownloadWorker = viewModelScope.launch {
+            while (true) {
+                val batch = _ui.value.collectionDownloads.lastOrNull { !it.stopping && CollectionTrackStatus.WAITING in it.statuses }
+                    ?: break
+                val index = batch.statuses.indexOf(CollectionTrackStatus.WAITING)
+                val track = batch.tracks[index]
+                updateCollectionDownload(batch.key) { it.withStatus(index, CollectionTrackStatus.DOWNLOADING) }
+                val job = downloadJobs[track.id] ?: startTrackDownload(track, notify = false)
+                job?.join()
+                val status = if (downloadManager.isDownloaded(track.id)) CollectionTrackStatus.SAVED else CollectionTrackStatus.FAILED
+                updateCollectionDownload(batch.key) { it.withStatus(index, status) }
+            }
+        }
+    }
+
+    private fun CollectionDownload.withStatus(index: Int, status: CollectionTrackStatus) =
+        copy(statuses = statuses.toMutableList().apply { this[index] = status })
+
+    private fun updateCollectionDownload(key: String, update: (CollectionDownload) -> CollectionDownload) {
+        _ui.update { state ->
+            state.copy(collectionDownloads = state.collectionDownloads.map { if (it.key == key) update(it) else it })
+        }
+    }
+
+    fun requestCancelCollectionDownload(key: String?) {
+        _ui.update { it.copy(cancelCollectionDownload = key) }
+    }
+
+    fun confirmCancelCollectionDownload() {
+        val key = _ui.value.cancelCollectionDownload ?: return
+        requestCancelCollectionDownload(null)
+        updateCollectionDownload(key) { batch ->
+            if (!batch.active) batch else batch.copy(stopping = true, statuses = batch.statuses.map {
+                if (it == CollectionTrackStatus.WAITING) CollectionTrackStatus.CANCELLED else it
+            })
+        }
+    }
+
     fun downloadTrack(track: TrackItem) {
         if (track.id in _ui.value.downloadProgress) {
             requestCancelDownload(track)
             return
         }
-        if (downloadManager.isDownloaded(track.id)) return
+        startTrackDownload(track, notify = true)
+    }
+
+    private fun startTrackDownload(track: TrackItem, notify: Boolean): Job? {
+        if (downloadManager.isDownloaded(track.id)) return null
         _ui.update { it.copy(downloadProgress = it.downloadProgress + (track.id to -1f), error = null) }
-        val job = viewModelScope.launch {
+        val job = viewModelScope.launch(start = CoroutineStart.LAZY) {
             runCatching {
                 val active = _ui.value.activeAudio?.takeIf {
                     _ui.value.currentTrack?.id == track.id && !it.isLocal && it.url.isNotBlank()
@@ -2345,10 +2628,10 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
                     st.copy(
                         downloadProgress = st.downloadProgress - track.id,
                         cancelDownloadCandidate = if (st.cancelDownloadCandidate?.id == track.id) null else st.cancelDownloadCandidate,
-                        statusMessage = "Đã tải xong: ${track.title}"
+                        statusMessage = if (notify) "Đã tải xong: ${track.title}" else st.statusMessage
                     )
                 }
-                launch {
+                if (notify) launch {
                     delay(2800)
                     _ui.update { st ->
                         if (st.statusMessage?.contains(track.title) == true) st.copy(statusMessage = null) else st
@@ -2360,12 +2643,14 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
                     st.copy(
                         downloadProgress = st.downloadProgress - track.id,
                         cancelDownloadCandidate = if (st.cancelDownloadCandidate?.id == track.id) null else st.cancelDownloadCandidate,
-                        error = if (e is CancellationException) st.error else "Tải xuống thất bại: ${e.message ?: "lỗi kết nối"}"
+                        error = if (!notify || e is CancellationException) st.error else "Tải xuống thất bại: ${e.message ?: "lỗi kết nối"}"
                     )
                 }
             }
         }
         downloadJobs[track.id] = job
+        job.start()
+        return job
     }
 
     fun requestCancelDownload(track: TrackItem) {
@@ -2381,10 +2666,9 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     fun confirmCancelDownload() {
         val track = _ui.value.cancelDownloadCandidate ?: return
         downloadManager.cancel(track.id)
-        downloadJobs.remove(track.id)?.cancel()
+        downloadJobs[track.id]?.cancel()
         _ui.update { st ->
             st.copy(
-                downloadProgress = st.downloadProgress - track.id,
                 cancelDownloadCandidate = null,
                 statusMessage = "Đã huỷ tải xuống: ${track.title}"
             )
@@ -2586,8 +2870,9 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private fun launchPackageInstaller(ctx: Application, release: ReleaseInfo, apkFile: java.io.File) {
+        if (_ui.value.updateState is AppUpdateState.Installing) return
+        _ui.update { it.copy(updateState = AppUpdateState.Installing(release, awaitingSystemConfirm = false)) }
         viewModelScope.launch {
-            _ui.update { it.copy(updateState = AppUpdateState.Installing(release, awaitingSystemConfirm = false)) }
             val res = runCatching {
                 kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
                     AppUpdater.commitPackageInstallerSession(

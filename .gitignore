@@ -64,6 +64,7 @@ target-bisect/
 result
 __pycache__/
 *.pyc
+tools/automix-quality-ai/.venv/
 
 # Large generated 57,360-row matrix CSVs (>35 MB each; JSON summaries remain tracked)
 docs/android-planner-onnx-v1.csv

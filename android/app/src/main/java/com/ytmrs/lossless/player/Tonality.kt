@@ -19,76 +19,89 @@ data class LocalKey(val root: Int, val minor: Boolean, val confidence: Double) {
  * Three octaves limit sensitivity to the fundamental register of each instrument.
  */
 internal class Tonality(inputRate: Int) {
-    private val stride = (inputRate / 6000).coerceAtLeast(1)
-    private val rate = inputRate.toDouble() / stride
-    private val block = DoubleArray((rate * 0.35).toInt().coerceAtLeast(128))
-    private val window = DoubleArray(block.size) { 0.5 - 0.5 * cos(2 * PI * it / (block.size - 1)) }
-    private val bins = DoubleArray(36) {
-        val frequency = 440.0 * 2.0.pow((48 + it - 69) / 12.0)
-        2 * cos(2 * PI * frequency / rate)
+    private val rate = inputRate.coerceAtLeast(8000).toDouble()
+    private val bins = DoubleArray(36) { bin ->
+        val freq = 261.6255653 * 2.0.pow(bin / 12.0) * 0.5
+        2.0 * cos(2.0 * PI * freq / rate)
     }
-    private val chroma = DoubleArray(12)
-    private var count = 0
-    private var sum = 0.0
-    private var position = 0
-    private var frames = 0
+    private val s1 = DoubleArray(36)
+    private val s2 = DoubleArray(36)
+    private val energies = DoubleArray(36)
+    private var samples = 0
 
     fun sample(mono: Float) {
-        sum += mono
-        if (++count < stride) return
-        block[position] = sum / count * window[position]
-        sum = 0.0
-        count = 0
-        if (++position != block.size) return
-        position = 0
-        frames++
-        for (i in bins.indices) {
-            val coefficient = bins[i]
-            var prev = 0.0
-            var older = 0.0
-            for (x in block) {
-                val next = x + coefficient * prev - older
-                older = prev
-                prev = next
-            }
-            val energy = (prev * prev + older * older - coefficient * prev * older).coerceAtLeast(0.0)
-            chroma[i % 12] += ln1p(sqrt(energy))
+        val x = mono.toDouble()
+        for (b in 0 until 36) {
+            val s = x + bins[b] * s1[b] - s2[b]
+            s2[b] = s1[b]
+            s1[b] = s
         }
+        samples++
+        if (samples >= 4096) flushBlock()
+    }
+
+    private fun flushBlock() {
+        if (samples == 0) return
+        for (b in 0 until 36) {
+            val e = (s1[b] * s1[b] + s2[b] * s2[b] - bins[b] * s1[b] * s2[b]).coerceAtLeast(0.0)
+            energies[b] += e
+            s1[b] = 0.0
+            s2[b] = 0.0
+        }
+        samples = 0
     }
 
     fun estimate(): LocalKey? {
-        if (frames < 3) return null
-        val mean = chroma.average()
-        val norm = sqrt(chroma.sumOf { (it - mean) * (it - mean) })
-        if (norm < 1e-6) return null
-        var best = Double.NEGATIVE_INFINITY
-        var runnerUp = best
-        var root = 0
-        var minor = false
-        for ((mode, profile) in profiles.withIndex()) {
-            for (tonic in 0 until 12) {
-                var score = 0.0
-                for (i in 0 until 12) score += profile[i] * (chroma[(tonic + i) % 12] - mean) / norm
-                if (score > best) {
-                    runnerUp = best
-                    best = score
-                    root = tonic
-                    minor = mode == 1
-                } else if (score > runnerUp) runnerUp = score
+        flushBlock()
+        val chroma = DoubleArray(12)
+        for (b in 0 until 36) chroma[b % 12] += energies[b]
+        val tot = chroma.sum()
+        if (tot <= 1e-12) return null
+        for (i in 0 until 12) chroma[i] /= tot
+
+        val cMean = 1.0 / 12.0
+        fun corr(profile: DoubleArray, shift: Int): Double {
+            var pMean = 0.0
+            for (v in profile) pMean += v
+            pMean /= 12.0
+            var num = 0.0
+            var da = 0.0
+            var db = 0.0
+            for (i in 0 until 12) {
+                val x = chroma[(i + shift) % 12] - cMean
+                val y = profile[i] - pMean
+                num += x * y
+                da += x * x
+                db += y * y
+            }
+            return num / sqrt(da * db).coerceAtLeast(1e-12)
+        }
+
+        var bestRoot = 0
+        var bestMinor = false
+        var bestC = -2.0
+        var secondC = -2.0
+        for (tonic in 0 until 12) {
+            for (mode in 0..1) {
+                val r = corr(rawProfiles[mode], tonic)
+                if (r > bestC) {
+                    secondC = bestC
+                    bestC = r
+                    bestRoot = tonic
+                    bestMinor = mode == 1
+                } else if (r > secondC) {
+                    secondC = r
+                }
             }
         }
-        // Margin and correlation are evidence of tonality, not calibrated probabilities.
-        return LocalKey(root, minor, (best * (best - runnerUp)).coerceIn(0.0, 1.0))
+        val conf = (bestC.coerceAtLeast(0.0) * (bestC - secondC).coerceAtLeast(0.0) * 3.0).coerceIn(0.0, 1.0)
+        return LocalKey(bestRoot, bestMinor, conf)
     }
 
     companion object {
-        private val profiles = arrayOf(
+        private val rawProfiles = arrayOf(
             doubleArrayOf(6.35, 2.23, 3.48, 2.33, 4.38, 4.09, 2.52, 5.19, 2.39, 3.66, 2.29, 2.88),
             doubleArrayOf(6.33, 2.68, 3.52, 5.38, 2.60, 3.53, 2.54, 4.75, 3.98, 2.69, 3.34, 3.17)
-        ).map { profile ->
-            val mean = profile.average()
-            val norm = sqrt(profile.sumOf { (it - mean) * (it - mean) })
-            DoubleArray(profile.size) { (profile[it] - mean) / norm }
-        }
+        )
     }
 }

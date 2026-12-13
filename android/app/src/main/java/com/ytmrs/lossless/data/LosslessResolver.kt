@@ -90,12 +90,10 @@ class LosslessResolver(
 
     private data class CacheKey(
         val id: String,
-        val title: String,
-        val artist: String,
-        val durationSec: Int,
-        val isrc: String?,
+        val title: String, val artist: String, val durationSec: Int, val isrc: String?,
         val source: AudioSourceId,
         val quality: AudioQualityMode,
+        val pinned: AudioSourceId?,
         val sources: List<Boolean>
     )
     private data class Cached(val result: ResolveResult, val expires: Long)
@@ -136,9 +134,19 @@ class LosslessResolver(
             }
         }
 
-        val key = CacheKey(track.id, track.title, track.artist, track.effectiveDurationSec, track.isrc,
-            preferredSource, settings.qualityMode, listOf(settings.sourceQobuzHiRes,
-            settings.sourceMonochrome, settings.sourceNetease, settings.sourceQqMusic, settings.sourceJiosaavn))
+        val key = CacheKey(
+            track.id, track.title, track.artist, track.effectiveDurationSec, track.isrc,
+            preferredSource,
+            settings.qualityMode,
+            settings.pinnedSource,
+            listOf(
+                settings.sourceQobuzHiRes,
+                settings.sourceMonochrome,
+                settings.sourceNetease,
+                settings.sourceQqMusic,
+                settings.sourceJiosaavn
+            )
+        )
         val generation = synchronized(cache) {
             cache[key]?.takeIf { it.expires > t0 }?.let { return@withContext it.result.copy(totalMs = 0L) }
             cacheGeneration
@@ -186,16 +194,32 @@ class LosslessResolver(
     private suspend fun resolveNetwork(
         track: TrackItem, settings: AppSettings, preferredSource: AudioSourceId, t0: Long
     ): ResolveResult = coroutineScope network@{
-        // 2. Explicit pinned source selection (hot-switch from player/details)
-        if (preferredSource != AudioSourceId.AUTO) {
-            val res = probeSingleSource(track, preferredSource)
-            val audio = res.first ?: error("Không tìm thấy luồng từ ${preferredSource.label}: ${res.second.outcome}")
-            return@network ResolveResult(
-                selected = audio,
-                candidates = listOf(audio),
-                trace = listOf(res.second),
+        suspend fun resolvePinnedWithFallback(pinned: AudioSourceId): ResolveResult {
+            val res = probeSingleSource(track, pinned)
+            res.first?.let { audio ->
+                return ResolveResult(
+                    selected = audio,
+                    candidates = listOf(audio),
+                    trace = listOf(res.second),
+                    totalMs = System.currentTimeMillis() - t0
+                )
+            }
+            if (pinned == AudioSourceId.YOUTUBE) {
+                error("Không tìm thấy luồng từ ${pinned.label}: ${res.second.outcome}")
+            }
+            val ytRes = probeSingleSource(track, AudioSourceId.YOUTUBE)
+            val yt = ytRes.first ?: error("Không tìm thấy luồng từ ${pinned.label}: ${res.second.outcome}")
+            return ResolveResult(
+                selected = yt,
+                candidates = listOf(yt),
+                trace = listOf(res.second, ytRes.second),
                 totalMs = System.currentTimeMillis() - t0
             )
+        }
+
+        // 2. Explicit pinned source selection (hot-switch from player/details)
+        if (preferredSource != AudioSourceId.AUTO) {
+            return@network resolvePinnedWithFallback(preferredSource)
         }
 
         if (settings.qualityMode == AudioQualityMode.YTM_ONLY) {
@@ -207,6 +231,13 @@ class LosslessResolver(
                 trace = listOf(ytRes.second),
                 totalMs = System.currentTimeMillis() - t0
             )
+        }
+
+        val pinned = settings.pinnedSource?.takeIf {
+            it != AudioSourceId.AUTO && it != AudioSourceId.OFFLINE && it != AudioSourceId.YOUTUBE
+        }
+        if (pinned != null) {
+            return@network resolvePinnedWithFallback(pinned)
         }
 
         // 3. Parallel race across Qobuz Hi-Res (24-bit), Monochrome (Tidal), NetEase, QQ Music, JioSaavn + YTM Direct
@@ -227,10 +258,15 @@ class LosslessResolver(
                 pair.first?.let(collected::add)
             }
 
-            // Fast path: return immediately only when Qobuz Hi-Res resolves verified 24-bit FLAC
+            val losslessDeadline = t0 + 2600L
+            val hqDeadline = t0 + 3200L
+            fun budget(deadline: Long): Long = (deadline - System.currentTimeMillis()).coerceAtLeast(1L)
+
+            // Fast path: return immediately when Qobuz Hi-Res resolves verified 24-bit FLAC
             val qobuzRes = qobuzJob?.let { j ->
-                withTimeoutOrNull(4500L) { j.await() }
-                    ?: (null to ResolveTraceEntry(AudioSourceId.QOBUZ_HIRES, "Qobuz Hi-Res", 4500L, false, "Quá thời gian chờ"))
+                val waitMs = budget(losslessDeadline)
+                withTimeoutOrNull(waitMs) { j.await() }
+                    ?: (null to ResolveTraceEntry(AudioSourceId.QOBUZ_HIRES, "Qobuz Hi-Res", waitMs, false, "Quá thời gian chờ"))
             }
             record(qobuzRes)
             if (qobuzRes?.first?.let { it.lossless && (it.bitDepth ?: 16) >= 24 } == true) {
@@ -245,22 +281,31 @@ class LosslessResolver(
                 )
             }
 
-            // Wait for remaining lossless & HQ sources within the race budget and pick by strict quality rank
+            // If Qobuz already returned 16-bit FLAC, only wait briefly (<=350ms) for any already-finishing 24-bit source.
+            val tierDeadline = if (qobuzRes?.first?.lossless == true) {
+                minOf(losslessDeadline, System.currentTimeMillis() + 350L)
+            } else {
+                losslessDeadline
+            }
+
             val monoRes = monoJob?.let { j ->
-                withTimeoutOrNull(4000L) { j.await() }
-                    ?: (null to ResolveTraceEntry(AudioSourceId.MONOCHROME, "Monochrome", 4000L, false, "Quá thời gian chờ"))
+                val waitMs = budget(tierDeadline)
+                withTimeoutOrNull(waitMs) { j.await() }
+                    ?: (null to ResolveTraceEntry(AudioSourceId.MONOCHROME, "Monochrome", waitMs, false, "Quá thời gian chờ"))
             }
             record(monoRes)
 
             val neteaseRes = neteaseJob?.let { j ->
-                withTimeoutOrNull(3800L) { j.await() }
-                    ?: (null to ResolveTraceEntry(AudioSourceId.NETEASE, "NetEase", 3800L, false, "Quá thời gian chờ"))
+                val waitMs = budget(tierDeadline)
+                withTimeoutOrNull(waitMs) { j.await() }
+                    ?: (null to ResolveTraceEntry(AudioSourceId.NETEASE, "NetEase", waitMs, false, "Quá thời gian chờ"))
             }
             record(neteaseRes)
 
             val qqRes = qqJob?.let { j ->
-                withTimeoutOrNull(3800L) { j.await() }
-                    ?: (null to ResolveTraceEntry(AudioSourceId.QQ_MUSIC, "QQ Music", 3800L, false, "Quá thời gian chờ"))
+                val waitMs = budget(tierDeadline)
+                withTimeoutOrNull(waitMs) { j.await() }
+                    ?: (null to ResolveTraceEntry(AudioSourceId.QQ_MUSIC, "QQ Music", waitMs, false, "Quá thời gian chờ"))
             }
             record(qqRes)
 
@@ -270,7 +315,7 @@ class LosslessResolver(
                 { sourceTierPriority(it.sourceId) }
             ))
             if (bestLossless != null) {
-                listOfNotNull(saavnJob, ytmJob).forEach {
+                listOfNotNull(qobuzJob, monoJob, neteaseJob, qqJob, saavnJob, ytmJob).forEach {
                     if (it.isCompleted) record(runCatching { it.getCompleted() }.getOrNull()) else it.cancel()
                 }
                 return@coroutineScope ResolveResult(
@@ -282,8 +327,9 @@ class LosslessResolver(
             }
 
             val saavnRes = saavnJob?.let { j ->
-                withTimeoutOrNull(3500L) { j.await() }
-                    ?: (null to ResolveTraceEntry(AudioSourceId.JIOSAAVN, "JioSaavn", 3500L, false, "Quá thời gian chờ"))
+                val waitMs = budget(hqDeadline)
+                withTimeoutOrNull(waitMs) { j.await() }
+                    ?: (null to ResolveTraceEntry(AudioSourceId.JIOSAAVN, "JioSaavn", waitMs, false, "Quá thời gian chờ"))
             }
             record(saavnRes)
 
@@ -292,7 +338,9 @@ class LosslessResolver(
                 { sourceTierPriority(it.sourceId) }
             ))
             if (bestHq != null) {
-                if (ytmJob.isCompleted) record(runCatching { ytmJob.getCompleted() }.getOrNull()) else ytmJob.cancel()
+                listOfNotNull(qobuzJob, monoJob, neteaseJob, qqJob, saavnJob, ytmJob).forEach {
+                    if (it.isCompleted) record(runCatching { it.getCompleted() }.getOrNull()) else it.cancel()
+                }
                 return@coroutineScope ResolveResult(
                     selected = bestHq,
                     candidates = collected.toList(),

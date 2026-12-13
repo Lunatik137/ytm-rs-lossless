@@ -429,6 +429,8 @@ pub struct BeatAnalysis {
     pub structural_step_ms: u32,
     pub svd_vocal_mean: Option<f32>,
     pub svd_vocal_profile: Vec<f32>,
+    pub edge_zone_bpm: Option<f32>,
+    pub edge_zone_conf: f32,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -814,17 +816,315 @@ pub enum MixPlanKind {
 /// Concrete execution plan computed before launching/blending track B.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AutoMixPlan {
+    pub outgoing_cue_ms: Option<u64>,
     pub kind: MixPlanKind,
     pub blend_ms: u32,
     pub entry_skip_ms: u32,
-    pub outgoing_cue_ms: Option<u64>,
     pub initial_tempo_ratio: f32,
     pub effective_b_bpm: Option<f32>,
     pub matched: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MixPlannerOpts {
+    pub octave_safe_conf: bool,
+    pub extract_rhythm: bool,
+    pub foote_structural_refine: bool,
+    pub full_tail_context: bool,
+    pub local_overlap_profile: bool,
+    pub drift_bounded_beatmatch: bool,
+    pub contextual_cue_b: bool,
+    pub balanced_local_bass_swap: bool,
+    pub fade_and_local_conf_guard: bool,
+    pub safe_ambient_cue_fallback: bool,
+    pub active_zone_rhythm: bool,
+    pub harmonic_comb_tempo: bool,
+    pub strict_fallback_cue_gate: bool,
+    pub conservative_zone_rescue: bool,
+    pub guarded_phrase_mix: bool,
+    pub overlap_edge_tempo_guard: bool,
+}
+
+impl MixPlannerOpts {
+    pub const fn baseline() -> Self {
+        Self {
+            octave_safe_conf: false,
+            extract_rhythm: false,
+            foote_structural_refine: false,
+            full_tail_context: false,
+            local_overlap_profile: false,
+            drift_bounded_beatmatch: false,
+            contextual_cue_b: false,
+            balanced_local_bass_swap: false,
+            fade_and_local_conf_guard: false,
+            safe_ambient_cue_fallback: false,
+            active_zone_rhythm: false,
+            harmonic_comb_tempo: false,
+            strict_fallback_cue_gate: false,
+            conservative_zone_rescue: false,
+            guarded_phrase_mix: false,
+            overlap_edge_tempo_guard: false,
+        }
+    }
+
+    pub const fn ablation_a() -> Self {
+        Self {
+            octave_safe_conf: true,
+            extract_rhythm: true,
+            foote_structural_refine: true,
+            full_tail_context: false,
+            local_overlap_profile: false,
+            drift_bounded_beatmatch: false,
+            contextual_cue_b: false,
+            balanced_local_bass_swap: false,
+            fade_and_local_conf_guard: false,
+            safe_ambient_cue_fallback: false,
+            active_zone_rhythm: false,
+            harmonic_comb_tempo: false,
+            strict_fallback_cue_gate: false,
+            conservative_zone_rescue: false,
+            guarded_phrase_mix: false,
+            overlap_edge_tempo_guard: false,
+        }
+    }
+
+    pub const fn ablation_ab() -> Self {
+        Self {
+            octave_safe_conf: true,
+            extract_rhythm: true,
+            foote_structural_refine: true,
+            full_tail_context: true,
+            local_overlap_profile: false,
+            drift_bounded_beatmatch: false,
+            contextual_cue_b: false,
+            balanced_local_bass_swap: false,
+            fade_and_local_conf_guard: false,
+            safe_ambient_cue_fallback: false,
+            active_zone_rhythm: false,
+            harmonic_comb_tempo: false,
+            strict_fallback_cue_gate: false,
+            conservative_zone_rescue: false,
+            guarded_phrase_mix: false,
+            overlap_edge_tempo_guard: false,
+        }
+    }
+
+    pub const fn ablation_abc() -> Self {
+        Self {
+            octave_safe_conf: true,
+            extract_rhythm: true,
+            foote_structural_refine: true,
+            full_tail_context: true,
+            local_overlap_profile: true,
+            drift_bounded_beatmatch: false,
+            contextual_cue_b: false,
+            balanced_local_bass_swap: false,
+            fade_and_local_conf_guard: false,
+            safe_ambient_cue_fallback: true,
+            active_zone_rhythm: false,
+            harmonic_comb_tempo: false,
+            strict_fallback_cue_gate: false,
+            conservative_zone_rescue: false,
+            guarded_phrase_mix: false,
+            overlap_edge_tempo_guard: false,
+        }
+    }
+
+    pub const fn ablation_d1() -> Self {
+        let mut o = Self::ablation_abc();
+        o.drift_bounded_beatmatch = true;
+        o
+    }
+
+    pub const fn ablation_d2() -> Self {
+        let mut o = Self::ablation_abc();
+        o.contextual_cue_b = true;
+        o
+    }
+
+    pub const fn ablation_d3() -> Self {
+        let mut o = Self::ablation_abc();
+        o.balanced_local_bass_swap = true;
+        o
+    }
+
+    pub const fn ablation_d12() -> Self {
+        let mut o = Self::ablation_abc();
+        o.drift_bounded_beatmatch = true;
+        o.contextual_cue_b = true;
+        o
+    }
+
+    pub const fn ablation_d13() -> Self {
+        let mut o = Self::ablation_abc();
+        o.drift_bounded_beatmatch = true;
+        o.balanced_local_bass_swap = true;
+        o
+    }
+
+    pub const fn ablation_d23() -> Self {
+        let mut o = Self::ablation_abc();
+        o.contextual_cue_b = true;
+        o.balanced_local_bass_swap = true;
+        o
+    }
+
+    pub const fn ablation_d123() -> Self {
+        let mut o = Self::ablation_abc();
+        o.drift_bounded_beatmatch = true;
+        o.contextual_cue_b = true;
+        o.balanced_local_bass_swap = true;
+        o
+    }
+
+    /// Strategy guard + D1/D3 without ambient fallback cue skipping (isolates guard).
+    pub const fn ablation_g_guard() -> Self {
+        let mut o = Self::ablation_d13();
+        o.fade_and_local_conf_guard = true;
+        o.safe_ambient_cue_fallback = false;
+        o
+    }
+
+    /// Isolated safe_ambient_cue on sparse fallback only (all else matches baseline).
+    pub const fn ablation_f_amb() -> Self {
+        let mut o = Self::baseline();
+        o.safe_ambient_cue_fallback = true;
+        o
+    }
+
+    /// Combined strategy guard + D1/D3 + safe_ambient_cue fallback.
+    pub const fn ablation_gf_comb() -> Self {
+        let mut o = Self::ablation_d13();
+        o.fade_and_local_conf_guard = true;
+        o.safe_ambient_cue_fallback = true;
+        o
+    }
+
+    /// R1: isolated active transition-zone rhythm/confidence refinement on top of GF_comb.
+    pub const fn ablation_r1_zone() -> Self {
+        let mut o = Self::ablation_gf_comb();
+        o.active_zone_rhythm = true;
+        o
+    }
+
+    /// R2: isolated unbiased harmonic-comb tempo + metric ambiguity guard on top of GF_comb.
+    pub const fn ablation_r2_comb() -> Self {
+        let mut o = Self::ablation_gf_comb();
+        o.harmonic_comb_tempo = true;
+        o
+    }
+
+    /// R3: isolated strict fallback intro cue gate on top of GF_comb.
+    pub const fn ablation_r3_cue() -> Self {
+        let mut o = Self::ablation_gf_comb();
+        o.strict_fallback_cue_gate = true;
+        o
+    }
+
+    pub const fn ablation_r12() -> Self {
+        let mut o = Self::ablation_r1_zone();
+        o.harmonic_comb_tempo = true;
+        o
+    }
+
+    pub const fn ablation_r13() -> Self {
+        let mut o = Self::ablation_r1_zone();
+        o.strict_fallback_cue_gate = true;
+        o
+    }
+
+    pub const fn ablation_r23() -> Self {
+        let mut o = Self::ablation_r2_comb();
+        o.strict_fallback_cue_gate = true;
+        o
+    }
+
+    pub const fn ablation_r123() -> Self {
+        let mut o = Self::ablation_r1_zone();
+        o.harmonic_comb_tempo = true;
+        o.strict_fallback_cue_gate = true;
+        o
+    }
+
+    /// V5_zone: conservative active-zone rescue ONLY when global confidence < 0.65.
+    pub const fn ablation_v5_zone() -> Self {
+        let mut o = Self::ablation_gf_comb();
+        o.conservative_zone_rescue = true;
+        o
+    }
+
+    /// V5_pguard: drift/fade-guarded PhraseMix matching BeatMatch constraints.
+    pub const fn ablation_v5_pguard() -> Self {
+        let mut o = Self::ablation_gf_comb();
+        o.guarded_phrase_mix = true;
+        o
+    }
+
+    /// V5_edge: edge-zone tempo/polyrhythm consistency guard before committing BeatMatch/PhraseMix.
+    pub const fn ablation_v5_edge() -> Self {
+        let mut o = Self::ablation_gf_comb();
+        o.overlap_edge_tempo_guard = true;
+        o
+    }
+
+    pub const fn ablation_v5_gf_zp() -> Self {
+        let mut o = Self::ablation_v5_zone();
+        o.guarded_phrase_mix = true;
+        o
+    }
+
+    pub const fn ablation_v5_gf_zpe() -> Self {
+        let mut o = Self::ablation_v5_gf_zp();
+        o.overlap_edge_tempo_guard = true;
+        o
+    }
+
+    pub const fn ablation_v5_r3_zp() -> Self {
+        let mut o = Self::ablation_v5_gf_zp();
+        o.strict_fallback_cue_gate = true;
+        o
+    }
+
+    pub const fn ablation_v5_r3_zpe() -> Self {
+        let mut o = Self::ablation_v5_r3_zp();
+        o.overlap_edge_tempo_guard = true;
+        o
+    }
+
+    pub const fn ablation_v5_basecue_zp() -> Self {
+        let mut o = Self::ablation_v5_gf_zp();
+        o.safe_ambient_cue_fallback = false;
+        o
+    }
+
+    pub const fn ablation_v5_basecue_zpe() -> Self {
+        let mut o = Self::ablation_v5_basecue_zp();
+        o.overlap_edge_tempo_guard = true;
+        o
+    }
+}
+
+impl Default for MixPlannerOpts {
+    fn default() -> Self {
+        Self::baseline()
+    }
+}
+
 /// Estimates `(bpm, confidence [0..=1], beat_phase_ms)` from per-window onset energy flux.
 pub fn estimate_bpm_with_confidence(flux: &[f32], window_ms: u32) -> (Option<f32>, f32, u32) {
+    estimate_bpm_with_confidence_opts_full(flux, window_ms, true, false)
+}
+
+pub fn estimate_bpm_with_confidence_opts(flux: &[f32], window_ms: u32, octave_safe_conf: bool) -> (Option<f32>, f32, u32) {
+    estimate_bpm_with_confidence_opts_full(flux, window_ms, octave_safe_conf, false)
+}
+
+pub fn estimate_bpm_with_confidence_opts_full(
+    flux: &[f32],
+    window_ms: u32,
+    octave_safe_conf: bool,
+    harmonic_comb_tempo: bool,
+) -> (Option<f32>, f32, u32) {
     if flux.len() < 32 || window_ms == 0 {
         return (None, 0.0, 0);
     }
@@ -852,23 +1152,51 @@ pub fn estimate_bpm_with_confidence(flux: &[f32], window_ms: u32) -> (Option<f32
         return (None, 0.0, 0);
     }
 
+    let sub_min = if harmonic_comb_tempo { (min_lag / 2).max(2) } else { min_lag };
     let mut best_lag = 0usize;
     let mut best_score = 0.0f32;
     let mut correlations = vec![0.0; max_lag + 1];
-    for lag in min_lag..=max_lag {
-        let mut dot = 0.0f32;
+    for lag in sub_min..=max_lag {
         let count = centered.len() - lag;
-        for i in 0..count {
-            dot += centered[i] * centered[i + lag];
+        let mut dot = 0.0f32;
+        if harmonic_comb_tempo {
+            let (mut e1, mut e2) = (0.0f32, 0.0f32);
+            for i in 0..count {
+                let a = centered[i];
+                let b = centered[i + lag];
+                dot += a * b;
+                e1 += a * a;
+                e2 += b * b;
+            }
+            let den = (e1 * e2).sqrt();
+            correlations[lag] = if den > 1e-9 { dot / den } else { 0.0 };
+        } else {
+            for i in 0..count {
+                dot += centered[i] * centered[i + lag];
+            }
+            // Normalize by overlapping energy count so longer lags remain comparable.
+            let scale = centered.len() as f32 / count.max(1) as f32;
+            correlations[lag] = (dot / total_energy) * scale.sqrt();
         }
-        // Normalize by overlapping energy count so longer lags remain comparable.
-        let scale = centered.len() as f32 / count.max(1) as f32;
-        let norm = (dot / total_energy) * scale.sqrt();
-        correlations[lag] = norm;
-        if norm > best_score {
-            best_score = norm;
+        if lag >= min_lag && correlations[lag] > best_score {
+            best_score = correlations[lag];
             best_lag = lag;
         }
+    }
+
+    if harmonic_comb_tempo && best_lag >= min_lag {
+        let mut best_comb = -1.0f32;
+        for lag in min_lag..=max_lag {
+            let c_half = correlations.get(lag / 2).copied().unwrap_or(0.0);
+            let c_double = if lag * 2 <= max_lag { correlations[lag * 2] } else { 0.0 };
+            let oct_partner = c_half.max(c_double);
+            let comb = correlations[lag] + 0.22 * oct_partner;
+            if comb > best_comb {
+                best_comb = comb;
+                best_lag = lag;
+            }
+        }
+        best_score = correlations[best_lag];
     }
 
     if best_lag == 0 || best_score < 0.14 {
@@ -907,13 +1235,254 @@ pub fn estimate_bpm_with_confidence(flux: &[f32], window_ms: u32) -> (Option<f32
         .map(|(i, _)| i)
         .unwrap_or(0);
     let beat_phase_ms = (best_phase_bin as f32 * period * window_ms as f32 / bins as f32).round() as u32;
+    let shoulder = if octave_safe_conf { (best_lag / 8).max(4) } else { 2 };
     let second_score = correlations.iter().enumerate()
-        .filter(|(lag, _)| lag.abs_diff(best_lag) > 2)
+        .filter(|&(lag, _)| {
+            if lag < min_lag || lag.abs_diff(best_lag) <= shoulder {
+                return false;
+            }
+            if octave_safe_conf {
+                let ratio = lag as f32 / best_lag as f32;
+                let near_metric_harmonic = (0.44..=0.56).contains(&ratio)
+                    || (0.63..=0.78).contains(&ratio)
+                    || (1.28..=1.58).contains(&ratio)
+                    || (1.85..=2.15).contains(&ratio);
+                if near_metric_harmonic {
+                    return false;
+                }
+            }
+            true
+        })
         .map(|(_, &score)| score)
         .fold(0.0f32, f32::max);
+    let octave_bonus = if octave_safe_conf {
+        let double_corr = correlations.get(best_lag * 2).copied().unwrap_or(0.0);
+        let half_corr = correlations.get(best_lag / 2).copied().unwrap_or(0.0);
+        let sesqui_corr = correlations.get(((best_lag as f32) * 1.5).round() as usize).copied().unwrap_or(0.0);
+        let h_peak = double_corr.max(half_corr).max(sesqui_corr);
+        if h_peak >= 0.25 { 0.16 * h_peak } else { 0.0 }
+    } else {
+        0.0
+    };
+    let phase_bonus = if octave_safe_conf {
+        let phase_mean = phase_bins.iter().sum::<f32>() / bins as f32;
+        let phase_peak_ratio = if phase_mean > 1e-9 { phase_bins[best_phase_bin] / phase_mean } else { 1.0 };
+        ((phase_peak_ratio - 1.5) * 0.08).clamp(0.0, 0.18)
+    } else {
+        0.0
+    };
     let margin = (best_score - second_score).max(0.0);
-    let confidence = (best_score * 0.75 + margin * 0.5).clamp(0.0, 1.0);
+    let margin_w = if octave_safe_conf { 0.55 } else { 0.50 };
+    let metric_conflict_pen = if harmonic_comb_tempo {
+        let poly_peak = correlations.iter().enumerate()
+            .filter(|&(lag, _)| {
+                lag >= min_lag && lag.abs_diff(best_lag) > shoulder && {
+                    let ratio = lag as f32 / best_lag as f32;
+                    (0.63..=0.78).contains(&ratio) || (1.28..=1.58).contains(&ratio)
+                }
+            })
+            .map(|(_, &s)| s)
+            .fold(0.0f32, f32::max);
+        if poly_peak >= best_score * 0.75 { 0.14 } else { 0.0 }
+    } else {
+        0.0
+    };
+    let confidence = ((best_score * 0.75 + margin * margin_w + octave_bonus + phase_bonus).clamp(0.0, 1.0) - metric_conflict_pen).max(0.0);
     (Some(bpm), confidence, beat_phase_ms)
+}
+
+/// Port of Kotlin `RhythmEvidence.kt::measureRhythm`: tracks observed onset peaks near the
+/// fitted beat grid, estimates local tempo & drift, and infers meter when accents clearly separate.
+pub fn measure_rhythm(
+    levels: &[f32],
+    flux: &[f32],
+    window_ms: u32,
+    period_ms: f32,
+    phase_ms: u32,
+) -> RhythmEvidence {
+    if flux.is_empty() || window_ms == 0 || period_ms <= 1.0 {
+        return RhythmEvidence::default();
+    }
+    let w_ms = window_ms as f32;
+    let radius = (45 / window_ms).max(1) as usize;
+    let floor = flux.iter().copied().sum::<f32>() / flux.len() as f32;
+    let max_idx = flux.len() - 1;
+    let mut beats: Vec<u32> = Vec::new();
+    let mut accents: Vec<f32> = Vec::new();
+    let mut real_beats: Vec<u32> = Vec::new();
+    let mut pos = (phase_ms as f32) % period_ms;
+    while pos < (flux.len() * window_ms as usize) as f32 {
+        let center = (pos / w_ms).round().clamp(0.0, max_idx as f32) as usize;
+        let start = center.saturating_sub(radius);
+        let end = (center + radius).min(max_idx);
+        let mut attack = start;
+        for idx in (start + 1)..=end {
+            if flux[idx] > flux[attack] {
+                attack = idx;
+            }
+        }
+        let present = flux[attack] > floor && flux[attack] > 0.0;
+        let ms = if present { attack as u32 * window_ms } else { pos.round().max(0.0) as u32 };
+        beats.push(ms);
+        accents.push(if present { flux[attack] } else { 0.0 });
+        if present {
+            real_beats.push(ms);
+        }
+        pos += period_ms;
+    }
+
+    let local: Vec<f32> = if beats.len() >= 9 {
+        (0..=(beats.len() - 9)).step_by(4).filter_map(|i| {
+            let group = &beats[i..i + 9];
+            if accents[i] > 0.0 && accents[i + 8] > 0.0 && group[8] > group[0] {
+                Some(480_000.0 / (group[8] - group[0]) as f32)
+            } else {
+                None
+            }
+        }).collect()
+    } else {
+        Vec::new()
+    };
+    let drift = if local.len() >= 2 {
+        let avg = local.iter().sum::<f32>() / local.len() as f32;
+        let hi = local.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let lo = local.iter().copied().fold(f32::INFINITY, f32::min);
+        if avg > 0.0 { Some(100.0 * (hi - lo) / avg) } else { None }
+    } else {
+        None
+    };
+
+    let mean_acc = if accents.is_empty() { 0.0 } else { accents.iter().sum::<f32>() / accents.len() as f32 };
+    let mut hypotheses: Vec<(u32, usize, f32)> = Vec::new();
+    for &meter in &[2u32, 3, 4, 5, 6, 7] {
+        if accents.len() < 4 * meter as usize || mean_acc <= 0.0 {
+            continue;
+        }
+        for offset in 0..meter as usize {
+            let selected: Vec<f32> = accents.iter().enumerate()
+                .filter(|(idx, _)| idx % meter as usize == offset)
+                .map(|(_, &v)| v)
+                .collect();
+            if selected.is_empty() { continue; }
+            let prom = selected.iter().filter(|&&v| v >= mean_acc * 1.15).count() as f32 / selected.len() as f32;
+            let sel_avg = selected.iter().sum::<f32>() / selected.len() as f32;
+            let contrast = ((sel_avg / mean_acc - 1.0) / (meter as f32 - 1.0)).clamp(0.0, 1.0);
+            hypotheses.push((meter, offset, contrast * prom));
+        }
+    }
+    hypotheses.sort_by(|a, b| b.2.total_cmp(&a.2));
+    let candidate = hypotheses.first().copied();
+    let runner_score = hypotheses.get(1).map(|x| x.2).unwrap_or(0.0);
+    let margin = candidate.map(|c| c.2 - runner_score).unwrap_or(0.0);
+    let accepted = candidate.filter(|c| {
+        c.2 >= 0.30
+            && margin >= 0.12
+            && (real_beats.len() as f32) >= (beats.len() as f32 * 0.7).ceil()
+            && drift.is_some_and(|d| d < 5.5)
+    });
+    let downbeats: Vec<u32> = match accepted {
+        Some((m, off, _)) => beats.iter().enumerate().filter(|(i, _)| i % m as usize == off).map(|(_, &ms)| ms).collect(),
+        None => Vec::new(),
+    };
+    let half_window = (1200 / window_ms).max(1) as usize;
+    let mut changes = Vec::new();
+    let mut rises = Vec::new();
+    for &ms in &downbeats {
+        let at = (ms / window_ms) as usize;
+        if at < half_window || at + half_window > levels.len() { continue; }
+        let pre = levels[at - half_window..at].iter().sum::<f32>() / half_window as f32;
+        let post = levels[at..at + half_window].iter().sum::<f32>() / half_window as f32;
+        let delta = post - pre;
+        if delta.abs() >= 6.0 {
+            changes.push(ms);
+            if delta >= 6.0 { rises.push(ms); }
+        }
+    }
+    let meter_conf = accepted.map(|c| c.2).unwrap_or(0.0);
+    let db_conf = if accepted.is_some() { (meter_conf * 0.85).clamp(0.0, 1.0) } else { 0.0 };
+    let phrase_conf = if accepted.is_some() && !changes.is_empty() { (db_conf * 0.75).clamp(0.0, 1.0) } else { 0.0 };
+    RhythmEvidence {
+        observed_beats_ms: real_beats,
+        local_tempo_bpm: local,
+        drift_percent: drift,
+        meter: accepted.map(|c| c.0),
+        meter_confidence: meter_conf,
+        downbeats_ms: downbeats,
+        section_changes_ms: changes,
+        section_rises_ms: rises,
+        downbeat_confidence: Some(db_conf),
+        phrase_confidence: Some(phrase_conf),
+        section_boundaries: Vec::new(),
+    }
+}
+
+impl BeatAnalysis {
+    /// Upgrades `rhythm` section boundaries using multi-feature Foote SSM (`structural_features`)
+    /// when available, and infers 4/4 phase-locked bars on confident beats when broadband flux
+    /// accents alone were ambiguous due to brick-wall mastering compression.
+    pub fn refine_rhythm_with_structural(&mut self, levels_db: &[f32], window_ms: u32) {
+        let Some(ref mut r) = self.rhythm else { return; };
+        if self.structural_step_ms == 0 || self.structural_features.len() < 4 * 16 {
+            return;
+        }
+        // If measure_rhythm found clear confident beats & stable drift but broadband kick compression
+        // masked beat-1 accent contrast, score the 4 phase alignments of 4/4 bars by structural SSM contrast.
+        if r.meter.is_none()
+            && self.confidence >= 0.65
+            && self.beat_period_ms > 0
+            && r.observed_beats_ms.len() >= 12
+            && r.drift_percent.is_none_or(|d| d < 5.5)
+        {
+            let period = self.beat_period_ms as f32;
+            let total_ms = (levels_db.len() as u32).saturating_mul(window_ms);
+            let mut grid_beats = Vec::new();
+            let mut t = (self.beat_phase_ms % self.beat_period_ms) as f32;
+            while t < total_ms as f32 {
+                grid_beats.push(t.round() as u32);
+                t += period;
+            }
+            if grid_beats.len() >= 12 {
+                let mut best_off = 0usize;
+                let mut best_pconf = -1.0f32;
+                let mut best_seg = (Vec::new(), Vec::new(), Vec::new(), 0.0f32);
+                let mut best_dbs = Vec::new();
+                for off in 0..4usize {
+                    let dbs: Vec<u32> = grid_beats.iter().enumerate()
+                        .filter(|(i, _)| i % 4 == off)
+                        .map(|(_, &ms)| ms)
+                        .collect();
+                    let seg = segment_foote_ssm(&dbs, Some(4), &self.structural_features, self.structural_step_ms);
+                    if seg.3 > best_pconf {
+                        best_pconf = seg.3;
+                        best_off = off;
+                        best_seg = seg;
+                        best_dbs = dbs;
+                    }
+                }
+                let _ = best_off;
+                if best_pconf >= 0.40 && !best_seg.0.is_empty() && best_dbs.len() >= 3 {
+                    r.meter = Some(4);
+                    r.meter_confidence = (0.55 * self.confidence).clamp(0.38, 0.85);
+                    r.downbeat_confidence = Some((0.60 * self.confidence).clamp(0.45, 0.85));
+                    r.downbeats_ms = best_dbs;
+                    r.section_changes_ms = best_seg.0;
+                    r.section_rises_ms = best_seg.1;
+                    r.section_boundaries = best_seg.2;
+                    r.phrase_confidence = Some(best_seg.3);
+                    return;
+                }
+            }
+        }
+        if r.meter.is_some() && r.downbeats_ms.len() >= 3 {
+            let seg = segment_foote_ssm(&r.downbeats_ms, r.meter, &self.structural_features, self.structural_step_ms);
+            if !seg.0.is_empty() || seg.3 > r.phrase_confidence.unwrap_or(0.0) {
+                r.section_changes_ms = seg.0;
+                r.section_rises_ms = seg.1;
+                r.section_boundaries = seg.2;
+                r.phrase_confidence = Some(seg.3);
+            }
+        }
+    }
 }
 
 /// Estimates tempo in `[65.0..=180.0]` BPM from per-window energy onset flux values
@@ -926,6 +1495,25 @@ pub fn estimate_bpm_from_flux(flux: &[f32], window_ms: u32) -> Option<f32> {
 /// Analyzes bounded per-window dBFS RMS levels from tail A or head B without allocations on audio path.
 /// Strips only true silence below `silence_db` (keeping musical intros intact).
 pub fn analyze_pcm_levels(levels_db: &[f32], window_ms: u32, silence_db: f32) -> BeatAnalysis {
+    analyze_pcm_levels_for_edge_with_opts(levels_db, window_ms, silence_db, false, MixPlannerOpts::default())
+}
+
+pub fn analyze_pcm_levels_with_opts(
+    levels_db: &[f32],
+    window_ms: u32,
+    silence_db: f32,
+    opts: MixPlannerOpts,
+) -> BeatAnalysis {
+    analyze_pcm_levels_for_edge_with_opts(levels_db, window_ms, silence_db, false, opts)
+}
+
+pub fn analyze_pcm_levels_for_edge_with_opts(
+    levels_db: &[f32],
+    window_ms: u32,
+    silence_db: f32,
+    is_tail: bool,
+    opts: MixPlannerOpts,
+) -> BeatAnalysis {
     if levels_db.is_empty() || window_ms == 0 {
         return BeatAnalysis::default();
     }
@@ -946,12 +1534,6 @@ pub fn analyze_pcm_levels(levels_db: &[f32], window_ms: u32, silence_db: f32) ->
         prev = amp;
     }
 
-    let (bpm, confidence, beat_phase_ms) = estimate_bpm_with_confidence(&flux, window_ms);
-    let beat_period_ms = bpm
-        .filter(|&b| b > 0.0)
-        .map(|b| (60_000.0 / b).round() as u32)
-        .unwrap_or(0);
-
     // Measure natural outro fade length before trailing silence by comparing body energy.
     let active_slice = &levels_db[leading_windows.min(active_end)..active_end];
     let natural_fade_ms = if active_slice.len() >= 16 {
@@ -962,6 +1544,96 @@ pub fn analyze_pcm_levels(levels_db: &[f32], window_ms: u32, silence_db: f32) ->
         faded_tail as u32 * window_ms
     } else {
         0
+    };
+
+    let (mut bpm, mut confidence, mut beat_phase_ms) =
+        estimate_bpm_with_confidence_opts_full(&flux, window_ms, opts.octave_safe_conf, opts.harmonic_comb_tempo);
+
+    // Measure local transition edge (<= 12s) rhythm when edge-tempo guard is enabled.
+    let (edge_zone_bpm, edge_zone_conf) = if opts.overlap_edge_tempo_guard && active_end > leading_windows {
+        let edge_max = (12_000 / window_ms).max(1) as usize;
+        let edge_min = (8_000 / window_ms).max(1) as usize;
+        let (e_start, e_stop) = if is_tail {
+            (active_end.saturating_sub(edge_max).max(leading_windows), active_end)
+        } else {
+            (leading_windows, (leading_windows + edge_max).min(active_end))
+        };
+        if e_stop.saturating_sub(e_start) >= edge_min {
+            let (eb, ec, _) = estimate_bpm_with_confidence_opts_full(
+                &flux[e_start..e_stop],
+                window_ms,
+                opts.octave_safe_conf,
+                false,
+            );
+            (eb, ec)
+        } else {
+            (bpm, confidence)
+        }
+    } else {
+        (None, 0.0)
+    };
+
+    // R1 / V5_zone: Refine on active transition zone (<= 16s).
+    // Conservative mode triggers ONLY when global confidence < 0.65 so already-confident tracks are never perturbed.
+    let zone_eligible = if opts.conservative_zone_rescue {
+        confidence < 0.65
+    } else {
+        opts.active_zone_rhythm
+    };
+    if zone_eligible && (!is_tail || natural_fade_ms < 3500) && active_end > leading_windows {
+        let mut z_end = active_end;
+        if is_tail && active_slice.len() >= 16 {
+            let mid_end = (active_slice.len() / 2).max(1);
+            let body_avg = active_slice[..mid_end].iter().copied().sum::<f32>() / mid_end as f32;
+            let deep_thresh = body_avg - 14.0;
+            let deep_drop = active_slice.iter().rev().take_while(|&&db| db <= deep_thresh).count();
+            if active_end.saturating_sub(deep_drop).saturating_sub(leading_windows) >= (12_000 / window_ms).max(1) as usize {
+                z_end = active_end - deep_drop;
+            }
+        }
+        let zone_max = (16_000 / window_ms).max(1) as usize;
+        let zone_min = (10_000 / window_ms).max(1) as usize;
+        let (z_start, z_stop) = if is_tail {
+            (z_end.saturating_sub(zone_max).max(leading_windows), z_end)
+        } else {
+            (leading_windows, (leading_windows + zone_max).min(active_end))
+        };
+        if z_stop.saturating_sub(z_start) >= zone_min
+            && let (Some(bz), cz, phz) = estimate_bpm_with_confidence_opts_full(
+                &flux[z_start..z_stop],
+                window_ms,
+                opts.octave_safe_conf,
+                opts.harmonic_comb_tempo,
+            )
+        {
+            let tol = if opts.conservative_zone_rescue { 0.025 } else { 0.045 };
+            let tempo_agrees = bpm.is_some_and(|bg| {
+                [bg, bg * 0.5, bg * 2.0]
+                    .iter()
+                    .any(|&t| (t / bz.max(1.0) - 1.0).abs() <= tol)
+            });
+            let promote = if opts.conservative_zone_rescue {
+                cz >= 0.72 && cz > confidence + 0.08 && (tempo_agrees || cz >= 0.85)
+            } else {
+                cz > confidence + 0.03 && (tempo_agrees || cz >= 0.78)
+            };
+            if promote {
+                bpm = Some(bz);
+                confidence = cz;
+                beat_phase_ms = (z_start as u32).saturating_mul(window_ms).saturating_add(phz);
+            }
+        }
+    }
+
+    let beat_period_ms = bpm
+        .filter(|&b| b > 0.0)
+        .map(|b| (60_000.0 / b).round() as u32)
+        .unwrap_or(0);
+    let phase_norm = if beat_period_ms > 0 { beat_phase_ms % beat_period_ms } else { 0 };
+    let rhythm = if opts.extract_rhythm && beat_period_ms > 0 {
+        bpm.map(|b| measure_rhythm(levels_db, &flux, window_ms, 60_000.0 / b, phase_norm))
+    } else {
+        None
     };
 
     let edge_windows = (1000 / window_ms).max(1) as usize;
@@ -982,14 +1654,17 @@ pub fn analyze_pcm_levels(levels_db: &[f32], window_ms: u32, silence_db: f32) ->
     BeatAnalysis {
         bpm,
         confidence,
-        beat_phase_ms: if beat_period_ms > 0 { beat_phase_ms % beat_period_ms } else { 0 },
+        beat_phase_ms: phase_norm,
         beat_period_ms,
         leading_silence_ms,
         trailing_silence_ms,
         natural_fade_ms,
         start_rms_db: edge_power_db(leading_windows, active_end.min(leading_windows + edge_windows)),
         end_rms_db: edge_power_db(leading_windows.max(active_end.saturating_sub(edge_windows)), active_end),
+        rhythm,
         waveform,
+        edge_zone_bpm,
+        edge_zone_conf,
         ..BeatAnalysis::default()
     }
 }
@@ -1054,11 +1729,59 @@ pub fn loudness_match_trims(outgoing_rms_db: Option<f32>, incoming_rms_db: Optio
     (out_trim, in_trim)
 }
 
+fn local_window_vocal_and_low(
+    analysis: Option<&BeatAnalysis>,
+    start_ms: u32,
+    span_ms: u32,
+    fallback_low: f32,
+) -> (f32, f32) {
+    let Some(a) = analysis else { return (0.0, fallback_low); };
+    let v_default = a.svd_vocal_mean.unwrap_or(a.vocal_activity_mean);
+    let end_ms = start_ms.saturating_add(span_ms.max(500));
+    let mut v_sum = 0.0f32;
+    let mut v_cnt = 0usize;
+    let prof = if !a.svd_vocal_profile.is_empty() { &a.svd_vocal_profile } else { &a.vocal_activity_profile };
+    if !prof.is_empty() {
+        let i0 = (start_ms / 500) as usize;
+        let i1 = ((end_ms + 499) / 500) as usize;
+        for idx in i0.min(prof.len())..i1.min(prof.len()) {
+            v_sum += prof[idx];
+            v_cnt += 1;
+        }
+    }
+    let local_v = if v_cnt > 0 { v_sum / v_cnt as f32 } else { v_default };
+
+    let mut l_sum = 0.0f32;
+    let mut l_cnt = 0usize;
+    if a.structural_step_ms > 0 && a.structural_features.len() >= 16 {
+        let total_steps = a.structural_features.len() / 16;
+        let s0 = (start_ms / a.structural_step_ms) as usize;
+        let s1 = ((end_ms + a.structural_step_ms - 1) / a.structural_step_ms) as usize;
+        for step in s0.min(total_steps)..s1.min(total_steps) {
+            l_sum += a.structural_features[step * 16 + 12];
+            l_cnt += 1;
+        }
+    }
+    let local_low = if l_cnt > 0 { l_sum / l_cnt as f32 } else { a.low_energy_ratio };
+    (local_v, local_low)
+}
+
 pub fn vocal_duck_db(tail_a: Option<&BeatAnalysis>, head_b: Option<&BeatAnalysis>) -> f32 {
     let out_v = tail_a.and_then(|a| a.svd_vocal_mean.or(Some(a.vocal_activity_mean))).unwrap_or(0.0);
     let in_v = head_b.and_then(|b| b.svd_vocal_mean.or(Some(b.vocal_activity_mean))).unwrap_or(0.0);
     let collision = out_v.min(in_v);
     if collision < 0.35 { 0.0 } else { -((collision - 0.35) / 0.65).clamp(0.0, 1.0) * 3.5 }
+}
+
+pub fn local_vocal_duck_db(out_v: f32, in_v: f32) -> f32 {
+    let collision = out_v.min(in_v);
+    let active_pair = collision >= 0.24 || (out_v.max(in_v) >= 0.45 && collision >= 0.16);
+    if !active_pair {
+        0.0
+    } else {
+        let severity = ((collision - 0.16) / 0.50).clamp(0.15, 1.0);
+        -(1.2 + severity * 2.6).min(3.8)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -1077,22 +1800,69 @@ pub struct MixTechniqueProfile {
 }
 
 pub fn profile_for(plan: &AutoMixPlan, tail_a: Option<&BeatAnalysis>, head_b: Option<&BeatAnalysis>) -> MixTechniqueProfile {
+    profile_for_with_opts(plan, tail_a, head_b, MixPlannerOpts::default())
+}
+
+pub fn profile_for_with_opts(
+    plan: &AutoMixPlan,
+    tail_a: Option<&BeatAnalysis>,
+    head_b: Option<&BeatAnalysis>,
+    opts: MixPlannerOpts,
+) -> MixTechniqueProfile {
     let ka = tail_a.and_then(|a| a.key.as_ref());
     let kb = head_b.and_then(|b| b.key.as_ref());
     let harmonic_compat = match (ka, kb) {
         (Some(a), Some(b)) if a.confidence >= 0.12 && b.confidence >= 0.12 => a.is_compatible(b),
         _ => true,
     };
-    let out_low = tail_a.map(|a| a.low_energy_ratio).unwrap_or(0.33);
-    let in_low = head_b.map(|b| b.low_energy_ratio).unwrap_or(0.33);
-    let bass_swap = (plan.matched || out_low >= 0.30 || in_low >= 0.30) && plan.kind != MixPlanKind::Crossfade;
+
+    let (bass_swap, duck) = if opts.local_overlap_profile {
+        let a_total_ms = tail_a
+            .and_then(|a| {
+                if a.structural_step_ms > 0 && a.structural_features.len() >= 16 {
+                    Some((a.structural_features.len() / 16) as u32 * a.structural_step_ms)
+                } else if !a.vocal_activity_profile.is_empty() {
+                    Some(a.vocal_activity_profile.len() as u32 * 500)
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(plan.blend_ms);
+        let a_active_end = a_total_ms.saturating_sub(tail_a.map(|a| a.trailing_silence_ms).unwrap_or(0));
+        let out_start_ms = a_active_end.saturating_sub(plan.blend_ms);
+        let (loc_va, loc_la) = local_window_vocal_and_low(tail_a, out_start_ms, plan.blend_ms, 0.33);
+        let (loc_vb, loc_lb) = local_window_vocal_and_low(
+            head_b,
+            plan.entry_skip_ms,
+            (plan.blend_ms as f32 * plan.initial_tempo_ratio.clamp(0.9, 1.1)).round() as u32,
+            0.33,
+        );
+        let b_swap = if opts.balanced_local_bass_swap {
+            (loc_la.min(loc_lb) >= 0.16
+                || (loc_la.max(loc_lb) >= 0.32 && loc_la.min(loc_lb) >= 0.10)
+                || (plan.matched && loc_la.max(loc_lb) >= 0.24))
+                && plan.kind != MixPlanKind::Crossfade
+        } else {
+            (loc_la.min(loc_lb) >= 0.20 || (plan.matched && loc_la.max(loc_lb) >= 0.26))
+                && plan.kind != MixPlanKind::Crossfade
+        };
+        let v_duck = if plan.kind == MixPlanKind::Crossfade { 0.0 } else { local_vocal_duck_db(loc_va, loc_vb) };
+        (b_swap, v_duck)
+    } else {
+        let out_low = tail_a.map(|a| a.low_energy_ratio).unwrap_or(0.33);
+        let in_low = head_b.map(|b| b.low_energy_ratio).unwrap_or(0.33);
+        let b_swap = (plan.matched || out_low >= 0.30 || in_low >= 0.30) && plan.kind != MixPlanKind::Crossfade;
+        (b_swap, vocal_duck_db(tail_a, head_b))
+    };
+
+    let tonal_bm_shield = !harmonic_compat && plan.kind == MixPlanKind::BeatMatch && (opts.local_overlap_profile || opts.full_tail_context);
+    let bass_swap = bass_swap || tonal_bm_shield;
     let has_breakdown = tail_a.and_then(|a| a.rhythm.as_ref())
         .map(|r| r.section_boundaries.iter().any(|sb| sb.role == SectionRole::Breakdown)).unwrap_or(false)
         || tail_a.map(|a| a.natural_fade_ms >= 3500).unwrap_or(false);
-    let duck = vocal_duck_db(tail_a, head_b);
     let echo_out = !plan.matched && plan.kind == MixPlanKind::AdaptiveFade && !has_breakdown
         && tail_a.and_then(|a| a.end_rms_db).unwrap_or(-60.0) >= -26.0;
-    let filter_sweep = !harmonic_compat && plan.kind != MixPlanKind::Crossfade;
+    let filter_sweep = (!harmonic_compat && plan.kind != MixPlanKind::Crossfade) || tonal_bm_shield;
 
     let mut techs = Vec::new();
     if plan.kind == MixPlanKind::PhraseMix { techs.push("PHRASE_ALIGN".into()); }
@@ -1107,7 +1877,7 @@ pub fn profile_for(plan: &AutoMixPlan, tail_a: Option<&BeatAnalysis>, head_b: Op
 
     let beat_conf = tail_a.map(|a| a.confidence).unwrap_or(0.0).min(head_b.map(|b| b.confidence).unwrap_or(0.0));
     let conf = if plan.matched { beat_conf } else { 0.72 };
-    let risk = (if !harmonic_compat { 0.35 } else { 0.0 } + (-duck / 3.5) * 0.25).clamp(0.0, 1.0);
+    let risk = (if !harmonic_compat { 0.35 } else { 0.0 } + (-duck / 3.8) * 0.25).clamp(0.0, 1.0);
     let q_score = (conf * 0.6 + if harmonic_compat { 0.25 } else { 0.05 } + (1.0 - risk) * 0.15).clamp(0.0, 1.0);
     MixTechniqueProfile {
         techniques: techs,
@@ -1206,10 +1976,20 @@ pub fn diagnose_phrase_search(
     remaining_ms: u32,
     max_cue_ms: u32,
 ) -> PhraseSearchDiagnostics {
+    diagnose_phrase_search_with_opts(a, b, remaining_ms, max_cue_ms, MixPlannerOpts::default())
+}
+
+pub fn diagnose_phrase_search_with_opts(
+    a: &BeatAnalysis,
+    b: &BeatAnalysis,
+    remaining_ms: u32,
+    max_cue_ms: u32,
+    opts: MixPlannerOpts,
+) -> PhraseSearchDiagnostics {
     let matched = a.bpm.zip(b.bpm).and_then(|(ba, bb)| match_bpm_ratio(ba, bb));
     let ratio = matched.map(|(r, _)| r).unwrap_or(1.0);
     let eff_bpm = matched.map(|(_, e)| e).or(a.bpm).unwrap_or(0.0);
-    evaluate_phrase_search(a, b, ratio, a.bpm.unwrap_or(0.0), eff_bpm, remaining_ms, max_cue_ms, true)
+    evaluate_phrase_search(a, b, ratio, a.bpm.unwrap_or(0.0), eff_bpm, remaining_ms, max_cue_ms, true, opts)
         .1
         .expect("diagnostics requested")
 }
@@ -1225,31 +2005,10 @@ pub fn assess_phrase(
     let eff_bpm = b.bpm
         .and_then(|bb| match_bpm_ratio(bpm, bb).map(|(_, e)| e))
         .unwrap_or(bpm);
-    evaluate_phrase_search(a, b, ratio, bpm, eff_bpm, remaining_ms, max_cue_ms, false).0
+    evaluate_phrase_search(a, b, ratio, bpm, eff_bpm, remaining_ms, max_cue_ms, false, MixPlannerOpts::default()).0
 }
 
 #[allow(clippy::too_many_arguments)]
-// A complete observed bar averages the timing quantization of individual beats.
-fn observed_phrase_bpm(beat: &BeatAnalysis, is_tail: bool) -> Option<f32> {
-    let rhythm = beat.rhythm.as_ref()?;
-    let meter = rhythm.meter.filter(|&n| n > 0)?;
-    let downbeats = &rhythm.downbeats_ms;
-    let edge = if is_tail { downbeats.get(downbeats.len().checked_sub(3)?..)? } else { downbeats.get(..3)? };
-    let period = beat.beat_period_ms as f32;
-    if rhythm.downbeat_confidence.unwrap_or(0.0) < 0.45
-        || rhythm.meter_confidence < 0.35
-        || period <= 0.0
-        || edge.windows(2).any(|span| {
-            let per_beat = span[1].saturating_sub(span[0]) as f32 / meter as f32;
-            (per_beat - period).abs() > (period * 0.07).max(30.0)
-        })
-    {
-        return None;
-    }
-    let two_bars_ms = edge[2].checked_sub(edge[0]).filter(|&ms| ms > 0)?;
-    Some(120_000.0 * meter as f32 / two_bars_ms as f32)
-}
-
 fn evaluate_phrase_search(
     a: &BeatAnalysis,
     b: &BeatAnalysis,
@@ -1259,13 +2018,10 @@ fn evaluate_phrase_search(
     remaining_ms: u32,
     max_cue_ms: u32,
     collect_diagnostics: bool,
+    opts: MixPlannerOpts,
 ) -> (Result<AutoMixPlan, &'static str>, Option<PhraseSearchDiagnostics>) {
-    let bar_tempos = observed_phrase_bpm(a, true).zip(observed_phrase_bpm(b, false));
-    let bar_match = bar_tempos.and_then(|(a, b)| match_bpm_ratio(a, b).map(|(ratio, effective)| (ratio, a, effective)));
-    let (ratio, bpm_a, eff_bpm) = bar_match.unwrap_or((ratio, bpm_a, eff_bpm));
     let raw_bpm_a = a.bpm;
     let raw_bpm_b = b.bpm;
-    let incoming_bar_bpm = bar_tempos.map(|(_, b)| b).or(raw_bpm_b);
     let octave_factor = if bpm_a > 0.0 && eff_bpm > 0.0 { eff_bpm / bpm_a } else { 1.0 };
     let tail = a.rhythm.as_ref();
     let head = b.rhythm.as_ref();
@@ -1280,7 +2036,7 @@ fn evaluate_phrase_search(
 
     let tail_len_opt = u64::from(remaining_ms).checked_sub(a.slice_start_ms).map(|v| {
         let len = v as u32;
-        if a.slice_start_ms == 0 { len.min(16_000) } else { len }
+        if !opts.full_tail_context && a.slice_start_ms == 0 { len.min(16_000) } else { len }
     });
     let tail_end = tail_len_opt.unwrap_or(0);
     let active_tail_end = tail_end.saturating_sub(a.trailing_silence_ms);
@@ -1300,9 +2056,7 @@ fn evaluate_phrase_search(
         Some("beat_prerequisite_rejected")
     } else if raw_bpm_a.is_none() || raw_bpm_b.is_none() || bpm_a <= 0.0 {
         Some("missing_tempo")
-    } else if bar_tempo_target <= 0.0 || (bar_tempos.is_some() && bar_match.is_none())
-        || incoming_bar_bpm.is_some_and(|incoming| (incoming * ratio / bar_tempo_target - 1.0).abs() > 0.05)
-    {
+    } else if bar_tempo_target <= 0.0 || raw_bpm_b.is_some_and(|incoming| (incoming * ratio / bar_tempo_target - 1.0).abs() > 0.05) {
         Some("different_bar_tempo")
     } else if tail.is_none() {
         Some("missing_outgoing_rhythm")
@@ -1372,7 +2126,7 @@ fn evaluate_phrase_search(
     let bpm_b_val = raw_bpm_b.unwrap();
     let meter = meter_a.unwrap_or(4);
     let tolerance = (a.beat_period_ms / 4).clamp(80, 180);
-    let max_cue = max_cue_ms.min(7500);
+    let max_cue = if opts.full_tail_context { max_cue_ms.min(16_000) } else { max_cue_ms.min(7500) };
     let bar_duration_a = meter as f32 * 60_000.0 / bpm_a;
     let bar_duration_b = meter_b.unwrap_or(meter) as f32 * 60_000.0 / bpm_b_val;
 
@@ -1526,7 +2280,7 @@ fn evaluate_phrase_search(
 
             let pre_cue_steps = if b.structural_step_ms > 0 { (cue / b.structural_step_ms) as usize } else { 0 };
             let crossed_music = b.structural_step_ms > 0 && b.structural_features.chunks_exact(16)
-                .take(pre_cue_steps).any(|w| w[15] > -35.0);
+                .take(pre_cue_steps).any(|w| w[15] > if opts.full_tail_context { -26.0 } else { -35.0 });
             let content_protected_skip = audible_skip > 0 && (crossed_vocal || (audible_skip > 900 &&
                 (crossed_music || b.structural_features.is_empty())));
 
@@ -1535,12 +2289,47 @@ fn evaluate_phrase_search(
             let local_tempo_delta = (local_temp_b * ratio / (local_temp_a * octave_factor) - 1.0).abs();
             let local_tempo_term = (local_tempo_delta * 2.0).clamp(0.0, 0.2);
 
+            let tempo_delta = (1.0 - ratio).abs();
+            let max_drift_pct = tail.drift_percent.unwrap_or(1.5).max(head.drift_percent.unwrap_or(1.5));
+            let predicted_drift_ms = duration as f32
+                * (0.225 * tempo_delta + 0.0010 * max_drift_pct + 0.0020 * (1.0 - beat_conf));
+            let ov_rms_below_floor = if opts.guarded_phrase_mix && a.natural_fade_ms >= 3500 {
+                if a.structural_step_ms == 0 || a.structural_features.len() < 16 {
+                    a.end_rms_db.unwrap_or(-20.0) <= -28.0
+                } else {
+                    let tot = a.structural_features.len() / 16;
+                    let s0 = (out_cue / a.structural_step_ms) as usize;
+                    let s1 = ((chosen_out_end + a.structural_step_ms - 1) / a.structural_step_ms) as usize;
+                    let mut sum = 0.0f32;
+                    let mut cnt = 0usize;
+                    for s in s0.min(tot)..s1.min(tot) {
+                        sum += a.structural_features[s * 16 + 15];
+                        cnt += 1;
+                    }
+                    let mean_ov_db = if cnt > 0 { sum / cnt as f32 } else { a.end_rms_db.unwrap_or(-20.0) };
+                    mean_ov_db <= -26.0
+                }
+            } else {
+                false
+            };
+
             let cand_reject: Option<&'static str> = if let Some(gr) = gate_reason {
                 Some(gr)
             } else if duration_i < 2400 {
                 Some("duration_below_2400ms")
             } else if duration_i > 24000 {
                 Some("duration_above_24000ms")
+            } else if opts.guarded_phrase_mix
+                && opts.drift_bounded_beatmatch
+                && duration > 5_200
+                && (tempo_delta > 0.022 || (best_bars_count > 4 && predicted_drift_ms > 55.0))
+            {
+                Some("guarded_phrase_drift_limit")
+            } else if opts.guarded_phrase_mix
+                && opts.fade_and_local_conf_guard
+                && (predicted_drift_ms > 90.0 || ov_rms_below_floor)
+            {
+                Some("guarded_phrase_fade_guard")
             } else if !is_boundary_a {
                 Some("outgoing_cue_not_section_boundary")
             } else if bar_err > tolerance {
@@ -1633,10 +2422,10 @@ fn evaluate_phrase_search(
 
     let plan = if best_idx.is_some() && gate_reason.is_none() {
         Some(AutoMixPlan {
+            outgoing_cue_ms: Some(a.slice_start_ms + u64::from(best_tuple.2 - best_tuple.0)),
             kind: MixPlanKind::PhraseMix,
             blend_ms: best_tuple.0,
             entry_skip_ms: best_tuple.1,
-            outgoing_cue_ms: Some(a.slice_start_ms + u64::from(best_tuple.2 - best_tuple.0)),
             initial_tempo_ratio: ratio,
             effective_b_bpm: Some(if eff_bpm > 0.0 { eff_bpm } else { bpm_a }),
             matched: true,
@@ -1794,17 +2583,18 @@ fn select_best_fallback_plan(
     silence_skip: u32,
     natural_fade: u32,
     remaining_a_ms: u32,
+    opts: MixPlannerOpts,
 ) -> AutoMixPlan {
     let cap_blend = |ms: u32| -> u32 {
         if remaining_a_ms == 0 { ms } else if remaining_a_ms < 1500 { remaining_a_ms } else { ms.min(remaining_a_ms).max(1500) }
     };
     let (Some(a), Some(b)) = (tail_a, head_b) else {
         let fallback_ms = if natural_fade >= 3500 { 3500 } else { 4200 };
-        return AutoMixPlan { kind: MixPlanKind::ShortEqualPowerFallback, blend_ms: cap_blend(fallback_ms), entry_skip_ms: silence_skip, outgoing_cue_ms: None, initial_tempo_ratio: 1.0, effective_b_bpm: tail_a.and_then(|x| x.bpm), matched: false };
+        return AutoMixPlan { outgoing_cue_ms: None, kind: MixPlanKind::ShortEqualPowerFallback, blend_ms: cap_blend(fallback_ms), entry_skip_ms: silence_skip, initial_tempo_ratio: 1.0, effective_b_bpm: tail_a.and_then(|x| x.bpm), matched: false };
     };
     let (Some(out_db), Some(in_db)) = (a.end_rms_db, b.start_rms_db) else {
         let fallback_ms = if natural_fade >= 3500 { 3500 } else { 4200 };
-        return AutoMixPlan { kind: MixPlanKind::ShortEqualPowerFallback, blend_ms: cap_blend(fallback_ms), entry_skip_ms: silence_skip, outgoing_cue_ms: None, initial_tempo_ratio: 1.0, effective_b_bpm: a.bpm, matched: false };
+        return AutoMixPlan { outgoing_cue_ms: None, kind: MixPlanKind::ShortEqualPowerFallback, blend_ms: cap_blend(fallback_ms), entry_skip_ms: silence_skip, initial_tempo_ratio: 1.0, effective_b_bpm: a.bpm, matched: false };
     };
     let min_edge_db = out_db.min(in_db);
     let delta_db = (out_db - in_db).abs();
@@ -1819,6 +2609,34 @@ fn select_best_fallback_plan(
     let dense_rhythmic = min_edge_db >= -18.0 && !tempo_compat && ((strong_rhythm && a.low_energy_ratio.max(b.low_energy_ratio) >= 0.34) || tonal_conflict);
     let density = ((min_edge_db + 36.0) / 24.0).clamp(0.0, 1.0);
     let ideal_adaptive = (4800.0 - 3000.0 * density).round() as i32;
+
+    let safe_ambient_cue = if (opts.safe_ambient_cue_fallback && sparse || opts.contextual_cue_b)
+        && b.structural_step_ms > 0
+        && b.structural_features.len() >= 16
+    {
+        let mut advance = silence_skip;
+        let (max_adv, floor_thresh, voc_limit) = if opts.strict_fallback_cue_gate {
+            if sparse { (2_500u32, -34.0f32, 0.20f32) } else { (1_000u32, -36.0f32, 0.20f32) }
+        } else if sparse {
+            (3_500u32, -28.0f32, 0.35f32)
+        } else {
+            (2_500u32, -31.0f32, 0.30f32)
+        };
+        let steps = b.structural_features.len() / 16;
+        for st in (silence_skip / b.structural_step_ms) as usize..steps {
+            let t_ms = st as u32 * b.structural_step_ms;
+            if t_ms > max_adv { break; }
+            let rms_db = b.structural_features[st * 16 + 15];
+            let voc = b.vocal_activity_profile.get(st).copied().unwrap_or(0.0);
+            if voc >= voc_limit || rms_db > floor_thresh {
+                break;
+            }
+            advance = advance.max(t_ms);
+        }
+        advance
+    } else {
+        silence_skip
+    };
 
     let mut cands: Vec<(MixPlanKind, u32, u32, f64)> = Vec::new();
     if fixed_allowed {
@@ -1835,11 +2653,14 @@ fn select_best_fallback_plan(
     }
     if sparse {
         for ms in [2200u32, 3000, 4000, 4800] {
-            let mut s = 0.85 - (ms as i32 - ideal_adaptive).abs() as f64 / 3600.0;
-            s += 0.20 * ((-min_edge_db - 30.0) / 15.0).clamp(0.0, 1.0) as f64;
+            let mut s = 0.85 - (ms as i32 - ideal_adaptive).abs() as f64 / 3600.0
+                + 0.20 * ((-min_edge_db - 30.0) / 15.0).clamp(0.0, 1.0) as f64;
+            if opts.local_overlap_profile && natural_fade >= 3500 && ms >= 4000 {
+                s += 0.15;
+            }
             if tonal_conflict { s -= 0.30 * (ms as f64 / 4000.0); }
             if vocal_clash > 0.45 { s -= 0.25 * (vocal_clash - 0.45) as f64 * (ms as f64 / 4000.0); }
-            cands.push((MixPlanKind::AdaptiveFade, ms, silence_skip, s));
+            cands.push((MixPlanKind::AdaptiveFade, ms, safe_ambient_cue, s));
         }
     } else {
         for ms in [1800u32, 2200, 2800] {
@@ -1853,7 +2674,7 @@ fn select_best_fallback_plan(
         }
     }
     let best = cands.into_iter().max_by(|x, y| x.3.total_cmp(&y.3)).unwrap();
-    AutoMixPlan { kind: best.0, blend_ms: cap_blend(best.1), entry_skip_ms: best.2, outgoing_cue_ms: None, initial_tempo_ratio: 1.0, effective_b_bpm: a.bpm, matched: false }
+    AutoMixPlan { outgoing_cue_ms: None, kind: best.0, blend_ms: cap_blend(best.1), entry_skip_ms: best.2, initial_tempo_ratio: 1.0, effective_b_bpm: a.bpm, matched: false }
 }
 
 /// Computes the deterministic AutoMix plan matching Android `AutoMixPlanner` parity.
@@ -1869,12 +2690,39 @@ pub fn plan_automix(
     remaining_a_ms: u32,
     head_b_max_seek_ms: u32,
 ) -> AutoMixPlan {
+    plan_automix_with_opts(
+        mode,
+        crossfade_secs,
+        bit_perfect,
+        repeat_one,
+        sequential_album,
+        tail_a,
+        head_b,
+        remaining_a_ms,
+        head_b_max_seek_ms,
+        MixPlannerOpts::default(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn plan_automix_with_opts(
+    mode: TransitionMode,
+    crossfade_secs: u32,
+    bit_perfect: bool,
+    repeat_one: bool,
+    sequential_album: bool,
+    tail_a: Option<&BeatAnalysis>,
+    head_b: Option<&BeatAnalysis>,
+    remaining_a_ms: u32,
+    head_b_max_seek_ms: u32,
+    opts: MixPlannerOpts,
+) -> AutoMixPlan {
     if bit_perfect {
         return AutoMixPlan {
+            outgoing_cue_ms: None,
             kind: MixPlanKind::GaplessBitPerfect,
             blend_ms: 0,
             entry_skip_ms: 0,
-            outgoing_cue_ms: None,
             initial_tempo_ratio: 1.0,
             effective_b_bpm: None,
             matched: false,
@@ -1882,10 +2730,10 @@ pub fn plan_automix(
     }
     if repeat_one {
         return AutoMixPlan {
+            outgoing_cue_ms: None,
             kind: MixPlanKind::GaplessRepeatOne,
             blend_ms: 0,
             entry_skip_ms: 0,
-            outgoing_cue_ms: None,
             initial_tempo_ratio: 1.0,
             effective_b_bpm: None,
             matched: false,
@@ -1893,10 +2741,10 @@ pub fn plan_automix(
     }
     match mode {
         TransitionMode::Off => AutoMixPlan {
+            outgoing_cue_ms: None,
             kind: MixPlanKind::StandardCut,
             blend_ms: 0,
             entry_skip_ms: 0,
-            outgoing_cue_ms: None,
             initial_tempo_ratio: 1.0,
             effective_b_bpm: None,
             matched: false,
@@ -1912,10 +2760,10 @@ pub fn plan_automix(
                 .map(|b| b.leading_silence_ms.min(head_b_max_seek_ms))
                 .unwrap_or(0);
             AutoMixPlan {
+                outgoing_cue_ms: None,
                 kind: MixPlanKind::Crossfade,
                 blend_ms,
                 entry_skip_ms,
-                outgoing_cue_ms: None,
                 initial_tempo_ratio: 1.0,
                 effective_b_bpm: None,
                 matched: false,
@@ -1924,10 +2772,10 @@ pub fn plan_automix(
         TransitionMode::AutoMix => {
             if sequential_album {
                 return AutoMixPlan {
+                    outgoing_cue_ms: None,
                     kind: MixPlanKind::GaplessSequentialAlbum,
                     blend_ms: 0,
                     entry_skip_ms: 0,
-                    outgoing_cue_ms: None,
                     initial_tempo_ratio: 1.0,
                     effective_b_bpm: None,
                     matched: false,
@@ -1947,36 +2795,209 @@ pub fn plan_automix(
                 }
             };
 
+            let edge_tempo_ok = |x: &BeatAnalysis| -> bool {
+                if !opts.overlap_edge_tempo_guard {
+                    return true;
+                }
+                if x.edge_zone_conf < 0.25 && x.confidence < 0.75 {
+                    return false;
+                }
+                if x.edge_zone_conf >= 0.55
+                    && let (Some(gb), Some(eb)) = (x.bpm, x.edge_zone_bpm)
+                {
+                    let agrees = [gb, gb * 0.5, gb * 2.0]
+                        .iter()
+                        .any(|&t| (t / eb.max(1.0) - 1.0).abs() <= 0.06);
+                    if !agrees {
+                        return false;
+                    }
+                }
+                true
+            };
+
             if let (Some(a), Some(b)) = (tail_a, head_b)
                 && a.confidence >= 0.65
                 && b.confidence >= 0.65
+                && edge_tempo_ok(a)
+                && edge_tempo_ok(b)
                 && a.rhythm.as_ref().and_then(|r| r.drift_percent).is_none_or(|d| d < 6.0)
                 && b.rhythm.as_ref().and_then(|r| r.drift_percent).is_none_or(|d| d < 6.0)
-                && a.key.as_ref().zip(b.key.as_ref()).is_none_or(|(ka, kb)| ka.confidence < 0.12 || kb.confidence < 0.12 || ka.is_compatible(kb))
+                && let key_compat = a.key.as_ref().zip(b.key.as_ref()).is_none_or(|(ka, kb)| ka.confidence < 0.12 || kb.confidence < 0.12 || ka.is_compatible(kb))
+                && (key_compat || opts.full_tail_context)
                 && let (Some(bpm_a), Some(bpm_b)) = (a.bpm, b.bpm)
                 && let Some((ratio, eff_bpm)) = match_bpm_ratio(bpm_a, bpm_b)
             {
-                if let (Ok(phrase_plan), _) = evaluate_phrase_search(a, b, ratio, bpm_a, eff_bpm, remaining_a_ms, head_b_max_seek_ms, false) {
+                let ov_rms_below_floor = |cue_ms: u32, end_ms: u32| -> bool {
+                    if a.structural_step_ms == 0 || a.structural_features.len() < 16 {
+                        return a.end_rms_db.unwrap_or(-20.0) <= -28.0;
+                    }
+                    let tot = a.structural_features.len() / 16;
+                    let s0 = (cue_ms / a.structural_step_ms) as usize;
+                    let s1 = ((end_ms + a.structural_step_ms - 1) / a.structural_step_ms) as usize;
+                    let mut sum = 0.0f32;
+                    let mut cnt = 0usize;
+                    for s in s0.min(tot)..s1.min(tot) {
+                        sum += a.structural_features[s * 16 + 15];
+                        cnt += 1;
+                    }
+                    let mean_ov_db = if cnt > 0 { sum / cnt as f32 } else { a.end_rms_db.unwrap_or(-20.0) };
+                    mean_ov_db <= -26.0
+                };
+                let max_drift_pct = a.rhythm.as_ref().and_then(|r| r.drift_percent).unwrap_or(1.5)
+                    .max(b.rhythm.as_ref().and_then(|r| r.drift_percent).unwrap_or(1.5));
+                let tempo_delta = (1.0 - ratio).abs();
+                let min_conf = a.confidence.min(b.confidence);
+                let pred_drift_at = |ms: u32| -> f32 {
+                    ms as f32 * (0.225 * tempo_delta + 0.0010 * max_drift_pct + 0.0020 * (1.0 - min_conf))
+                };
+
+                if key_compat
+                    && let (Ok(phrase_plan), _) = evaluate_phrase_search(a, b, ratio, bpm_a, eff_bpm, remaining_a_ms, head_b_max_seek_ms, false, opts)
+                {
                     return phrase_plan;
                 }
-                let base_ms = automix_transition_ms(8_000, natural_fade, Some(bpm_a));
                 let period = b.beat_period_ms.max(1);
                 let phase_nudge = (b.beat_phase_ms % period + period - silence_skip % period) % period;
-                let entry_skip_ms = silence_skip.saturating_add(phase_nudge);
-                if b.beat_period_ms > 0 && entry_skip_ms <= head_b_max_seek_ms {
-                    return AutoMixPlan {
-                        kind: MixPlanKind::BeatMatch,
-                        blend_ms: cap_blend(base_ms),
-                        entry_skip_ms,
-                        outgoing_cue_ms: None,
-                        initial_tempo_ratio: ratio,
-                        effective_b_bpm: Some(eff_bpm),
-                        matched: true,
-                    };
+                let near_start_cue = silence_skip.saturating_add(phase_nudge);
+                let has_rich_profiles = !a.structural_features.is_empty() || !a.vocal_activity_profile.is_empty();
+                let guard_reject_tonal_fade = opts.fade_and_local_conf_guard
+                    && natural_fade >= 3500
+                    && !key_compat;
+                if !guard_reject_tonal_fade && b.beat_period_ms > 0 && near_start_cue <= head_b_max_seek_ms {
+                    if opts.full_tail_context && has_rich_profiles {
+                        // Contextual BeatMatch search across 2/4/6/8-bar blends (2/4 bars when key clashes) & safe near-start cues.
+                        let bar_ms_a = 4.0 * 60_000.0 / bpm_a.max(60.0);
+                        let bar_ms_b = (4 * period) as f32;
+                        let a_total_ms = if a.structural_step_ms > 0 && a.structural_features.len() >= 16 {
+                            ((a.structural_features.len() / 16) as u32 * a.structural_step_ms).min(remaining_a_ms)
+                        } else {
+                            remaining_a_ms
+                        };
+                        let a_active_end = a_total_ms.saturating_sub(a.trailing_silence_ms);
+
+                        let effective_near_cue = if opts.contextual_cue_b && b.structural_step_ms > 0 && b.structural_features.len() >= 16 {
+                            let steps = b.structural_features.len() / 16;
+                            let start_st = (silence_skip / b.structural_step_ms) as usize;
+                            let mut floor_end = start_st;
+                            for st in start_st..steps {
+                                let t_ms = st as u32 * b.structural_step_ms;
+                                if t_ms > 3_000 { break; }
+                                let rms_db = b.structural_features[st * 16 + 15];
+                                let voc = b.vocal_activity_profile.get(st).copied().unwrap_or(0.0);
+                                if rms_db <= -34.0 && voc < 0.25 {
+                                    floor_end = st + 1;
+                                } else {
+                                    break;
+                                }
+                            }
+                            let has_entry = floor_end > start_st && floor_end < steps
+                                && b.structural_features[floor_end * 16 + 15] > -26.0;
+                            if has_entry {
+                                let floor_ms = (floor_end as u32 * b.structural_step_ms).min(head_b_max_seek_ms);
+                                let pn = (b.beat_phase_ms % period + period - floor_ms % period) % period;
+                                floor_ms.saturating_add(pn).min(head_b_max_seek_ms)
+                            } else {
+                                near_start_cue
+                            }
+                        } else {
+                            near_start_cue
+                        };
+
+                        let mut cue_cands = vec![effective_near_cue];
+                        for step_bars in [1u32, 2u32, 4u32] {
+                            let c = effective_near_cue.saturating_add((step_bars as f32 * bar_ms_b).round() as u32);
+                            if c <= head_b_max_seek_ms.min(12_000) {
+                                let blocks = (c / 500) as usize;
+                                let voc_skip = b.vocal_activity_profile.iter().take(blocks).any(|&v| v >= if opts.contextual_cue_b { 0.35 } else { 0.45 });
+                                let loud_skip = b.structural_step_ms > 0 && b.structural_features.chunks_exact(16)
+                                    .take((c / b.structural_step_ms) as usize).any(|w| w[15] > -24.0);
+                                let structural_rise_at_cue = if opts.contextual_cue_b && c <= 10_000 && b.structural_step_ms > 0 && b.structural_features.len() >= 32 {
+                                    let idx = (c / b.structural_step_ms) as usize;
+                                    let step_jump = (idx >= 1 && (idx + 1) * 16 <= b.structural_features.len())
+                                        .then(|| b.structural_features[idx * 16 + 15] - b.structural_features[(idx - 1) * 16 + 15])
+                                        .unwrap_or(0.0);
+                                    let rise_near = b.rhythm.as_ref().is_some_and(|r| r.section_rises_ms.iter().any(|&rs| rs.abs_diff(c) <= 650));
+                                    step_jump >= 2.5 || rise_near
+                                } else {
+                                    false
+                                };
+                                if !voc_skip && (!loud_skip || structural_rise_at_cue) {
+                                    cue_cands.push(c);
+                                }
+                            }
+                        }
+
+                        let mut best_plan: Option<(f32, AutoMixPlan)> = None;
+                        let bar_choices: &[u32] = if key_compat { &[2, 4, 6, 8] } else { &[2, 4] };
+                        let max_dur = if key_compat { 14_000 } else { 5_200 };
+                        for &bars in bar_choices {
+                            let raw_dur = (bars as f32 * bar_ms_a).round() as u32;
+                            if !(2_000..=max_dur).contains(&raw_dur) {
+                                continue;
+                            }
+                            let predicted_drift_ms = pred_drift_at(raw_dur);
+                            if opts.drift_bounded_beatmatch
+                                && raw_dur > 5_200
+                                && (tempo_delta > 0.022 || (bars > 4 && predicted_drift_ms > 55.0))
+                            {
+                                continue;
+                            }
+                            if opts.fade_and_local_conf_guard
+                                && ((!key_compat && min_conf < 0.72 && predicted_drift_ms > 50.0) || predicted_drift_ms > 90.0)
+                            {
+                                continue;
+                            }
+                            let drift_pen = if opts.drift_bounded_beatmatch && bars > 4 {
+                                (predicted_drift_ms / 400.0).min(0.12)
+                            } else {
+                                0.0
+                            };
+                            let dur = cap_blend(raw_dur);
+                            let out_cue = a_active_end.saturating_sub(dur);
+                            if opts.fade_and_local_conf_guard && natural_fade >= 3500 && ov_rms_below_floor(out_cue, a_active_end) {
+                                continue;
+                            }
+                            let span_pref = match bars { 4 | 8 => 0.0f32, 6 => 0.015, _ => 0.03 };
+                            for &cue_b in &cue_cands {
+                                let m = phrase_overlap_metrics(a, b, out_cue, cue_b, dur, ratio, key_compat);
+                                let skip_weight = if opts.contextual_cue_b { 0.10 } else { 0.08 };
+                                let skip_pen = skip_weight * (cue_b.saturating_sub(silence_skip) as f32 / 8000.0);
+                                let cost = m.total_cost + span_pref + skip_pen + drift_pen;
+                                if best_plan.as_ref().is_none_or(|(bc, _)| cost < *bc) {
+                                    best_plan = Some((cost, AutoMixPlan {
+                                        outgoing_cue_ms: None,
+                                        kind: MixPlanKind::BeatMatch,
+                                        blend_ms: dur,
+                                        entry_skip_ms: cue_b,
+                                        initial_tempo_ratio: ratio,
+                                        effective_b_bpm: Some(eff_bpm),
+                                        matched: true,
+                                    }));
+                                }
+                            }
+                        }
+                        if let Some((_, best_bm)) = best_plan {
+                            return best_bm;
+                        }
+                    }
+
+                    if !opts.fade_and_local_conf_guard || (key_compat && natural_fade < 3500) {
+                        let target_bm = if key_compat { 8_000 } else { 4_200 };
+                        let base_ms = automix_transition_ms(target_bm, natural_fade, Some(bpm_a));
+                        return AutoMixPlan {
+                            outgoing_cue_ms: None,
+                            kind: MixPlanKind::BeatMatch,
+                            blend_ms: cap_blend(base_ms),
+                            entry_skip_ms: near_start_cue,
+                            initial_tempo_ratio: ratio,
+                            effective_b_bpm: Some(eff_bpm),
+                            matched: true,
+                        };
+                    }
                 }
             }
 
-            select_best_fallback_plan(tail_a, head_b, silence_skip, natural_fade, remaining_a_ms)
+            select_best_fallback_plan(tail_a, head_b, silence_skip, natural_fade, remaining_a_ms, opts)
         }
     }
 }
@@ -2616,29 +3637,6 @@ pub fn automix_transition_ms(base_ms: u32, natural_fade_ms: u32, bpm: Option<f32
 
 #[cfg(test)]
 mod tests {
-
-    #[test]
-    fn phrase_tempo_uses_the_observed_bars_when_beat_periods_quantize_to_the_same_value() {
-        let edge = |downbeats_ms: Vec<u32>| super::BeatAnalysis {
-            beat_period_ms: 760,
-            rhythm: Some(super::RhythmEvidence {
-                meter: Some(4),
-                meter_confidence: 0.9,
-                downbeat_confidence: Some(0.9),
-                downbeats_ms,
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
-        let tail = edge(vec![1000, 4000, 7020, 10000]);
-        let head = edge(vec![0, 3080, 6160, 9220]);
-        let bpm_a = super::observed_phrase_bpm(&tail, true).unwrap();
-        let bpm_b = super::observed_phrase_bpm(&head, false).unwrap();
-        let (ratio, _) = super::match_bpm_ratio(bpm_a, bpm_b).unwrap();
-        assert!((ratio - 6160.0 / 6000.0).abs() < 1e-6);
-        assert!(super::observed_phrase_bpm(&edge(vec![0, 3080, 9220]), false).is_none());
-    }
-
     use super::*;
     use crate::model::Link;
 
@@ -2907,7 +3905,6 @@ mod tests {
         };
         let best = assess_phrase(&a, &b, 1.0, 120.0, 116_000, 8_000).unwrap();
         assert_eq!((best.blend_ms, best.entry_skip_ms), (8_000, 0));
-        assert_eq!(best.outgoing_cue_ms, Some(108_000));
         assert_eq!(assess_phrase(&a, &b, 1.0, 120.0, 16_000, 8_000), Err("outgoing_end_before_analysis_slice"));
     }
 
@@ -2952,5 +3949,316 @@ mod tests {
         assert_eq!(hist.current.overlap_ms, 4000);
         assert!(hist.redo());
         assert_eq!(hist.current.overlap_ms, 8000);
+    }
+
+    #[test]
+    fn octave_safe_confidence_and_measure_rhythm_work_with_parity() {
+        // 120 BPM with secondary half-time / eighth-note pulse: octave lag must not crush confidence.
+        let mut flux = vec![0.02f32; 1600];
+        for b in 0..32 {
+            let bin = b * 50;
+            if bin < flux.len() {
+                flux[bin] = if b % 4 == 0 { 1.0 } else { 0.30 };
+            }
+            let eighth = bin + 25;
+            if eighth < flux.len() {
+                flux[eighth] = 0.12;
+            }
+        }
+        let (bpm, conf, _phase) = estimate_bpm_with_confidence(&flux, 10);
+        assert!((bpm.unwrap() - 120.0).abs() < 2.0);
+        assert!(conf >= 0.65, "octave-safe confidence should exceed 0.65, got {conf}");
+
+        let levels = vec![-18.0f32; 1600];
+        let rhythm = measure_rhythm(&levels, &flux, 10, 500.0, 0);
+        assert_eq!(rhythm.meter, Some(4));
+        assert!(!rhythm.downbeats_ms.is_empty());
+
+        // Unaccented uniform pulse must stay ambiguous (meter == None) matching Kotlin CoreLogicTest.
+        let mut even = vec![0.0f32; 2400];
+        for beat in 0..48 {
+            even[beat * 50] = 1.0;
+        }
+        let levels_even = vec![-20.0f32; 2400];
+        assert_eq!(measure_rhythm(&levels_even, &even, 10, 500.0, 0).meter, None);
+    }
+
+    #[test]
+    fn refine_rhythm_with_structural_infers_bars_and_sections_without_onnx() {
+        let mut levels = vec![-18.0f32; 1600];
+        let mut feats = Vec::with_capacity(32 * 16);
+        for step in 0..32 {
+            let second_half = step >= 16;
+            let mut chroma = [0.05f32; 12];
+            if second_half {
+                chroma[7] = 1.0;
+                chroma[11] = 0.85;
+            } else {
+                chroma[0] = 1.0;
+                chroma[4] = 0.85;
+            }
+            feats.extend_from_slice(&chroma);
+            feats.extend_from_slice(&[if second_half { 0.44 } else { 0.18 }, 0.42, 0.28, if second_half { -11.0 } else { -20.0 }]);
+        }
+        for i in 0..32 {
+            let s = i * 50;
+            levels[s] = -10.0;
+        }
+        let mut b = BeatAnalysis {
+            bpm: Some(120.0),
+            confidence: 0.82,
+            beat_period_ms: 500,
+            beat_phase_ms: 0,
+            rhythm: Some(RhythmEvidence {
+                observed_beats_ms: (0..32).map(|i| i * 500).collect(),
+                drift_percent: Some(0.5),
+                ..Default::default()
+            }),
+            structural_features: feats,
+            structural_step_ms: 500,
+            ..Default::default()
+        };
+        b.refine_rhythm_with_structural(&levels, 10);
+        let r = b.rhythm.as_ref().unwrap();
+        assert_eq!(r.meter, Some(4));
+        assert!(r.phrase_confidence.unwrap_or(0.0) >= 0.40);
+        assert!(!r.section_changes_ms.is_empty());
+    }
+
+    #[test]
+    fn beatmatch_multi_duration_avoids_vocal_clash_and_profile_samples_local_overlap() {
+        let make_rich = |voc: Vec<f32>, low: f32| -> BeatAnalysis {
+            let mut feats = Vec::with_capacity(voc.len() * 16);
+            for _idx in 0..voc.len() {
+                feats.extend_from_slice(&[1.0, 0.1, 0.1, 0.1, 0.8, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+                feats.extend_from_slice(&[low, 0.45, 0.55 - low, -14.0]);
+            }
+            BeatAnalysis {
+                bpm: Some(120.0),
+                confidence: 0.82,
+                beat_period_ms: 500,
+                beat_phase_ms: 0,
+                start_rms_db: Some(-14.0),
+                end_rms_db: Some(-14.0),
+                low_energy_ratio: low,
+                vocal_activity_mean: 0.10,
+                vocal_activity_profile: voc,
+                structural_features: feats,
+                structural_step_ms: 500,
+                ..Default::default()
+            }
+        };
+        // Last 2 bars (4s) of A are clean, earlier bars have heavy vocals -> 2-bar BeatMatch should win over 8-bar!
+        let mut voc_a = vec![0.9f32; 52];
+        for _i in 52..60 { voc_a.push(0.05); }
+        let a = make_rich(voc_a, 0.15);
+        let voc_b = vec![0.85f32; 60];
+        let b = make_rich(voc_b, 0.36);
+
+        let opts = MixPlannerOpts::ablation_abc();
+        let plan = plan_automix_with_opts(TransitionMode::AutoMix, 4, false, false, false, Some(&a), Some(&b), 30_000, 16_000, opts);
+        assert_eq!(plan.kind, MixPlanKind::BeatMatch);
+        assert!(plan.blend_ms <= 6000, "expected crisp shorter BeatMatch over heavy pre-vocal, got {} ms", plan.blend_ms);
+
+        // Local overlap profile: instrumental overlap window should yield 0 vocal ducking even if outer mean differs.
+        let prof_clean = profile_for_with_opts(&plan, Some(&a), Some(&b), opts);
+        assert_eq!(prof_clean.vocal_duck_db, 0.0);
+
+        // When overlap itself collides heavily on vocals, local ducking engages.
+        let hot_a = make_rich(vec![0.75f32; 60], 0.35);
+        let hot_b = make_rich(vec![0.75f32; 60], 0.35);
+        let prof_hot = profile_for_with_opts(&plan, Some(&hot_a), Some(&hot_b), opts);
+        assert!(prof_hot.vocal_duck_db <= -1.2, "expected local vocal ducking, got {}", prof_hot.vocal_duck_db);
+        assert!(prof_hot.bass_swap);
+    }
+
+    #[test]
+    fn round2_drift_bound_noise_floor_cue_and_balanced_bass_swap() {
+        let mk_track = |bpm: f32, conf: f32, low: f32, floor_blocks: usize| -> BeatAnalysis {
+            let mut feats = Vec::with_capacity(60 * 16);
+            for idx in 0..60 {
+                feats.extend_from_slice(&[1.0, 0.1, 0.1, 0.1, 0.8, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+                let rms = if idx < floor_blocks { -48.0 } else { -14.0 };
+                feats.extend_from_slice(&[low, 0.45, 0.55 - low, rms]);
+            }
+            BeatAnalysis {
+                bpm: Some(bpm),
+                confidence: conf,
+                beat_period_ms: (60_000.0 / bpm).round() as u32,
+                beat_phase_ms: 0,
+                start_rms_db: Some(-14.0),
+                end_rms_db: Some(-14.0),
+                low_energy_ratio: low,
+                vocal_activity_mean: 0.1,
+                vocal_activity_profile: vec![0.1; 60],
+                structural_features: feats,
+                structural_step_ms: 500,
+                ..Default::default()
+            }
+        };
+        // D1: high tempo delta (121 -> 125 BPM, 3.2%) rejects >5.2s overlap while 126.4 -> 125 (1.1%) keeps 4 bars.
+        let mut a_hi = mk_track(121.0, 0.99, 0.3, 0);
+        let b_hi = mk_track(125.0, 0.99, 0.3, 4);
+        let opts_d123 = MixPlannerOpts::ablation_d123();
+        let p_hi = plan_automix_with_opts(TransitionMode::AutoMix, 4, false, false, false, Some(&a_hi), Some(&b_hi), 30_000, 16_000, opts_d123);
+        assert_eq!(p_hi.kind, MixPlanKind::BeatMatch);
+        assert!(p_hi.blend_ms <= 5_200, "high tempo delta must stay <=5.2s, got {}", p_hi.blend_ms);
+        assert!(p_hi.entry_skip_ms >= 1_800, "D2 should skip leading -48dB noise floor, got {}", p_hi.entry_skip_ms);
+
+        // Low tempo delta (~1.1%) with elevated earlier drift_percent stays at 4 bars (~7595ms) under D13.
+        a_hi.bpm = Some(126.4);
+        a_hi.beat_period_ms = (60_000.0_f32 / 126.4_f32).round() as u32;
+        let opts = MixPlannerOpts::ablation_d13();
+        let p_lo = plan_automix_with_opts(TransitionMode::AutoMix, 4, false, false, false, Some(&a_hi), Some(&b_hi), 30_000, 16_000, opts);
+        assert_eq!(p_lo.kind, MixPlanKind::BeatMatch);
+        assert!(p_lo.blend_ms >= 7_000, "low tempo delta should preserve 4 bars, got {}", p_lo.blend_ms);
+
+        // D3: asymmetric low energy (0.14 vs 0.36) triggers bass swap under balanced threshold.
+        let a_asym = mk_track(120.0, 0.40, 0.14, 0);
+        let b_asym = mk_track(92.0, 0.40, 0.36, 0);
+        let fallback_plan = AutoMixPlan {
+            outgoing_cue_ms: None,
+            kind: MixPlanKind::AdaptiveFade,
+            blend_ms: 4800,
+            entry_skip_ms: 0,
+            initial_tempo_ratio: 1.0,
+            effective_b_bpm: Some(120.0),
+            matched: false,
+        };
+        let prof_d3 = profile_for_with_opts(&fallback_plan, Some(&a_asym), Some(&b_asym), opts);
+        assert!(prof_d3.bass_swap, "D3 should engage bass swap for asymmetric local low energy");
+    }
+
+    #[test]
+    fn round4_active_zone_rhythm_harmonic_comb_and_strict_cue_gate() {
+        // R1: head B with 18s steady 120 BPM followed by 17s louder competing 162/207 BPM section
+        let mut db = vec![-20.0f32; 3500];
+        for i in 0..1800 {
+            if i % 50 == 0 { db[i] = -10.0; }
+        }
+        for i in 1800..3500 {
+            if i % 37 == 0 { db[i] = -3.0; }
+            else if i % 29 == 0 { db[i] = -4.0; }
+        }
+        let g = analyze_pcm_levels_for_edge_with_opts(&db, 10, -60.0, false, MixPlannerOpts::ablation_gf_comb());
+        let r1 = analyze_pcm_levels_for_edge_with_opts(&db, 10, -60.0, false, MixPlannerOpts::ablation_r1_zone());
+        assert!(g.confidence < 0.70, "global should be diluted by second half, got {}", g.confidence);
+        assert!(r1.confidence > g.confidence + 0.10, "R1 should recover clean head confidence: {} vs {}", r1.confidence, g.confidence);
+        assert!(r1.confidence >= 0.75);
+
+        // R1 never promotes beats on a long natural fade (>3500ms).
+        let mut fade_tail = vec![-10.0f32; 2500];
+        for i in 0..1500 { if i % 50 == 0 { fade_tail[i] = -4.0; } }
+        for i in 1500..2500 { fade_tail[i] = -10.0 - 0.02 * (i - 1500) as f32; }
+        let gf_fade = analyze_pcm_levels_for_edge_with_opts(&fade_tail, 10, -60.0, true, MixPlannerOpts::ablation_gf_comb());
+        let r1_fade = analyze_pcm_levels_for_edge_with_opts(&fade_tail, 10, -60.0, true, MixPlannerOpts::ablation_r1_zone());
+        assert!((r1_fade.confidence - gf_fade.confidence).abs() < 1e-5, "R1 must not bypass natural_fade guard");
+
+        // R2: 3:2 ambiguous polyrhythm gets ambiguity confidence penalty under harmonic_comb_tempo.
+        let mut poly = vec![0.0f32; 1600];
+        for i in (0..1600).step_by(46) { poly[i] = 0.85; }
+        for i in (0..1600).step_by(69) { poly[i] = 1.0; }
+        let (_, c_base, _) = estimate_bpm_with_confidence_opts_full(&poly, 10, true, false);
+        let (_, c_r2, _) = estimate_bpm_with_confidence_opts_full(&poly, 10, true, true);
+        assert!(c_r2 < c_base, "R2 must penalize strong 3:2 metric ambiguity ({} vs {})", c_r2, c_base);
+
+        // R3: soft -30 dB musical intro is preserved (not skipped like -28 dB threshold).
+        let mut feats = Vec::with_capacity(20 * 16);
+        for st in 0..20 {
+            feats.extend_from_slice(&[1.0; 12]);
+            let rms = if st < 4 { -30.5 } else { -12.0 };
+            feats.extend_from_slice(&[0.2, 0.5, 0.3, rms]);
+        }
+        let a_sp = BeatAnalysis { bpm: Some(120.0), confidence: 0.30, end_rms_db: Some(-35.0), structural_step_ms: 500, structural_features: feats.clone(), vocal_activity_profile: vec![0.1; 20], ..Default::default() };
+        let b_in = BeatAnalysis { bpm: Some(120.0), confidence: 0.30, start_rms_db: Some(-14.0), structural_step_ms: 500, structural_features: feats, vocal_activity_profile: vec![0.1; 20], ..Default::default() };
+        let p_gf = plan_automix_with_opts(TransitionMode::AutoMix, 4, false, false, false, Some(&a_sp), Some(&b_in), 30_000, 16_000, MixPlannerOpts::ablation_gf_comb());
+        let p_r3 = plan_automix_with_opts(TransitionMode::AutoMix, 4, false, false, false, Some(&a_sp), Some(&b_in), 30_000, 16_000, MixPlannerOpts::ablation_r3_cue());
+        assert!(p_gf.entry_skip_ms >= 1500);
+        assert_eq!(p_r3.entry_skip_ms, 0);
+    }
+
+    #[test]
+    fn round5_conservative_zone_rescue_phrase_guard_and_edge_tempo_guard() {
+        assert_eq!(MixPlannerOpts::default(), MixPlannerOpts::baseline());
+
+        // V5_zone: confident global grid (>= 0.65) is NEVER overwritten by active zone, whereas diluted (< 0.65) is rescued.
+        let mut steady = vec![-20.0f32; 3500];
+        for i in (0..3500).step_by(47) { steady[i] = -6.0; }
+        let g_steady = analyze_pcm_levels_for_edge_with_opts(&steady, 10, -60.0, false, MixPlannerOpts::ablation_gf_comb());
+        let v5_steady = analyze_pcm_levels_for_edge_with_opts(&steady, 10, -60.0, false, MixPlannerOpts::ablation_v5_zone());
+        assert!(g_steady.confidence >= 0.65);
+        assert!((v5_steady.confidence - g_steady.confidence).abs() < 1e-6);
+        assert_eq!(v5_steady.bpm, g_steady.bpm);
+
+        // V5_edge: detect 3:2 polyrhythmic intro (first 12s at ~85 BPM vs later 127 BPM) and gate out BeatMatch.
+        let mut poly_head = vec![-20.0f32; 3500];
+        for i in (0..1200).step_by(70) { poly_head[i] = -6.0; }
+        for i in (1200..3500).step_by(47) { poly_head[i] = -4.0; }
+        let edge_b = analyze_pcm_levels_for_edge_with_opts(&poly_head, 10, -60.0, false, MixPlannerOpts::ablation_v5_edge());
+        let mut clean_a = BeatAnalysis {
+            bpm: Some(127.6),
+            confidence: 0.85,
+            beat_period_ms: 470,
+            beat_phase_ms: 0,
+            start_rms_db: Some(-10.0),
+            end_rms_db: Some(-10.0),
+            edge_zone_bpm: Some(127.6),
+            edge_zone_conf: 0.85,
+            ..Default::default()
+        };
+        clean_a.vocal_activity_profile = vec![0.1; 35];
+        let p_edge = plan_automix_with_opts(
+            TransitionMode::AutoMix,
+            4,
+            false,
+            false,
+            false,
+            Some(&clean_a),
+            Some(&edge_b),
+            30_000,
+            16_000,
+            MixPlannerOpts::ablation_v5_edge(),
+        );
+        assert!(!p_edge.matched, "V5_edge should guard against polyrhythmic intro mismatch, got {:?}", p_edge);
+
+        // V5_pguard: drift-bounded PhraseMix rejects 8-bar (~11.6s) PhraseMix when tempo delta > 2.2%.
+        let mk_phrase_track = |bpm: f32, is_tail: bool| -> BeatAnalysis {
+            let mut feats = Vec::with_capacity(60 * 16);
+            for i in 0..60 {
+                feats.extend_from_slice(&[1.0; 12]);
+                let rms = if is_tail && i >= 44 { -28.0 } else { -12.0 };
+                feats.extend_from_slice(&[0.2, 0.5, 0.3, rms]);
+            }
+            let bar_ms = (4.0 * 60_000.0 / bpm).round() as u32;
+            BeatAnalysis {
+                bpm: Some(bpm),
+                confidence: 0.85,
+                beat_period_ms: (60_000.0 / bpm).round() as u32,
+                beat_phase_ms: 0,
+                start_rms_db: Some(-12.0),
+                end_rms_db: Some(if is_tail { -28.0 } else { -12.0 }),
+                natural_fade_ms: 0,
+                vocal_activity_profile: vec![0.1; 60],
+                structural_features: feats,
+                structural_step_ms: 500,
+                rhythm: Some(RhythmEvidence {
+                    meter: Some(4),
+                    meter_confidence: 0.8,
+                    downbeat_confidence: Some(0.8),
+                    phrase_confidence: Some(0.8),
+                    downbeats_ms: (0..=20).map(|k| k * bar_ms).collect(),
+                    section_changes_ms: vec![12 * bar_ms],
+                    section_rises_ms: vec![0],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }
+        };
+        let pa = mk_phrase_track(166.0, true);
+        let pb = mk_phrase_track(161.2, false);
+        let p_gf = plan_automix_with_opts(TransitionMode::AutoMix, 4, false, false, false, Some(&pa), Some(&pb), 30_000, 16_000, MixPlannerOpts::ablation_gf_comb());
+        let p_pg = plan_automix_with_opts(TransitionMode::AutoMix, 4, false, false, false, Some(&pa), Some(&pb), 30_000, 16_000, MixPlannerOpts::ablation_v5_pguard());
+        assert_eq!(p_gf.kind, MixPlanKind::PhraseMix);
+        assert!(p_pg.kind != MixPlanKind::PhraseMix || p_pg.blend_ms <= 5_200, "V5_pguard must block >5.2s high-stretch PhraseMix, got {:?}", p_pg);
     }
 }

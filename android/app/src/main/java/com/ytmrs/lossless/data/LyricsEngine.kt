@@ -2,60 +2,103 @@ package com.ytmrs.lossless.data
 
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.put
+import okhttp3.FormBody
+import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import java.io.File
 import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
 import java.text.Normalizer
+import java.util.concurrent.TimeUnit
 import kotlin.math.abs
 
-class LyricsEngine(private val http: OkHttpClient) {
+class LyricsEngine(
+    private val http: OkHttpClient,
+    private val ytm: YtmEngine? = null,
+    private val cacheDir: File? = null
+) {
     private val json = Json {
         ignoreUnknownKeys = true
         isLenient = true
     }
 
-    suspend fun fetch(track: TrackItem): LyricsResponse = withContext(Dispatchers.IO) {
+    private val fastHttp = http.newBuilder()
+        .connectTimeout(4, TimeUnit.SECONDS)
+        .readTimeout(6, TimeUnit.SECONDS)
+        .build()
+
+    private val bundleCache = LinkedHashMap<String, LyricsBundle>(32, 0.75f, true)
+    private val translationCache = LinkedHashMap<String, Map<String, String>>(48, 0.75f, true)
+
+    suspend fun fetch(track: TrackItem): LyricsResponse =
+        fetchAll(track, AppSettings()).selected
+
+    suspend fun fetchAll(
+        track: TrackItem,
+        settings: AppSettings,
+        pinnedSource: LyricSourceId? = null
+    ): LyricsBundle = withContext(Dispatchers.IO) {
         val cleanTitle = stripFeat(cleanTitleForSearch(track.title))
         val cleanArtist = track.artist.split(",", "&", "feat.", "ft.", " và ").firstOrNull()?.trim().orEmpty()
-        if (cleanTitle.isBlank()) return@withContext LyricsResponse()
+        if (cleanTitle.isBlank()) return@withContext LyricsBundle()
 
-        coroutineScope {
-            val unisonJob = async { withTimeoutOrNull(4500L) { fetchUnison(track, cleanTitle, cleanArtist) } }
-            val neteaseJob = async { withTimeoutOrNull(4500L) { fetchNetease(track, cleanTitle, cleanArtist) } }
-            val lrclibJob = async { withTimeoutOrNull(4500L) { fetchLrclib(track, cleanTitle, cleanArtist) } }
-
-            val candidates = listOfNotNull(
-                unisonJob.await(),
-                neteaseJob.await(),
-                lrclibJob.await()
-            ).filter { it.lines.isNotEmpty() || !it.plain.isNullOrBlank() }
-
-            if (candidates.isEmpty()) return@coroutineScope LyricsResponse()
-
-            // Prioritize: Word-synced > Line-synced > Unsynced, then Unison > NetEase > LRCLIB
-            candidates.maxByOrNull { resp ->
-                val tierScore = when {
-                    resp.isWordSynced && resp.lines.any { !it.instrumental } -> 300
-                    resp.lines.any { !it.instrumental && it.startMs > 0L } -> 200
-                    else -> 100
+        val order = (settings.lyricsSourceOrder.distinct() + LyricSourceId.entries).distinct()
+        val enabled = order.filter { it !in settings.disabledLyricsSources }.ifEmpty { order }
+        val cacheKey = "${track.id}|${enabled.joinToString(",") { it.key }}"
+        val cached = synchronized(bundleCache) { bundleCache[cacheKey] }
+        val available = if (cached != null) {
+            cached.available
+        } else {
+            val fetchedMap = coroutineScope {
+                enabled.map { src ->
+                    src to async {
+                        withTimeoutOrNull(3200L) {
+                            when (src) {
+                                LyricSourceId.UNISON -> fetchUnison(track, cleanTitle, cleanArtist)
+                                LyricSourceId.NETEASE -> fetchNetease(track, cleanTitle, cleanArtist)
+                                LyricSourceId.LRCLIB -> fetchLrclib(track, cleanTitle, cleanArtist)
+                                LyricSourceId.YOUTUBE -> fetchYoutube(track)
+                            }
+                        }
+                    }
+                }.mapNotNull { (src, job) ->
+                    val resp = job.await()
+                        ?.takeIf { it.lines.isNotEmpty() || !it.plain.isNullOrBlank() }
+                        ?.let { if (it.sourceId == null) it.copy(sourceId = src) else it }
+                    resp?.let { src to it }
+                }.toMap()
+            }
+            val ordered = enabled.mapNotNull { fetchedMap[it] }
+            if (ordered.isNotEmpty()) {
+                synchronized(bundleCache) {
+                    bundleCache[cacheKey] = LyricsBundle(selected = ordered.first(), available = ordered)
+                    while (bundleCache.size > 32) bundleCache.remove(bundleCache.keys.first())
                 }
-                val providerBias = when {
-                    resp.source?.startsWith("Unison") == true -> 30
-                    resp.source?.startsWith("NetEase") == true -> 20
-                    else -> 10
-                }
-                tierScore + providerBias
-            } ?: LyricsResponse()
+            }
+            ordered
         }
+
+        if (available.isEmpty()) return@withContext LyricsBundle()
+        val selected = pinnedSource?.let { pin -> available.firstOrNull { it.sourceId == pin } }
+            ?: available.first()
+        LyricsBundle(selected = selected, available = available)
     }
 
     private fun fetchUnison(track: TrackItem, cleanTitle: String, cleanArtist: String): LyricsResponse? {
@@ -85,7 +128,8 @@ class LyricsEngine(private val http: OkHttpClient) {
                     lines = parsed,
                     plain = parsed.filter { !it.instrumental }.joinToString("\n") { it.text }.takeIf { it.isNotBlank() },
                     source = if (wordSynced) "Unison · Word-Sync" else "Unison",
-                    isWordSynced = wordSynced
+                    isWordSynced = wordSynced,
+                    sourceId = LyricSourceId.UNISON
                 )
             }
             "lrc" -> {
@@ -94,10 +138,11 @@ class LyricsEngine(private val http: OkHttpClient) {
                     lines = lines,
                     plain = lines.filter { !it.instrumental }.joinToString("\n") { it.text }.takeIf { it.isNotBlank() },
                     source = "Unison",
-                    isWordSynced = false
+                    isWordSynced = false,
+                    sourceId = LyricSourceId.UNISON
                 )
             }
-            "plain" -> LyricsResponse(plain = raw, source = "Unison")
+            "plain" -> LyricsResponse(plain = raw, source = "Unison", sourceId = LyricSourceId.UNISON)
             else -> null
         }
     }
@@ -162,7 +207,8 @@ class LyricsEngine(private val http: OkHttpClient) {
                     lines = yrcLines,
                     plain = yrcLines.filter { !it.instrumental }.joinToString("\n") { it.text },
                     source = "NetEase · Word-Sync",
-                    isWordSynced = true
+                    isWordSynced = true,
+                    sourceId = LyricSourceId.NETEASE
                 )
             }
         }
@@ -173,7 +219,8 @@ class LyricsEngine(private val http: OkHttpClient) {
                     lines = lines,
                     plain = lines.filter { !it.instrumental }.joinToString("\n") { it.text },
                     source = "NetEase",
-                    isWordSynced = false
+                    isWordSynced = false,
+                    sourceId = LyricSourceId.NETEASE
                 )
             }
         }
@@ -224,7 +271,19 @@ class LyricsEngine(private val http: OkHttpClient) {
             lines = lines,
             plain = plain ?: lines.filter { !it.instrumental }.takeIf { it.isNotEmpty() }?.joinToString("\n") { it.text },
             source = "LRCLIB",
-            isWordSynced = false
+            isWordSynced = false,
+            sourceId = LyricSourceId.LRCLIB
+        )
+    }
+
+    private suspend fun fetchYoutube(track: TrackItem): LyricsResponse? {
+        if (track.isSpotify || track.id.isBlank() || ytm == null) return null
+        val plain = ytm.fetchLyrics(track.id) ?: return null
+        return LyricsResponse(
+            plain = plain,
+            source = "YouTube Music",
+            isWordSynced = false,
+            sourceId = LyricSourceId.YOUTUBE
         )
     }
 
@@ -288,37 +347,166 @@ class LyricsEngine(private val http: OkHttpClient) {
             .replace(Regex("""\s+"""), " ")
             .trim()
 
-    suspend fun translateLines(lines: List<LyricLine>, targetLang: String): List<LyricLine> =
-        withContext(Dispatchers.IO) {
-            if (lines.isEmpty() || targetLang == "off") return@withContext lines
-            val sungIndices = lines.indices.filter { !lines[it].instrumental && lines[it].text.isNotBlank() }
-            if (sungIndices.isEmpty()) return@withContext lines
-
-            val translatedMap = HashMap<Int, String?>()
-            for (chunk in sungIndices.chunked(18)) {
-                val joined = chunk.joinToString("\n") { lines[it].text }
-                val batch = requestTranslateBatch(joined, targetLang, chunk.size)
-                chunk.forEachIndexed { pos, lineIdx ->
-                    translatedMap[lineIdx] = batch.getOrNull(pos)
-                }
-            }
-            lines.mapIndexed { idx, line ->
-                val tr = translatedMap[idx]?.takeIf {
-                    !it.isNullOrBlank() && !it.equals(line.text, ignoreCase = true)
+    suspend fun translateLines(
+        lines: List<LyricLine>,
+        targetLang: String,
+        cacheKey: String = ""
+    ): List<LyricLine> = withContext(Dispatchers.IO) {
+        if (lines.isEmpty() || targetLang == "off") return@withContext lines
+        val sungTexts = lines.filter { !it.instrumental && it.text.isNotBlank() }.map { it.text.trim() }
+        if (sungTexts.isEmpty()) return@withContext lines
+        val map = translateTextMap(sungTexts, targetLang, cacheKey)
+        lines.map { line ->
+            if (line.instrumental || line.text.isBlank()) line
+            else {
+                val tr = map[line.text.trim()]?.takeIf {
+                    it.isNotBlank() && !it.equals(line.text.trim(), ignoreCase = true)
                 }
                 line.copy(translation = tr)
             }
         }
+    }
 
-    private fun requestTranslateBatch(text: String, targetLang: String, expectedCount: Int): List<String?> {
-        val url =
-            "https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=${enc(targetLang)}&dt=t&q=${enc(text)}"
+    suspend fun translatePlain(
+        plain: String,
+        targetLang: String,
+        cacheKey: String = ""
+    ): String? = withContext(Dispatchers.IO) {
+        if (plain.isBlank() || targetLang == "off") return@withContext null
+        val rawLines = plain.lines()
+        val nonEmpty = rawLines.map { it.trim() }.filter { it.isNotEmpty() && it != "♪" }
+        if (nonEmpty.isEmpty()) return@withContext null
+        val map = translateTextMap(nonEmpty, targetLang, "${cacheKey}_plain")
+        if (map.isEmpty()) return@withContext null
+        rawLines.joinToString("\n") { raw ->
+            val t = raw.trim()
+            if (t.isEmpty() || t == "♪") ""
+            else map[t]?.takeIf { !it.equals(t, ignoreCase = true) }.orEmpty()
+        }
+    }
+
+    private suspend fun translateTextMap(
+        sourceLines: List<String>,
+        targetLang: String,
+        cacheKey: String
+    ): Map<String, String> {
+        val uniq = sourceLines.map { it.trim() }.filter { it.isNotEmpty() && it != "♪" }.distinct()
+        if (uniq.isEmpty()) return emptyMap()
+
+        val fullKey = if (cacheKey.isNotBlank()) "${cacheKey}_${targetLang}_${uniq.joinToString("\n").hashCode()}" else ""
+        if (fullKey.isNotEmpty()) {
+            synchronized(translationCache) { translationCache[fullKey] }?.let { return it }
+            readDiskTranslationCache(fullKey)?.let { cached ->
+                synchronized(translationCache) {
+                    translationCache[fullKey] = cached
+                    while (translationCache.size > 48) translationCache.remove(translationCache.keys.first())
+                }
+                return cached
+            }
+        }
+
+        val out = LinkedHashMap<String, String>(uniq.size)
+
+        // 1. Unison translate endpoint first (fast single request, matches PC src/translate.rs)
+        val unisonRes = requestUnisonTranslate(uniq, targetLang)
+        if (unisonRes != null && unisonRes.size == uniq.size) {
+            for (i in uniq.indices) {
+                val tr = unisonRes[i]?.trim()
+                if (!tr.isNullOrEmpty() && !tr.equals(uniq[i], ignoreCase = true)) {
+                    out[uniq[i]] = tr
+                }
+            }
+        }
+
+        // 2. Parallel Google Translate POST batches for any remaining lines
+        val missing = uniq.filter { it !in out }
+        if (missing.isNotEmpty()) {
+            val ordered = missing.sortedBy { !hasNonLatin(it) }
+            val batches = ordered.chunked(40)
+            val results = coroutineScope {
+                batches.map { batch ->
+                    async { batch to requestGoogleTranslateBatch(batch, targetLang) }
+                }.awaitAll()
+            }
+            for ((batch, translated) in results) {
+                batch.forEachIndexed { idx, src ->
+                    val tr = translated.getOrNull(idx)?.trim()
+                    if (!tr.isNullOrEmpty() && !tr.equals(src, ignoreCase = true)) {
+                        out[src] = tr
+                    }
+                }
+            }
+        }
+
+        if (fullKey.isNotEmpty() && out.isNotEmpty()) {
+            synchronized(translationCache) {
+                translationCache[fullKey] = out
+                while (translationCache.size > 48) translationCache.remove(translationCache.keys.first())
+            }
+            writeDiskTranslationCache(fullKey, out)
+        }
+        return out
+    }
+
+    private fun requestUnisonTranslate(lines: List<String>, targetLang: String): List<String?>? {
+        val bodyJson = buildJsonObject {
+            put("lines", buildJsonArray { lines.forEach { add(JsonPrimitive(it)) } })
+            put("to", targetLang)
+        }.toString()
         val req = Request.Builder()
-            .url(url)
+            .url("https://unison.betterlyrics.org/translate")
+            .post(bodyJson.toRequestBody("application/json; charset=utf-8".toMediaType()))
             .header("User-Agent", YtmEngine.VISIONOS_UA)
             .build()
-        val full = runCatching {
-            http.newCall(req).execute().use { resp ->
+        return runCatching {
+            fastHttp.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@use null
+                val raw = resp.body?.string() ?: return@use null
+                val root = json.parseToJsonElement(raw).objOrNull ?: return@use null
+                val rows = root["lines"]?.arrOrNull ?: return@use null
+                if (rows.size != lines.size) return@use null
+                rows.map { rowEl ->
+                    val r = rowEl.objOrNull
+                    val needed = r?.get("needsTranslation")?.primOrNull?.booleanOrNull ?: true
+                    if (!needed) null
+                    else r?.get("translation")?.primOrNull?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+                }
+            }
+        }.getOrNull()
+    }
+
+    private fun requestGoogleTranslateBatch(lines: List<String>, targetLang: String): List<String?> {
+        if (lines.isEmpty()) return emptyList()
+        val sep = "\n\n;\n\n"
+        val joined = lines.joinToString(sep)
+        val endpoints = listOf(
+            "https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=${enc(targetLang)}&dt=t",
+            "https://clients5.google.com/translate_a/single?client=dict-chrome-ex&sl=auto&tl=${enc(targetLang)}&dt=t"
+        )
+        for (url in endpoints) {
+            val full = callGoogleTranslatePost(url, joined) ?: continue
+            val parts = splitBatchResponse(full, sep, lines.size)
+            if (parts != null) return parts
+            // Fallback with newline separator if Google merged the semicolon divider
+            if (lines.size > 1) {
+                val nlFull = callGoogleTranslatePost(url, lines.joinToString("\n"))
+                if (nlFull != null) {
+                    val nlParts = nlFull.split("\n").map { it.trim() }.filter { it.isNotEmpty() }
+                    if (nlParts.size == lines.size) return nlParts
+                }
+            }
+        }
+        return List(lines.size) { null }
+    }
+
+    private fun callGoogleTranslatePost(url: String, text: String): String? {
+        val req = Request.Builder()
+            .url(url)
+            .post(FormBody.Builder().add("q", text).build())
+            .header("User-Agent", YtmEngine.VISIONOS_UA)
+            .build()
+        return runCatching {
+            fastHttp.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) return@use null
                 val raw = resp.body?.string() ?: return@use null
                 val root = json.parseToJsonElement(raw).arrOrNull ?: return@use null
@@ -327,10 +515,41 @@ class LyricsEngine(private val http: OkHttpClient) {
                     (seg as? JsonArray)?.firstOrNull()?.primOrNull?.contentOrNull
                 }.joinToString("")
             }
-        }.getOrNull() ?: return List(expectedCount) { null }
+        }.getOrNull()
+    }
 
-        val split = full.split("\n")
-        return List(expectedCount) { i -> split.getOrNull(i)?.trim() }
+    private fun splitBatchResponse(text: String, sep: String, expectedCount: Int): List<String?>? {
+        if (expectedCount == 1) return listOf(text.trim())
+        val bySep = text.split(sep).map { it.trim() }
+        if (bySep.size == expectedCount) return bySep
+        val bySemi = text.split(';').map { it.trim() }.filter { it.isNotEmpty() }
+        if (bySemi.size == expectedCount) return bySemi
+        val byNl = text.lines().map { it.trim() }.filter { it.isNotEmpty() }
+        if (byNl.size == expectedCount) return byNl
+        return null
+    }
+
+    private fun hasNonLatin(s: String): Boolean = s.any { c ->
+        c.isLetter() && c.code !in 0x0000..0x024F && c.code !in 0x1E00..0x1EFF
+    }
+
+    private fun diskTranslationFile(key: String): File? {
+        val dir = cacheDir ?: return null
+        val safe = key.map { if (it.isLetterOrDigit() || it == '-' || it == '_') it else '_' }.joinToString("")
+        return File(File(dir, "lyrics_translations"), "$safe.json")
+    }
+
+    private fun readDiskTranslationCache(key: String): Map<String, String>? {
+        val f = diskTranslationFile(key)?.takeIf { it.isFile } ?: return null
+        return runCatching { json.decodeFromString<Map<String, String>>(f.readText()) }.getOrNull()
+    }
+
+    private fun writeDiskTranslationCache(key: String, map: Map<String, String>) {
+        val f = diskTranslationFile(key) ?: return
+        runCatching {
+            f.parentFile?.mkdirs()
+            f.writeText(json.encodeToString(map))
+        }
     }
 
     private fun enc(s: String): String = URLEncoder.encode(s, StandardCharsets.UTF_8.toString())

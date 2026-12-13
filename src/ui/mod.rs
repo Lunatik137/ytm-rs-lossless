@@ -315,7 +315,9 @@ pub enum Action {
     /// Download an album or playlist (fetched whole when the songs are `None`), or a
     /// selection (no target), by its name.
     DownloadMany(Option<Target>, String, Option<Vec<Track>>),
-    /// Stop a download of many songs, by its `DownloadRun::key`.
+    /// Open the download page and expand this group.
+    ViewDownload(String),
+    /// Ask before dropping songs still waiting in this group.
     CancelDownload(String),
     /// Keep a playlist downloaded (its songs, and those that join it), or stop.
     KeepDownloaded(String, bool),
@@ -367,6 +369,7 @@ enum Dialog {
     ConfirmDeleteUpload { entity: String, title: String },
     /// Clearing the cache (Settings › Storage), asked about first.
     ConfirmClearCache,
+    ConfirmCancelDownload { key: String },
     /// An add YouTube Music refused, as some of `tracks` are in the playlist already:
     /// add them anyway, skip those, or not. `duplicates` names them, by title, when known.
     ConfirmAddDuplicates { playlist_id: String, playlist_title: String, tracks: Vec<Track>, duplicates: Vec<String> },
@@ -603,10 +606,13 @@ pub struct App {
     downloads_seen: usize,
     offline_playlists: offline_playlists::Snapshots,
     offline_playlist_scope: Option<(String, String)>,
+    recent_playlists: Vec<String>,
     offline_playlist: Option<String>,
     offline_play_pending: Option<offline_playlists::PendingPlay>,
     /// Albums, playlists and selections downloading now.
     download_runs: Vec<crate::backend::DownloadRun>,
+    recent_download_runs: Vec<crate::backend::DownloadRun>,
+    download_focus: Option<String>,
     /// Songs a playlist kept downloaded couldn't download as it caught up, this session:
     /// said once, not each time it tries them again.
     kept_failed: HashSet<String>,
@@ -1212,9 +1218,12 @@ impl App {
             downloads_seen: 0,
             offline_playlists,
             offline_playlist_scope,
+            recent_playlists: get("recent_playlists").and_then(|value| serde_json::from_str(&value).ok()).unwrap_or_default(),
             offline_playlist: None,
             offline_play_pending: None,
             download_runs: Vec::new(),
+            recent_download_runs: Vec::new(),
+            download_focus: None,
             kept_failed: HashSet::new(),
             all_downloaded: HashMap::new(),
             picked_uploads: Default::default(),
@@ -1725,13 +1734,13 @@ impl App {
         match self.platform {
             Platform::YouTube => {
                 self.yt_search_text = self.search_text.clone();
-                if !matches!(self.page, Page::Settings | Page::Transfer) {
+                if !matches!(self.page, Page::Settings | Page::Transfer | Page::Library(LibTab::Downloads)) {
                     self.yt_last_page = self.page.clone();
                 }
             }
             Platform::Spotify => {
                 self.sp_search_text = self.search_text.clone();
-                if !matches!(self.page, Page::Settings | Page::Transfer) {
+                if !matches!(self.page, Page::Settings | Page::Transfer | Page::Library(LibTab::Downloads)) {
                     self.sp_last_page = self.page.clone();
                 }
             }
@@ -1789,11 +1798,11 @@ impl App {
                     self.spotify_ui.record_search(q);
                 }
             }
+            Page::Library(LibTab::Downloads) | Page::Settings | Page::Transfer => {}
             Page::Home | Page::Explore | Page::Mood(_) | Page::Library(_) | Page::Search(_) | Page::Album(_) | Page::Playlist(_) | Page::Artist(_) | Page::Jam => {
                 self.platform = Platform::YouTube;
                 self.yt_last_page = self.page.clone();
             }
-            Page::Settings | Page::Transfer => {}
         }
         self.offline_play_pending = None;
         self.page_changed = -1.0; // stamped with the frame time on the next pass
@@ -2787,6 +2796,7 @@ impl eframe::App for App {
         storage.set_string("download_format_v", "2".to_owned());
         storage.set_string("download_opus_only", b(crate::downloads::opus_only()));
         storage.set_string("spotify_recent_searches", serde_json::to_string(&self.spotify_ui.recent_searches).unwrap_or_default());
+        storage.set_string("recent_playlists", serde_json::to_string(&self.recent_playlists).unwrap_or_default());
         storage.set_string("output_device", self.destination.key());
         storage.set_string("output_device_name", self.destination_name.clone());
         storage.set_string("language", self.language.clone().unwrap_or_default());

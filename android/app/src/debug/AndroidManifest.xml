@@ -4,6 +4,7 @@
     <application>
         <activity android:name=".MixCaptureActivity" android:exported="true"
             android:taskAffinity="${applicationId}.mixcapture" android:excludeFromRecents="true" />
+        <activity android:name=".RecoveryFixtureActivity" android:exported="true" />
         <service android:name=".MixCaptureService" android:foregroundServiceType="mediaProjection"
             android:exported="false" />
     </application>

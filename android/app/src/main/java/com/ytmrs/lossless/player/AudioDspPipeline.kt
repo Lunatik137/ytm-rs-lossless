@@ -151,8 +151,7 @@ internal class PolyphaseResampler(
 
 /**
  * Zero-allocation pitch-preserving WSOLA time-stretcher.
- * Supports ratio in [0.90, 1.10] (clamped to [0.96, 1.04] in AutoMix) with smooth tempo glide
- * and exact beat-phase tracking.
+ * Handles the user playback speed multiplied by the narrower AutoMix tempo ratio.
  */
 internal class WsolaTimeStretcher(
     val sampleRate: Int,
@@ -199,10 +198,12 @@ internal class WsolaTimeStretcher(
     }
 
     fun setTempoRatio(ratio: Float) {
-        currentRatio = ratio.coerceIn(0.90f, 1.10f)
+        currentRatio = ratio.coerceIn(0.72f, 2.08f)
     }
 
     fun hasBufferedPcm(): Boolean = inFrames > 0 || availableOutputFrames() > 0
+
+    fun hasBufferedInput(): Boolean = inFrames > 0
 
     fun availableInputSpace(): Int = inCap - inFrames
 
@@ -282,23 +283,28 @@ internal class WsolaTimeStretcher(
             var bestStart = localIdeal.coerceIn(minStart, maxStart)
 
             if (maxNeeded <= inFrames && abs(currentRatio - 1.0f) >= 0.001f && idealRefLocal >= 0 && idealRefLocal + halfWin <= inFrames) {
+                var referenceEnergy = 0.0
+                var referenceFrame = 0
+                while (referenceFrame < halfWin) {
+                    val sample = inBuf[(idealRefLocal + referenceFrame) * channels]
+                    referenceEnergy += sample * sample
+                    referenceFrame += 4
+                }
                 var bestCorr = Double.NEGATIVE_INFINITY
-                // Stride by 4 samples for fast correlation search (<0.1 ms per hop).
+                // Use the same sparse correlation grid for every candidate.
                 var cand = minStart
                 while (cand <= maxStart) {
                     var dot = 0.0
-                    var normA = 0.0
                     var normB = 0.0
                     var k = 0
                     while (k < halfWin) {
                         val a = inBuf[(idealRefLocal + k) * channels]
                         val b = inBuf[(cand + k) * channels]
                         dot += a * b
-                        normA += a * a
                         normB += b * b
                         k += 4
                     }
-                    val denom = kotlin.math.sqrt(normA * normB) + 1e-9
+                    val denom = kotlin.math.sqrt(referenceEnergy * normB) + 1e-9
                     val corr = dot / denom
                     if (corr > bestCorr) {
                         bestCorr = corr

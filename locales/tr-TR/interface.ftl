@@ -70,7 +70,6 @@ ui-downloaded = İndirildi
 ui-stopping = Durduruluyor…
 ui-cancel-download = İndirmeyi iptal et
 ui-download-progress = { $total }'nin { $done }'si indiriliyor
-ui-download-count-progress = { $done } / { $total } şarkıları
 ui-all-downloaded = Tüm parçalar bu bilgisayarda
 ui-all-episodes-downloaded = Tüm bölümler bu bilgisayarda
 ui-keep-downloaded = İndirilmiş tut

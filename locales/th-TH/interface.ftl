@@ -70,7 +70,6 @@ ui-downloaded = ดาวน์โหลดแล้ว
 ui-stopping = กำลังหยุด...
 ui-cancel-download = ยกเลิกการดาวน์โหลด
 ui-download-progress = กำลังดาวน์โหลด { $done } ของ { $total }
-ui-download-count-progress = เพลง { $done } ของ { $total }
 ui-all-downloaded = แทร็กทั้งหมดอยู่ในคอมพิวเตอร์เครื่องนี้
 ui-all-episodes-downloaded = ทุกตอนอยู่ในคอมพิวเตอร์เครื่องนี้
 ui-keep-downloaded = คงไว้ที่ดาวน์โหลด

@@ -43,11 +43,12 @@ pub struct SpotifyUiState {
     pub create_desc: String,
     pub create_public: bool,
     pub create_tracks: Vec<String>,
+    pub create_saved_id: Option<String>,
+    pub create_error: Option<String>,
     pub creating: bool,
 
     // Add to Spotify Playlist dialog
     pub add_track_ids: Vec<String>,
-    pub add_track_label: String,
 
     // Per-platform isolated search history & live suggestions
     pub recent_searches: Vec<String>,
@@ -464,13 +465,21 @@ pub fn render_collection(app: &mut App, ui: &mut Ui, id: &str, is_playlist: bool
                 if !col.tracks.is_empty() && pill(ui, crate::tr!("ui-shuffle"), Some(icon::SHUFFLE), false).clicked() {
                     play_spotify_slice(app, &col.tracks, 0, true);
                 }
-                if !col.tracks.is_empty() && pill(ui, crate::tr!("settings-download"), Some(icon::DOWNLOAD), false).clicked() {
+                let download_id = format!("spotify:{}:{}", if col.is_playlist { "playlist" } else { "album" }, col.id);
+                let downloading = app.download_runs.iter().any(|r| r.key == download_id);
+                let label = if downloading { crate::tr!("ui-download-view-progress") } else { crate::tr!("settings-download") };
+                if !col.tracks.is_empty() && !app.spotify_ui.collection_loading && pill(ui, label, Some(icon::DOWNLOAD), false).clicked() {
+                    if downloading {
+                        app.open_download_progress(&download_id);
+                        return;
+                    }
                     let tracks: Vec<Track> = col.tracks.iter().map(|s| {
                         let t = s.to_track();
                         app.backend.remember_track(&t);
                         t
                     }).collect();
-                    app.actions.push(Action::DownloadMany(None, col.title.clone(), Some(tracks)));
+                    let target = if col.is_playlist { Target::Playlist(download_id) } else { Target::Album(download_id) };
+                    app.actions.push(Action::DownloadMany(Some(target), col.title.clone(), Some(tracks)));
                 }
             });
         });
@@ -556,102 +565,120 @@ pub fn render_artist(app: &mut App, ui: &mut Ui, id: &str) {
 }
 
 pub fn render_dialogs(app: &mut App, ctx: &egui::Context) {
-    // 1. Create Spotify Playlist dialog
     if app.spotify_ui.create_open {
-        let mut open = true;
-        egui::Window::new(crate::tr!("spotify-new-playlist"))
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
-            .fixed_size(vec2(380.0, 230.0))
-            .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
-            .show(ctx, |ui| {
-                ui.label(RichText::new(crate::tr!("spotify-playlist-name")).font(theme::semibold(12.5)).color(theme::text()));
-                ui.add(egui::TextEdit::singleline(&mut app.spotify_ui.create_name).desired_width(f32::INFINITY));
-                ui.add_space(8.0);
-                ui.label(RichText::new(crate::tr!("spotify-playlist-desc")).font(theme::semibold(12.5)).color(theme::text()));
-                ui.add(egui::TextEdit::singleline(&mut app.spotify_ui.create_desc).desired_width(f32::INFINITY));
-                ui.add_space(8.0);
-                ui.checkbox(&mut app.spotify_ui.create_public, crate::tr!("spotify-playlist-public"));
+        let id = egui::Id::unique("spotify-create-playlist");
+        widgets::modal_extras(ctx, id);
+        let mut cancel = false;
+        let modal = egui::Modal::new(id).frame(super::notes::surface()).backdrop_color(theme::shade(0.55)).show(ctx, |ui| {
+            ui.set_width(440.0_f32.min(ctx.content_rect().width() - 48.0));
+            egui::Frame::new().inner_margin(20).show(ui, |ui| {
+                let spotify = &mut app.spotify_ui;
+                let new_playlist = spotify.create_saved_id.is_none();
+                ui.label(RichText::new(crate::tr!("spotify-new-playlist")).font(theme::bold(21.0)).color(theme::text()));
+                ui.add_space(16.0);
+                ui.add_enabled_ui(new_playlist && !spotify.creating, |ui| {
+                    super::dialogs::text_field(ui, crate::tr!("spotify-playlist-name"), &mut spotify.create_name, false, crate::tr!("dialog-my-playlist"));
+                    ui.add_space(8.0);
+                    super::dialogs::text_field(ui, crate::tr!("spotify-playlist-desc"), &mut spotify.create_desc, false, crate::tr!("dialog-optional-description"));
+                    ui.add_space(8.0);
+                    ui.checkbox(&mut spotify.create_public, crate::tr!("spotify-playlist-public"));
+                });
+                if let Some(error) = &spotify.create_error {
+                    ui.add_space(8.0);
+                    ui.label(RichText::new(error).color(theme::text_dim()));
+                }
                 ui.add_space(12.0);
-                ui.horizontal(|ui| {
-                    let can_submit = !app.spotify_ui.create_name.trim().is_empty() && !app.spotify_ui.creating;
-                    ui.add_enabled_ui(can_submit, |ui| {
-                        if pill(ui, crate::tr!("ui-create"), None, true).clicked() {
-                            app.spotify_ui.creating = true;
-                            app.backend.request(Req::SpotifyCreatePlaylist {
-                                name: app.spotify_ui.create_name.trim().to_owned(),
-                                description: app.spotify_ui.create_desc.trim().to_owned(),
-                                public: app.spotify_ui.create_public,
-                                tracks: std::mem::take(&mut app.spotify_ui.create_tracks),
-                            });
-                        }
-                    });
-                    if pill(ui, crate::tr!("ui-cancel"), None, false).clicked() {
-                        app.spotify_ui.create_open = false;
-                        app.spotify_ui.create_tracks.clear();
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let can_submit = !spotify.create_name.trim().is_empty() && !spotify.creating;
+                    let label = if new_playlist { crate::tr!("ui-create") } else { crate::tr!("dialog-retry-add") };
+                    if ui.add_enabled_ui(can_submit, |ui| pill(ui, label, None, true).clicked()).inner {
+                        spotify.creating = true;
+                        spotify.create_error = None;
+                        app.backend.request(if let Some(id) = &spotify.create_saved_id {
+                            Req::SpotifyAddToPlaylist { playlist_id: id.clone(), track_ids: spotify.create_tracks.clone() }
+                        } else {
+                            Req::SpotifyCreatePlaylist {
+                                name: spotify.create_name.trim().to_owned(),
+                                description: spotify.create_desc.trim().to_owned(),
+                                public: spotify.create_public,
+                                tracks: spotify.create_tracks.clone(),
+                            }
+                        });
+                    }
+                    cancel = ui.add_enabled_ui(!spotify.creating, |ui| pill(ui, crate::tr!("ui-cancel"), None, false).clicked()).inner;
+                    if spotify.creating {
+                        widgets::loader(ui);
                     }
                 });
             });
-        if !open {
+        });
+        if !app.spotify_ui.creating && (cancel || modal.should_close()) {
             app.spotify_ui.create_open = false;
         }
     }
-
-    // 2. Add Track(s) to Spotify Playlist dialog
     if !app.spotify_ui.add_track_ids.is_empty() {
-        let mut open = true;
+        use super::dialogs as picker;
         let track_ids = app.spotify_ui.add_track_ids.clone();
-        let label = app.spotify_ui.add_track_label.clone();
-        let playlists = app
-            .spotify_ui
-            .library
-            .as_ref()
-            .map(|l| l.playlists.clone())
-            .unwrap_or_default();
-        if playlists.is_empty() && !app.spotify_ui.library_loading && app.backend.spotify().has_cookie() {
+        if app.spotify_ui.library.is_none() && !app.spotify_ui.library_loading
+            && app.spotify_ui.library_error.is_none()
+        {
             app.spotify_ui.library_loading = true;
             app.backend.request(Req::SpotifyLibrary);
         }
+        let cards: Vec<_> = app.spotify_ui.library.iter().flat_map(|library| &library.playlists)
+            .filter_map(|playlist| {
+                let SpotifyCardKind::Playlist(id) = &playlist.kind else { return None };
+                Some(crate::model::Card {
+                    title: playlist.title.clone(),
+                    subtitle: playlist.tracks_count.map_or_else(
+                        || playlist.subtitle.clone(),
+                        |count| crate::tr!("spotify-tracks-count", count = count),
+                    ),
+                    thumbs: thumbs_for(&playlist.art),
+                    target: Target::Playlist(format!("sp:playlist:{id}")),
+                    round: false,
+                    links: Vec::new(),
+                    album: None,
+                })
+            }).collect();
 
-        egui::Window::new(crate::tr!("spotify-add-to-playlist"))
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
-            .fixed_size(vec2(380.0, 320.0))
-            .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
-            .show(ctx, |ui| {
-                ui.label(RichText::new(label).font(theme::regular(12.5)).color(theme::text_dim()));
-                ui.add_space(6.0);
-                if pill(ui, crate::tr!("spotify-new-playlist"), Some(icon::LIST_PLUS), false).clicked() {
-                    app.spotify_ui.add_track_ids.clear();
-                    open_create_playlist_dialog(app, track_ids.clone());
-                }
-                ui.add_space(8.0);
-                egui::ScrollArea::vertical().max_height(210.0).show(ui, |ui| {
-                    if app.spotify_ui.library_loading && playlists.is_empty() {
+        let id = egui::Id::unique("spotify-playlist-picker");
+        widgets::modal_extras(ctx, id);
+        let mut close = false;
+        let mut create = false;
+        let mut picked = None;
+        let modal = egui::Modal::new(id).frame(super::notes::surface()).backdrop_color(theme::shade(0.55)).show(ctx, |ui| {
+            ui.set_width(440.0_f32.min(ctx.content_rect().width() - 48.0));
+            egui::Frame::new().inner_margin(20).show(ui, |ui| {
+                close = picker::playlist_picker_header(ui, track_ids.len());
+                ui.add_space(12.0);
+                let tall = picker::playlist_picker_height(ctx);
+                egui::ScrollArea::vertical().max_height(tall).min_scrolled_height(tall).show(ui, |ui| {
+                    picked = picker::recent_playlist_cards(ui, &app.recent_playlists, &cards, |_| false);
+                    picker::playlist_picker_section(ui, crate::tr!("dialog-all-playlists"));
+                    if app.spotify_ui.library_loading && cards.is_empty() {
                         widgets::loader(ui);
+                    } else if let Some(error) = app.spotify_ui.library_error.as_deref() {
+                        ui.label(error);
+                    } else if cards.is_empty() {
+                        ui.label(RichText::new(crate::tr!("dialog-no-playlists")).color(theme::text_dim()));
                     }
-                    for pl in &playlists {
-                        if let SpotifyCardKind::Playlist(pid) = &pl.kind {
-                            let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 44.0), Sense::click());
-                            let resp = named(resp, &pl.title).on_hover_cursor(egui::CursorIcon::PointingHand);
-                            let h = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.12);
-                            ui.painter().rect_filled(r, 8.0, theme::glass(0.05 * h));
-                            text_at(ui, pos2(r.left() + 10.0, r.top() + 8.0), &pl.title, theme::semibold(13.5), theme::text(), r.width() - 20.0);
-                            text_at(ui, pos2(r.left() + 10.0, r.top() + 25.0), &pl.subtitle, theme::regular(11.5), theme::text_dim(), r.width() - 20.0);
-                            if resp.clicked() {
-                                app.backend.request(Req::SpotifyAddToPlaylist {
-                                    playlist_id: pid.clone(),
-                                    track_ids: track_ids.clone(),
-                                });
-                                app.spotify_ui.add_track_ids.clear();
-                            }
+                    for card in &cards {
+                        let Target::Playlist(id) = &card.target else { continue };
+                        if ui.push_id(id, |ui| picker::playlist_picker_row(ui, card, None)).inner {
+                            picked = Some(id.clone());
                         }
                     }
                 });
+                create = picker::playlist_picker_footer(ui);
             });
-        if !open {
+        });
+        if create {
+            open_create_playlist_dialog(app, track_ids);
+        } else if let Some(id) = picked.as_deref().and_then(|id| id.strip_prefix("sp:playlist:")) {
+            app.backend.request(Req::SpotifyAddToPlaylist { playlist_id: id.to_owned(), track_ids });
+        }
+        if close || create || picked.is_some() || modal.should_close() {
             app.spotify_ui.add_track_ids.clear();
         }
     }
@@ -666,6 +693,8 @@ pub fn open_create_playlist_dialog(app: &mut App, initial_tracks: Vec<String>) {
     app.spotify_ui.create_desc.clear();
     app.spotify_ui.create_public = false;
     app.spotify_ui.create_tracks = initial_tracks;
+    app.spotify_ui.create_saved_id = None;
+    app.spotify_ui.create_error = None;
     app.spotify_ui.creating = false;
     app.spotify_ui.create_open = true;
 }
@@ -825,7 +854,7 @@ fn render_spotify_rows(app: &mut App, ui: &mut Ui, tracks: &[SpotifyTrack], sing
                 app.toast(crate::tr!("spotify-sign-in-required"));
             } else {
                 app.spotify_ui.add_track_ids = vec![t.id.clone()];
-                app.spotify_ui.add_track_label = format!("{} - {}", t.artist_line(), t.title);
+
             }
         }
 

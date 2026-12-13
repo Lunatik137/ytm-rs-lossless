@@ -11,10 +11,14 @@ android {
 
     defaultConfig {
         applicationId = "com.ytmrs.lossless"
+        val customAppIdSuffix = providers.gradleProperty("applicationIdSuffix").orNull?.trim().orEmpty()
+        if (customAppIdSuffix.isNotEmpty()) {
+            applicationIdSuffix = customAppIdSuffix
+        }
         minSdk = 26
         targetSdk = 35
-        versionCode = 48
-        versionName = "0.4.8"
+        versionCode = 49
+        versionName = "0.4.9"
     }
 
     val releaseKeystorePath = System.getenv("ANDROID_KEYSTORE_PATH")
@@ -42,7 +46,8 @@ android {
             if (hasReleaseSigning) {
                 signingConfig = signingConfigs.getByName("release")
             }
-            isMinifyEnabled = false
+            isMinifyEnabled = true
+            isShrinkResources = true
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"

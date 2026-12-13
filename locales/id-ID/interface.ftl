@@ -73,7 +73,6 @@ ui-downloaded = Terunduh
 ui-stopping = Menghentikan…
 ui-cancel-download = Batalkan unduhan
 ui-download-progress = Mengunduh { $done } dari { $total }
-ui-download-count-progress = { $done } dari { $total } lagu
 ui-all-downloaded = Semua lagu sudah ada di komputer ini
 ui-all-episodes-downloaded = Semua episode sudah ada di komputer ini
 ui-keep-downloaded = Tetap terunduh

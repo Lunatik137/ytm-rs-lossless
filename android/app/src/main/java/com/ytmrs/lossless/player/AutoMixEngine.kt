@@ -9,7 +9,6 @@ import com.ytmrs.lossless.data.YtmEngine
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -142,6 +141,97 @@ data class BeatEligibility(
         stretchOutsideLimit || tonalConflict || unstableTempo)
 }
 
+data class MixPlannerOpts(
+    val octaveSafeConf: Boolean = false,
+    val extractRhythm: Boolean = false,
+    val footeStructuralRefine: Boolean = false,
+    val fullTailContext: Boolean = false,
+    val localOverlapProfile: Boolean = false,
+    val driftBoundedBeatmatch: Boolean = false,
+    val contextualCueB: Boolean = false,
+    val balancedLocalBassSwap: Boolean = false,
+    val fadeAndLocalConfGuard: Boolean = false,
+    val safeAmbientCueFallback: Boolean = false,
+    val activeZoneRhythm: Boolean = false,
+    val strictFallbackCueGate: Boolean = false,
+    val conservativeZoneRescue: Boolean = false
+) {
+    companion object {
+        @JvmStatic
+        fun baseline(): MixPlannerOpts = MixPlannerOpts()
+
+        @JvmStatic
+        fun default(): MixPlannerOpts = baseline()
+
+        @JvmStatic
+        fun ablationA(): MixPlannerOpts = MixPlannerOpts(
+            octaveSafeConf = true,
+            extractRhythm = true,
+            footeStructuralRefine = true
+        )
+
+        @JvmStatic
+        fun ablationAB(): MixPlannerOpts = ablationA().copy(fullTailContext = true)
+
+        @JvmStatic
+        fun ablationABC(): MixPlannerOpts = ablationAB().copy(
+            localOverlapProfile = true,
+            safeAmbientCueFallback = true
+        )
+
+        @JvmStatic
+        fun ablationD1(): MixPlannerOpts = ablationABC().copy(driftBoundedBeatmatch = true)
+
+        @JvmStatic
+        fun ablationD13(): MixPlannerOpts = ablationD1().copy(balancedLocalBassSwap = true)
+
+        @JvmStatic
+        fun ablationGGuard(): MixPlannerOpts = ablationD13().copy(
+            fadeAndLocalConfGuard = true,
+            safeAmbientCueFallback = false
+        )
+
+        @JvmStatic
+        fun ablationFAmb(): MixPlannerOpts = baseline().copy(safeAmbientCueFallback = true)
+
+        @JvmStatic
+        fun ablationGFComb(): MixPlannerOpts = ablationD13().copy(
+            fadeAndLocalConfGuard = true,
+            safeAmbientCueFallback = true
+        )
+
+        @JvmStatic
+        fun ablationR1Zone(): MixPlannerOpts = ablationGFComb().copy(activeZoneRhythm = true)
+
+        @JvmStatic
+        fun ablationR3Cue(): MixPlannerOpts = ablationGFComb().copy(strictFallbackCueGate = true)
+
+        @JvmStatic
+        fun ablationR13(): MixPlannerOpts = ablationR1Zone().copy(strictFallbackCueGate = true)
+
+        @JvmStatic
+        fun ablationV5Zone(): MixPlannerOpts = ablationGFComb().copy(conservativeZoneRescue = true)
+
+        @JvmStatic
+        fun fromTag(tag: String): MixPlannerOpts = when (tag) {
+            "baseline" -> baseline()
+            "A" -> ablationA()
+            "AB" -> ablationAB()
+            "ABC" -> ablationABC()
+            "D1" -> ablationD1()
+            "D13" -> ablationD13()
+            "G_guard" -> ablationGGuard()
+            "F_amb" -> ablationFAmb()
+            "GF_comb" -> ablationGFComb()
+            "R1_zone" -> ablationR1Zone()
+            "R3_cue" -> ablationR3Cue()
+            "R13" -> ablationR13()
+            "V5_zone" -> ablationV5Zone()
+            else -> baseline()
+        }
+    }
+}
+
 object AutoMixPlanner {
     fun beatEligibility(tail: BeatAnalysis?, head: BeatAnalysis?): BeatEligibility {
         val bpmA = tail?.bpm
@@ -164,7 +254,15 @@ object AutoMixPlanner {
     const val SILENCE_DB = -60.0f
     const val WINDOW_MS = 10
 
-    fun estimateBpmWithConfidence(flux: FloatArray, windowMs: Int = WINDOW_MS): FluxBeatResult {
+    @JvmOverloads
+    fun estimateBpmWithConfidence(flux: FloatArray, windowMs: Int = WINDOW_MS): FluxBeatResult =
+        estimateBpmWithConfidenceOpts(flux, windowMs, MixPlannerOpts.default().octaveSafeConf)
+
+    fun estimateBpmWithConfidenceOpts(
+        flux: FloatArray,
+        windowMs: Int = WINDOW_MS,
+        octaveSafeConf: Boolean = MixPlannerOpts.default().octaveSafeConf
+    ): FluxBeatResult {
         if (flux.size < 32 || windowMs <= 0) return FluxBeatResult(null, 0f, 0)
         val minLag = (60_000f / (180f * windowMs)).roundToInt().coerceAtLeast(2)
         val maxLag = (60_000f / (65f * windowMs)).roundToInt().coerceAtMost(flux.size / 2)
@@ -174,72 +272,126 @@ object AutoMixPlanner {
         for (v in flux) sum += v
         val mean = sum / flux.size
         val centered = FloatArray(flux.size)
-        var totalEnergy = 0f
         for (i in flux.indices) {
-            val c = (flux[i] - mean).coerceAtLeast(0f)
-            centered[i] = c
-            totalEnergy += c * c
+            centered[i] = (flux[i] - mean).coerceAtLeast(0f)
         }
+        val smoothed = if (windowMs <= 10) {
+            FloatArray(flux.size) { i ->
+                val l = if (i > 0) centered[i - 1] else 0f
+                val r = if (i + 1 < centered.size) centered[i + 1] else 0f
+                0.25f * l + 0.5f * centered[i] + 0.25f * r
+            }
+        } else centered
+        var totalEnergy = 0f
+        for (v in smoothed) totalEnergy += v * v
         if (totalEnergy <= 1e-9f) return FluxBeatResult(null, 0f, 0)
 
         var bestLag = 0
         var bestScore = 0f
-        var secondScore = 0f
+        val correlations = FloatArray(maxLag + 1)
         for (lag in minLag..maxLag) {
             var dot = 0f
-            val count = centered.size - lag
+            val count = smoothed.size - lag
             for (i in 0 until count) {
-                dot += centered[i] * centered[i + lag]
+                dot += smoothed[i] * smoothed[i + lag]
             }
-            val scale = centered.size.toFloat() / count.coerceAtLeast(1)
+            val scale = smoothed.size.toFloat() / count.coerceAtLeast(1)
             val norm = (dot / totalEnergy) * sqrt(scale)
+            correlations[lag] = norm
             if (norm > bestScore) {
-                secondScore = bestScore
                 bestScore = norm
                 bestLag = lag
-            } else if (norm > secondScore && abs(lag - bestLag) > 2) {
-                secondScore = norm
             }
         }
         if (bestLag == 0 || bestScore < 0.14f) {
             return FluxBeatResult(null, bestScore.coerceIn(0f, 1f), 0)
         }
-
-        // Refine the integer lag against all observed onsets. A 124 BPM pulse has a
-        // 48.39-bin period at 10 ms. Folding at 48 bins drifts across the excerpt.
-        var period = bestLag.toDouble()
-        var phase = 0.0
-        var strongest = 0.0
-        for (step in -15..15) {
-            val candidate = bestLag + step / 20.0
-            val omega = 2.0 * PI / candidate
-            var x = 0.0
-            var y = 0.0
-            for (i in centered.indices) {
-                val weight = centered[i]
-                if (weight > 0f) {
-                    x += weight * cos(omega * i)
-                    y += weight * sin(omega * i)
-                }
+        val shoulder = if (octaveSafeConf) maxOf(4, bestLag / 8) else 2
+        var secondScore = 0f
+        for (lag in minLag..maxLag) {
+            if (abs(lag - bestLag) <= shoulder) continue
+            if (octaveSafeConf) {
+                val r = lag.toFloat() / bestLag.toFloat()
+                if (r in 0.44f..0.56f || r in 0.63f..0.78f || r in 1.28f..1.58f || r in 1.85f..2.15f) continue
             }
-            val strength = x * x + y * y
-            if (strength > strongest) {
-                strongest = strength
-                period = candidate
-                phase = ((atan2(y, x) + 2.0 * PI) % (2.0 * PI)) / omega
-            }
+            if (correlations[lag] > secondScore) secondScore = correlations[lag]
         }
-        val beatPhaseMs = (phase * windowMs).roundToInt()
+        val octaveBonus = if (octaveSafeConf) {
+            val dCorr = if (bestLag * 2 <= maxLag) correlations[bestLag * 2] else 0f
+            val hCorr = if (bestLag / 2 >= minLag) correlations[bestLag / 2] else 0f
+            val sesquiLag = (bestLag * 1.5f).roundToInt()
+            val sCorr = if (sesquiLag in minLag..maxLag) correlations[sesquiLag] else 0f
+            val hPeak = maxOf(dCorr, hCorr, sCorr)
+            if (hPeak >= 0.25f) 0.16f * hPeak else 0f
+        } else 0f
 
-        var bpm = (60_000.0 / (period * windowMs)).toFloat()
+        // Refine autocorrelation peak using 3-point parabolic interpolation matching Rust src/mix.rs.
+        val offset = if (bestLag > minLag && bestLag < maxLag) {
+            val left = correlations[bestLag - 1]
+            val right = correlations[bestLag + 1]
+            val curvature = left - 2f * bestScore + right
+            if (curvature < -1e-6f) (0.5f * (left - right) / curvature).coerceIn(-0.5f, 0.5f) else 0f
+        } else 0f
+        var bpm = 60_000f / ((bestLag + offset) * windowMs)
         while (bpm < 75f) bpm *= 2f
         while (bpm > 175f) bpm *= 0.5f
+
+        val phasePeriod = 60_000f / (bpm * windowMs)
+        val bins = phasePeriod.roundToInt().coerceAtLeast(2)
+        val phaseBins = FloatArray(bins)
+        for (i in smoothed.indices) {
+            val rawPh = (i / phasePeriod) % 1f
+            val frac = rawPh * bins
+            val b0 = floor(frac).toInt()
+            val rem = frac - b0
+            phaseBins[((b0 % bins) + bins) % bins] += smoothed[i] * (1f - rem)
+            phaseBins[(((b0 + 1) % bins) + bins) % bins] += smoothed[i] * rem
+        }
+        var bestPhaseBin = 0
+        var phaseMax = -1f
+        var phaseSum = 0f
+        for (b in 0 until bins) {
+            val v = phaseBins[b]
+            phaseSum += v
+            if (v > phaseMax) {
+                phaseMax = v
+                bestPhaseBin = b
+            }
+        }
+        val beatPhaseMs = (bestPhaseBin.toFloat() * phasePeriod * windowMs / bins.toFloat()).roundToInt()
+        val phaseBonus = if (octaveSafeConf) {
+            val phaseMean = phaseSum / bins
+            val phasePeakRatio = if (phaseMean > 1e-9f) phaseMax / phaseMean else 1f
+            ((phasePeakRatio - 1.5f) * 0.08f).coerceIn(0f, 0.18f)
+        } else 0f
+
         val margin = (bestScore - secondScore).coerceAtLeast(0f)
-        val confidence = (bestScore * 0.75f + margin * 0.5f).coerceIn(0f, 1f)
+        val confidence = if (octaveSafeConf) {
+            (bestScore * 0.75f + margin * 0.55f + octaveBonus + phaseBonus).coerceIn(0f, 1f)
+        } else {
+            (bestScore * 0.80f + margin * 0.55f).coerceIn(0f, 1f)
+        }
         return FluxBeatResult(bpm, confidence, beatPhaseMs)
     }
 
-    fun analyzePcmLevels(levelsDb: FloatArray, windowMs: Int = WINDOW_MS, silenceDb: Float = SILENCE_DB): BeatAnalysis {
+    @JvmOverloads
+    fun analyzePcmLevels(levelsDb: FloatArray, windowMs: Int = WINDOW_MS, silenceDb: Float = SILENCE_DB): BeatAnalysis =
+        analyzePcmLevelsWithOpts(levelsDb, windowMs, silenceDb, MixPlannerOpts.default())
+
+    fun analyzePcmLevelsWithOpts(
+        levelsDb: FloatArray,
+        windowMs: Int = WINDOW_MS,
+        silenceDb: Float = SILENCE_DB,
+        opts: MixPlannerOpts = MixPlannerOpts.default()
+    ): BeatAnalysis = analyzePcmLevelsForEdgeWithOpts(levelsDb, windowMs, silenceDb, false, opts)
+
+    fun analyzePcmLevelsForEdgeWithOpts(
+        levelsDb: FloatArray,
+        windowMs: Int = WINDOW_MS,
+        silenceDb: Float = SILENCE_DB,
+        isTail: Boolean = false,
+        opts: MixPlannerOpts = MixPlannerOpts.default()
+    ): BeatAnalysis {
         if (levelsDb.isEmpty() || windowMs <= 0) return BeatAnalysis()
         var lead = 0
         while (lead < levelsDb.size && levelsDb[lead] <= silenceDb) lead++
@@ -256,9 +408,6 @@ object AutoMixPlanner {
             prev = amp
         }
 
-        val (bpm, confidence, rawPhase) = estimateBpmWithConfidence(flux, windowMs)
-        val beatPeriodMs = if (bpm != null && bpm > 0f) (60_000f / bpm).roundToInt() else 0
-
         val activeLen = (activeEnd - lead.coerceAtMost(activeEnd)).coerceAtLeast(0)
         val naturalFadeMs = if (activeLen >= 16) {
             val midCount = (activeLen / 2).coerceAtLeast(1)
@@ -273,6 +422,55 @@ object AutoMixPlanner {
             fadedTail * windowMs
         } else 0
 
+        var (bpm, confidence, rawPhase) = estimateBpmWithConfidenceOpts(flux, windowMs, opts.octaveSafeConf)
+        val zoneEligible = if (opts.conservativeZoneRescue) confidence < 0.65f else opts.activeZoneRhythm
+        if (zoneEligible && (!isTail || naturalFadeMs < 3500) && activeEnd > lead) {
+            var zEnd = activeEnd
+            if (isTail && activeLen >= 16) {
+                val midCount = (activeLen / 2).coerceAtLeast(1)
+                var bodySum = 0f
+                for (i in lead until (lead + midCount)) bodySum += levelsDb[i]
+                val deepThresh = bodySum / midCount - 14.0f
+                var deepDrop = 0
+                for (i in (activeEnd - 1) downTo lead.coerceAtMost(activeEnd)) {
+                    if (levelsDb[i] <= deepThresh) deepDrop++ else break
+                }
+                val minKeep = (12_000 / windowMs).coerceAtLeast(1)
+                if (activeEnd - deepDrop - lead >= minKeep) {
+                    zEnd = activeEnd - deepDrop
+                }
+            }
+            val zoneMax = (16_000 / windowMs).coerceAtLeast(1)
+            val zoneMin = (10_000 / windowMs).coerceAtLeast(1)
+            val zStart = if (isTail) maxOf(lead, zEnd - zoneMax) else lead
+            val zStop = if (isTail) zEnd else minOf(activeEnd, lead + zoneMax)
+            if (zStop - zStart >= zoneMin) {
+                val subFlux = flux.copyOfRange(zStart, zStop)
+                val (bz, cz, phz) = estimateBpmWithConfidenceOpts(subFlux, windowMs, opts.octaveSafeConf)
+                if (bz != null) {
+                    val bg = bpm
+                    val tol = if (opts.conservativeZoneRescue) 0.025f else 0.045f
+                    val tempoAgrees = bg != null && (
+                        abs(bg / maxOf(1f, bz) - 1f) <= tol ||
+                        abs((bg * 0.5f) / maxOf(1f, bz) - 1f) <= tol ||
+                        abs((bg * 2.0f) / maxOf(1f, bz) - 1f) <= tol
+                    )
+                    val promote = if (opts.conservativeZoneRescue) {
+                        cz >= 0.72f && cz > confidence + 0.08f && (tempoAgrees || cz >= 0.85f)
+                    } else {
+                        cz > confidence + 0.03f && (tempoAgrees || cz >= 0.78f)
+                    }
+                    if (promote) {
+                        bpm = bz
+                        confidence = cz
+                        rawPhase = zStart * windowMs + phz
+                    }
+                }
+            }
+        }
+        val beatPeriodMs = if (bpm != null && bpm > 0f) (60_000f / bpm).roundToInt() else 0
+        val phaseNorm = if (beatPeriodMs > 0) rawPhase % beatPeriodMs else 0
+
         // Linear power average over the first/last second of audible programme.
         fun edgePowerDb(start: Int, stop: Int): Float? {
             if (stop <= start) return null
@@ -281,8 +479,8 @@ object AutoMixPlanner {
             return (10.0 * log10((power / (stop - start)).coerceAtLeast(1e-12))).toFloat()
         }
         val edgeWindows = (1000 / windowMs).coerceAtLeast(1)
-        val rhythm = if (beatPeriodMs > 0) measureRhythm(levelsDb, flux, windowMs,
-            60_000f / requireNotNull(bpm), rawPhase) else null
+        val rhythm = if (opts.extractRhythm && beatPeriodMs > 0) measureRhythm(levelsDb, flux, windowMs,
+            60_000f / requireNotNull(bpm), phaseNorm) else null
         return BeatAnalysis(
             rhythm = rhythm,
             waveform = (0 until minOf(128, levelsDb.size)).map { i ->
@@ -297,7 +495,7 @@ object AutoMixPlanner {
             endRmsDb = edgePowerDb(maxOf(lead, activeEnd - edgeWindows), activeEnd),
             bpm = bpm,
             confidence = confidence,
-            beatPhaseMs = if (beatPeriodMs > 0) rawPhase % beatPeriodMs else 0,
+            beatPhaseMs = phaseNorm,
             beatPeriodMs = beatPeriodMs,
             leadingSilenceMs = lead * windowMs,
             trailingSilenceMs = trail * windowMs,
@@ -376,11 +574,18 @@ object AutoMixPlanner {
         val diagnostics: PhraseSearchDiagnostics?
     )
 
-    fun phraseRejection(a: BeatAnalysis, b: BeatAnalysis, remainingMs: Long, maxCueMs: Int): String {
+    @JvmOverloads
+    fun phraseRejection(
+        a: BeatAnalysis,
+        b: BeatAnalysis,
+        remainingMs: Long,
+        maxCueMs: Int,
+        opts: MixPlannerOpts = MixPlannerOpts.default()
+    ): String {
         if (!beatEligibility(a, b).eligible) return "beat_prerequisite_rejected"
         val bpm = requireNotNull(a.bpm)
         val (ratio, effBpm) = matchBpmRatio(bpm, requireNotNull(b.bpm)) ?: return "stretch_limit"
-        return evaluatePhraseSearch(a, b, ratio, bpm, effBpm, remainingMs, maxCueMs, collectDiagnostics = false)
+        return evaluatePhraseSearch(a, b, ratio, bpm, effBpm, remainingMs, maxCueMs, collectDiagnostics = false, opts = opts)
             .decision.rejection ?: "selected"
     }
 
@@ -389,7 +594,8 @@ object AutoMixPlanner {
         a: BeatAnalysis?,
         b: BeatAnalysis?,
         remainingMs: Long,
-        maxCueMs: Int = 8000
+        maxCueMs: Int = 8000,
+        opts: MixPlannerOpts = MixPlannerOpts.default()
     ): PhraseSearchDiagnostics {
         if (a == null || b == null) {
             return PhraseSearchDiagnostics(pairEligible = false, gateRejectionReason = "missing_analysis")
@@ -400,15 +606,16 @@ object AutoMixPlanner {
         val ratio = matched?.first ?: 1f
         val effBpm = matched?.second ?: bpmA ?: 0f
         return requireNotNull(
-            evaluatePhraseSearch(a, b, ratio, bpmA ?: 0f, effBpm, remainingMs, maxCueMs, collectDiagnostics = true).diagnostics
+            evaluatePhraseSearch(a, b, ratio, bpmA ?: 0f, effBpm, remainingMs, maxCueMs, collectDiagnostics = true, opts = opts).diagnostics
         )
     }
 
     private fun assessPhrase(
         a: BeatAnalysis, b: BeatAnalysis, ratio: Float, bpm: Float,
-        remainingMs: Long, maxCueMs: Int, effBpm: Float = bpm
+        remainingMs: Long, maxCueMs: Int, effBpm: Float = bpm,
+        opts: MixPlannerOpts = MixPlannerOpts.default()
     ): PhraseDecision =
-        evaluatePhraseSearch(a, b, ratio, bpm, effBpm, remainingMs, maxCueMs, collectDiagnostics = false).decision
+        evaluatePhraseSearch(a, b, ratio, bpm, effBpm, remainingMs, maxCueMs, collectDiagnostics = false, opts = opts).decision
 
     private fun evaluatePhraseSearch(
         a: BeatAnalysis,
@@ -418,7 +625,8 @@ object AutoMixPlanner {
         effBpm: Float,
         remainingMs: Long,
         maxCueMs: Int,
-        collectDiagnostics: Boolean
+        collectDiagnostics: Boolean,
+        opts: MixPlannerOpts = MixPlannerOpts.default()
     ): PhraseEvaluation {
         val elig = beatEligibility(a, b)
         val rawBpmA = a.bpm
@@ -434,8 +642,9 @@ object AutoMixPlanner {
         val meterConfB = head?.meterConfidence ?: 0f
         val phraseConfA = tail?.phraseConfidence ?: 0f
         val phraseConfB = head?.phraseConfidence ?: 0f
-        val tailLength = remainingMs - a.sliceStartMs
-        val tailEnd = if (a.sliceStartMs == 0L) minOf(16_000L, tailLength) else tailLength
+        val rawTailLen = remainingMs - a.sliceStartMs
+        val tailLength = if (!opts.fullTailContext && a.sliceStartMs == 0L && rawTailLen >= 0L) minOf(rawTailLen, 16_000L) else rawTailLen
+        val tailEnd = tailLength
         val activeTailEnd = (tailEnd - a.trailingSilenceMs).coerceAtLeast(0L)
 
         // Half-time / double-time bar-tempo check validates b.bpm * ratio against the matched
@@ -492,7 +701,7 @@ object AutoMixPlanner {
 
         val meter = meterA ?: 4
         val tolerance = (a.beatPeriodMs / 4).coerceIn(80, 180)
-        val maxCue = minOf(maxCueMs, 7500)
+        val maxCue = if (opts.fullTailContext) minOf(maxCueMs, 16000) else minOf(maxCueMs, 7500)
         val barDurationA = meter * 60000f / bpmA
         val barDurationB = (meterB ?: meter) * 60000f / rawBpmB
 
@@ -645,10 +854,10 @@ object AutoMixPlanner {
 
                 val step = b.structuralStepMs
                 val preCueSteps = if (step > 0) cue / step else 0
+                val crossedMusicThresh = if (opts.fullTailContext) -26f else -35f
                 val crossedMusic = step > 0 && (0 until minOf(preCueSteps, b.structuralFeatures.size / 16))
-                    .any { b.structuralFeatures[it * 16 + 15] > -35f }
-                val vocalEvidenceMissing = b.svdVocalProfile.isEmpty() && b.vocalActivityProfile.isEmpty()
-                val contentProtectedSkip = audibleSkip > 0 && (vocalEvidenceMissing || crossedVocal ||
+                    .any { b.structuralFeatures[it * 16 + 15] > crossedMusicThresh }
+                val contentProtectedSkip = audibleSkip > 0 && (crossedVocal ||
                     (audibleSkip > 900 && (crossedMusic || b.structuralFeatures.isEmpty())))
 
                 val errTerm = 0.25f * barErr / tolerance.toFloat()
@@ -665,7 +874,6 @@ object AutoMixPlanner {
                     cue < b.leadingSilenceMs -> "incoming_cue_in_leading_silence"
                     cue > maxCue -> "incoming_cue_exceeds_buffer"
                     !isBoundaryB -> "incoming_cue_not_section_rise_or_first_bar"
-                    contentProtectedSkip && vocalEvidenceMissing -> "incoming_skip_vocal_unknown"
                     contentProtectedSkip && crossedVocal -> "incoming_skip_crosses_vocal"
                     contentProtectedSkip -> "incoming_skip_crosses_music"
                     else -> null
@@ -906,7 +1114,8 @@ object AutoMixPlanner {
         headB: BeatAnalysis?,
         silenceSkip: Int,
         naturalFade: Int,
-        capBlend: (Int) -> Int
+        capBlend: (Int) -> Int,
+        opts: MixPlannerOpts = MixPlannerOpts.default()
     ): AutoMixPlan {
         val outgoingDb = tailA?.endRmsDb
         val incomingDb = headB?.startRmsDb
@@ -950,6 +1159,24 @@ object AutoMixPlanner {
             ((strongRhythm && maxOf(tailA.lowEnergyRatio, headB.lowEnergyRatio) >= 0.34f) || tonalConflict)
         val density = ((minEdgeDb + 36f) / 24f).coerceIn(0f, 1f)
         val idealAdaptiveMs = (4800f - 3000f * density).roundToInt()
+        val safeAmbientCue = if (((opts.safeAmbientCueFallback && sparse) || opts.contextualCueB) &&
+            headB.structuralStepMs > 0 && headB.structuralFeatures.size >= 16
+        ) {
+            var adv = silenceSkip
+            val maxAdv = if (opts.strictFallbackCueGate) (if (sparse) 2500 else 1000) else (if (sparse) 3500 else 2500)
+            val floorThresh = if (opts.strictFallbackCueGate) (if (sparse) -34f else -36f) else (if (sparse) -28f else -31f)
+            val vocLimit = if (opts.strictFallbackCueGate) 0.20f else (if (sparse) 0.35f else 0.30f)
+            val steps = headB.structuralFeatures.size / 16
+            for (st in (silenceSkip / headB.structuralStepMs) until steps) {
+                val tMs = st * headB.structuralStepMs
+                if (tMs > maxAdv) break
+                val rmsDb = headB.structuralFeatures[st * 16 + 15]
+                val voc = headB.vocalActivityProfile.getOrElse(st) { 0f }
+                if (voc >= vocLimit || rmsDb > floorThresh) break
+                adv = maxOf(adv, tMs)
+            }
+            adv
+        } else silenceSkip
 
         data class Candidate(val kind: MixPlanKind, val ms: Int, val cue: Int, val score: Double)
         val candidates = ArrayList<Candidate>(10)
@@ -973,12 +1200,15 @@ object AutoMixPlanner {
 
         if (sparse) {
             for (ms in intArrayOf(2200, 3000, 4000, 4800)) {
-                var score = 0.85 - abs(ms - idealAdaptiveMs) / 3600.0
-                score += 0.20 * ((-minEdgeDb - 30f) / 15f).coerceIn(0f, 1f)
-                score += 0.12 * spectralSim
+                var score = 0.85 - abs(ms - idealAdaptiveMs) / 3600.0 +
+                    0.20 * ((-minEdgeDb - 30f) / 15f).coerceIn(0f, 1f)
+                if (opts.localOverlapProfile && naturalFade >= 3500 && ms >= 4000) {
+                    score += 0.15
+                }
                 if (tonalConflict) score -= 0.30 * (ms / 4000.0)
+                score += 0.12 * spectralSim
                 if (vocalClash > 0.45f) score -= 0.25 * (vocalClash - 0.45f) * (ms / 4000.0)
-                candidates.add(Candidate(MixPlanKind.ADAPTIVE_FADE, ms, silenceSkip, score))
+                candidates.add(Candidate(MixPlanKind.ADAPTIVE_FADE, ms, safeAmbientCue, score))
             }
         } else {
             for (ms in intArrayOf(1800, 2200, 2800)) {
@@ -1013,8 +1243,24 @@ object AutoMixPlanner {
         tailA: BeatAnalysis?,
         headB: BeatAnalysis?,
         remainingAMs: Long,
-        headBMaxSeekMs: Int = 8000,
+        headBMaxSeekMs: Int = 16000,
         allowBeatSync: Boolean = true
+    ): AutoMixPlan = planAutoMixWithOpts(
+        mode, crossfadeSecs, repeatOne, sequentialAlbum, tailA, headB,
+        remainingAMs, headBMaxSeekMs, allowBeatSync, MixPlannerOpts.default()
+    )
+
+    fun planAutoMixWithOpts(
+        mode: TransitionMode,
+        crossfadeSecs: Int,
+        repeatOne: Boolean,
+        sequentialAlbum: Boolean,
+        tailA: BeatAnalysis?,
+        headB: BeatAnalysis?,
+        remainingAMs: Long,
+        headBMaxSeekMs: Int = 16000,
+        allowBeatSync: Boolean = true,
+        opts: MixPlannerOpts = MixPlannerOpts.default()
     ): AutoMixPlan {
         if (repeatOne) {
             return AutoMixPlan(MixPlanKind.GAPLESS_REPEAT_ONE, 0, 0, 1f, null, false)
@@ -1040,26 +1286,130 @@ object AutoMixPlanner {
                 val silenceSkip = (headB?.leadingSilenceMs ?: 0).coerceAtMost(headBMaxSeekMs)
                 val naturalFade = tailA?.naturalFadeMs ?: 0
 
-                if (allowBeatSync && beatEligibility(tailA, headB).eligible && tailA?.bpm != null && headB?.bpm != null) {
+                val elig = beatEligibility(tailA, headB)
+                val beatReady = !(elig.missingAnalysis || elig.missingTempo || elig.weakOutgoingGrid ||
+                    elig.weakIncomingGrid || elig.stretchOutsideLimit || elig.unstableTempo)
+                val keyCompat = !elig.tonalConflict
+                if (allowBeatSync && beatReady && (keyCompat || opts.fullTailContext) && tailA?.bpm != null && headB?.bpm != null) {
                     val matched = matchBpmRatio(tailA.bpm, headB.bpm)
                     if (matched != null) {
                         val (ratio, effBpm) = matched
-                        assessPhrase(tailA, headB, ratio, tailA.bpm, remainingAMs, headBMaxSeekMs, effBpm).plan?.let { return it }
-                        val baseMs = automixTransitionMs(8000, naturalFade, effBpm)
+                        if (keyCompat) {
+                            assessPhrase(tailA, headB, ratio, tailA.bpm, remainingAMs, headBMaxSeekMs, effBpm, opts).plan?.let { return it }
+                        }
                         val period = headB.beatPeriodMs.coerceIn(1, 1000)
                         val phaseNudge = Math.floorMod(headB.beatPhaseMs - silenceSkip, period)
-                        val entrySkip = (silenceSkip + phaseNudge).coerceAtMost(headBMaxSeekMs)
-                        return AutoMixPlan(
-                            kind = MixPlanKind.BEAT_MATCH,
-                            blendMs = capBlend(baseMs),
-                            entrySkipMs = entrySkip,
-                            initialTempoRatio = ratio,
-                            effectiveBBpm = effBpm,
-                            matched = true
-                        )
+                        val nearStartCue = silenceSkip + phaseNudge
+                        val hasRich = tailA.structuralFeatures.isNotEmpty() || tailA.vocalActivityProfile.isNotEmpty()
+                        val guardRejectTonalFade = opts.fadeAndLocalConfGuard && naturalFade >= 3500 && !keyCompat
+                        if (!guardRejectTonalFade && headB.beatPeriodMs > 0 && nearStartCue <= headBMaxSeekMs) {
+                            if (opts.fullTailContext && hasRich) {
+                                val barMsA = 4f * 60_000f / tailA.bpm.coerceAtLeast(60f)
+                                val barMsB = 4f * period
+                                val aTotMs = if (tailA.structuralStepMs > 0 && tailA.structuralFeatures.size >= 16) {
+                                    minOf((tailA.structuralFeatures.size / 16) * tailA.structuralStepMs, remInt)
+                                } else remInt
+                                val aActEnd = (aTotMs - tailA.trailingSilenceMs).coerceAtLeast(0)
+                                val effectiveNearCue = if (opts.contextualCueB && headB.structuralStepMs > 0 && headB.structuralFeatures.size >= 16) {
+                                    val steps = headB.structuralFeatures.size / 16
+                                    val startSt = silenceSkip / headB.structuralStepMs
+                                    var floorEnd = startSt
+                                    for (st in startSt until steps) {
+                                        val tMs = st * headB.structuralStepMs
+                                        if (tMs > 3000) break
+                                        val rmsDb = headB.structuralFeatures[st * 16 + 15]
+                                        val voc = headB.vocalActivityProfile.getOrElse(st) { 0f }
+                                        if (rmsDb <= -34f && voc < 0.25f) floorEnd = st + 1 else break
+                                    }
+                                    val hasEntry = floorEnd > startSt && floorEnd < steps && headB.structuralFeatures[floorEnd * 16 + 15] > -26f
+                                    if (hasEntry) {
+                                        val floorMs = minOf(floorEnd * headB.structuralStepMs, headBMaxSeekMs)
+                                        val pn = Math.floorMod(headB.beatPhaseMs - floorMs, period)
+                                        minOf(floorMs + pn, headBMaxSeekMs)
+                                    } else nearStartCue
+                                } else nearStartCue
+
+                                val cueCands = ArrayList<Int>(4).apply { add(effectiveNearCue) }
+                                for (stepBars in intArrayOf(1, 2, 4)) {
+                                    val c = effectiveNearCue + (stepBars * barMsB).roundToInt()
+                                    if (c <= minOf(headBMaxSeekMs, 12000)) {
+                                        val blocks = c / 500
+                                        val vocThresh = if (opts.contextualCueB) 0.35f else 0.45f
+                                        val vocSkip = headB.vocalActivityProfile.take(blocks).any { it >= vocThresh }
+                                        val loudSkip = headB.structuralStepMs > 0 &&
+                                            (0 until minOf(c / headB.structuralStepMs, headB.structuralFeatures.size / 16))
+                                                .any { headB.structuralFeatures[it * 16 + 15] > -24f }
+                                        val riseAtCue = if (opts.contextualCueB && c <= 10000 && headB.structuralStepMs > 0 && headB.structuralFeatures.size >= 32) {
+                                            val idx = c / headB.structuralStepMs
+                                            val stepJump = if (idx >= 1 && (idx + 1) * 16 <= headB.structuralFeatures.size) {
+                                                headB.structuralFeatures[idx * 16 + 15] - headB.structuralFeatures[(idx - 1) * 16 + 15]
+                                            } else 0f
+                                            val riseNear = headB.rhythm?.sectionRisesMs?.any { abs(it - c) <= 650 } == true
+                                            stepJump >= 2.5f || riseNear
+                                        } else false
+                                        if (!vocSkip && (!loudSkip || riseAtCue)) cueCands.add(c)
+                                    }
+                                }
+
+                                fun ovRmsBelowFloor(cueMs: Int, endMs: Int): Boolean {
+                                    if (tailA.structuralStepMs <= 0 || tailA.structuralFeatures.size < 16) {
+                                        return (tailA.endRmsDb ?: -20f) <= -28f
+                                    }
+                                    val tot = tailA.structuralFeatures.size / 16
+                                    val s0 = (cueMs / tailA.structuralStepMs).coerceIn(0, tot)
+                                    val s1 = ((endMs + tailA.structuralStepMs - 1) / tailA.structuralStepMs).coerceIn(0, tot)
+                                    var sumDb = 0f; var cnt = 0
+                                    for (s in s0 until s1) { sumDb += tailA.structuralFeatures[s * 16 + 15]; cnt++ }
+                                    val meanDb = if (cnt > 0) sumDb / cnt else (tailA.endRmsDb ?: -20f)
+                                    return meanDb <= -26f
+                                }
+
+                                val maxDriftPct = maxOf(tailA.rhythm?.driftPercent ?: 1.5f, headB.rhythm?.driftPercent ?: 1.5f)
+                                val tempoDelta = abs(1f - ratio)
+                                val minConf = minOf(tailA.confidence, headB.confidence)
+                                var bestCost = Float.POSITIVE_INFINITY
+                                var bestBm: AutoMixPlan? = null
+                                val barChoices = if (keyCompat) intArrayOf(2, 4, 6, 8) else intArrayOf(2, 4)
+                                val maxDur = if (keyCompat) 14000 else 5200
+                                for (bars in barChoices) {
+                                    val rawDur = (bars * barMsA).roundToInt()
+                                    if (rawDur !in 2000..maxDur) continue
+                                    val predDriftMs = rawDur * (0.225f * tempoDelta + 0.0010f * maxDriftPct + 0.0020f * (1f - minConf))
+                                    if (opts.driftBoundedBeatmatch && rawDur > 5200 && (tempoDelta > 0.022f || (bars > 4 && predDriftMs > 55f))) continue
+                                    if (opts.fadeAndLocalConfGuard && ((!keyCompat && minConf < 0.72f && predDriftMs > 50f) || predDriftMs > 90f)) continue
+                                    val driftPen = if (opts.driftBoundedBeatmatch && bars > 4) minOf(0.12f, predDriftMs / 400f) else 0f
+                                    val dur = capBlend(rawDur)
+                                    val outCue = (aActEnd - dur).coerceAtLeast(0)
+                                    if (opts.fadeAndLocalConfGuard && naturalFade >= 3500 && ovRmsBelowFloor(outCue, aActEnd)) continue
+                                    val spanPref = when (bars) { 4, 8 -> 0f; 6 -> 0.015f; else -> 0.03f }
+                                    val skipWeight = if (opts.contextualCueB) 0.10f else 0.08f
+                                    for (cueB in cueCands) {
+                                        val m = phraseOverlapMetrics(tailA, headB, outCue, cueB, dur, ratio, keyCompat)
+                                        val cost = m.totalCost + spanPref + skipWeight * ((cueB - silenceSkip).coerceAtLeast(0) / 8000f) + driftPen
+                                        if (cost < bestCost) {
+                                            bestCost = cost
+                                            bestBm = AutoMixPlan(MixPlanKind.BEAT_MATCH, dur, cueB, ratio, effBpm, true)
+                                        }
+                                    }
+                                }
+                                if (bestBm != null) return bestBm
+                            }
+                            if (!opts.fadeAndLocalConfGuard || (keyCompat && naturalFade < 3500)) {
+                                val targetBm = if (keyCompat) 8000 else 4200
+                                val baseMs = automixTransitionMs(targetBm, naturalFade, effBpm)
+                                return AutoMixPlan(
+                                    kind = MixPlanKind.BEAT_MATCH,
+                                    blendMs = capBlend(baseMs),
+                                    entrySkipMs = nearStartCue,
+                                    initialTempoRatio = ratio,
+                                    effectiveBBpm = effBpm,
+                                    matched = true
+                                )
+                            }
+                        }
                     }
                 }
-                return selectBestFallbackPlan(tailA, headB, silenceSkip, naturalFade, ::capBlend)
+                return selectBestFallbackPlan(tailA, headB, silenceSkip, naturalFade, ::capBlend, opts)
             }
         }
     }
@@ -1121,20 +1471,82 @@ object AutoMixPlanner {
         return -((collision - 0.35f) / 0.65f).coerceIn(0f, 1f) * 3.5f
     }
 
-    /** Multi-technique DSP coordination profile for the Hybrid Smart Mix engine. */
-    fun profileFor(plan: AutoMixPlan, tailA: BeatAnalysis?, headB: BeatAnalysis?): MixTechniqueProfile {
+    private fun localWindowVocalAndLow(a: BeatAnalysis?, startMs: Int, spanMs: Int, fallbackLow: Float): Pair<Float, Float> {
+        if (a == null) return 0f to fallbackLow
+        val vDef = a.svdVocalMean ?: a.vocalActivityMean
+        val endMs = startMs + spanMs.coerceAtLeast(500)
+        val prof = if (a.svdVocalProfile.isNotEmpty()) a.svdVocalProfile else a.vocalActivityProfile
+        var vSum = 0f; var vCnt = 0
+        if (prof.isNotEmpty()) {
+            for (idx in (startMs / 500).coerceIn(0, prof.size) until ((endMs + 499) / 500).coerceIn(0, prof.size)) {
+                vSum += prof[idx]; vCnt++
+            }
+        }
+        val locV = if (vCnt > 0) vSum / vCnt else vDef
+        var lSum = 0f; var lCnt = 0
+        if (a.structuralStepMs > 0 && a.structuralFeatures.size >= 16) {
+            val tot = a.structuralFeatures.size / 16
+            for (s in (startMs / a.structuralStepMs).coerceIn(0, tot) until ((endMs + a.structuralStepMs - 1) / a.structuralStepMs).coerceIn(0, tot)) {
+                lSum += a.structuralFeatures[s * 16 + 12]; lCnt++
+            }
+        }
+        return locV to (if (lCnt > 0) lSum / lCnt else a.lowEnergyRatio)
+    }
+
+    private fun localVocalDuckDb(outV: Float, inV: Float): Float {
+        val collision = minOf(outV, inV)
+        val active = collision >= 0.24f || (maxOf(outV, inV) >= 0.45f && collision >= 0.16f)
+        if (!active) return 0f
+        val sev = ((collision - 0.16f) / 0.50f).coerceIn(0.15f, 1.0f)
+        return -minOf(3.8f, 1.2f + sev * 2.6f)
+    }
+
+    /** Multi-technique DSP coordination profile matching Rust `profile_for_with_opts`. */
+    fun profileFor(plan: AutoMixPlan, tailA: BeatAnalysis?, headB: BeatAnalysis?): MixTechniqueProfile =
+        profileForWithOpts(plan, tailA, headB, MixPlannerOpts.default())
+
+    fun profileForWithOpts(
+        plan: AutoMixPlan,
+        tailA: BeatAnalysis?,
+        headB: BeatAnalysis?,
+        opts: MixPlannerOpts = MixPlannerOpts.default()
+    ): MixTechniqueProfile {
         val ka = tailA?.key
         val kb = headB?.key
         val harmonicCompat = ka == null || kb == null || ka.confidence < 0.12 || kb.confidence < 0.12 || ka.isCompatible(kb)
-        val outLow = tailA?.lowEnergyRatio ?: 0.33f
-        val inLow = headB?.lowEnergyRatio ?: 0.33f
-        val bassSwap = (plan.matched || outLow >= 0.30f || inLow >= 0.30f) && plan.kind != MixPlanKind.CROSSFADE
+        val (baseBassSwap, vocalDuck) = if (opts.localOverlapProfile) {
+            val aTotMs = if (tailA != null && tailA.structuralStepMs > 0 && tailA.structuralFeatures.size >= 16) {
+                (tailA.structuralFeatures.size / 16) * tailA.structuralStepMs
+            } else if (tailA != null && tailA.vocalActivityProfile.isNotEmpty()) {
+                tailA.vocalActivityProfile.size * 500
+            } else plan.blendMs
+            val aActiveEnd = (aTotMs - (tailA?.trailingSilenceMs ?: 0)).coerceAtLeast(0)
+            val outStartMs = (aActiveEnd - plan.blendMs).coerceAtLeast(0)
+            val (locVa, locLa) = localWindowVocalAndLow(tailA, outStartMs, plan.blendMs, 0.33f)
+            val (locVb, locLb) = localWindowVocalAndLow(headB, plan.entrySkipMs, (plan.blendMs * plan.initialTempoRatio.coerceIn(0.9f, 1.1f)).roundToInt(), 0.33f)
+            val bSwap = if (opts.balancedLocalBassSwap) {
+                (minOf(locLa, locLb) >= 0.16f ||
+                    (maxOf(locLa, locLb) >= 0.32f && minOf(locLa, locLb) >= 0.10f) ||
+                    (plan.matched && maxOf(locLa, locLb) >= 0.24f)) && plan.kind != MixPlanKind.CROSSFADE
+            } else {
+                (minOf(locLa, locLb) >= 0.20f || (plan.matched && maxOf(locLa, locLb) >= 0.26f)) &&
+                    plan.kind != MixPlanKind.CROSSFADE
+            }
+            val vDuck = if (plan.kind == MixPlanKind.CROSSFADE) 0f else localVocalDuckDb(locVa, locVb)
+            bSwap to vDuck
+        } else {
+            val outLow = tailA?.lowEnergyRatio ?: 0.33f
+            val inLow = headB?.lowEnergyRatio ?: 0.33f
+            val bSwap = (plan.matched || outLow >= 0.30f || inLow >= 0.30f) && plan.kind != MixPlanKind.CROSSFADE
+            bSwap to vocalDuckDb(tailA, headB)
+        }
+        val tonalBmShield = !harmonicCompat && plan.kind == MixPlanKind.BEAT_MATCH && (opts.localOverlapProfile || opts.fullTailContext)
+        val bassSwap = baseBassSwap || tonalBmShield
         val hasBreakdown = tailA?.rhythm?.sectionBoundaries?.any { it.role == SectionRole.BREAKDOWN } == true ||
             (tailA?.naturalFadeMs ?: 0) >= 3500
-        val vocalDuck = vocalDuckDb(tailA, headB)
         val echoOut = !plan.matched && plan.kind == MixPlanKind.ADAPTIVE_FADE &&
             !hasBreakdown && (tailA?.endRmsDb ?: -60f) >= -26f
-        val filterSweep = !harmonicCompat && plan.kind != MixPlanKind.CROSSFADE
+        val filterSweep = (!harmonicCompat && plan.kind != MixPlanKind.CROSSFADE) || tonalBmShield
 
         val techs = ArrayList<String>(6)
         if (plan.kind == MixPlanKind.PHRASE_MIX) techs.add("PHRASE_ALIGN")
@@ -1168,26 +1580,19 @@ object AutoMixPlanner {
 }
 
 object AudioPcmAnalyzer {
-    // Keep Android thread priority local to the worker across coroutine suspension.
-    private val analysisDispatcher = java.util.concurrent.Executors.newSingleThreadExecutor { task ->
-        Thread({
-            android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND)
-            task.run()
-        }, "AutoMixPcmAnalysis").apply { isDaemon = true }
-    }.asCoroutineDispatcher()
     @Volatile private var learnedAnalyzer: BeatThisRuntime? = null
     @Volatile private var vocalSvdModel: VocalSvdModel? = null
     @Volatile private var advancedVocalEnabled: Boolean = true
+    @Volatile private var isAudioCriticalCheck: () -> Boolean = { false }
     private val activeWorkers = java.util.concurrent.atomic.AtomicInteger(0)
     private val decodeMutex = Mutex()
-    @Volatile private var isAudioCriticalCheck: () -> Boolean = { false }
 
     internal fun isAnalyzing(): Boolean = activeWorkers.get() > 0 || learnedAnalyzer != null && activeWorkers.get() > 0
 
     internal fun initialize(context: android.content.Context, isAudioCritical: () -> Boolean = { false }) {
         val app = context.applicationContext
         isAudioCriticalCheck = isAudioCritical
-        if (learnedAnalyzer == null) learnedAnalyzer = BeatThisRuntime(app) { isAudioCriticalCheck() }
+        if (learnedAnalyzer == null) learnedAnalyzer = BeatThisRuntime(app, isAudioCritical)
         if (vocalSvdModel == null) vocalSvdModel = VocalSvdModel.fromContext(app)
     }
 
@@ -1216,7 +1621,7 @@ object AudioPcmAnalyzer {
         val cacheKey = analysisKey(key, learned)
         headCache[cacheKey]?.let { return it }
         if (isHls || url.isBlank()) return null
-        val analyzed = analyzeSlice(url, startUs = 0L, maxDurationUs = 12_000_000L, learned,
+        val analyzed = analyzeSlice(url, startUs = 0L, maxDurationUs = 20_000_000L, learned,
             onLegacy = { headCache[key] = it }) ?: return null
         if (headCache.size > 128) headCache.clear()
         headCache[cacheKey] = analyzed
@@ -1225,10 +1630,10 @@ object AudioPcmAnalyzer {
 
     suspend fun analyzeTail(key: String, url: String, durationMs: Long, isHls: Boolean, learned: Boolean = false,
                             onLegacy: (suspend (BeatAnalysis) -> Unit)? = null): BeatAnalysis? {
-        val cacheKey = analysisKey("tail-window-v2:$durationMs:$key", learned)
+        val cacheKey = analysisKey(key, learned)
         tailCache[cacheKey]?.let { return it }
         if (isHls || url.isBlank() || durationMs <= 8000L) return null
-        val tailLenUs = 16_000_000L
+        val tailLenUs = 30_000_000L
         val durUs = durationMs * 1000L
         val startUs = (durUs - tailLenUs).coerceAtLeast(0L)
         val analyzed = analyzeSlice(url, startUs = startUs, maxDurationUs = tailLenUs, learned, onLegacy = {
@@ -1236,10 +1641,7 @@ object AudioPcmAnalyzer {
             onLegacy?.invoke(it)
         }) ?: return null
         if (tailCache.size > 128) tailCache.clear()
-        if (!learned || analyzed.rhythm != null) tailCache[cacheKey] = analyzed
-        if (com.ytmrs.lossless.BuildConfig.DEBUG) android.util.Log.d("MixAudio",
-            "event=tail_analysis_ready requestedStartUs=$startUs decodedStartMs=${analyzed.sliceStartMs} " +
-                "windowUs=$tailLenUs confidence=${analyzed.confidence} rhythm=${analyzed.rhythm != null}")
+        tailCache[cacheKey] = analyzed
         return analyzed
     }
 
@@ -1273,7 +1675,7 @@ object AudioPcmAnalyzer {
         onLegacy: (suspend (BeatAnalysis) -> Unit)? = null,
         capturePcm: ((LocalPcmHead) -> Unit)? = null
     ): BeatAnalysis? =
-        withContext(analysisDispatcher) {
+        withContext(Dispatchers.IO) {
             data class DecodedSlice(
                 val legacy: BeatAnalysis,
                 val levelsArray: FloatArray,
@@ -1283,13 +1685,10 @@ object AudioPcmAnalyzer {
                 val inference: BeatThisRuntime?
             )
             activeWorkers.incrementAndGet()
+            val prevPriority = runCatching { android.os.Process.getThreadPriority(android.os.Process.myTid()) }.getOrNull()
+            runCatching { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND) }
             try {
                 val decoded = decodeMutex.withLock {
-                    if (isAudioCriticalCheck()) {
-                        if (com.ytmrs.lossless.BuildConfig.DEBUG) android.util.Log.d("MixAudio",
-                            "event=analysis_preempted startUs=$startUs")
-                        return@withLock null
-                    }
                     val extractor = MediaExtractor()
                     var codec: MediaCodec? = null
                     try {
@@ -1317,6 +1716,7 @@ object AudioPcmAnalyzer {
                 if (startUs > 0L) {
                     extractor.seekTo(startUs, MediaExtractor.SEEK_TO_CLOSEST_SYNC)
                 }
+                if (isAudioCriticalCheck()) return@withLock null
 
                 codec = MediaCodec.createDecoderByType(mime).apply {
                     configure(selectedFormat, null, null, 0)
@@ -1354,11 +1754,7 @@ object AudioPcmAnalyzer {
 
                 while (!sawOutputEos && levels.size < maxWindows) {
                     ensureActive()
-                    if (isAudioCriticalCheck()) {
-                        if (com.ytmrs.lossless.BuildConfig.DEBUG) android.util.Log.d("MixAudio",
-                            "event=analysis_preempted startUs=$startUs")
-                        return@withLock null
-                    }
+                    if (isAudioCriticalCheck()) return@withLock null
                     if (!sawInputEos) {
                         val inIdx = codec.dequeueInputBuffer(10_000L)
                         if (inIdx >= 0) {
@@ -1448,7 +1844,10 @@ object AudioPcmAnalyzer {
                             }
                         }
                         codec.releaseOutputBuffer(outIdx, false)
-                        if (startUs > 0L && (++decodedOutCount and 15) == 0) kotlinx.coroutines.delay(4L)
+                        decodedOutCount++
+                        if ((decodedOutCount and 15) == 0) {
+                            kotlinx.coroutines.delay(4L)
+                        }
                     }
                 }
                 interleaved?.let { pcm ->
@@ -1459,7 +1858,8 @@ object AudioPcmAnalyzer {
                 if (levels.size < 8) return@withLock null
                 val levelsArray = levels.toFloatArray()
                 val spectral = spectralTracker.finish()
-                val legacy = AutoMixPlanner.analyzePcmLevels(levelsArray, AutoMixPlanner.WINDOW_MS, AutoMixPlanner.SILENCE_DB)
+                val plannerOpts = MixPlannerOpts.default()
+                val legacyBase = AutoMixPlanner.analyzePcmLevelsForEdgeWithOpts(levelsArray, AutoMixPlanner.WINDOW_MS, AutoMixPlanner.SILENCE_DB, startUs > 0L, plannerOpts)
                     .withLocalKey(tonality.estimate())
                     .withSpectral(
                         vocalMean = spectral.vocalMean,
@@ -1472,6 +1872,9 @@ object AudioPcmAnalyzer {
                         structuralStepMs = 500
                     )
                     .copy(sliceStartMs = (firstTimestampUs ?: startUs) / 1000L)
+                val legacy = if (plannerOpts.footeStructuralRefine) {
+                    legacyBase.refineRhythmWithStructural(levelsArray, AutoMixPlanner.WINDOW_MS)
+                } else legacyBase
                 DecodedSlice(legacy, levelsArray, monoPcm, monoFrames, outputRate, inference)
                     } finally {
                         runCatching { codec?.stop() }
@@ -1479,7 +1882,7 @@ object AudioPcmAnalyzer {
                         runCatching { extractor.release() }
                     }
                 } ?: return@withContext null
-                val withSvd = if (!isAudioCriticalCheck() && advancedVocalEnabled && decoded.monoPcm != null && decoded.monoFrames >= decoded.outputRate * 2) {
+                val withSvd = if (advancedVocalEnabled && decoded.monoPcm != null && decoded.monoFrames >= decoded.outputRate * 2) {
                     vocalSvdModel?.analyze(decoded.monoPcm, decoded.monoFrames, decoded.outputRate)?.let {
                         decoded.legacy.withVocalSvd(it)
                     } ?: decoded.legacy
@@ -1499,6 +1902,7 @@ object AudioPcmAnalyzer {
                 }
                 null
             } finally {
+                if (prevPriority != null) runCatching { android.os.Process.setThreadPriority(prevPriority) }
                 activeWorkers.decrementAndGet()
             }
         }
@@ -1546,6 +1950,7 @@ internal class SpectralVocalTracker(rate: Int) {
     private val vocalBlocks = ArrayList<Float>(32)
     private val structuralList = ArrayList<Float>(32 * 16)
     private var prevMidRatio = 0f
+    private var hasPrevMidRatio = false
 
     fun sample(mono: Float) {
         lpLow += alphaLow * (mono - lpLow)
@@ -1573,7 +1978,8 @@ internal class SpectralVocalTracker(rate: Int) {
         val midRatio = (blockMidE / total).toFloat()
         val lowRatio = (blockLowE / total).toFloat()
         val highRatio = (blockHighE / total).toFloat()
-        val modFlux = abs(midRatio - prevMidRatio)
+        val modFlux = if (hasPrevMidRatio) abs(midRatio - prevMidRatio) else 0f
+        hasPrevMidRatio = true
         prevMidRatio = midRatio
         // Vocal presence heuristic: mid-band concentration vs bass-heavy percussion + syllabic modulation.
         val raw = (midRatio * 1.15f - lowRatio * 0.35f + modFlux * 0.8f).coerceIn(0f, 1f)

@@ -866,6 +866,71 @@ class CoreLogicTest {
     }
 
     @Test
+    fun sharedMixerSchedulesOverlapInOutputFramesAtEveryUserSpeed() {
+        val speeds = listOf(0.75f, 1f, 1.25f, 1.5f, 2f)
+        val expected = listOf(384_000L, 288_000L, 230_400L, 192_000L, 144_000L)
+        assertEquals(expected, speeds.map { com.ytmrs.lossless.player.SharedPcmMixerEngine.overlapOutputFrames(6_000, 48_000, it) })
+    }
+
+    @Test
+    fun timeStretcherHonorsUserSpeedOutsideBeatMatchRange() {
+        val input = FloatArray(48_000 * 2) { kotlin.math.sin(it / 10.0).toFloat() }
+        val output = FloatArray(1024)
+        fun outputFrames(speed: Float): Int {
+            val stretch = com.ytmrs.lossless.player.WsolaTimeStretcher(48_000)
+            stretch.setTempoRatio(speed)
+            var offset = 0
+            var produced = 0
+            while (offset < 48_000) {
+                val accepted = stretch.pushInput(input, offset, minOf(1024, 48_000 - offset))
+                offset += accepted
+                val frames = stretch.pullOutput(output, 0, 512)
+                produced += frames
+                assertTrue(accepted > 0 || frames > 0)
+            }
+            while (true) {
+                val frames = stretch.pullOutput(output, 0, 512)
+                if (frames == 0) break
+                produced += frames
+            }
+            return produced
+        }
+        for (speed in listOf(0.75f, 1f, 1.25f, 1.5f, 2f)) {
+            // WSOLA needs lookahead at EOF. This test verifies the steady ratio,
+            // with up to one input window and one generated hop left pending.
+            val expected = 48_000 / speed
+            assertTrue("$speed produced an unexpected duration", kotlin.math.abs(outputFrames(speed) - expected) < 5_000)
+        }
+    }
+
+    @Test
+    fun phraseSearchPrefersADownbeatWithLessVocalOverlap() {
+        val evidence = com.ytmrs.lossless.player.RhythmEvidence(
+            observedBeatsMs = emptyList(), localTempoBpm = emptyList(), driftPercent = null,
+            meter = 4, meterConfidence = 0.9f, downbeatsMs = emptyList(),
+            sectionChangesMs = emptyList(), sectionRisesMs = emptyList(),
+            downbeatConfidence = 0.9f, phraseConfidence = 0.9f
+        )
+        val a = com.ytmrs.lossless.player.BeatAnalysis(
+            bpm = 120f, confidence = 0.9f, beatPeriodMs = 500, sliceStartMs = 100_000L,
+            rhythm = evidence.copy(downbeatsMs = listOf(0, 8000), sectionChangesMs = listOf(60, 8070)),
+            vocalActivityProfile = List(32) { if (it < 16) 0.9f else 0f }
+        )
+        val b = com.ytmrs.lossless.player.BeatAnalysis(
+            bpm = 120f, confidence = 0.9f, beatPeriodMs = 500,
+            rhythm = evidence.copy(downbeatsMs = listOf(0, 4000), sectionRisesMs = listOf(4000)),
+            vocalActivityProfile = List(32) { 0.8f }
+        )
+        val planner = com.ytmrs.lossless.player.AutoMixPlanner
+        val plan = planner.planAutoMix(com.ytmrs.lossless.data.TransitionMode.AUTOMIX, 5,
+            false, false, a, b, 116_000L)
+        assertEquals(com.ytmrs.lossless.player.MixPlanKind.PHRASE_MIX, plan.kind)
+        assertEquals(8000, plan.blendMs)
+        assertEquals(0, plan.entrySkipMs)
+        assertEquals("outgoing_end_before_analysis_slice", planner.phraseRejection(a, b, 16_000L, 8000))
+    }
+
+    @Test
     fun footeSsmPhraseMixSupports34And44WhileRejectingCrossMeter() {
         fun makeGrid(beatsCount: Int, meter: Int, lowA: Float, lowB: Float): com.ytmrs.lossless.player.BeatAnalysis {
             val beats = (0 until beatsCount).map { it * 500f }
@@ -1212,4 +1277,50 @@ class CoreLogicTest {
         assertEquals(1, calls)
     }
 
+
+    @Test
+    fun round5ConservativeZoneRescueAndBaselineDefault() {
+        val def = com.ytmrs.lossless.player.MixPlannerOpts.default()
+        val base = com.ytmrs.lossless.player.MixPlannerOpts.baseline()
+        assertEquals(base, def)
+
+        val v5 = com.ytmrs.lossless.player.MixPlannerOpts.fromTag("V5_zone")
+        assertEquals(com.ytmrs.lossless.player.MixPlannerOpts.ablationV5Zone(), v5)
+        assertTrue(v5.conservativeZoneRescue)
+        assertTrue(v5.safeAmbientCueFallback)
+
+        // Confident global grid (>= 0.65) is never overwritten by conservative zone rescue
+        val steady = FloatArray(3500) { idx -> if (idx % 47 == 0) -6f else -20f }
+        val gfSteady = com.ytmrs.lossless.player.AutoMixPlanner.analyzePcmLevelsForEdgeWithOpts(
+            steady, windowMs = 10, silenceDb = -60f, isTail = false,
+            opts = com.ytmrs.lossless.player.MixPlannerOpts.ablationGFComb()
+        )
+        val v5Steady = com.ytmrs.lossless.player.AutoMixPlanner.analyzePcmLevelsForEdgeWithOpts(
+            steady, windowMs = 10, silenceDb = -60f, isTail = false,
+            opts = v5
+        )
+        assertTrue(gfSteady.confidence >= 0.65f)
+        assertEquals(gfSteady.confidence, v5Steady.confidence, 1e-6f)
+        assertEquals(gfSteady.bpm, v5Steady.bpm)
+
+        // Low global confidence (<0.65) with clean active 16s zone (>=0.72 clarity) is rescued cleanly
+        val levels = FloatArray(3500) { idx ->
+            when {
+                idx < 1800 -> if (idx % 50 == 0) -10f else -20f
+                idx % 37 == 0 -> -3f
+                idx % 29 == 0 -> -4f
+                else -> -20f
+            }
+        }
+        val gf = com.ytmrs.lossless.player.AutoMixPlanner.analyzePcmLevelsForEdgeWithOpts(
+            levels, windowMs = 10, silenceDb = -60f, isTail = false,
+            opts = com.ytmrs.lossless.player.MixPlannerOpts.ablationGFComb()
+        )
+        val rescued = com.ytmrs.lossless.player.AutoMixPlanner.analyzePcmLevelsForEdgeWithOpts(
+            levels, windowMs = 10, silenceDb = -60f, isTail = false,
+            opts = v5
+        )
+        assertTrue("Expected low global conf (<0.65) & rescued >=0.72, got gf=${gf.confidence}, rescued=${rescued.confidence}",
+            gf.confidence < 0.65f && rescued.bpm != null && rescued.confidence >= 0.72f)
+    }
 }

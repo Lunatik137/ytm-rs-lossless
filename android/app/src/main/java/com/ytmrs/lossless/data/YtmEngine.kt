@@ -1,6 +1,7 @@
 package com.ytmrs.lossless.data
 
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -325,7 +326,32 @@ class YtmEngine(private val http: OkHttpClient) {
     ): CollectionDetail = withContext(Dispatchers.IO) {
         val root = callWebRemix("browse", buildJsonObject { put("browseId", browseId) })
         val tracks = mutableListOf<TrackItem>()
-        collectAllTracks(root, tracks)
+        val shelf = if (kind.equals("playlist", true)) {
+            findPlaylistShelf(root, "musicPlaylistShelfRenderer") ?: findPlaylistShelf(root, "musicShelfRenderer")
+        } else null
+        collectAllTracks(shelf ?: root, tracks)
+        if (shelf != null) {
+            val seen = mutableSetOf<String>()
+            val mixLimit = if (browseId.removePrefix("VL").startsWith("RD")) 500 else Int.MAX_VALUE
+            var token = playlistToken(shelf["contents"]?.arrOrNull.orEmpty(), shelf)
+            while (token != null && tracks.size < mixLimit) {
+                ensureActive()
+                check(seen.add(token)) { "YouTube Music lặp lại một trang của danh sách phát" }
+                val pageToken = token
+                val response = callWebRemix("browse", buildJsonObject { put("continuation", pageToken) })
+                val appended = response["onResponseReceivedActions"]?.arrOrNull.orEmpty().firstNotNullOfOrNull {
+                    it.objOrNull?.get("appendContinuationItemsAction")?.objOrNull?.get("continuationItems")?.arrOrNull
+                }
+                val continuations = response["continuationContents"]?.objOrNull
+                val nextShelf = continuations?.get("musicPlaylistShelfContinuation")?.objOrNull
+                    ?: continuations?.get("musicShelfContinuation")?.objOrNull
+                val rows = appended ?: nextShelf?.get("contents")?.arrOrNull
+                    ?: error("YouTube Music trả về danh sách phát chưa đầy đủ")
+                rows.forEach { collectAllTracks(it, tracks) }
+                token = playlistToken(rows, nextShelf)
+            }
+            if (tracks.size > mixLimit) tracks.subList(mixLimit, tracks.size).clear()
+        }
 
         val headerTitle = findHeaderText(root, "title") ?: fallbackTitle
         val headerSubtitle = findHeaderText(root, "subtitle") ?: kind.replaceFirstChar { it.uppercase() }
@@ -341,6 +367,23 @@ class YtmEngine(private val http: OkHttpClient) {
             platform = PlatformMode.YOUTUBE
         )
     }
+
+    private fun findPlaylistShelf(node: JsonElement, renderer: String): JsonObject? = when (node) {
+        is JsonObject -> node[renderer]?.objOrNull
+            ?: node.values.firstNotNullOfOrNull { findPlaylistShelf(it, renderer) }
+        is JsonArray -> node.firstNotNullOfOrNull { findPlaylistShelf(it, renderer) }
+        else -> null
+    }
+
+    private fun playlistToken(rows: List<JsonElement>, shelf: JsonObject?): String? =
+        rows.firstNotNullOfOrNull { row ->
+            row.objOrNull?.get("continuationItemRenderer")?.objOrNull
+                ?.get("continuationEndpoint")?.objOrNull
+                ?.get("continuationCommand")?.objOrNull?.get("token")?.primOrNull?.contentOrNull
+        } ?: shelf?.get("continuations")?.arrOrNull?.firstNotNullOfOrNull { continuation ->
+            continuation.objOrNull?.get("nextContinuationData")?.objOrNull
+                ?.get("continuation")?.primOrNull?.contentOrNull
+        }
 
     suspend fun createPlaylist(name: String, track: TrackItem): CardItem = withContext(Dispatchers.IO) {
         check(isSignedIn) { "Hãy đăng nhập YouTube Music" }
@@ -369,6 +412,45 @@ class YtmEngine(private val http: OkHttpClient) {
             put("actions", buildJsonArray { add(action) })
         })
         check(result["status"]?.primOrNull?.contentOrNull == "STATUS_SUCCEEDED") { "YouTube Music chưa lưu thay đổi" }
+    }
+
+    suspend fun fetchLyrics(videoId: String): String? = withContext(Dispatchers.IO) {
+        val cleanId = videoId.removePrefix("yt:").trim()
+        if (cleanId.isBlank()) return@withContext null
+        val nextBody = buildJsonObject {
+            put("videoId", cleanId)
+            put("isAudioOnly", true)
+        }
+        val nextRoot = runCatching { callWebRemix("next", nextBody, signedIn = isSignedIn) }.getOrNull()
+            ?: runCatching { if (isSignedIn) callWebRemix("next", nextBody, signedIn = false) else null }.getOrNull()
+            ?: return@withContext null
+        val tabs = nextRoot["contents"].objOrNull
+            ?.get("singleColumnMusicWatchNextResultsRenderer").objOrNull
+            ?.get("tabbedRenderer").objOrNull
+            ?.get("watchNextTabbedResultsRenderer").objOrNull
+            ?.get("tabs").arrOrNull.orEmpty()
+        val lyricsBrowseId = tabs.firstNotNullOfOrNull { tab ->
+            tab.objOrNull
+                ?.get("tabRenderer").objOrNull
+                ?.get("endpoint").objOrNull
+                ?.get("browseEndpoint").objOrNull
+                ?.get("browseId")?.primOrNull?.contentOrNull
+                ?.takeIf { it.startsWith("MPLYt") }
+        } ?: return@withContext null
+
+        val browseBody = buildJsonObject { put("browseId", lyricsBrowseId) }
+        val browseRoot = runCatching { callWebRemix("browse", browseBody, signedIn = isSignedIn) }.getOrNull()
+            ?: runCatching { if (isSignedIn) callWebRemix("browse", browseBody, signedIn = false) else null }.getOrNull()
+            ?: return@withContext null
+        val sectionItems = browseRoot["contents"].objOrNull
+            ?.get("sectionListRenderer").objOrNull
+            ?.get("contents").arrOrNull.orEmpty()
+        sectionItems.firstNotNullOfOrNull { item ->
+            val desc = item.objOrNull
+                ?.get("musicDescriptionShelfRenderer").objOrNull
+                ?.get("description")
+            runsText(desc).trim().takeIf { it.isNotBlank() }
+        }
     }
 
     suspend fun setLiked(videoId: String, like: Boolean): Boolean = withContext(Dispatchers.IO) {

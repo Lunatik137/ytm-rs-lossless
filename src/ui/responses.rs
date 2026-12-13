@@ -648,6 +648,7 @@ impl App {
                 self.other_half_unliked(others);
             }
             Resp::PlaylistCreated { id, songs } => {
+                self.record_recent_playlist(id.clone());
                 self.request_library();
                 self.toast(match songs {
                     0 => crate::tr!("status-playlist-created").to_owned(),
@@ -694,6 +695,7 @@ impl App {
             }
             Resp::AddedToPlaylist { id, video_ids, error: None } => {
                 self.lists.edits.confirm_add(&id, &video_ids);
+                self.record_recent_playlist(id.clone());
                 self.on_playlist_changed(id, PlaylistChange::Added);
             }
             Resp::AlreadyInPlaylist { id, tracks } => self.already_in_playlist(id, tracks),
@@ -987,16 +989,29 @@ impl App {
                     self.toast(err);
                 }
             },
-            Resp::SpotifyPlaylistCreated(res) => {
+            Resp::SpotifyPlaylistCreated { result, add_error } => {
                 self.spotify_ui.creating = false;
-                match res {
+                match result {
                     Ok(card) => {
-                        self.spotify_ui.create_open = false;
-                        self.toast(crate::tr!("spotify-playlist-created", name = card.title.as_str()));
+                        if let crate::spotify::SpotifyCardKind::Playlist(id) = &card.kind {
+                            self.record_recent_playlist(format!("sp:playlist:{id}"));
+                            self.spotify_ui.create_saved_id = Some(id.clone());
+                        }
+                        if let Some(error) = add_error {
+                            self.spotify_ui.create_error = Some(crate::tr!("dialog-playlist-created-add-failed", error = error.as_str()));
+                        } else {
+                            self.spotify_ui.create_open = false;
+                            let songs = self.spotify_ui.create_tracks.len();
+                            self.toast(if songs == 0 {
+                                crate::tr!("spotify-playlist-created", name = card.title.as_str())
+                            } else {
+                                crate::tr!("status-new-playlist-tracks", count = songs)
+                            });
+                        }
                         self.spotify_ui.library_loading = true;
                         self.backend.request(Req::SpotifyLibrary);
                     }
-                    Err(e) => self.toast(e),
+                    Err(e) => self.spotify_ui.create_error = Some(e),
                 }
             }
             Resp::SpotifyPlaylistMoved { playlist_id, shown, from, gap, result } => {
@@ -1024,9 +1039,25 @@ impl App {
                     }
                 }
             }
-            Resp::SpotifyAddedToPlaylist(res) => match res {
-                Ok(()) => self.toast(crate::tr!("status-playlist-added")),
-                Err(e) => self.toast(e),
+            Resp::SpotifyAddedToPlaylist { playlist_id, result } => {
+                let retry = self.spotify_ui.create_open && self.spotify_ui.creating
+                    && self.spotify_ui.create_saved_id.as_deref() == Some(&playlist_id);
+                if retry {
+                    self.spotify_ui.creating = false;
+                }
+                match result {
+                    Ok(()) => {
+                        if retry {
+                            self.spotify_ui.create_open = false;
+                        }
+                        self.record_recent_playlist(format!("sp:playlist:{playlist_id}"));
+                        self.toast(crate::tr!("status-playlist-added"));
+                    }
+                    Err(error) if retry => {
+                        self.spotify_ui.create_error = Some(crate::tr!("dialog-playlist-created-add-failed", error = error.as_str()));
+                    }
+                    Err(error) => self.toast(error),
+                }
             },
             Resp::StoreRepoResult(res) => {
                 self.ext_ui.store_loading = false;
@@ -1159,6 +1190,12 @@ impl App {
     /// Downloads of albums, playlists and selections moved on. One toast as each starts
     /// and one as it ends, not one per song: their pages and Library › Downloads show
     /// how far they are.
+    pub(super) fn open_download_progress(&mut self, key: &str) {
+        self.download_focus = Some(key.to_owned());
+        self.offline_playlist = None;
+        self.go(Page::Library(LibTab::Downloads));
+    }
+
     fn on_download_runs(&mut self, runs: Vec<crate::backend::DownloadRun>) {
         let mut notes = Vec::new();
         for r in &runs {
@@ -1190,6 +1227,13 @@ impl App {
         }
         let saved = |rs: &[crate::backend::DownloadRun], key: &str| rs.iter().find(|r| r.key == key).map_or(0, |r| r.saved);
         let more = runs.iter().any(|r| r.saved > saved(&self.download_runs, &r.key));
+        for run in &runs {
+            self.recent_download_runs.retain(|old| old.key != run.key);
+            if run.finished() && !run.quiet {
+                self.recent_download_runs.insert(0, run.clone());
+            }
+        }
+        self.recent_download_runs.truncate(10);
         self.download_runs = runs.into_iter().filter(|r| !r.finished()).collect();
         if !notes.is_empty() {
             self.toast(notes.join(" \u{b7} "));

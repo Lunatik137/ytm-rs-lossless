@@ -36,8 +36,15 @@ import java.io.RandomAccessFile
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
+private const val CAPTURE_SECONDS = "captureSeconds"
+private const val DEFAULT_CAPTURE_SECONDS = 40
+private const val MAX_CAPTURE_SECONDS = 240
+
 class MixCaptureActivity : Activity() {
     private val tasks = MainScope()
+    private val captureSeconds by lazy {
+        intent.getIntExtra(CAPTURE_SECONDS, DEFAULT_CAPTURE_SECONDS).coerceIn(1, MAX_CAPTURE_SECONDS)
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -68,7 +75,7 @@ class MixCaptureActivity : Activity() {
         }
         val layout = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         layout.addView(Button(this).apply {
-            text = "Ghi đầu ra ứng dụng trong 40 giây"
+            text = "Ghi đầu ra ứng dụng trong $captureSeconds giây"
             isEnabled = Build.VERSION.SDK_INT >= 29
             setOnClickListener {
                 if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
@@ -104,7 +111,8 @@ class MixCaptureActivity : Activity() {
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
         if (requestCode != 2 || resultCode != RESULT_OK || data == null) return
-        startForegroundService(Intent(this, MixCaptureService::class.java).putExtra("projection", data))
+        startForegroundService(Intent(this, MixCaptureService::class.java)
+            .putExtra("projection", data).putExtra(CAPTURE_SECONDS, captureSeconds))
         Toast.makeText(this, "Đang ghi. Quay lại trình phát để chạy ca kiểm thử.", Toast.LENGTH_LONG).show()
         finish()
     }
@@ -137,16 +145,18 @@ class MixCaptureService : Service() {
         projection?.registerCallback(object : MediaProjection.Callback() {
             override fun onStop() { running = false }
         }, Handler(Looper.getMainLooper()))
+        val captureSeconds = (intent?.getIntExtra(CAPTURE_SECONDS, DEFAULT_CAPTURE_SECONDS) ?: DEFAULT_CAPTURE_SECONDS)
+            .coerceIn(1, MAX_CAPTURE_SECONDS)
         running = true
         Thread({
-            try { record(mediaProjection) }
+            try { record(mediaProjection, captureSeconds) }
             catch (error: Exception) { Log.e("MixCapture", "Capture failed", error) }
             finally { running = false; stopSelf(startId) }
         }, "mix-capture").start()
         return START_NOT_STICKY
     }
 
-    private fun record(projection: MediaProjection) {
+    private fun record(projection: MediaProjection, captureSeconds: Int) {
         val sampleRate = 48000
         val layout = AudioFormat.CHANNEL_IN_STEREO
         val encoding = AudioFormat.ENCODING_PCM_16BIT
@@ -157,13 +167,15 @@ class MixCaptureService : Service() {
         val recorder = AudioRecord.Builder().setAudioPlaybackCaptureConfig(config).setBufferSizeInBytes(bufferBytes)
             .setAudioFormat(AudioFormat.Builder().setSampleRate(sampleRate).setChannelMask(layout).setEncoding(encoding).build()).build()
         val output = File(filesDir, "mix-capture-${System.currentTimeMillis()}.wav")
+        val maxBytes = sampleRate * 4 * captureSeconds
         try {
             RandomAccessFile(output, "rw").use { file ->
                 file.write(ByteArray(44))
                 var size = 0
                 recorder.startRecording()
-                while (running && size < sampleRate * 4 * 40) {
-                    val count = recorder.read(block, 0, minOf(block.size, sampleRate * 4 * 40 - size))
+                Log.i("MixCapture", "Capture started maxSeconds=$captureSeconds")
+                while (running && size < maxBytes) {
+                    val count = recorder.read(block, 0, minOf(block.size, maxBytes - size))
                     if (count < 0) break
                     file.write(block, 0, count)
                     size += count

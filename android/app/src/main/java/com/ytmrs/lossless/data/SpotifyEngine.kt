@@ -1060,23 +1060,38 @@ class SpotifyEngine(
             }
 
             else -> {
-                val pf = runCatching {
-                    pathfinder(
-                        "fetchPlaylist",
-                        buildJsonObject {
-                            put("uri", "spotify:playlist:$cleanId")
-                            put("offset", 0)
-                            put("limit", 100)
-                            put("enableWatchFeedEntrypoint", false)
-                        }
-                    )
-                }.getOrNull()
-                val p = pf?.get("data")?.objOrNull?.get("playlistV2")?.objOrNull
+                val pageSize = 100
+                suspend fun playlistPage(offset: Int): JsonObject? = pathfinder(
+                    "fetchPlaylist",
+                    buildJsonObject {
+                        put("uri", "spotify:playlist:$cleanId")
+                        put("offset", offset)
+                        put("limit", pageSize)
+                        put("enableWatchFeedEntrypoint", false)
+                    }
+                )["data"]?.objOrNull?.get("playlistV2")?.objOrNull
+
+                val p = runCatching { playlistPage(0) }.getOrNull()
                 if (p != null) {
                     val title = p["name"]?.primOrNull?.contentOrNull ?: fallbackTitle
                     val owner = p["ownerV2"]?.objOrNull?.get("data")?.objOrNull?.get("name")?.primOrNull?.contentOrNull ?: "Spotify"
                     val thumb = pickPfImages(p["images"]?.objOrNull?.get("items")?.arrOrNull?.firstOrNull()?.objOrNull?.get("sources")?.arrOrNull) ?: fallbackThumb
-                    val tracks = p["content"]?.objOrNull?.get("items")?.arrOrNull.orEmpty().mapNotNull { row ->
+                    val content = p["content"]?.objOrNull
+                    var total = content?.get("totalCount")?.primOrNull?.intOrNull
+                    var page = content?.get("items")?.arrOrNull.orEmpty()
+                    val rows = page.toMutableList()
+                    while (page.isNotEmpty() && (total?.let { rows.size < it } ?: (page.size == pageSize))) {
+                        val next = playlistPage(rows.size)?.get("content")?.objOrNull
+                            ?: error("Spotify trả về danh sách phát chưa đầy đủ")
+                        total = next["totalCount"]?.primOrNull?.intOrNull ?: total
+                        val nextRows = next["items"]?.arrOrNull.orEmpty()
+                        check(nextRows != page && (nextRows.isNotEmpty() || total?.let { rows.size >= it } != false)) {
+                            "Spotify trả về danh sách phát chưa đầy đủ"
+                        }
+                        rows.addAll(nextRows)
+                        page = nextRows
+                    }
+                    val tracks = rows.mapNotNull { row ->
                         val rowObj = row as? JsonObject ?: return@mapNotNull null
                         val wrap = rowObj["itemV2"]?.objOrNull ?: rowObj["item"]?.objOrNull ?: rowObj
                         val uri = wrap["_uri"]?.primOrNull?.contentOrNull ?: wrap["uri"]?.primOrNull?.contentOrNull ?: wrap["data"]?.objOrNull?.get("uri")?.primOrNull?.contentOrNull
@@ -1091,8 +1106,19 @@ class SpotifyEngine(
                 val title = v["name"]?.primOrNull?.contentOrNull ?: fallbackTitle
                 val owner = v["owner"]?.objOrNull?.get("display_name")?.primOrNull?.contentOrNull ?: "Spotify"
                 val thumb = v["images"]?.arrOrNull?.firstOrNull()?.objOrNull?.get("url")?.primOrNull?.contentOrNull ?: fallbackThumb
-                val tracks = v["tracks"]?.objOrNull?.get("items")?.arrOrNull.orEmpty().mapNotNull {
-                    parseRestTrack((it as? JsonObject)?.get("track")?.objOrNull)
+                var page = v["items"]?.objOrNull ?: v["tracks"]?.objOrNull
+                val tracks = mutableListOf<TrackItem>()
+                val seen = mutableSetOf<String>()
+                while (page != null) {
+                    tracks += page["items"]?.arrOrNull.orEmpty().mapNotNull { row ->
+                        val item = row.objOrNull
+                        parseRestTrack(item?.get("item")?.objOrNull ?: item?.get("track")?.objOrNull)
+                    }
+                    val next = page["next"]?.primOrNull?.contentOrNull ?: break
+                    check(next.startsWith("https://api.spotify.com/v1/") && seen.add(next)) {
+                        "Đường dẫn trang tiếp theo của Spotify không hợp lệ"
+                    }
+                    page = webApiGet(next)
                 }
                 CollectionDetail(cleanId, "playlist", title, owner, thumb ?: tracks.firstOrNull()?.thumb, tracks, PlatformMode.SPOTIFY)
             }

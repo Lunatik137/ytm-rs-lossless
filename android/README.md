@@ -17,4 +17,6 @@
   - Playback speed (`0.75x–2.0x`), Sleep Timer, A-B Loop, 5-band `Equalizer` + `BassBoost`, volume normalization, Lyrics styling, Themes, Offline Downloads, and optional Google/Spotify WebView login (with manual cookie fallback).
 
 ## Download
-- Install `ytm-rs-lossless-0.4.4-android.apk` from [GitHub Releases](https://github.com/Lunatik137/ytm-rs-lossless/releases/tag/v0.4.4).
+
+- Install `Spotube-<version>-android.apk` from the [latest GitHub Release](https://github.com/Lunatik137/ytm-rs-lossless/releases/latest). The APK requires Android 8.0 or later.
+- The published v0.4.5 and v0.4.6 APKs use the same release signing key and support in-place updates. The v0.4.4 release and debug builds use different signing keys. Android may report that the package is invalid when updating across those keys. Back up any app data you need before uninstalling the existing copy and installing the release APK.

@@ -70,7 +70,6 @@ ui-downloaded = Baixado
 ui-stopping = Parando…
 ui-cancel-download = Cancelar download
 ui-download-progress = Baixando { $done } de { $total }
-ui-download-count-progress = { $done } de { $total } faixas
 ui-all-downloaded = Todas as faixas estão neste computador
 ui-all-episodes-downloaded = Todos os episódios estão neste computador
 ui-keep-downloaded = Manter baixado

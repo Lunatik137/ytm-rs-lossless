@@ -533,7 +533,7 @@ internal fun measureRhythm(
     val margin = (candidate?.third ?: 0f) - (ranked.getOrNull(1)?.third ?: 0f)
     val meter = candidate?.takeIf {
         it.third >= 0.30f && margin >= 0.12f &&
-            real.size >= ceil(beats.size * 0.7).toInt() && drift != null && drift < 3f
+            real.size >= ceil(beats.size * 0.7).toInt() && drift != null && drift < 5.5f
     }
     val downbeats = if (meter == null) emptyList() else beats.filterIndexed { i, _ -> i % meter.first == meter.second }
     val halfWindow = (1200 / windowMs).coerceAtLeast(1)
@@ -552,4 +552,66 @@ internal fun measureRhythm(
         changes.map { it.first }, changes.filter { it.second >= 6 }.map { it.first },
         downbeatConfidence = dbConf, phraseConfidence = phraseConf
     )
+}
+
+internal fun BeatAnalysis.refineRhythmWithStructural(levelsDb: FloatArray, windowMs: Int): BeatAnalysis {
+    val cur = rhythm ?: return this
+    if (structuralStepMs <= 0 || structuralFeatures.size < 4 * PhraseSegmenter.FEATURE_STRIDE) return this
+    if (cur.meter == null && confidence >= 0.65f && beatPeriodMs > 0 &&
+        cur.observedBeatsMs.size >= 12 && (cur.driftPercent ?: 0f) < 5.5f
+    ) {
+        val period = beatPeriodMs.toFloat()
+        val totalMs = levelsDb.size * windowMs
+        val gridBeats = ArrayList<Int>(levelsDb.size * windowMs / beatPeriodMs.coerceAtLeast(1) + 2)
+        var t = (beatPhaseMs % beatPeriodMs).toFloat()
+        while (t < totalMs) {
+            gridBeats.add(t.roundToInt())
+            t += period
+        }
+        if (gridBeats.size >= 12) {
+            var bestPconf = -1f
+            var bestSeg: PhraseSegmenter.Result? = null
+            var bestDbs: List<Int> = emptyList()
+            for (off in 0 until 4) {
+                val dbs = gridBeats.filterIndexed { i, _ -> i % 4 == off }
+                val seg = PhraseSegmenter.segment(dbs, 4, 0.65f, levelsDb, windowMs, structuralFeatures, structuralStepMs)
+                if (seg.phraseConfidence > bestPconf) {
+                    bestPconf = seg.phraseConfidence
+                    bestSeg = seg
+                    bestDbs = dbs
+                }
+            }
+            if (bestPconf >= 0.40f && bestSeg != null && bestSeg.changesMs.isNotEmpty() && bestDbs.size >= 3) {
+                return copy(
+                    rhythm = cur.copy(
+                        meter = 4,
+                        meterConfidence = (0.55f * confidence).coerceIn(0.38f, 0.85f),
+                        downbeatConfidence = (0.60f * confidence).coerceIn(0.45f, 0.85f),
+                        downbeatsMs = bestDbs,
+                        sectionChangesMs = bestSeg.changesMs,
+                        sectionRisesMs = bestSeg.risesMs,
+                        sectionBoundaries = bestSeg.boundaries,
+                        phraseConfidence = bestSeg.phraseConfidence
+                    )
+                )
+            }
+        }
+    }
+    if (cur.meter != null && cur.downbeatsMs.size >= 3) {
+        val seg = PhraseSegmenter.segment(
+            cur.downbeatsMs, cur.meter, cur.downbeatConfidence ?: 0.5f,
+            levelsDb, windowMs, structuralFeatures, structuralStepMs
+        )
+        if (seg.changesMs.isNotEmpty() || seg.phraseConfidence > (cur.phraseConfidence ?: 0f)) {
+            return copy(
+                rhythm = cur.copy(
+                    sectionChangesMs = seg.changesMs,
+                    sectionRisesMs = seg.risesMs,
+                    sectionBoundaries = seg.boundaries,
+                    phraseConfidence = seg.phraseConfidence
+                )
+            )
+        }
+    }
+    return this
 }

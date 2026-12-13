@@ -70,7 +70,6 @@ ui-downloaded = 已下載
 ui-stopping = 停止…
 ui-cancel-download = 取消下載
 ui-download-progress = 正在下載 { $total } 的 { $done }
-ui-download-count-progress = { $done } 的 { $total } 歌曲
 ui-all-downloaded = 所有曲目均在此電腦上
 ui-all-episodes-downloaded = 所有劇集都在此計算機上
 ui-keep-downloaded = 保持已下載

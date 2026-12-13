@@ -47,6 +47,7 @@ import coil.compose.AsyncImage
 import com.ytmrs.lossless.data.*
 import com.ytmrs.lossless.player.AppUiState
 import com.ytmrs.lossless.player.PlayerViewModel
+import com.ytmrs.lossless.player.downloadKey
 
 @Composable
 fun PlatformTopBar(state: AppUiState, vm: PlayerViewModel) {
@@ -124,6 +125,12 @@ fun PlatformTopBar(state: AppUiState, vm: PlayerViewModel) {
                     contentDescription = "Tài khoản",
                     tint = Color.White
                 )
+            }
+            val activeDownloads = state.collectionDownloads.count { it.active }
+            IconButton(onClick = { vm.openDownloads() }) {
+                BadgedBox(badge = { if (activeDownloads > 0) Badge { Text(activeDownloads.toString()) } }) {
+                    Icon(Icons.Rounded.Download, contentDescription = "Bản tải xuống", tint = Color.White)
+                }
             }
             IconButton(onClick = { vm.refreshAll() }) {
                 Icon(Icons.Rounded.Refresh, contentDescription = "Làm mới", tint = AppColors.TextSecondary)
@@ -957,6 +964,18 @@ fun CollectionDetailScreen(
                                 Text("Trộn bài", color = Color.White)
                             }
                         }
+                        if (!state.loadingCollection && (detail.kind.equals("playlist", true) || detail.kind.equals("album", true))) {
+                            TextButton(onClick = { vm.downloadCollection(detail) }) {
+                                Icon(Icons.Rounded.Download, contentDescription = null)
+                                Spacer(Modifier.width(8.dp))
+                                val label = when {
+                                    state.collectionDownloads.any { it.key == detail.downloadKey && it.active } -> "Xem tiến độ tải"
+                                    detail.kind.equals("playlist", true) -> "Tải playlist"
+                                    else -> "Tải album"
+                                }
+                                Text(label)
+                            }
+                        }
                     }
                 }
             }
@@ -976,16 +995,43 @@ fun CollectionDetailScreen(
                     highlight = state.currentTrack?.id == t.id,
                     accent = accent,
                     trailingIcon = {
+                        val isOwnedSpotify = state.spotifySignedIn &&
+                            detail.platform == PlatformMode.SPOTIFY &&
+                            state.spotifyLibrary.playlists.any { it.id == detail.id }
+                        val isEditableYtm = state.ytmSignedIn &&
+                            detail.platform == PlatformMode.YOUTUBE &&
+                            t.playlistEntryId != null
                         if (detail.id.startsWith("device:")) {
-                            QueueMoveHandle(idx, detail.tracks.lastIndex, detail.tracks) { from, to -> vm.movePlaylistTrack(detail.id, from, to) }
-                        } else if (detail.kind == "playlist" &&
-                            ((state.spotifySignedIn && detail.platform == PlatformMode.SPOTIFY) ||
-                            (state.ytmSignedIn && t.playlistEntryId != null))) {
-                            IconButton(enabled = idx > 0, onClick = { vm.movePlaylistTrack(detail.id, idx, idx - 1) }) {
-                                Icon(Icons.Rounded.KeyboardArrowUp, "Di chuyển lên")
+                            QueueMoveHandle(
+                                idx, detail.tracks.lastIndex, detail.tracks,
+                                move = { from, to -> vm.movePlaylistTrack(detail.id, from, to) }
+                            )
+                        } else if (detail.kind == "playlist" && (isOwnedSpotify || isEditableYtm)) {
+                            val canMoveUp = idx > 0 && (isOwnedSpotify || detail.tracks[idx - 1].playlistEntryId != null)
+                            val canMoveDown = idx < detail.tracks.lastIndex && (isOwnedSpotify || detail.tracks[idx + 1].playlistEntryId != null)
+                            IconButton(
+                                enabled = canMoveUp,
+                                onClick = { vm.movePlaylistTrack(detail.id, idx, idx - 1) },
+                                modifier = Modifier.size(30.dp)
+                            ) {
+                                Icon(
+                                    Icons.Rounded.KeyboardArrowUp,
+                                    contentDescription = "Di chuyển lên",
+                                    tint = if (canMoveUp) Color.White.copy(alpha = 0.85f) else Color.White.copy(alpha = 0.30f),
+                                    modifier = Modifier.size(18.dp)
+                                )
                             }
-                            IconButton(enabled = idx < detail.tracks.lastIndex, onClick = { vm.movePlaylistTrack(detail.id, idx, idx + 1) }) {
-                                Icon(Icons.Rounded.KeyboardArrowDown, "Di chuyển xuống")
+                            IconButton(
+                                enabled = canMoveDown,
+                                onClick = { vm.movePlaylistTrack(detail.id, idx, idx + 1) },
+                                modifier = Modifier.size(30.dp)
+                            ) {
+                                Icon(
+                                    Icons.Rounded.KeyboardArrowDown,
+                                    contentDescription = "Di chuyển xuống",
+                                    tint = if (canMoveDown) Color.White.copy(alpha = 0.85f) else Color.White.copy(alpha = 0.30f),
+                                    modifier = Modifier.size(18.dp)
+                                )
                             }
                         }
                         TrackActionButtons(

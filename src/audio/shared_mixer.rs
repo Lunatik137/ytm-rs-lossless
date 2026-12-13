@@ -1057,4 +1057,387 @@ mod tests {
             write_f32_le_pcm(job["out_pcm"].as_str().unwrap(), &out);
         }
     }
+
+    fn write_wav_f32(path: &str, pcm: &[f32], rate: u32) {
+        let byte_len = (pcm.len() * 4) as u32;
+        let mut out = Vec::with_capacity(44 + byte_len as usize);
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&(36 + byte_len).to_le_bytes());
+        out.extend_from_slice(b"WAVE");
+        out.extend_from_slice(b"fmt ");
+        out.extend_from_slice(&16u32.to_le_bytes());
+        out.extend_from_slice(&3u16.to_le_bytes()); // IEEE float
+        out.extend_from_slice(&2u16.to_le_bytes()); // stereo
+        out.extend_from_slice(&rate.to_le_bytes());
+        out.extend_from_slice(&(rate * 8).to_le_bytes());
+        out.extend_from_slice(&8u16.to_le_bytes());
+        out.extend_from_slice(&32u16.to_le_bytes());
+        out.extend_from_slice(b"data");
+        out.extend_from_slice(&byte_len.to_le_bytes());
+        for &s in pcm {
+            out.extend_from_slice(&s.to_le_bytes());
+        }
+        std::fs::write(path, out).expect("write benchmark wav");
+    }
+
+    fn analyze_pcm_edge_stereo(pcm: &[f32], rate: u32, is_tail: bool, opts: crate::mix::MixPlannerOpts) -> crate::mix::BeatAnalysis {
+        let ch = 2usize;
+        let win_frames = (rate as usize / 100).max(1); // 10 ms matching MIX_ANALYSIS_WINDOW_MS
+        let total_frames = pcm.len() / ch;
+        let mut tonality = crate::mix::Tonality::new(rate);
+        let mut sv = crate::mix::SpectralVocalTracker::new(rate);
+        let mut lvls = Vec::with_capacity(total_frames / win_frames + 1);
+        let mut idx = 0usize;
+        while idx < total_frames {
+            let stop = (idx + win_frames).min(total_frames);
+            let mut sum = 0.0f32;
+            let mut cnt = 0usize;
+            for f in idx..stop {
+                let l = pcm[f * 2];
+                let r = pcm[f * 2 + 1];
+                sum += l * l + r * r;
+                cnt += 2;
+                let mono = 0.5 * (l + r);
+                tonality.sample(mono);
+                sv.sample(mono);
+            }
+            if cnt > 0 {
+                lvls.push(10.0 * (sum / cnt as f32).max(1e-12).log10());
+            }
+            idx = stop;
+        }
+        let mut beat = crate::mix::analyze_pcm_levels_for_edge_with_opts(&lvls, 10, -60.0, is_tail, opts);
+        beat.key = tonality.estimate();
+        let spec = sv.finish();
+        beat.vocal_activity_mean = spec.vocal_mean;
+        beat.vocal_activity_profile = spec.vocal_profile;
+        beat.spectral_centroid_hz = spec.centroid_hz;
+        beat.low_energy_ratio = spec.low_ratio;
+        beat.mid_energy_ratio = spec.mid_ratio;
+        beat.high_energy_ratio = spec.high_ratio;
+        beat.structural_features = spec.structural_features;
+        beat.structural_step_ms = 500;
+        beat.slice_start_ms = 0;
+        if opts.foote_structural_refine {
+            beat.refine_rhythm_with_structural(&lvls, 10);
+        }
+        beat
+    }
+
+    fn opts_from_ablation(tag: &str) -> crate::mix::MixPlannerOpts {
+        match tag {
+            "baseline" => crate::mix::MixPlannerOpts::baseline(),
+            "A" => crate::mix::MixPlannerOpts::ablation_a(),
+            "AB" => crate::mix::MixPlannerOpts::ablation_ab(),
+            "ABC" => crate::mix::MixPlannerOpts::ablation_abc(),
+            "D1" => crate::mix::MixPlannerOpts::ablation_d1(),
+            "D2" => crate::mix::MixPlannerOpts::ablation_d2(),
+            "D3" => crate::mix::MixPlannerOpts::ablation_d3(),
+            "D12" => crate::mix::MixPlannerOpts::ablation_d12(),
+            "D13" => crate::mix::MixPlannerOpts::ablation_d13(),
+            "D23" => crate::mix::MixPlannerOpts::ablation_d23(),
+            "D123" => crate::mix::MixPlannerOpts::ablation_d123(),
+            "G_guard" => crate::mix::MixPlannerOpts::ablation_g_guard(),
+            "F_amb" => crate::mix::MixPlannerOpts::ablation_f_amb(),
+            "GF_comb" => crate::mix::MixPlannerOpts::ablation_gf_comb(),
+            "R1_zone" => crate::mix::MixPlannerOpts::ablation_r1_zone(),
+            "R2_comb" => crate::mix::MixPlannerOpts::ablation_r2_comb(),
+            "R3_cue" => crate::mix::MixPlannerOpts::ablation_r3_cue(),
+            "R12" => crate::mix::MixPlannerOpts::ablation_r12(),
+            "R13" => crate::mix::MixPlannerOpts::ablation_r13(),
+            "R23" => crate::mix::MixPlannerOpts::ablation_r23(),
+            "R123" => crate::mix::MixPlannerOpts::ablation_r123(),
+            "V5_zone" => crate::mix::MixPlannerOpts::ablation_v5_zone(),
+            "V5_pguard" => crate::mix::MixPlannerOpts::ablation_v5_pguard(),
+            "V5_edge" => crate::mix::MixPlannerOpts::ablation_v5_edge(),
+            "V5_gf_zp" => crate::mix::MixPlannerOpts::ablation_v5_gf_zp(),
+            "V5_gf_zpe" => crate::mix::MixPlannerOpts::ablation_v5_gf_zpe(),
+            "V5_r3_zp" => crate::mix::MixPlannerOpts::ablation_v5_r3_zp(),
+            "V5_r3_zpe" => crate::mix::MixPlannerOpts::ablation_v5_r3_zpe(),
+            "V5_basecue_zp" => crate::mix::MixPlannerOpts::ablation_v5_basecue_zp(),
+            "V5_basecue_zpe" => crate::mix::MixPlannerOpts::ablation_v5_basecue_zpe(),
+            _ => crate::mix::MixPlannerOpts::ablation_abc(),
+        }
+    }
+
+    fn measure_trailing_silence_ms_stereo(pcm: &[f32], rate: u32) -> u32 {
+        let win_frames = (rate as usize / 100).max(1);
+        let total_frames = pcm.len() / 2;
+        let mut levels = Vec::with_capacity(total_frames / win_frames + 1);
+        let mut idx = 0usize;
+        while idx < total_frames {
+            let stop = (idx + win_frames).min(total_frames);
+            let mut sum = 0.0f32;
+            let mut cnt = 0usize;
+            for f in idx..stop {
+                let l = pcm[f * 2];
+                let r = pcm[f * 2 + 1];
+                sum += l * l + r * r;
+                cnt += 2;
+            }
+            if cnt > 0 {
+                levels.push(10.0 * (sum / cnt as f32).max(1e-12).log10());
+            }
+            idx = stop;
+        }
+        let trailing_windows = levels.iter().rev().take_while(|&&db| db <= -60.0).count();
+        trailing_windows as u32 * 10
+    }
+
+    #[test]
+    #[ignore]
+    fn production_automix_benchmark() {
+        let cfg_path = std::env::var("YTM_OPT_BENCH_CFG").expect("YTM_OPT_BENCH_CFG missing");
+        let raw = std::fs::read_to_string(&cfg_path).unwrap();
+        let req: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        let default_ablation = req["ablation"].as_str().unwrap_or("ABC");
+        let default_renderer = req["renderer"].as_str().unwrap_or("shared_mixer");
+        let mut results = Vec::new();
+        for case in req["cases"].as_array().unwrap() {
+            let pair_id = case["pair_id"].as_str().unwrap();
+            let rate = case["sample_rate"].as_u64().unwrap_or(48_000) as u32;
+            let tail_sec = case["tail_sec"].as_u64().unwrap_or(30) as usize;
+            let head_max_cue_ms = case["head_max_cue_ms"].as_u64().unwrap_or(16_000) as u32;
+            let context_ms = case["context_ms"].as_u64().unwrap_or(15_000) as usize;
+            let mode = case["mode"].as_str().unwrap_or("automix");
+            let ablation = case["ablation"].as_str().unwrap_or(default_ablation);
+            let renderer = case["renderer"].as_str().unwrap_or(default_renderer);
+            let opts = opts_from_ablation(ablation);
+
+            let full_a = read_f32_le_pcm(case["pcm_a_f32"].as_str().unwrap());
+            let full_b = read_f32_le_pcm(case["pcm_b_f32"].as_str().unwrap());
+            let ch = 2usize;
+            let full_a_frames = full_a.len() / ch;
+            let full_b_frames = full_b.len() / ch;
+
+            // Variant-independent canonical trailing silence measured once on the full A tail.
+            let canonical_trailing_silence_a_ms = measure_trailing_silence_ms_stereo(&full_a, rate);
+            let canonical_trail_frames = ((canonical_trailing_silence_a_ms as u64 * rate as u64) / 1000) as usize;
+            let a_active_frames = full_a_frames
+                .saturating_sub(canonical_trail_frames)
+                .max((rate as usize * 5).min(full_a_frames));
+            let full_a_active = &full_a[..a_active_frames * ch];
+
+            // Planner analysis sees ONLY the configured tail_sec analysis slice (decoupled from render/scoring buffer).
+            let tail_samples_want = tail_sec * rate as usize * ch;
+            let pcm_a_analysis = if full_a.len() > tail_samples_want {
+                &full_a[full_a.len() - tail_samples_want..]
+            } else {
+                &full_a[..]
+            };
+            let pcm_b = &full_b[..];
+
+            let mut tail_a = analyze_pcm_edge_stereo(pcm_a_analysis, rate, true, opts);
+            let remaining_ms = ((pcm_a_analysis.len() / ch) as u64 * 1000 / rate as u64) as u32;
+            tail_a.slice_start_ms = 0;
+            let head_b = analyze_pcm_edge_stereo(pcm_b, rate, false, opts);
+
+            let phrase_diag = crate::mix::diagnose_phrase_search_with_opts(
+                &tail_a,
+                &head_b,
+                remaining_ms,
+                head_max_cue_ms,
+                opts,
+            );
+
+            let plan = if let Some(fp) = case.get("forced_plan").filter(|v| v.is_object()) {
+                let kind = match fp["kind"].as_str().unwrap_or("AdaptiveFade") {
+                    "PhraseMix" => crate::mix::MixPlanKind::PhraseMix,
+                    "BeatMatch" => crate::mix::MixPlanKind::BeatMatch,
+                    "Crossfade" => crate::mix::MixPlanKind::Crossfade,
+                    "ShortEqualPowerFallback" => crate::mix::MixPlanKind::ShortEqualPowerFallback,
+                    _ => crate::mix::MixPlanKind::AdaptiveFade,
+                };
+                crate::mix::AutoMixPlan {
+                    kind,
+                    blend_ms: fp["blend_ms"].as_u64().unwrap_or(4800) as u32,
+                    entry_skip_ms: fp["entry_skip_ms"].as_u64().unwrap_or(0) as u32,
+                    outgoing_cue_ms: None,
+                    initial_tempo_ratio: fp["initial_tempo_ratio"].as_f64().unwrap_or(1.0) as f32,
+                    effective_b_bpm: tail_a.bpm,
+                    matched: fp["matched"].as_bool().unwrap_or(matches!(kind, crate::mix::MixPlanKind::PhraseMix | crate::mix::MixPlanKind::BeatMatch)),
+                }
+            } else if mode == "fixed_crossfade_4s" {
+                crate::mix::plan_automix_with_opts(
+                    crate::mix::TransitionMode::Crossfade,
+                    4,
+                    false,
+                    false,
+                    false,
+                    Some(&tail_a),
+                    Some(&head_b),
+                    remaining_ms,
+                    head_max_cue_ms,
+                    opts,
+                )
+            } else {
+                crate::mix::plan_automix_with_opts(
+                    crate::mix::TransitionMode::AutoMix,
+                    4,
+                    false,
+                    false,
+                    false,
+                    Some(&tail_a),
+                    Some(&head_b),
+                    remaining_ms,
+                    head_max_cue_ms,
+                    opts,
+                )
+            };
+
+            let profile = crate::mix::profile_for_with_opts(&plan, Some(&tail_a), Some(&head_b), opts);
+            let context_frames = (context_ms as u64 * rate as u64 / 1000) as usize;
+            let cfg = MixRenderConfig {
+                output_rate: rate,
+                context_frames,
+                protect_headroom: true,
+                bass_swap: profile.bass_swap,
+                filter_sweep: profile.filter_sweep,
+                echo_out: profile.echo_out,
+                vocal_duck_db: profile.vocal_duck_db,
+                outgoing_trim_gain: 1.0,
+                incoming_trim_gain: 1.0,
+            };
+
+            let (rendered, blend_frames, timeline_strategy_name) = if renderer == "v3_timeline" {
+                let strat = match plan.kind {
+                    crate::mix::MixPlanKind::PhraseMix => crate::audio::automation::DjStrategy::PhraseBlend,
+                    crate::mix::MixPlanKind::BeatMatch => {
+                        if profile.filter_sweep {
+                            crate::audio::automation::DjStrategy::FilterSweep
+                        } else if profile.bass_swap {
+                            crate::audio::automation::DjStrategy::BassHandoff
+                        } else {
+                            crate::audio::automation::DjStrategy::DrumLedTransition
+                        }
+                    }
+                    crate::mix::MixPlanKind::Crossfade => crate::audio::automation::DjStrategy::PhraseBlend,
+                    crate::mix::MixPlanKind::AdaptiveFade => {
+                        if profile.echo_out {
+                            crate::audio::automation::DjStrategy::EchoOut
+                        } else if tail_a.natural_fade_ms >= 3500 {
+                            crate::audio::automation::DjStrategy::BreakdownTransition
+                        } else {
+                            crate::audio::automation::DjStrategy::VocalHandoff
+                        }
+                    }
+                    _ => crate::audio::automation::DjStrategy::BassHandoff,
+                };
+                let tl = crate::audio::automation::build_strategy_timeline(
+                    strat,
+                    Some(&tail_a),
+                    Some(&head_b),
+                    plan.blend_ms,
+                    plan.entry_skip_ms,
+                    plan.initial_tempo_ratio,
+                    rate,
+                );
+                let bf = ((tl.duration_ms as u64 * rate as u64) / 1000).max(2) as usize;
+                let fixed = plan.kind == crate::mix::MixPlanKind::Crossfade;
+                let pcm_out = crate::audio::automation::render_timeline(
+                    full_a_active,
+                    rate,
+                    pcm_b,
+                    rate,
+                    &tl,
+                    rate,
+                    context_frames,
+                    fixed,
+                );
+                (pcm_out, bf, Some(strat.as_str().to_owned()))
+            } else {
+                let bf = ((plan.blend_ms as u64 * rate as u64) / 1000).max(2) as usize;
+                let pcm_out = render_offline(full_a_active, rate, pcm_b, rate, &plan, &cfg);
+                (pcm_out, bf, None)
+            };
+
+            let pre_frames = context_frames.min(a_active_frames.saturating_sub(blend_frames));
+            let out_frames = rendered.len() / ch;
+            let post_frames = out_frames.saturating_sub(pre_frames + blend_frames);
+            let executed_overlap_ms = (blend_frames as f64 * 1000.0) / rate as f64;
+            let transition_in_s = pre_frames as f64 / rate as f64;
+            let transition_out_s = (pre_frames + blend_frames) as f64 / rate as f64;
+            let total_duration_s = out_frames as f64 / rate as f64;
+
+            let source_a_tail_ms = full_a_frames as f64 * 1000.0 / rate as f64;
+            let source_a_active_end_ms = a_active_frames as f64 * 1000.0 / rate as f64;
+            let source_a_render_start_ms = a_active_frames.saturating_sub(pre_frames + blend_frames) as f64 * 1000.0 / rate as f64;
+            let source_b_head_ms = full_b_frames as f64 * 1000.0 / rate as f64;
+            let source_b_cue_ms = (plan.entry_skip_ms as f64).min(source_b_head_ms);
+            let source_b_consumed_ms = executed_overlap_ms * plan.initial_tempo_ratio as f64 + (post_frames as f64 * 1000.0 / rate as f64);
+            let source_b_render_end_ms = (source_b_cue_ms + source_b_consumed_ms).min(source_b_head_ms);
+
+            let mut max_abs = 0.0f32;
+            let mut clipped = 0usize;
+            for &s in &rendered {
+                let a = s.abs();
+                if a > max_abs { max_abs = a; }
+                if a > 0.99 { clipped += 1; }
+            }
+            let dbtp = if max_abs > 1e-9 { 20.0 * max_abs.log10() } else { -120.0 };
+
+            let out_wav = case["out_raw_wav"].as_str().unwrap();
+            write_wav_f32(out_wav, &rendered, rate);
+
+            results.push(serde_json::json!({
+                "pair_id": pair_id,
+                "out_raw_wav": out_wav,
+                "renderer": renderer,
+                "v3_strategy": timeline_strategy_name,
+                "planner": {
+                    "kind": format!("{:?}", plan.kind),
+                    "blend_ms": plan.blend_ms,
+                    "entry_skip_ms": plan.entry_skip_ms,
+                    "initial_tempo_ratio": plan.initial_tempo_ratio,
+                    "effective_b_bpm": plan.effective_b_bpm,
+                    "matched": plan.matched,
+                    "bpm_a": tail_a.bpm,
+                    "bpm_b": head_b.bpm,
+                    "conf_a": tail_a.confidence,
+                    "conf_b": head_b.confidence,
+                    "rhythm_present_a": tail_a.rhythm.is_some(),
+                    "rhythm_present_b": head_b.rhythm.is_some(),
+                    "phrase_rejection_reason": phrase_diag.gate_rejection_reason,
+                    "phrase_candidates": phrase_diag.candidates.len(),
+                    "bass_swap": profile.bass_swap,
+                    "filter_sweep": profile.filter_sweep,
+                    "echo_out": profile.echo_out,
+                    "vocal_duck_db": profile.vocal_duck_db,
+                    "harmonic_compatible": profile.harmonic_compatible,
+                    "trailing_silence_a_ms": tail_a.trailing_silence_ms,
+                    "canonical_trailing_silence_a_ms": canonical_trailing_silence_a_ms,
+                    "leading_silence_b_ms": head_b.leading_silence_ms,
+                    "natural_fade_a_ms": tail_a.natural_fade_ms,
+                    "vocal_mean_a": tail_a.vocal_activity_mean,
+                    "vocal_mean_b": head_b.vocal_activity_mean,
+                    "low_ratio_a": tail_a.low_energy_ratio,
+                    "low_ratio_b": head_b.low_energy_ratio,
+                },
+                "mixer": {
+                    "sample_rate": rate,
+                    "source_a_tail_ms": source_a_tail_ms,
+                    "canonical_trailing_silence_a_ms": canonical_trailing_silence_a_ms,
+                    "source_a_render_start_ms": source_a_render_start_ms,
+                    "source_a_render_end_ms": source_a_active_end_ms,
+                    "source_b_cue_ms": source_b_cue_ms,
+                    "source_b_render_end_ms": source_b_render_end_ms,
+                    "pre_frames": pre_frames,
+                    "blend_frames": blend_frames,
+                    "post_frames": post_frames,
+                    "out_frames": out_frames,
+                    "executed_overlap_ms": executed_overlap_ms,
+                    "planner_vs_mixer_overlap_delta_ms": (executed_overlap_ms - (blend_frames as f64 * 1000.0 / rate as f64)).abs().max(if renderer == "shared_mixer" { (executed_overlap_ms - plan.blend_ms as f64).abs() } else { 0.0 }),
+                    "transition_in_s": transition_in_s,
+                    "transition_out_s": transition_out_s,
+                    "total_duration_s": total_duration_s,
+                    "true_peak_dbtp_sample": dbtp,
+                    "clipped_samples_raw": clipped,
+                }
+            }));
+        }
+        std::fs::write(
+            req["report_out"].as_str().unwrap(),
+            serde_json::to_string_pretty(&serde_json::json!({"cases": results})).unwrap(),
+        ).unwrap();
+    }
 }

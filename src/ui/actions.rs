@@ -372,31 +372,31 @@ impl App {
                 self.backend.request(Req::Download { track, for_video });
             }
             Action::DownloadMany(target, title, tracks) => {
+                if let Some(Target::Album(id) | Target::Playlist(id)) = &target {
+                    self.open_download_progress(id);
+                }
                 self.backend.request(Req::DownloadMany { target, title, tracks, confirmed: false, kept: None });
             }
+            Action::ViewDownload(key) => self.open_download_progress(&key),
             Action::CancelDownload(key) => {
-                // Kept downloaded, it would start again at the next launch.
-                if self.wants_downloaded(&key) {
-                    self.keep_downloaded(&key, false);
+                if self.download_runs.iter().any(|r| r.key == key && !r.cancelled) {
+                    self.dialog = Some(super::Dialog::ConfirmCancelDownload { key });
                 }
-                self.backend.cancel_downloads(&key);
             }
             Action::KeepDownloaded(id, on) => self.keep_downloaded(&id, on),
             Action::AddToPlaylist(tracks) => {
                 let any_sp = tracks.iter().any(|t| t.id.starts_with("sp:"));
-                if self.platform == super::Platform::Spotify || any_sp {
+                if any_sp {
                     if !self.backend.spotify().has_cookie() {
                         return self.toast(crate::tr!("spotify-sign-in-required"));
                     }
-                    let ids: Vec<String> = tracks.iter().filter(|t| t.id.starts_with("sp:")).map(|t| t.id.clone()).collect();
+                    let ids: Vec<String> = tracks.iter()
+                        .filter(|t| t.id.strip_prefix("sp:").is_some_and(|id| !id.is_empty()))
+                        .map(|t| t.id.clone())
+                        .collect();
                     if ids.is_empty() {
                         return self.toast(crate::tr!("spotify-only-spotify-tracks"));
                     }
-                    self.spotify_ui.add_track_label = if tracks.len() == 1 {
-                        format!("{} - {}", tracks[0].artist_line(), tracks[0].title)
-                    } else {
-                        crate::tr!("spotify-tracks-count", count = ids.len())
-                    };
                     self.spotify_ui.add_track_ids = ids;
                     return;
                 }
@@ -454,7 +454,7 @@ impl App {
             }
             Action::NewPlaylist(tracks) => {
                 let all_sp = !tracks.is_empty() && tracks.iter().all(|t| t.id.starts_with("sp:"));
-                if self.platform == super::Platform::Spotify || all_sp {
+                if (tracks.is_empty() && self.platform == super::Platform::Spotify) || all_sp {
                     let sp_ids: Vec<String> = tracks.into_iter().filter(|t| t.id.starts_with("sp:")).map(|t| t.id).collect();
                     super::spotify::open_create_playlist_dialog(self, sp_ids);
                     return;

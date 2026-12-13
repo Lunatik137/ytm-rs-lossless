@@ -37,6 +37,7 @@ enum class EqPreset(val label: String, val bandMillibels: List<Int>) {
 data class AppSettings(
     // 1. Listening - Playback
     val qualityMode: AudioQualityMode = AudioQualityMode.AUTO_LOSSLESS,
+    val pinnedSource: AudioSourceId? = null,
     val autoplay: Boolean = true,
     val playbackSpeed: Float = 1.0f,
     val transitionMode: TransitionMode = TransitionMode.AUTOMIX,
@@ -65,6 +66,8 @@ data class AppSettings(
     val lyricsWordWave: Boolean = true,
     val lyricsOffsetMs: Int = 0, // -2000..2000
     val lyricsTranslateLang: String = "off", // "off", "vi", "en"
+    val lyricsSourceOrder: List<LyricSourceId> = LyricSourceId.entries,
+    val disabledLyricsSources: Set<LyricSourceId> = emptySet(),
 
     // 4. Look & Feel - Themes & Appearance
     val dynamicColor: Boolean = true,
@@ -85,11 +88,15 @@ data class AppSettings(
     val autoInstallUpdates: Boolean = false
 ) {
     fun clamped(): AppSettings = copy(
+        pinnedSource = if (qualityMode == AudioQualityMode.YTM_ONLY) null else pinnedSource?.takeIf {
+            it != AudioSourceId.AUTO && it != AudioSourceId.YOUTUBE && it != AudioSourceId.OFFLINE
+        },
         playbackSpeed = playbackSpeed.coerceIn(0.75f, 2.0f),
         crossfadeDurationSec = crossfadeDurationSec.coerceIn(1, 12),
         bassBoostStrength = bassBoostStrength.coerceIn(0, 1000),
         lyricsTextScale = lyricsTextScale.coerceIn(0.7f, 1.6f),
         lyricsOffsetMs = lyricsOffsetMs.coerceIn(-2000, 2000),
+        lyricsSourceOrder = (lyricsSourceOrder.distinct() + LyricSourceId.entries).distinct(),
         eqBandsMb = if (eqBandsMb.size == 5) {
             eqBandsMb.map { it.coerceIn(-1200, 1200) }
         } else {

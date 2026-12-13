@@ -1,5 +1,9 @@
 ### Dialog titles, buttons and explanatory text.
 
+dialog-stop-download-title = Cancel download?
+dialog-stop-download-body = Waiting tracks will be canceled. Tracks already downloading will finish, and saved tracks will stay on this device.
+dialog-stop-kept-download-body = Waiting tracks will be canceled and automatic downloads for this playlist will stop. Tracks already downloading will finish, and saved tracks will stay on this device.
+dialog-continue-download = Keep downloading
 dialog-clear-cache-title = Clear cache?
 dialog-cache-freed-size = This frees up { $size }.
 dialog-cache-frees-space = This frees up space.
@@ -55,3 +59,13 @@ dialog-add-duplicates-body =
     }
 dialog-add-anyway = Add anyway
 dialog-skip-duplicates = Skip duplicates
+dialog-save-playlist-title =
+    { $count ->
+        [one] Save one song to a playlist
+       *[other] Save { $count } songs to a playlist
+    }
+dialog-recent-playlists = Recent
+dialog-all-playlists = All playlists
+dialog-no-playlists = No playlists yet
+dialog-playlist-created-add-failed = Playlist created. Couldn't confirm the songs were added. { $error }
+dialog-retry-add = Retry adding songs

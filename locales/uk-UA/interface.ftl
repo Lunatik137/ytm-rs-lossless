@@ -70,7 +70,6 @@ ui-downloaded = Завантажено
 ui-stopping = Зупинення…
 ui-cancel-download = Скасувати завантаження
 ui-download-progress = Завантаження: { $done } з { $total }
-ui-download-count-progress = Треків: { $done } з { $total }
 ui-all-downloaded = Усі треки на цьому комп’ютері
 ui-all-episodes-downloaded = Усі випуски на цьому комп’ютері
 ui-keep-downloaded = Залишати завантаженим

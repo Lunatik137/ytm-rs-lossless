@@ -70,7 +70,6 @@ ui-downloaded = Gedownload
 ui-stopping = Stoppen…
 ui-cancel-download = Download annuleren
 ui-download-progress = Downloaden: { $done } van { $total }
-ui-download-count-progress = { $done } van { $total } nummers
 ui-all-downloaded = Alle nummers staan op deze computer
 ui-all-episodes-downloaded = Alle afleveringen staan op deze computer
 ui-keep-downloaded = Gedownload houden

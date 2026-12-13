@@ -184,14 +184,14 @@ private fun SettingsDetailView(
                             subtitle = "Tự động lấy FLAC 24-bit/16-bit -> HQ 320k -> YouTube Music",
                             selected = s.qualityMode == AudioQualityMode.AUTO_LOSSLESS,
                             accent = accent
-                        ) { vm.updateSettings { it.copy(qualityMode = AudioQualityMode.AUTO_LOSSLESS) } }
+                        ) { vm.setPlaybackSourceMode(AudioQualityMode.AUTO_LOSSLESS, null) }
                         Spacer(Modifier.height(8.dp))
                         ChoiceTile(
-                            title = "YouTube Music Direct",
-                            subtitle = "Phát thẳng Opus/AAC từ YouTube Music (tải nhanh nhất)",
+                            title = "Chỉ dùng YouTube Music",
+                            subtitle = "Phát trực tiếp từ YouTube Music và bỏ qua toàn bộ nguồn lossless",
                             selected = s.qualityMode == AudioQualityMode.YTM_ONLY,
                             accent = accent
-                        ) { vm.updateSettings { it.copy(qualityMode = AudioQualityMode.YTM_ONLY) } }
+                        ) { vm.setPlaybackSourceMode(AudioQualityMode.YTM_ONLY, null) }
                     }
                     item {
                         ToggleTile("Tự động phát bài tiếp theo", "Thêm bài tương tự khi hết hàng chờ", s.autoplay, accent) { v ->
@@ -457,6 +457,98 @@ private fun SettingsDetailView(
                                     onClick = { vm.updateSettings { it.copy(lyricsTranslateLang = code) } },
                                     label = { Text(lbl) }
                                 )
+                            }
+                        }
+                    }
+                    item {
+                        SettingsLabel("Nguồn lời bài hát (ưu tiên từ trên xuống)")
+                        val order = (s.lyricsSourceOrder.distinct() + LyricSourceId.entries).distinct()
+                        val enabledCount = order.count { it !in s.disabledLyricsSources }
+                        Surface(shape = RoundedCornerShape(14.dp), color = Color.White.copy(alpha = 0.06f)) {
+                            Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Text(
+                                    text = "Nguồn đầu tiên đang bật có lời cho bài hát sẽ được hiển thị; có thể đổi riêng từng bài trong màn Lời bài hát.",
+                                    color = AppColors.TextSecondary,
+                                    fontSize = 12.sp
+                                )
+                                order.forEachIndexed { idx, src ->
+                                    val enabled = src !in s.disabledLyricsSources
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Switch(
+                                            checked = enabled,
+                                            onCheckedChange = { wantOn ->
+                                                if (!wantOn && enabledCount <= 1) return@Switch
+                                                vm.updateSettings { cur ->
+                                                    val nextDisabled = if (wantOn) cur.disabledLyricsSources - src else cur.disabledLyricsSources + src
+                                                    cur.copy(disabledLyricsSources = nextDisabled)
+                                                }
+                                            },
+                                            colors = SwitchDefaults.colors(checkedThumbColor = Color.White, checkedTrackColor = accent)
+                                        )
+                                        Spacer(Modifier.width(10.dp))
+                                        Column(Modifier.weight(1f)) {
+                                            Text(
+                                                text = src.label,
+                                                color = if (enabled) Color.White else AppColors.TextSecondary,
+                                                fontSize = 14.sp,
+                                                fontWeight = FontWeight.SemiBold
+                                            )
+                                            Text(
+                                                text = src.syncDesc,
+                                                color = AppColors.TextSecondary,
+                                                fontSize = 11.5.sp
+                                            )
+                                        }
+                                        IconButton(
+                                            enabled = idx > 0,
+                                            onClick = {
+                                                vm.updateSettings { cur ->
+                                                    val list = (cur.lyricsSourceOrder.distinct() + LyricSourceId.entries).distinct().toMutableList()
+                                                    if (idx > 0 && idx < list.size) {
+                                                        val tmp = list[idx - 1]
+                                                        list[idx - 1] = list[idx]
+                                                        list[idx] = tmp
+                                                    }
+                                                    cur.copy(lyricsSourceOrder = list)
+                                                }
+                                            },
+                                            modifier = Modifier.size(32.dp)
+                                        ) {
+                                            Icon(
+                                                Icons.Rounded.KeyboardArrowUp,
+                                                contentDescription = "Đưa lên",
+                                                tint = if (idx > 0) Color.White.copy(alpha = 0.85f) else Color.White.copy(alpha = 0.25f)
+                                            )
+                                        }
+                                        IconButton(
+                                            enabled = idx < order.lastIndex,
+                                            onClick = {
+                                                vm.updateSettings { cur ->
+                                                    val list = (cur.lyricsSourceOrder.distinct() + LyricSourceId.entries).distinct().toMutableList()
+                                                    if (idx >= 0 && idx + 1 < list.size) {
+                                                        val tmp = list[idx + 1]
+                                                        list[idx + 1] = list[idx]
+                                                        list[idx] = tmp
+                                                    }
+                                                    cur.copy(lyricsSourceOrder = list)
+                                                }
+                                            },
+                                            modifier = Modifier.size(32.dp)
+                                        ) {
+                                            Icon(
+                                                Icons.Rounded.KeyboardArrowDown,
+                                                contentDescription = "Đưa xuống",
+                                                tint = if (idx < order.lastIndex) Color.White.copy(alpha = 0.85f) else Color.White.copy(alpha = 0.25f)
+                                            )
+                                        }
+                                    }
+                                    if (idx < order.lastIndex) {
+                                        HorizontalDivider(color = Color.White.copy(alpha = 0.06f))
+                                    }
+                                }
                             }
                         }
                     }
@@ -726,7 +818,7 @@ private fun SettingsDetailView(
                         Surface(shape = RoundedCornerShape(14.dp), color = Color.White.copy(alpha = 0.05f)) {
                             Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                                 Text("Spotube Android v${BuildConfig.VERSION_NAME}", color = Color.White, fontWeight = FontWeight.Bold)
-                                Text("Bản độc lập trên Android · Không cần kết nối PC.", color = AppColors.TextSecondary, fontSize = 12.5.sp)
+                                Text("Mã gói · ${BuildConfig.APPLICATION_ID}", color = AppColors.TextSecondary, fontSize = 12.5.sp)
                                 Text("InnerTube + Spotify Pathfinder + Monochrome/NetEase/JioSaavn FLAC + LRCLIB Karaoke", color = AppColors.TextSecondary, fontSize = 11.5.sp)
                             }
                         }

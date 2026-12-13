@@ -1,5 +1,9 @@
 ### Dialog titles, buttons and explanatory text.
 
+dialog-stop-download-title = Hủy tải xuống?
+dialog-stop-download-body = Các bài đang chờ sẽ bị hủy. Bài đang tải sẽ chạy xong và các bài đã lưu vẫn còn trên thiết bị.
+dialog-stop-kept-download-body = Các bài đang chờ sẽ bị hủy và tính năng tự tải của playlist này sẽ tắt. Bài đang tải sẽ chạy xong và các bài đã lưu vẫn còn trên thiết bị.
+dialog-continue-download = Tiếp tục tải
 dialog-clear-cache-title = Xóa bộ nhớ đệm?
 dialog-cache-freed-size = Điều này giải phóng { $size }.
 dialog-cache-frees-space = Điều này giải phóng không gian.
@@ -48,3 +52,9 @@ dialog-add-duplicates-body =
     }
 dialog-add-anyway = Vẫn thêm
 dialog-skip-duplicates = Bỏ qua bản trùng
+dialog-save-playlist-title = Lưu { $count } bài vào danh sách phát
+dialog-recent-playlists = Gần đây
+dialog-all-playlists = Tất cả danh sách phát
+dialog-no-playlists = Chưa có danh sách phát
+dialog-playlist-created-add-failed = Danh sách phát đã được tạo. Chưa xác nhận được các bài đã được thêm. { $error }
+dialog-retry-add = Thử thêm bài lại

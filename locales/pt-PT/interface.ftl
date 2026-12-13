@@ -70,7 +70,6 @@ ui-downloaded = Transferido
 ui-stopping = A parar…
 ui-cancel-download = Cancelar transferência
 ui-download-progress = A transferir { $done } de { $total }
-ui-download-count-progress = { $done } de { $total } faixas
 ui-all-downloaded = Todas as faixas estão neste computador
 ui-all-episodes-downloaded = Todos os episódios estão neste computador
 ui-keep-downloaded = Manter transferido

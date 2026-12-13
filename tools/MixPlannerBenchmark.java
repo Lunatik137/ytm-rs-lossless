@@ -216,7 +216,62 @@ public class MixPlannerBenchmark {
         return key == null ? "" : key.getRoot() + (key.getMinor() ? "m" : "M");
     }
 
+    static void diagnosePairs(String ffmpeg, Path sourcesDir, Path gridsCsv, Path rejectionsCsv, Path outJsonl) throws Exception {
+        var grids = readGrids(gridsCsv);
+        var pairs = new ArrayList<String[]>();
+        try (var lines = Files.lines(rejectionsCsv)) {
+            lines.skip(1).filter(l -> !l.isBlank()).forEach(line -> {
+                var fields = line.split(",", -1);
+                if (fields.length >= 2) {
+                    pairs.add(new String[]{fields[0].trim(), fields[1].trim()});
+                }
+            });
+        }
+        var headCache = new java.util.HashMap<String, BeatAnalysis>();
+        var tailCache = new java.util.HashMap<String, BeatAnalysis>();
+        for (var pair : pairs) {
+            for (int side = 0; side < 2; side++) {
+                String name = pair[side];
+                if (side == 0 && !tailCache.containsKey(name)) {
+                    var tail = analyzeSlice(ffmpeg, sourcesDir.resolve(name), true);
+                    var grid = java.util.Objects.requireNonNull(grids.get(name + ":tail"), "Missing tail grid for " + name);
+                    tailCache.put(name, com.ytmrs.lossless.player.RhythmEvidenceKt.withLearnedGrid(
+                        tail.analysis(), grid, true, tail.levels(), AutoMixPlanner.WINDOW_MS));
+                } else if (side == 1 && !headCache.containsKey(name)) {
+                    var head = analyzeSlice(ffmpeg, sourcesDir.resolve(name), false);
+                    var grid = java.util.Objects.requireNonNull(grids.get(name + ":head"), "Missing head grid for " + name);
+                    headCache.put(name, com.ytmrs.lossless.player.RhythmEvidenceKt.withLearnedGrid(
+                        head.analysis(), grid, false, head.levels(), AutoMixPlanner.WINDOW_MS));
+                }
+            }
+        }
+        if (outJsonl.getParent() != null) Files.createDirectories(outJsonl.getParent());
+        int selected = 0;
+        var reasons = new java.util.LinkedHashMap<String, Integer>();
+        try (var writer = Files.newBufferedWriter(outJsonl)) {
+            for (var pair : pairs) {
+                var tailA = tailCache.get(pair[0]);
+                var headB = headCache.get(pair[1]);
+                var diag = planner.diagnosePhraseSearch(tailA, headB, 16000L, 8000);
+                writer.write(diag.toJsonLine(pair[0], pair[1]));
+                writer.newLine();
+                if (diag.getSelectedPlanKind() != null) {
+                    selected++;
+                } else {
+                    String r = java.util.Objects.toString(diag.getGateRejectionReason(), "unknown");
+                    reasons.merge(r, 1, Integer::sum);
+                }
+            }
+        }
+        System.out.printf(Locale.ROOT, "Diagnosed %d pairs: selected=%d, rejected=%d, reasons=%s%n",
+            pairs.size(), selected, pairs.size() - selected, reasons);
+    }
+
     public static void main(String[] args) throws Exception {
+        if (args.length == 6 && args[0].equals("--diagnose-pairs")) {
+            diagnosePairs(args[1], Path.of(args[2]), Path.of(args[3]), Path.of(args[4]), Path.of(args[5]));
+            return;
+        }
         if (args.length == 4 && args[3].equals("--rhythm")) {
             try (var writer = Files.newBufferedWriter(Path.of(args[2])); var files = Files.list(Path.of(args[1]))) {
                 writer.write("file,bpm,confidence,beat_ms,downbeat_ms,elapsed_ms\n");
