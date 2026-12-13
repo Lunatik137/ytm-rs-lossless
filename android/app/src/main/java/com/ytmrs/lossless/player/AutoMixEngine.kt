@@ -233,6 +233,19 @@ data class MixPlannerOpts(
 }
 
 object AutoMixPlanner {
+    // A seek can land past the planned downbeat. Never stretch the outgoing
+    // deck beyond its audible tail to finish a stale beat-matched timeline.
+    internal fun fitAfterSeek(plan: AutoMixPlan, remainingMs: Long): AutoMixPlan {
+        if (plan.blendMs <= 0 || remainingMs >= plan.blendMs) return plan
+        val available = remainingMs.coerceAtLeast(0).toInt()
+        return plan.copy(
+            kind = MixPlanKind.SHORT_EQUAL_POWER_FALLBACK,
+            blendMs = available,
+            initialTempoRatio = 1f,
+            matched = false
+        )
+    }
+
     fun beatEligibility(tail: BeatAnalysis?, head: BeatAnalysis?): BeatEligibility {
         val bpmA = tail?.bpm
         val bpmB = head?.bpm

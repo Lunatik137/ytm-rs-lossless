@@ -19,6 +19,23 @@ import java.io.File
 import java.nio.file.Files
 
 class CoreLogicTest {
+    @Test
+    fun lateSeekKeepsFullOverlapOrShortensOnlyTheMissedTransition() {
+        val planner = com.ytmrs.lossless.player.AutoMixPlanner
+        val plan = com.ytmrs.lossless.player.AutoMixPlan(
+            com.ytmrs.lossless.player.MixPlanKind.BEAT_MATCH, 4800, 80, 1.03f, 124f, true
+        )
+        assertSame(plan, planner.fitAfterSeek(plan, 8000))
+        val late = planner.fitAfterSeek(plan, 2100)
+        assertEquals(2100, late.blendMs)
+        assertEquals(80, late.entrySkipMs)
+        assertEquals(1f, late.initialTempoRatio, 0f)
+        assertFalse(late.matched)
+        assertEquals(0, planner.fitAfterSeek(plan, -5).blendMs)
+        val cut = plan.copy(blendMs = 0, matched = false)
+        assertSame(cut, planner.fitAfterSeek(cut, 5000))
+    }
+
     @org.junit.Test
     fun playbackAndOfflineInterpolationHonorNonUniformKeyframePositions() {
         val base = com.ytmrs.lossless.player.AutoMixStrategies.buildStrategyTimeline(

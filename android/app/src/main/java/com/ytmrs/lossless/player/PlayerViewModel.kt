@@ -631,7 +631,8 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
             if (android.os.SystemClock.elapsedRealtime() - pending.third < 8_000L) return
             manualSeek = null
         }
-        if (manualOutroVersion == st.queueVersion && remMs <= 12_000L) return
+        val seekIntoOutro = manualOutroVersion == st.queueVersion && remMs <= 12_000L
+        if (seekIntoOutro && mode != TransitionMode.AUTOMIX) return
 
         val nextIdx = if (st.repeat == QueueRepeat.PLAYLIST && st.queueIndex == st.queue.lastIndex && st.queue.size > 1) 0 else st.queueIndex + 1
         val nextTrack = st.queue.getOrNull(nextIdx)?.takeIf { !st.shuffleEnabled }
@@ -702,7 +703,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
             )
             val beat = tailBeatAnalysis
             val edit = preparedEdit?.takeIf { mode == TransitionMode.AUTOMIX }
-            val plan = if (edit != null) {
+            val scheduled = if (edit != null) {
                 edit.toPlan(proposed, 16000, 8000)
             } else if (proposed.kind == MixPlanKind.BEAT_MATCH && beat != null && beat.beatPeriodMs > 0) {
                 val firstBeat = beat.sliceStartMs + beat.beatPhaseMs
@@ -710,6 +711,9 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
                 val phase = Math.floorMod(nominalStart - firstBeat, beat.beatPeriodMs.toLong())
                 proposed.copy(blendMs = (proposed.blendMs + phase).coerceAtMost(durMs).toInt())
             } else proposed
+            val plan = if (seekIntoOutro) {
+                AutoMixPlanner.fitAfterSeek(scheduled, remMs - (beat?.trailingSilenceMs ?: 0))
+            } else scheduled
             if (!AutoMixDeckBridge.alignStandbyCue(tok, plan.entrySkipMs.toLong())) return
             activePlan = plan
             // Prime as soon as the cue is aligned. The standby sink caps its

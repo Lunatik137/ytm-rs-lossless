@@ -2628,13 +2628,21 @@ impl Backend {
         if moot() {
             return Ok(());
         }
-        // The URL is looked up meanwhile, but the playing song finishes downloading
-        // first: it gets the whole bandwidth.
+        // Resolve in parallel and give the current stream a head start. AutoMix
+        // needs a bounded wait so the next deck can be ready before handoff.
         let backup_stream = self.backup_stream.load(Ordering::Relaxed);
         let playing = self.current.lock().unwrap().as_ref().map(|(_, s)| s.clone());
         let (found, ()) = tokio::join!(self.find_stream(&video_id, true), async {
             if let Some(s) = playing {
-                s.finished().await;
+                // A rolling window may never fetch skipped ranges. Don't gate
+                // the incoming deck on a full download after a seek.
+                if self.audio.status.automix_lookahead() && s.supports_transition() {
+                    if !s.is_windowed() {
+                        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), s.finished()).await;
+                    }
+                } else {
+                    s.finished().await;
+                }
             }
         });
         if moot() {

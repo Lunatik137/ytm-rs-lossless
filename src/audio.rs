@@ -2788,7 +2788,7 @@ fn run(
                 // Crossfaded into from its start, a song's silence before its music is
                 // skipped, so the fade lands on the music. Only as far as its start is in
                 // memory (a prefetched song's is): this thread mustn't wait on the download.
-                let can_analyze_stream = !s.feed || s.ext_lossless || s.dash_flac;
+                let can_analyze_stream = s.supports_transition();
                 let auto_on = !bp && status.automix.load(Ordering::Relaxed);
                 let repeat_one = status.repeat_one.load(Ordering::Relaxed);
                 let suppress_mix = bp || repeat_one;
@@ -3319,10 +3319,10 @@ fn run(
                 // Silence before the seek isn't silence after it (a hidden track's start).
                 quiet_from = None;
                 clear_queued(&mut queued, &mut prepare_sent, false);
-                // A listener who seeks into the overlap wants to hear the outro.
-                // Seeking back out re-arms the next transition.
+                // AutoMix re-plans against the remaining time after seek completion.
+                // Only a manual crossfade keeps the legacy outro override.
                 let window = if status.automix.load(Ordering::Relaxed) {
-                    9_500
+                    0
                 } else {
                     status.crossfade_ms.load(Ordering::Relaxed)
                 };
@@ -3672,19 +3672,26 @@ fn run(
                 base_ms
             };
             let crossfade = Duration::from_millis(eff_ms as u64).mul_f32(status.speed());
-            let can_analyze_stream = shared.as_ref().is_some_and(|s| s.error().is_none() && (!s.feed || s.ext_lossless || s.dash_flac));
+            let can_analyze_stream = shared.as_ref().is_some_and(|s| s.error().is_none() && s.supports_transition());
             let fades = !suppress_mix && !crossfade.is_zero() && can_analyze_stream;
-            // Bounded off-thread tail scan once trailing section is downloaded locally.
-            if fades
+            // Windowed streams evict earlier blocks. A passive decoder can request
+            // the header and end independently of the live reader's window.
+            let seeking = pending_seek == Some((current, seek_seq));
+            if fades && !seeking
                 && tail.is_none()
                 && let (Some(d), Some(s)) = (length, &shared)
                 && pos + TAIL * 2 >= d
-                && s.is_complete()
+                && (s.is_complete() || (auto_on && s.is_windowed()))
             {
                 let (slot, s) = (Arc::new(std::sync::OnceLock::new()), s.clone());
                 tail = Some(slot.clone());
                 std::thread::spawn(move || {
-                    let found = Tail::scan_analysis(s, d, auto_on);
+                    let found = if s.is_windowed() {
+                        stream::with_seek_read_limit(Arc::new(AtomicU64::new(0)), 0,
+                            Instant::now() + Duration::from_secs(6), || Tail::scan_analysis(s, d, auto_on))
+                    } else {
+                        Tail::scan_analysis(s, d, auto_on)
+                    };
                     log::debug!("audio: song ends {found:?}");
                     if let Some(t) = found {
                         let _ = slot.set(t);
@@ -3693,7 +3700,6 @@ fn run(
             }
             // Give source resolution and decoding a head start, including on short tracks.
             let prepare_lead = Duration::from_secs(45).mul_f32(status.speed());
-            let seeking = pending_seek == Some((current, seek_seq));
             if !seeking && !prepare_mix_sent
                 && auto_on
                 && fades
@@ -3706,7 +3712,11 @@ fn run(
                 let _ = events.send(AudioEvent::PrepareMix { generation: current });
                 wake();
             }
+            // Handoff rejects overlapping fades. A seek can place us inside
+            // the transition while the old decoder still has a 10 ms ramp.
+            // Retry next tick instead of consuming our one Ending event.
             if !seeking && !ending_sent
+                && (!auto_on || fading.is_empty())
                 && fades
                 && !status.hushed.load(Ordering::Relaxed)
                 && !status.stop_at_end.load(Ordering::Relaxed)
@@ -4862,11 +4872,20 @@ mod tests {
 
         // Start first track near its tail (~14s before end) so real transitions + recovery occur in bounded wall time.
         let (s0, d0) = load_shared(&paths[0]);
+        let natural = std::env::var_os("YTM_WIN_AUTO_ENDING").is_some();
+        let seek_before_end = std::env::var("YTM_WIN_SEEK_BEFORE_END_MS").ok().map(|v| v.parse::<u64>().unwrap());
+        let s0 = if std::env::var_os("YTM_WIN_WINDOWED").is_some() {
+            let data = bytes::Bytes::from(s0.bytes().unwrap());
+            let stream = Shared::ext_flac_feed(data.len() as u64, d0, false);
+            assert!(stream.is_windowed());
+            stream.serve_test_window(data);
+            stream
+        } else { s0 };
         let key0 = paths[0].file_name().unwrap().to_string_lossy().to_string();
         let mut track_gen = 1u64;
         handle.status.wanted_gen.store(track_gen, Ordering::Relaxed);
         handle.status.register_source_key(track_gen, key0.clone());
-        let at0 = Duration::from_millis(d0.saturating_sub(14_000));
+        let at0 = Duration::from_millis(d0.saturating_sub(if seek_before_end.is_some() { 75_000 } else { 14_000 }));
         let dec0 = stream::decoder(s0.clone(), true).expect("dec0");
         let dec0 = if !at0.is_zero() {
             let mut d = dec0;
@@ -4899,14 +4918,26 @@ mod tests {
             }
             handle.status.set_mix_next_key(Some(&next_key));
 
-            // Play outgoing track until ~5.5s wall time or Ending event.
-            let step_start = Instant::now();
-            while step_start.elapsed() < Duration::from_millis(5500) {
-                if let Ok(AudioEvent::Error(e)) = ev_rx.try_recv() {
-                    panic!("Windows audio error: {e}");
-                }
-                std::thread::sleep(Duration::from_millis(50));
+            // Exercise the production trigger, including actual seek completion.
+            if r == 1 && let Some(ms) = seek_before_end {
+                std::thread::sleep(Duration::from_millis(800));
+                handle.send(AudioCmd::Seek(Duration::from_millis(d0.saturating_sub(ms))));
             }
+            let step_start = Instant::now();
+            let mut triggered = false;
+            while step_start.elapsed() < Duration::from_millis(if natural { 22_000 } else { 5500 }) {
+                match ev_rx.recv_timeout(Duration::from_millis(25)) {
+                    Ok(AudioEvent::Error(e)) => panic!("Windows audio error: {e}"),
+                    Ok(AudioEvent::Ending { generation }) if natural && generation == track_gen => {
+                        triggered = true;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            assert!(!natural || triggered, "missing AutoMix Ending event at {:?}", handle.status.position());
+            let trigger_ms = handle.status.position().as_millis();
+            if s0.is_windowed() { assert!(!s0.is_complete()); }
 
             track_gen += 1;
             handle.status.wanted_gen.store(track_gen, Ordering::Relaxed);
@@ -4959,10 +4990,19 @@ mod tests {
             } else {
                 std::thread::sleep(Duration::from_millis(2500));
             }
+            if natural {
+                assert!(saw_mixing && saw_completed,
+                    "missing live overlap at {trigger_ms}/{d0} ms, mixing={saw_mixing}, completed={saw_completed}, progress={max_prog}");
+            }
             transition_logs.push(serde_json::json!({
                 "round": r,
                 "incoming": next_key,
                 "delayed_ranges": delayed,
+                "auto_ending": triggered,
+                "outgoing_duration_ms": d0,
+                "trigger_position_ms": trigger_ms,
+                "windowed": s0.is_windowed(),
+                "seek_before_end_ms": seek_before_end,
                 "post_handoff_position_ms": handle.status.position().as_millis(),
                 "duration_ms": dn,
                 "saw_mixing": saw_mixing,

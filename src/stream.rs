@@ -208,6 +208,9 @@ pub fn parse_flac_streaminfo(buf: &[u8]) -> Option<(u32, u8, u8)> {
     None
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FeedKind { None, Podcast, Music }
+
 pub struct Shared {
     inner: Mutex<Inner>,
     ready: Condvar,
@@ -218,9 +221,8 @@ pub struct Shared {
     pub loudness_db: Option<f32>,
     /// Opus in WebM (or Ogg, a saved .opus); otherwise AAC in MP4, or ADTS in HLS segments.
     pub opus: bool,
-    /// A podcast feed's file (`Media::Feed`): MP3 mostly, which seeks by estimate,
-    /// since an exact seek in MP3 reads every frame before the spot.
-    pub feed: bool,
+    /// Feed containers use probing and coarse seeks; only music feeds may mix.
+    feed: FeedKind,
     /// Extension lossless FLAC (direct file/range, NOT forced into M4A container trimming).
     pub ext_lossless: bool,
     /// Fragmented MP4 FLAC segments from an MPEG-DASH manifest (`init` + `1..N`).
@@ -241,12 +243,12 @@ impl Shared {
     /// A buffer for `total` bytes. `head_only` (a prefetch) fetches just the start until
     /// a reader opens it.
     pub fn new(total: u64, duration_ms: u64, loudness_db: Option<f32>, opus: bool, head_only: bool) -> Arc<Self> {
-        Self::build(block_count(total), total, total > WINDOWED_FROM, duration_ms, loudness_db, opus, false, false, false, None, head_only)
+        Self::build(block_count(total), total, total > WINDOWED_FROM, duration_ms, loudness_db, opus, FeedKind::None, false, false, None, head_only)
     }
 
     /// A buffer for a podcast feed's file of `total` bytes.
     pub fn feed(total: u64, duration_ms: u64, head_only: bool) -> Arc<Self> {
-        Self::build(block_count(total), total, total > WINDOWED_FROM, duration_ms, None, false, true, false, false, None, head_only)
+        Self::build(block_count(total), total, total > WINDOWED_FROM, duration_ms, None, false, FeedKind::Podcast, false, false, None, head_only)
     }
 
     /// A buffer for an extension lossless FLAC file of `total` bytes (HTTP Range).
@@ -257,20 +259,20 @@ impl Shared {
 
     /// A buffer for an extension HTTP-Range stream (`lossless = true` for FLAC, `false` for HQ AAC/MP3).
     pub fn ext_feed(total: u64, duration_ms: u64, head_only: bool, lossless: bool) -> Arc<Self> {
-        Self::build(block_count(total), total, total > WINDOWED_FROM, duration_ms, None, false, true, lossless, false, None, head_only)
+        Self::build(block_count(total), total, total > WINDOWED_FROM, duration_ms, None, false, FeedKind::Music, lossless, false, None, head_only)
     }
 
     /// A buffer for an HLS stream's segments, starting at `starts` (s).
     pub fn segmented(starts: Vec<f64>, duration_ms: u64, loudness_db: Option<f32>, head_only: bool) -> Arc<Self> {
         // About as many segments (~7 s) as a windowed file has blocks (~8 s at 256 kbps).
         let windowed = starts.len() as u64 > WINDOWED_FROM / BLOCK;
-        Self::build(starts.len(), 0, windowed, duration_ms, loudness_db, false, false, false, false, Some(starts.into()), head_only)
+        Self::build(starts.len(), 0, windowed, duration_ms, loudness_db, false, FeedKind::None, false, false, Some(starts.into()), head_only)
     }
 
     /// A buffer for an MPEG-DASH fMP4 FLAC stream (`starts[0] == 0.0` init, `1..N` segments).
     pub fn segmented_dash_flac(starts: Vec<f64>, duration_ms: u64, head_only: bool) -> Arc<Self> {
         let windowed = starts.len() as u64 > WINDOWED_FROM / BLOCK;
-        Self::build(starts.len(), 0, windowed, duration_ms, None, false, false, true, true, Some(starts.into()), head_only)
+        Self::build(starts.len(), 0, windowed, duration_ms, None, false, FeedKind::None, true, true, Some(starts.into()), head_only)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -281,7 +283,7 @@ impl Shared {
         duration_ms: u64,
         loudness_db: Option<f32>,
         opus: bool,
-        feed: bool,
+        feed: FeedKind,
         ext_lossless: bool,
         dash_flac: bool,
         segments: Option<Arc<[f64]>>,
@@ -387,6 +389,11 @@ impl Shared {
     /// Every block is in memory: readers never wait and the buffer can be replayed.
     pub fn is_complete(&self) -> bool {
         self.inner.lock().unwrap().blocks.iter().all(Option::is_some)
+    }
+
+    pub(crate) fn supports_transition(&self) -> bool {
+        // AAC/MP3 music shares the podcast decoder, not its no-mix policy.
+        self.feed != FeedKind::Podcast
     }
 
     /// Whether large files evict already-read blocks outside the playback window.
@@ -609,6 +616,21 @@ impl Shared {
     pub fn buffer_progress(&self) -> (usize, usize, u64) {
         let inner = self.inner.lock().unwrap();
         (inner.fetched, inner.blocks.len(), self.total)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn serve_test_window(self: &Arc<Self>, data: Bytes) {
+        let stream = Arc::downgrade(self);
+        std::thread::spawn(move || {
+            while let Some(s) = stream.upgrade() {
+                if !s.is_alive() { break; }
+                if !s.inner.lock().unwrap().wants.is_empty() {
+                    s.fill_allowed_ranges(&data);
+                }
+                drop(s);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
     }
 
     /// Simulate an origin serving all currently allowed ranges.
@@ -1423,7 +1445,7 @@ fn decoder_inner(shared: Arc<Shared>, seekable: bool, passive: bool) -> anyhow::
             .build()?;
         return Ok(TrackDecoder::Generic(Box::new(dec)));
     }
-    let feed = shared.feed;
+    let feed = shared.feed != FeedKind::None;
     // A feed's file is probed for what it is: MP3, or AAC in an MP4 whose index may
     // follow the audio (only a seekable reader gets to it). Without a VBR header, an
     // MP3's length is guessed from its first frames, and gapless trimming would cut
@@ -2013,7 +2035,7 @@ mod tests {
 
     #[tokio::test]
     async fn windowed_download_keeps_workers_until_last_reader_leaves() {
-        let shared = super::Shared::build(1, 1, true, 0, None, false, false, false, false, None, false);
+        let shared = super::Shared::build(1, 1, true, 0, None, false, super::FeedKind::None, false, false, None, false);
         let reader = super::StreamReader::new(shared.clone());
         shared.put(0, bytes::Bytes::from_static(b"x"));
         // Fetching every block once signals finished, but seeks may need evicted blocks again.
@@ -2167,6 +2189,16 @@ mod tests {
         dfla[16] = 0x80;
         dfla[30..34].copy_from_slice(&v24.to_be_bytes());
         assert_eq!(super::parse_flac_streaminfo(&dfla), Some((96_000, 2, 24)));
+    }
+
+    #[test]
+    fn extension_music_can_mix_but_podcasts_stay_excluded() {
+        use super::Shared;
+        assert!(!Shared::feed(1024, 20_000, false).supports_transition());
+        for lossless in [false, true] {
+            assert!(Shared::ext_feed(1024, 20_000, true, lossless).supports_transition());
+            assert!(Shared::ext_bytes(vec![0; 1024], 20_000, lossless).supports_transition());
+        }
     }
 
     #[test]
