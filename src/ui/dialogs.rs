@@ -987,13 +987,15 @@ impl Ticks {
     }
 }
 
-/// A playlist (or "New playlist") row in the Add to playlist dialog, with its box
-/// (`tick`) for a playlist.
+/// Bound the horizontal row. An unbounded centered layout consumes the modal's
+/// remaining height and pushes the search field and playlists below the screen.
 pub(super) fn playlist_picker_header(ui: &mut Ui, count: usize) -> bool {
-    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+    ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 34.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
         let close = widgets::icon_button(ui, theme::icon::X, 17.0, crate::tr!("ui-close"), false).clicked();
         ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-            ui.label(egui::RichText::new(crate::tr!("dialog-save-playlist-title", count = count)).font(theme::bold(19.0)).color(theme::text()));
+            let title = egui::RichText::new(crate::tr!("dialog-save-playlist-title", count = count))
+                .font(theme::bold(19.0)).color(theme::text());
+            ui.add(egui::Label::new(title).truncate());
         });
         close
     }).inner
@@ -1011,7 +1013,7 @@ pub(super) fn playlist_picker_section(ui: &mut Ui, label: &str) {
 pub(super) fn playlist_picker_footer(ui: &mut Ui) -> bool {
     pages::divider(ui);
     ui.add_space(12.0);
-    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+    ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 38.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
         widgets::pill(ui, crate::tr!("ui-new-playlist"), Some(theme::icon::LIST_PLUS), true).clicked()
     }).inner
 }
@@ -1172,6 +1174,54 @@ fn confirm_with_dismiss(ctx: &egui::Context, heading: &str, body: &str, label: &
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn playlist_picker_fits() {
+        use super::{playlist_picker_footer, playlist_picker_header, playlist_picker_height, search_field, theme};
+        use egui::{vec2, Pos2, Rect};
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        let faces = fonts.families[&egui::FontFamily::Proportional].clone();
+        for font in [theme::bold(19.0), theme::semibold(14.0), theme::regular(14.0), theme::icon_font(17.0)] {
+            fonts.families.insert(font.family, faces.clone());
+        }
+        ctx.set_fonts(fonts);
+        for size in [vec2(1365.0, 720.0), vec2(640.0, 400.0), vec2(390.0, 540.0)] {
+            for search in [true, false] {
+                let screen = Rect::from_min_size(Pos2::ZERO, size);
+                let mut bounds = Rect::NOTHING;
+                let mut header = 0.0;
+                for _ in 0..4 {
+                    let raw = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+                    ctx.run_ui(raw, |_| {
+                        let modal = egui::Modal::new(egui::Id::unique("picker-test")).frame(super::notes::surface()).show(&ctx, |ui| {
+                            ui.set_width(440.0_f32.min(size.x - 48.0));
+                            egui::Frame::new().inner_margin(26).show(ui, |ui| {
+                                ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
+                                let top = ui.cursor().top();
+                                playlist_picker_header(ui, 1);
+                                header = ui.cursor().top() - top;
+                                ui.add_space(18.0);
+                                if search {
+                                    search_field(ui, &mut String::new(), 38.0);
+                                    ui.add_space(10.0);
+                                }
+                                let h = playlist_picker_height(&ctx);
+                                egui::ScrollArea::vertical().max_height(h).min_scrolled_height(h).show(ui, |ui| {
+                                    ui.allocate_space(vec2(200.0, 1800.0));
+                                });
+                                playlist_picker_footer(ui);
+                            });
+                        });
+                        bounds = modal.response.rect;
+                    }).textures_delta.clear();
+                }
+                eprintln!("picker {size:?} search={search} bounds={bounds:?} header={header}");
+                assert!((33.0..=36.0).contains(&header));
+                assert!(screen.contains_rect(bounds), "{bounds:?} outside {screen:?}");
+            }
+        }
+    }
+
     use super::{DownloadConfirmation, DownloadConfirmations, Target};
 
     fn playlist(id: &str, kept: bool, count: usize) -> DownloadConfirmation {
