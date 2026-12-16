@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 @main
 struct YtmRsLosslessApp: App {
@@ -16,19 +17,33 @@ struct RootView: View {
     @ObservedObject var store: PlayerStore
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var hasAppeared = false
+    @State private var keyboardVisible = false
 
     var body: some View {
         VStack(spacing: 0) {
             VStack(spacing: 0) {
-                TopPlatformHeader(store: store)
+                if store.tab != .SEARCH || !store.searchActive {
+                    TopPlatformHeader(store: store)
+                        .transition(.opacity)
+                }
                 screenContent
             }
             .opacity(hasAppeared || reduceMotion ? 1 : 0)
             .offset(y: hasAppeared || reduceMotion ? 0 : 12)
             .contentShape(Rectangle())
             .clipped()
+            .animation(pageAnimation, value: store.searchActive)
 
-            bottomControls(accent: store.accentColor)
+            if !keyboardVisible {
+                bottomControls(accent: store.accentColor)
+                    .transition(.identity)
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)) { _ in
+            keyboardVisible = true
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardDidHideNotification)) { _ in
+            keyboardVisible = false
         }
         .background {
             Group {
@@ -93,9 +108,18 @@ struct RootView: View {
         }
     }
 
+    private var pageAnimation: Animation? {
+        reduceMotion ? nil : .easeInOut(duration: 0.28)
+    }
+
     private var screenContent: some View {
         ZStack {
             tabContent
+                .id(store.tab)
+                .transition(reduceMotion ? .identity : .asymmetric(
+                    insertion: .opacity.combined(with: .offset(x: 12)),
+                    removal: .opacity
+                ))
                 .allowsHitTesting(store.collectionDetail == nil)
                 .accessibilityHidden(store.collectionDetail != nil)
 
@@ -108,6 +132,8 @@ struct RootView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .contentShape(Rectangle())
         .clipped()
+        .animation(pageAnimation, value: store.tab)
+        .animation(pageAnimation, value: store.collectionDetail != nil)
     }
 
     @ViewBuilder
@@ -248,15 +274,18 @@ struct RootView: View {
         }
         .padding(.top, 4)
         .background {
-            Rectangle()
-                .fill(.regularMaterial)
-                .overlay(alignment: .top) {
-                    Rectangle()
-                        .fill(AppColors.borderSubtle)
-                        .frame(height: 1)
+            ZStack {
+                LinearGradient(
+                    colors: [store.artworkPalette.darkBase.opacity(0.22), store.artworkPalette.darkBase],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+                if #available(iOS 26, *) {
+                    Color.clear.glassEffect(.regular.tint(accent.opacity(0.10)), in: Rectangle())
                 }
-                .ignoresSafeArea(.container, edges: [.horizontal, .bottom])
-                .allowsHitTesting(false)
+            }
+            .ignoresSafeArea(.container, edges: [.horizontal, .bottom])
+            .allowsHitTesting(false)
         }
     }
 }

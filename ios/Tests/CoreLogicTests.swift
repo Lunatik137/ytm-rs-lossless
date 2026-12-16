@@ -2,6 +2,26 @@ import XCTest
 @testable import YtmRsLossless
 
 final class CoreLogicTests: XCTestCase {
+    func testLyricsPreviewStartsAtCurrentLineAndSkipsInstrumentals() {
+        let lyrics = LyricsResponse(lines: [
+            LyricLine(startMs: 1_000, text: "First"),
+            LyricLine(startMs: 2_000, text: "♪", instrumental: true),
+            LyricLine(startMs: 3_000, text: "Second"),
+            LyricLine(startMs: 4_000, text: "Third"),
+            LyricLine(startMs: 5_000, text: "Fourth"),
+            LyricLine(startMs: 6_000, text: "Fifth")
+        ])
+        XCTAssertEqual(lyrics.preview(at: 0), ["First", "Second", "Third", "Fourth"])
+        XCTAssertEqual(lyrics.preview(at: 3_500), ["Second", "Third", "Fourth", "Fifth"])
+        XCTAssertEqual(lyrics.preview(at: 7_000), ["Fifth"])
+    }
+
+    func testLyricsPreviewFallsBackToNonEmptyPlainLines() {
+        let lyrics = LyricsResponse(plain: "  First\n\n Second\r\nThird\nFourth\nFifth")
+        XCTAssertEqual(lyrics.preview(at: 60_000), ["First", "Second", "Third", "Fourth"])
+        XCTAssertTrue(LyricsResponse().preview(at: 0).isEmpty)
+    }
+
     func testMySpotiBridgeLoadsTheBundledStoreCatalog() async throws {
         let snapshot = try await MySpoti.manage("snapshot")
         let entry = try XCTUnwrap(snapshot.entries.first { $0.id == "audio.lossless.flac" })

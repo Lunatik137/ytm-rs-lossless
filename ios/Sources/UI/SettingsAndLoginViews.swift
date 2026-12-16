@@ -23,8 +23,19 @@ private let SETTINGS_CATEGORIES: [SettingsCategory] = [
 
 struct SettingsScreen: View {
     @ObservedObject var store: PlayerStore
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
+        ZStack {
+            content
+                .id(store.settingsSection)
+                .transition(reduceMotion ? .identity : .opacity.combined(with: .offset(x: 10)))
+        }
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.25), value: store.settingsSection)
+    }
+
+    @ViewBuilder
+    private var content: some View {
         if let sec = store.settingsSection {
             SettingsDetailView(section: sec, store: store)
         } else {

@@ -1,7 +1,4 @@
 import SwiftUI
-#if canImport(UIKit)
-import UIKit
-#endif
 
 struct TopPlatformHeader: View {
     @ObservedObject var store: PlayerStore
@@ -28,15 +25,20 @@ struct TopPlatformHeader: View {
             .padding(.horizontal, 3)
             .playerGlass(cornerRadius: 22)
             .animation(reduceMotion ? nil : .easeInOut(duration: 0.24), value: store.platform)
+            .layoutPriority(1)
 
             Spacer(minLength: 0)
 
-            Text(store.settings.qualityMode == .AUTO_LOSSLESS ? "FLAC" : "YTM")
-                .font(.system(size: 11, weight: .bold))
-                .foregroundColor(store.accentColor)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 4)
-                .background(Capsule().fill(store.accentColor.opacity(0.18)))
+            ViewThatFits(in: .horizontal) {
+                Text(store.settings.qualityMode == .AUTO_LOSSLESS ? "FLAC" : "YTM")
+                    .font(.system(size: 11, weight: .bold))
+                    .foregroundColor(store.accentColor)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(Capsule().fill(store.accentColor.opacity(0.18)))
+                    .fixedSize(horizontal: true, vertical: false)
+                Color.clear.frame(width: 0, height: 0).accessibilityHidden(true)
+            }
 
             Button {
                 store.openLogin(store.platform)
@@ -79,8 +81,10 @@ struct TopPlatformHeader: View {
         } label: {
             Text(title)
                 .font(.system(size: 12.5, weight: .bold))
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
                 .foregroundColor(active ? (target == .SPOTIFY ? .black : .white) : AppColors.textSecondary)
-                .padding(.horizontal, 12)
+                .padding(.horizontal, 9)
                 .frame(minWidth: 44, minHeight: 44)
                 .background {
                     if active {
@@ -237,198 +241,286 @@ struct HomeScreen: View {
 
 struct SearchScreen: View {
     @ObservedObject var store: PlayerStore
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @FocusState private var searchFieldFocused: Bool
 
     private func dismissKeyboard() {
         searchFieldFocused = false
-        #if canImport(UIKit)
-        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
-        #endif
     }
 
     var body: some View {
-        let accent = store.accentColor
-        let placeholder = store.platform == .SPOTIFY
-            ? "Tìm bài hát, nghệ sĩ trên Spotify..."
-            : "Tìm bài hát, album trên YouTube Music..."
-
         VStack(spacing: 0) {
+            if !store.searchActive {
+                Text("Tìm kiếm")
+                    .font(.largeTitle.bold())
+                    .accessibilityAddTraits(.isHeader)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 16)
+                    .padding(.top, 6)
+                    .padding(.bottom, 8)
+                    .transition(.opacity)
+            }
+            searchBar
+            ZStack {
+                if store.searchActive {
+                    searchResults
+                        .transition(.opacity)
+                } else {
+                    SearchDiscoveryView(store: store)
+                        .transition(.opacity)
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.28), value: store.searchActive)
+        .onChange(of: store.searchActive) { active in
+            if !active { dismissKeyboard() }
+        }
+    }
+
+    private var searchBar: some View {
+        HStack(spacing: 8) {
             HStack(spacing: 10) {
                 Image(systemName: "magnifyingglass")
-                    .foregroundColor(AppColors.textSecondary)
+                    .foregroundStyle(store.searchActive ? AppColors.textSecondary : store.accentColor)
+                    .accessibilityHidden(true)
                 TextField(
-                    "",
-                    text: Binding(
-                        get: { store.searchQuery },
-                        set: { store.onSearchQueryChanged($0) }
-                    ),
-                    prompt: Text(placeholder).foregroundColor(AppColors.textSecondary)
+                    "Tìm bài hát, nghệ sĩ, album",
+                    text: Binding(get: { store.searchQuery }, set: store.onSearchQueryChanged)
                 )
                 .focused($searchFieldFocused)
-                .foregroundColor(.white)
-                .font(.system(size: 15))
+                .font(.body)
+                .tint(store.accentColor)
                 .submitLabel(.search)
                 .onSubmit {
                     dismissKeyboard()
                     store.submitSearch()
                 }
-                .autocorrectionDisabled(true)
+                .autocorrectionDisabled()
                 .textInputAutocapitalization(.never)
+                .allowsHitTesting(store.searchActive)
+                .accessibilityHidden(!store.searchActive)
 
-                if !store.searchQuery.isEmpty {
+                if store.searchActive && !store.searchQuery.isEmpty {
                     Button {
                         store.onSearchQueryChanged("")
+                        searchFieldFocused = true
                     } label: {
                         Image(systemName: "xmark.circle.fill")
-                            .foregroundColor(AppColors.textSecondary)
+                            .foregroundStyle(AppColors.textSecondary)
+                            .frame(width: 44, height: 44)
+                            .contentShape(Rectangle())
                     }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Xóa từ khóa")
                 }
             }
             .padding(.horizontal, 14)
-            .frame(height: 44)
-            .background(RoundedRectangle(cornerRadius: 22).fill(Color.white.opacity(0.09)))
-            .padding(.horizontal, 16)
-            .padding(.vertical, 6)
-
-            ScrollView(showsIndicators: false) {
-                LazyVStack(alignment: .leading, spacing: 6) {
-                    if let err = store.error {
-                        ErrorBannerView(message: err) {
-                            dismissKeyboard()
-                            store.retrySearch()
-                        }
-                            .padding(.horizontal, 16)
-                            .padding(.top, 4)
+            .frame(minHeight: 50)
+            .background(Color.white.opacity(store.searchActive ? 0.08 : 0.14), in: RoundedRectangle(cornerRadius: 16))
+            .overlay {
+                if !store.searchActive {
+                    Button {
+                        store.beginSearch()
+                        searchFieldFocused = true
+                    } label: {
+                        Rectangle().fill(.clear).contentShape(Rectangle())
                     }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Tìm bài hát, nghệ sĩ, album")
+                }
+            }
 
-                    if store.loadingSearch {
-                        HStack {
-                            Spacer()
-                            ProgressView().tint(accent).padding(24)
-                            Spacer()
-                        }
+            if store.searchActive {
+                Button {
+                    dismissKeyboard()
+                    store.endSearch()
+                } label: {
+                    Text("Hủy")
+                        .font(.callout.weight(.semibold))
+                        .frame(minWidth: 44, minHeight: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .transition(.opacity)
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 6)
+    }
+
+    private var searchResults: some View {
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: 6) {
+                if let error = store.searchError {
+                    ErrorBannerView(message: error) {
+                        dismissKeyboard()
+                        store.retrySearch()
                     }
+                    .padding(.horizontal, 16)
+                    .padding(.top, 4)
+                }
+                if store.loadingSearch || store.loadingSuggestions {
+                    ProgressView()
+                        .tint(store.accentColor)
+                        .frame(maxWidth: .infinity)
+                        .padding(20)
+                }
+                if let results = store.searchResults {
+                    submittedResults(results)
+                } else {
+                    liveResults
+                }
+            }
+            .padding(.bottom, 12)
+        }
+        .scrollDismissesKeyboard(.interactively)
+    }
 
-                    if let res = store.searchResults {
-                        if !res.tracks.isEmpty {
-                            SectionHeaderView(title: "Bài hát")
-                            ForEach(Array(res.tracks.enumerated()), id: \.offset) { idx, t in
-                                TrackRowView(
-                                    track: t,
-                                    highlight: store.currentTrack?.id == t.id,
-                                    accent: accent,
-                                    isDownloaded: store.downloadedTracks.contains { $0.id == t.id },
-                                    downloadProgress: store.downloadProgress[t.id],
-                                    onDownload: {
-                                        dismissKeyboard()
-                                        store.downloadTrack(t)
-                                    },
-                                    onInfo: {
-                                        dismissKeyboard()
-                                        store.probeCurrentTrackSources(force: false)
-                                        store.detailTrack = t
-                                    }
-                                ) {
-                                    dismissKeyboard()
-                                    store.playFromSearch(res.tracks, startIndex: idx)
-                                }
-                            }
-                        }
-                        if !res.artists.isEmpty {
-                            SectionHeaderView(title: "Nghệ sĩ")
-                            CardShelfRow(cards: res.artists) {
-                                dismissKeyboard()
-                                store.openCard($0)
-                            }
-                        }
-                        if !res.albums.isEmpty {
-                            SectionHeaderView(title: "Album")
-                            CardShelfRow(cards: res.albums) {
-                                dismissKeyboard()
-                                store.openCard($0)
-                            }
-                        }
-                        if !res.playlists.isEmpty {
-                            SectionHeaderView(title: "Playlist")
-                            CardShelfRow(cards: res.playlists) {
-                                dismissKeyboard()
-                                store.openCard($0)
-                            }
-                        }
-                    } else {
-                        if store.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !store.recentSearchEntries.isEmpty {
-                            SectionHeaderView(title: "Tìm kiếm gần đây")
-                            ForEach(store.recentSearchEntries) { entry in
-                                if let track = entry.track {
-                                    recentSearchTrackRow(
-                                        track: track,
-                                        highlight: store.currentTrack?.id == track.id,
-                                        accent: accent,
-                                        onDelete: { store.removeRecentSearchEntry(entry) }
-                                    ) {
-                                        dismissKeyboard()
-                                        store.playFromSearch([track], startIndex: 0)
-                                    }
-                                } else if !entry.query.isEmpty {
-                                    suggestionRow(
-                                        text: entry.query,
-                                        isHistory: true,
-                                        onDelete: { store.removeRecentSearchEntry(entry) }
-                                    ) {
-                                        dismissKeyboard()
-                                        store.submitSearch(entry.query)
-                                    }
-                                }
-                            }
-                        }
-                        ForEach(store.suggest.suggestions) { term in
-                            suggestionRow(text: term.text, isHistory: term.forget != nil) {
-                                dismissKeyboard()
-                                store.submitSearch(term.text)
-                            }
-                        }
-                        if !store.suggest.hits.isEmpty {
-                            SectionHeaderView(title: "Kết quả hàng đầu")
-                            ForEach(store.suggest.hits) { hit in
-                                Button {
-                                    dismissKeyboard()
-                                    store.openSearchHit(hit)
-                                } label: {
-                                    HStack(spacing: 12) {
-                                        AsyncArtworkView(urlString: hit.thumb, cornerRadius: hit.round ? 24 : 8)
-                                            .frame(width: 48, height: 48)
-                                        VStack(alignment: .leading, spacing: 2) {
-                                            Text(hit.title)
-                                                .font(.system(size: 14.5, weight: .semibold))
-                                                .foregroundColor(.white)
-                                                .lineLimit(1)
-                                            Text(hit.subtitle)
-                                                .font(.system(size: 12.5))
-                                                .foregroundColor(AppColors.textSecondary)
-                                                .lineLimit(1)
-                                        }
-                                        Spacer()
-                                    }
-                                    .padding(.horizontal, 16)
-                                    .padding(.vertical, 6)
-                                }
-                                .buttonStyle(.plain)
-                            }
-                        }
+    @ViewBuilder
+    private func submittedResults(_ res: SearchResponse) -> some View {
+        if res.tracks.isEmpty && res.artists.isEmpty && res.albums.isEmpty && res.playlists.isEmpty {
+            searchHint("Không tìm thấy kết quả")
+        }
+        if !res.tracks.isEmpty {
+            SectionHeaderView(title: "Bài hát")
+            ForEach(Array(res.tracks.enumerated()), id: \.offset) { idx, t in
+                TrackRowView(
+                    track: t,
+                    highlight: store.currentTrack?.id == t.id,
+                    accent: store.accentColor,
+                    isDownloaded: store.downloadedTracks.contains { $0.id == t.id },
+                    downloadProgress: store.downloadProgress[t.id],
+                    onDownload: {
+                        dismissKeyboard()
+                        store.downloadTrack(t)
+                    },
+                    onInfo: {
+                        dismissKeyboard()
+                        store.probeCurrentTrackSources(force: false)
+                        store.detailTrack = t
+                    }
+                ) {
+                    dismissKeyboard()
+                    store.playFromSearch(res.tracks, startIndex: idx)
+                }
+            }
+        }
+        if !res.artists.isEmpty {
+            SectionHeaderView(title: "Nghệ sĩ")
+            CardShelfRow(cards: res.artists) {
+                dismissKeyboard()
+                store.openCard($0)
+            }
+        }
+        if !res.albums.isEmpty {
+            SectionHeaderView(title: "Album")
+            CardShelfRow(cards: res.albums) {
+                dismissKeyboard()
+                store.openCard($0)
+            }
+        }
+        if !res.playlists.isEmpty {
+            SectionHeaderView(title: "Playlist")
+            CardShelfRow(cards: res.playlists) {
+                dismissKeyboard()
+                store.openCard($0)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var liveResults: some View {
+        let hasQuery = !store.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        if !hasQuery && store.recentSearchEntries.isEmpty {
+            searchHint("Nhập tên bài hát, nghệ sĩ, album hoặc danh sách phát.")
+        } else if hasQuery && !store.loadingSearch && !store.loadingSuggestions
+                    && store.searchError == nil && store.suggest.suggestions.isEmpty && store.suggest.hits.isEmpty {
+            searchHint("Chưa có gợi ý. Bấm Tìm trên bàn phím để xem kết quả.")
+        }
+        if !hasQuery && !store.recentSearchEntries.isEmpty {
+            SectionHeaderView(title: "Tìm kiếm gần đây")
+            ForEach(store.recentSearchEntries) { entry in
+                if let track = entry.track {
+                    recentSearchTrackRow(
+                        track: track,
+                        highlight: store.currentTrack?.id == track.id,
+                        accent: store.accentColor,
+                        onDelete: { store.removeRecentSearchEntry(entry) }
+                    ) {
+                        dismissKeyboard()
+                        store.playFromSearch([track], startIndex: 0)
+                    }
+                } else if !entry.query.isEmpty {
+                    suggestionRow(
+                        text: entry.query,
+                        isHistory: true,
+                        onDelete: { store.removeRecentSearchEntry(entry) }
+                    ) {
+                        dismissKeyboard()
+                        store.submitSearch(entry.query)
                     }
                 }
-                .padding(.bottom, 12)
             }
-            .scrollDismissesKeyboard(.immediately)
-            .contentShape(Rectangle())
-            .simultaneousGesture(TapGesture().onEnded { dismissKeyboard() })
         }
+        ForEach(store.suggest.suggestions) { term in
+            suggestionRow(
+                text: term.text,
+                isHistory: term.forget != nil,
+                onFill: {
+                    store.onSearchQueryChanged(term.text)
+                    searchFieldFocused = true
+                }
+            ) {
+                dismissKeyboard()
+                store.submitSearch(term.text)
+            }
+        }
+        if !store.suggest.hits.isEmpty {
+            SectionHeaderView(title: "Kết quả hàng đầu")
+            ForEach(store.suggest.hits, id: \.uniqueKey) { hit in
+                Button {
+                    dismissKeyboard()
+                    store.openSearchHit(hit)
+                } label: {
+                    HStack(spacing: 12) {
+                        AsyncArtworkView(urlString: hit.thumb, cornerRadius: hit.round ? 24 : 8)
+                            .frame(width: 48, height: 48)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(hit.title)
+                                .font(.system(size: 14.5, weight: .semibold))
+                                .foregroundColor(.white)
+                                .lineLimit(1)
+                            Text(hit.track.map { "Bài hát · \($0.artist)" } ?? hit.subtitle)
+                                .font(.system(size: 12.5))
+                                .foregroundColor(AppColors.textSecondary)
+                                .lineLimit(1)
+                        }
+                        Spacer()
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 6)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+        }
+    }
+
+    private func searchHint(_ text: String) -> some View {
+        Text(text)
+            .font(.callout)
+            .foregroundStyle(AppColors.textSecondary)
+            .multilineTextAlignment(.center)
+            .frame(maxWidth: .infinity)
+            .padding(24)
     }
 
     private func suggestionRow(
         text: String,
         isHistory: Bool,
         onDelete: (() -> Void)? = nil,
+        onFill: (() -> Void)? = nil,
         action: @escaping () -> Void
     ) -> some View {
         HStack(spacing: 8) {
@@ -438,35 +530,53 @@ struct SearchScreen: View {
                         .font(.system(size: 15))
                         .foregroundColor(AppColors.textSecondary)
                         .frame(width: 22)
-                    Text(text)
-                        .font(.system(size: 14.5))
-                        .foregroundColor(.white)
+                    suggestionText(text, emphasizeCompletion: onFill != nil)
+                        .font(.body)
                         .lineLimit(1)
                     Spacer()
-                    if onDelete == nil {
-                        Image(systemName: "arrow.up.left")
-                            .font(.system(size: 13))
-                            .foregroundColor(AppColors.textMuted)
-                    }
                 }
-                .padding(.vertical, 10)
+                .frame(minHeight: 44)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
 
-            if let onDelete = onDelete {
+            if let onDelete {
                 Button(action: onDelete) {
                     Image(systemName: "xmark")
                         .font(.system(size: 13, weight: .semibold))
                         .foregroundColor(AppColors.textSecondary)
-                        .frame(width: 32, height: 32)
+                        .frame(width: 44, height: 44)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel("Xóa tìm kiếm \(text)")
+            } else if let onFill {
+                Button(action: onFill) {
+                    Image(systemName: "arrow.up.left")
+                        .font(.system(size: 15))
+                        .foregroundStyle(AppColors.textSecondary)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Điền từ khóa \(text)")
             }
         }
         .padding(.leading, 18)
-        .padding(.trailing, onDelete != nil ? 10 : 18)
+        .padding(.trailing, 10)
+    }
+
+    private func suggestionText(_ text: String, emphasizeCompletion: Bool) -> Text {
+        let query = store.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard emphasizeCompletion, !query.isEmpty,
+              let match = text.range(of: query, options: [.caseInsensitive, .diacriticInsensitive]) else {
+            return Text(text).foregroundColor(.white)
+        }
+        var matched = AttributedString(String(text[match]))
+        matched.foregroundColor = AppColors.textSecondary
+        let label = AttributedString(String(text[..<match.lowerBound])) + matched
+            + AttributedString(String(text[match.upperBound...]))
+        return Text(label).foregroundColor(.white)
     }
 
     private func recentSearchTrackRow(
