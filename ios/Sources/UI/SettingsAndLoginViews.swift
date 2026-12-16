@@ -109,7 +109,7 @@ struct SettingsScreen: View {
                 }
                 .padding(.horizontal, 16)
                 .padding(.top, 6)
-                .padding(.bottom, 150)
+                .padding(.bottom, 12)
             }
         }
     }
@@ -462,7 +462,7 @@ private struct SettingsDetailView: View {
                     }
                 }
                 .padding(.horizontal, 16)
-                .padding(.bottom, 150)
+                .padding(.bottom, 12)
             }
         }
         .sheet(isPresented: $showSourceOrder) {

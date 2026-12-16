@@ -14,38 +14,41 @@ struct YtmRsLosslessApp: App {
 
 struct RootView: View {
     @ObservedObject var store: PlayerStore
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var hasAppeared = false
 
     var body: some View {
-        let s = store.settings
-        let accent = store.accentColor
-
-        ZStack(alignment: .bottom) {
-            if s.themePreset == .AMOLED {
-                Color.black.ignoresSafeArea()
-            } else {
-                KawarpMeshBackground(palette: store.artworkPalette, animate: s.kawarpMesh)
-            }
-
+        VStack(spacing: 0) {
             VStack(spacing: 0) {
                 TopPlatformHeader(store: store)
-
-                ZStack {
-                    switch store.tab {
-                    case .HOME: HomeScreen(store: store)
-                    case .SEARCH: SearchScreen(store: store)
-                    case .LIBRARY: LibraryScreen(store: store)
-                    case .SETTINGS: SettingsScreen(store: store)
-                    }
-
-                    if let col = store.collectionDetail {
-                        CollectionDetailView(store: store, detail: col)
-                            .transition(.move(edge: .trailing))
-                    }
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                screenContent
             }
+            .opacity(hasAppeared || reduceMotion ? 1 : 0)
+            .offset(y: hasAppeared || reduceMotion ? 0 : 12)
+            .contentShape(Rectangle())
+            .clipped()
 
-            bottomControls(accent: accent)
+            bottomControls(accent: store.accentColor)
+        }
+        .background {
+            Group {
+                if store.settings.themePreset == .AMOLED {
+                    Color.black.ignoresSafeArea()
+                } else {
+                    KawarpMeshBackground(
+                        palette: store.artworkPalette,
+                        animate: store.settings.kawarpMesh && !reduceMotion
+                    )
+                }
+            }
+            .allowsHitTesting(false)
+            .animation(reduceMotion ? nil : .easeInOut(duration: 0.25), value: store.platform)
+        }
+        .onAppear {
+            guard !hasAppeared else { return }
+            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.32)) {
+                hasAppeared = true
+            }
         }
         .fullScreenCover(isPresented: $store.nowPlayingOpen) {
             NowPlayingView(store: store)
@@ -90,17 +93,42 @@ struct RootView: View {
         }
     }
 
+    private var screenContent: some View {
+        ZStack {
+            tabContent
+                .allowsHitTesting(store.collectionDetail == nil)
+                .accessibilityHidden(store.collectionDetail != nil)
+
+            if let detail = store.collectionDetail {
+                CollectionDetailView(store: store, detail: detail)
+                    .transition(reduceMotion ? .identity : .move(edge: .trailing))
+                    .zIndex(1)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .contentShape(Rectangle())
+        .clipped()
+    }
+
     @ViewBuilder
-    private func bottomControls(accent: Color) -> some View {
-        if #available(iOS 26, *) {
-            GlassEffectContainer(spacing: 6) { bottomControlStack(accent: accent) }
-        } else {
-            bottomControlStack(accent: accent)
+    private var tabContent: some View {
+        switch store.tab {
+        case .HOME:
+            HomeScreen(store: store)
+                .id(store.platform)
+                .transition(reduceMotion ? .identity : .opacity)
+                .animation(reduceMotion ? nil : .easeInOut(duration: 0.24), value: store.platform)
+        case .SEARCH:
+            SearchScreen(store: store)
+        case .LIBRARY:
+            LibraryScreen(store: store)
+        case .SETTINGS:
+            SettingsScreen(store: store)
         }
     }
 
-    private func bottomControlStack(accent: Color) -> some View {
-        VStack(spacing: 8) {
+    private func bottomControls(accent: Color) -> some View {
+        VStack(spacing: 6) {
             if let msg = store.statusMessage, !store.nowPlayingOpen {
                 Text(msg)
                     .font(.system(size: 13, weight: .semibold))
@@ -126,31 +154,41 @@ struct RootView: View {
         let liked = store.likedIds.contains(track.id)
 
         return VStack(spacing: 0) {
-            HStack(spacing: 11) {
-                AsyncArtworkView(urlString: track.thumb, cornerRadius: 8)
-                    .frame(width: 46, height: 46)
+            HStack(spacing: 4) {
+                Button {
+                    store.nowPlayingOpen = true
+                } label: {
+                    HStack(spacing: 11) {
+                        AsyncArtworkView(urlString: track.thumb, cornerRadius: 8)
+                            .frame(width: 46, height: 46)
 
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(track.title)
-                        .font(.system(size: 14, weight: .bold))
-                        .foregroundColor(.white)
-                        .lineLimit(1)
-                    let badge = (store.settings.showQualityBadge && !store.qualityBadge.isEmpty) ? " · \(store.qualityBadge)" : ""
-                    Text("\(track.artist)\(badge)")
-                        .font(.system(size: 12))
-                        .foregroundColor(AppColors.textSecondary)
-                        .lineLimit(1)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(track.title)
+                                .font(.system(size: 14, weight: .bold))
+                                .foregroundColor(.white)
+                                .lineLimit(1)
+                            let badge = (store.settings.showQualityBadge && !store.qualityBadge.isEmpty) ? " · \(store.qualityBadge)" : ""
+                            Text("\(track.artist)\(badge)")
+                                .font(.system(size: 12))
+                                .foregroundColor(AppColors.textSecondary)
+                                .lineLimit(1)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
                 }
-
-                Spacer(minLength: 4)
+                .buttonStyle(.plain)
+                .accessibilityHint("Mở trình phát")
 
                 Button { store.toggleLike(track) } label: {
                     Image(systemName: liked ? "heart.fill" : "heart")
                         .font(.system(size: 19))
                         .foregroundColor(liked ? accent : AppColors.textSecondary)
-                        .frame(width: 34, height: 34)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel(liked ? "Bỏ thích" : "Thích")
 
                 Button { store.togglePlayPause() } label: {
                     ZStack {
@@ -162,9 +200,11 @@ struct RootView: View {
                                 .foregroundColor(.white)
                         }
                     }
-                    .frame(width: 36, height: 36)
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel(store.isPlaying ? "Tạm dừng" : "Phát")
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 8)
@@ -176,13 +216,10 @@ struct RootView: View {
                 }
             }
             .frame(height: 2.5)
+            .allowsHitTesting(false)
         }
         .clipShape(RoundedRectangle(cornerRadius: 14))
-        .playerGlass(cornerRadius: 14, tint: store.artworkPalette.primary.opacity(0.22), interactive: true)
-        .contentShape(Rectangle())
-        .onTapGesture {
-            store.nowPlayingOpen = true
-        }
+        .playerGlass(cornerRadius: 14, tint: store.artworkPalette.primary.opacity(0.22))
     }
 
     private func bottomNavBar(accent: Color) -> some View {
@@ -202,16 +239,25 @@ struct RootView: View {
                             .foregroundColor(selected ? accent : AppColors.textSecondary)
                     }
                     .frame(maxWidth: .infinity)
-                    .padding(.vertical, 6)
+                    .frame(minHeight: 54)
+                    .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .accessibilityAddTraits(selected ? .isSelected : [])
             }
         }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 3)
-        .playerGlass(cornerRadius: 27)
-        .padding(.horizontal, 12)
-        .padding(.bottom, 2)
+        .padding(.top, 4)
+        .background {
+            Rectangle()
+                .fill(.regularMaterial)
+                .overlay(alignment: .top) {
+                    Rectangle()
+                        .fill(AppColors.borderSubtle)
+                        .frame(height: 1)
+                }
+                .ignoresSafeArea(.container, edges: [.horizontal, .bottom])
+                .allowsHitTesting(false)
+        }
     }
 }
 
