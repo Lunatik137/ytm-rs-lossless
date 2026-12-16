@@ -12,6 +12,55 @@ extension View {
                 .background(tint ?? .clear, in: shape)
         }
     }
+
+    func navigationDock(base: Color, glassEnabled: Bool) -> some View {
+        Group {
+            if #available(iOS 26, *), glassEnabled {
+                GlassEffectContainer(spacing: 0) { self }
+            } else {
+                self
+            }
+        }
+        .background {
+            ZStack {
+                LinearGradient(
+                    stops: [
+                        .init(color: base.opacity(0), location: 0),
+                        .init(color: base.opacity(0.76), location: 0.47),
+                        .init(color: base, location: 1)
+                    ],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+                if #available(iOS 26, *), glassEnabled {
+                    // Keep the edge of the glass outside the visible dock.
+                    Color.clear
+                        .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 22))
+                        .padding(-26)
+                        .mask {
+                            LinearGradient(
+                                colors: [.clear, .black.opacity(0.65)],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            )
+                        }
+                }
+            }
+            .padding(.top, -24)
+            .ignoresSafeArea(.container, edges: [.horizontal, .bottom])
+            .allowsHitTesting(false)
+        }
+    }
+
+    @ViewBuilder
+    func navigationSelection(_ selected: Bool, glassEnabled: Bool, accent: Color, namespace: Namespace.ID) -> some View {
+        if #available(iOS 26, *), glassEnabled, selected {
+            glassEffect(.regular.tint(accent.opacity(0.16)).interactive(), in: Capsule())
+                .glassEffectID("navigationSelection", in: namespace)
+        } else {
+            self
+        }
+    }
 }
 import UIKit
 

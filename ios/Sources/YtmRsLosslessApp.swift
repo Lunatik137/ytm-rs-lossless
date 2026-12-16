@@ -16,6 +16,7 @@ struct YtmRsLosslessApp: App {
 struct RootView: View {
     @ObservedObject var store: PlayerStore
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Namespace private var navigationSelection
     @State private var hasAppeared = false
     @State private var keyboardVisible = false
 
@@ -249,7 +250,8 @@ struct RootView: View {
     }
 
     private func bottomNavBar(accent: Color) -> some View {
-        HStack(spacing: 0) {
+        let glassEnabled = store.settings.navigationLiquidGlass
+        return HStack(spacing: 0) {
             ForEach(MainTab.allCases, id: \.self) { t in
                 let selected = store.tab == t
                 Button { store.selectTab(t) } label: {
@@ -258,8 +260,8 @@ struct RootView: View {
                             .font(.system(size: 18, weight: .semibold))
                             .foregroundColor(selected ? accent : AppColors.textSecondary)
                             .padding(.horizontal, 14)
-                            .padding(.vertical, 4)
-                            .background(Capsule().fill(selected ? accent.opacity(0.18) : Color.clear))
+                            .padding(.vertical, 5)
+                            .navigationSelection(selected, glassEnabled: glassEnabled, accent: accent, namespace: navigationSelection)
                         Text(t.title)
                             .font(.system(size: 10.5, weight: selected ? .bold : .medium))
                             .foregroundColor(selected ? accent : AppColors.textSecondary)
@@ -273,20 +275,8 @@ struct RootView: View {
             }
         }
         .padding(.top, 4)
-        .background {
-            ZStack {
-                LinearGradient(
-                    colors: [store.artworkPalette.darkBase.opacity(0.22), store.artworkPalette.darkBase],
-                    startPoint: .top,
-                    endPoint: .bottom
-                )
-                if #available(iOS 26, *) {
-                    Color.clear.glassEffect(.regular.tint(accent.opacity(0.10)), in: Rectangle())
-                }
-            }
-            .ignoresSafeArea(.container, edges: [.horizontal, .bottom])
-            .allowsHitTesting(false)
-        }
+        .navigationDock(base: store.artworkPalette.darkBase, glassEnabled: glassEnabled)
+        .animation(pageAnimation, value: store.tab)
     }
 }
 
