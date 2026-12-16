@@ -318,27 +318,22 @@ struct AsyncArtworkView: View {
     let urlString: String?
     var cornerRadius: CGFloat = 10
     var fallbackIcon: String = "music.note"
+    var fallbackURLString: String? = nil
 
     var body: some View {
-        Group {
-            if let str = YtmEngine.upscaleThumb(urlString, px: 720), let url = URL(string: str) {
-                AsyncImage(url: url) { phase in
-                    switch phase {
-                    case .success(let img):
-                        img.resizable().scaledToFill()
-                    case .failure:
-                        placeholder
-                    case .empty:
-                        placeholder
-                    @unknown default:
-                        placeholder
-                    }
-                }
-            } else {
-                placeholder
+        GeometryReader { bounds in
+            let smaller = fallbackURLString?.replacingOccurrences(of: "/hqdefault.jpg", with: "/mqdefault.jpg")
+            let urls = [urlString, fallbackURLString, smaller].compactMap { value -> URL? in
+                guard let value, let url = URL(string: value), url.scheme == "https", url.host != nil else { return nil }
+                return url
+            }.reduce(into: [URL]()) { candidates, url in
+                if !candidates.contains(url) { candidates.append(url) }
             }
+            ArtworkImage(candidates: urls[...], placeholder: placeholder)
+            .frame(width: bounds.size.width, height: bounds.size.height)
         }
         .clipShape(RoundedRectangle(cornerRadius: cornerRadius))
+        .accessibilityHidden(true)
     }
 
     private var placeholder: some View {
@@ -346,6 +341,28 @@ struct AsyncArtworkView: View {
             Color.white.opacity(0.08)
             Image(systemName: fallbackIcon)
                 .foregroundColor(AppColors.textSecondary)
+        }
+    }
+}
+
+private struct ArtworkImage<Placeholder: View>: View {
+    let candidates: ArraySlice<URL>
+    let placeholder: Placeholder
+
+    var body: some View {
+        if let url = candidates.first {
+            AsyncImage(url: url) { phase in
+                switch phase {
+                case .success(let image):
+                    image.resizable().scaledToFill()
+                case .failure(_):
+                    ArtworkImage(candidates: candidates.dropFirst(), placeholder: placeholder)
+                default:
+                    placeholder
+                }
+            }
+        } else {
+            placeholder
         }
     }
 }

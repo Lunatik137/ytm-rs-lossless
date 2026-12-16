@@ -69,6 +69,15 @@ final class DownloadManager: NSObject, URLSessionDataDelegate {
         return nil
     }
 
+    func localFile(for track: TrackItem) -> URL? {
+        guard track.requiresExactYouTubeVideo else { return localFile(trackId: track.id) }
+        guard let url = localFile(trackId: track.id),
+              url.deletingPathExtension().lastPathComponent == "\(safeName(track.id))-yt-video" else {
+            return nil
+        }
+        return url
+    }
+
     func totalCacheBytes() -> Int64 {
         let files = (try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.fileSizeKey])) ?? []
         return files.reduce(0) { sum, url in
@@ -110,18 +119,21 @@ final class DownloadManager: NSObject, URLSessionDataDelegate {
     }
 
     func download(track: TrackItem, audio: ResolvedAudio, onProgress: @escaping (Float) -> Void) async throws -> URL {
+        if track.requiresExactYouTubeVideo && audio.sourceId != .YOUTUBE {
+            throw URLError(.resourceUnavailable)
+        }
         lock.lock()
         cancelledIds.remove(track.id)
         lock.unlock()
         try Task.checkCancellation()
 
-        if let existing = localFile(trackId: track.id) {
+        if let existing = localFile(for: track) {
             onProgress(1.0)
             return existing
         }
 
         let ext = guessExtension(audio: audio)
-        let safe = safeName(track.id)
+        let safe = safeName(track.id) + (track.requiresExactYouTubeVideo ? "-yt-video" : "")
         let finalUrl = dir.appendingPathComponent("\(safe).\(ext)")
         let partUrl = dir.appendingPathComponent("\(safe).\(ext).part")
         try? fm.removeItem(at: partUrl)
@@ -186,17 +198,13 @@ final class DownloadManager: NSObject, URLSessionDataDelegate {
             self.cancel(trackId: track.id)
         }
 
-        if let saved = localFile(trackId: track.id) {
-            var item = track
-            item.localPath = saved.path
-            upsertIndex(item)
-            onProgress(1.0)
-            return saved
-        }
-
+        let previous = localFile(trackId: track.id)
         var item = track
         item.localPath = finalUrl.path
         upsertIndex(item)
+        if track.requiresExactYouTubeVideo, let previous, previous != finalUrl {
+            try? fm.removeItem(at: previous)
+        }
         onProgress(1.0)
         return finalUrl
     }

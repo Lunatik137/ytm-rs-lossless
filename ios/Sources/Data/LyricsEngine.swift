@@ -2,9 +2,11 @@ import Foundation
 
 final class LyricsEngine {
     private let http: URLSession
+    private let ytm: YtmEngine
 
-    init(session: URLSession) {
+    init(session: URLSession, ytm: YtmEngine) {
         self.http = session
+        self.ytm = ytm
     }
 
     func fetch(track: TrackItem) async -> LyricsResponse {
@@ -15,8 +17,9 @@ final class LyricsEngine {
         let unisonTask = Task { await withTimeout(4.5) { await self.fetchUnison(track: track, cleanTitle: cleanTitle, cleanArtist: cleanArtist) } }
         let neteaseTask = Task { await withTimeout(4.5) { await self.fetchNetease(track: track, cleanTitle: cleanTitle, cleanArtist: cleanArtist) } }
         let lrclibTask = Task { await withTimeout(4.5) { await self.fetchLrclib(track: track, cleanTitle: cleanTitle, cleanArtist: cleanArtist) } }
+        let ytmTask = Task { await withTimeout(4.5) { await self.fetchYouTubeMusic(track) } }
 
-        let candidates = [await unisonTask.value, await neteaseTask.value, await lrclibTask.value]
+        let candidates = [await unisonTask.value, await neteaseTask.value, await lrclibTask.value, await ytmTask.value]
             .compactMap { $0 }
             .filter { !$0.lines.isEmpty || !($0.plain ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
 
@@ -25,6 +28,12 @@ final class LyricsEngine {
         return candidates.max { a, b in
             scoreResponse(a) < scoreResponse(b)
         } ?? LyricsResponse()
+    }
+
+    private func fetchYouTubeMusic(_ track: TrackItem) async -> LyricsResponse? {
+        guard let videoID = track.youtubeVideoID,
+              let text = try? await ytm.lyrics(for: videoID) else { return nil }
+        return LyricsResponse(plain: text, source: "YouTube Music")
     }
 
     private func scoreResponse(_ resp: LyricsResponse) -> Int {
@@ -39,6 +48,7 @@ final class LyricsEngine {
         let bias: Int
         if resp.source?.hasPrefix("Unison") == true { bias = 30 }
         else if resp.source?.hasPrefix("NetEase") == true { bias = 20 }
+        else if resp.source == "YouTube Music" { bias = 40 }
         else { bias = 10 }
         return tier + bias
     }

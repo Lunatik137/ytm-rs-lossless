@@ -381,7 +381,7 @@ private struct SettingsDetailView: View {
                         if #available(iOS 26, *) {
                             toggleTile(
                                 "Liquid Glass cho thanh điều hướng",
-                                "Tắt để dùng nền chuyển sắc tối",
+                                "Áp dụng cho thanh điều hướng và trình phát thu gọn",
                                 isOn: s.navigationLiquidGlass,
                                 accent: accent
                             ) { enabled in

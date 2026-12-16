@@ -658,7 +658,13 @@ final class SpotifyEngine {
     func search(_ query: String) async throws -> SearchResponse {
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !q.isEmpty else { return SearchResponse() }
-        return try await searchDesktopRaw(q, limit: 15, topResults: 5).0
+        let (results, topHits) = try await searchDesktopRaw(q, limit: 15, topResults: 5)
+        var ranked = results
+        var seen = Set<String>()
+        ranked.tracks = (topHits.compactMap(\.track) + results.tracks).filter {
+            seen.insert($0.id).inserted
+        }
+        return ranked
     }
 
     private func searchDesktopRaw(_ q: String, limit: Int, topResults: Int) async throws -> (SearchResponse, [CardItem]) {
@@ -713,7 +719,8 @@ final class SpotifyEngine {
             return (SearchResponse(query: q, tracks: tracks, albums: albums, artists: artists, playlists: playlists), topHits)
         }
 
-        let encQ = q.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? q
+        let queryCharacters = CharacterSet.urlQueryAllowed.subtracting(CharacterSet(charactersIn: "&+=?#;"))
+        let encQ = q.addingPercentEncoding(withAllowedCharacters: queryCharacters) ?? q
         let v = try await webApiGet("https://api.spotify.com/v1/search?q=\(encQ)&type=track,artist,album,playlist&limit=\(limit)")
         let tracks = JsonSafe.dictArray(JsonSafe.dict(v["tracks"])?["items"]).compactMap { parseRestTrack($0) }
         let artists = JsonSafe.dictArray(JsonSafe.dict(v["artists"])?["items"]).compactMap { o -> CardItem? in
