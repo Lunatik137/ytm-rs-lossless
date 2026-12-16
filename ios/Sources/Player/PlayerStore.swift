@@ -28,6 +28,9 @@ final class PlayerStore: ObservableObject {
     @Published var ytmLibrary: YtmLibraryResponse = YtmLibraryResponse()
     @Published var spotifyLibrary: SpotifyLibraryResponse = SpotifyLibraryResponse()
 
+    @Published private(set) var searchActive = false
+    @Published private(set) var loadingSuggestions = false
+    @Published private(set) var searchError: String?
     @Published var searchQuery: String = ""
     @Published var suggest: SuggestResponse = SuggestResponse()
     @Published var searchResults: SearchResponse? = nil
@@ -638,8 +641,11 @@ final class PlayerStore: ObservableObject {
         collectionTask?.cancel()
         searchSubmitted = false
         platform = to
+        searchActive = false
         searchQuery = ""
+        loadingSuggestions = false
         loadingSearch = false
+        searchError = nil
         loadingCollection = false
         suggest = SuggestResponse()
         searchResults = nil
@@ -653,17 +659,20 @@ final class PlayerStore: ObservableObject {
     }
 
     func selectTab(_ newTab: MainTab) {
+        if tab == .SEARCH && newTab != .SEARCH && searchActive {
+            endSearch()
+        }
         collectionTask?.cancel()
         tab = newTab
         collectionDetail = nil
         loadingCollection = false
         error = nil
         switch newTab {
-        case .HOME: loadHomeIfNeeded()
+        case .HOME, .SEARCH: loadHomeIfNeeded()
         case .LIBRARY:
             refreshDownloads()
             loadLibraryIfNeeded()
-        default: break
+        case .SETTINGS: break
         }
     }
 
@@ -908,6 +917,15 @@ final class PlayerStore: ObservableObject {
         loadingCollection = false
     }
 
+    func beginSearch() {
+        searchActive = true
+    }
+
+    func endSearch() {
+        searchActive = false
+        onSearchQueryChanged("")
+    }
+
     func onSearchQueryChanged(_ q: String) {
         suggestTask?.cancel()
         searchTask?.cancel()
@@ -915,16 +933,20 @@ final class PlayerStore: ObservableObject {
         searchQuery = q
         loadingSearch = false
         searchResults = nil
-        error = nil
+        suggest = SuggestResponse()
+        searchError = nil
 
         let trimmed = q.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else {
-            suggest = SuggestResponse()
-            return
-        }
+        loadingSuggestions = !trimmed.isEmpty
+        guard loadingSuggestions else { return }
 
         let mode = platform
         suggestTask = Task {
+            defer {
+                if !Task.isCancelled && platform == mode && searchQuery == q {
+                    loadingSuggestions = false
+                }
+            }
             try? await Task.sleep(nanoseconds: 200_000_000)
             guard !Task.isCancelled else { return }
             do {
@@ -937,7 +959,7 @@ final class PlayerStore: ObservableObject {
             } catch {
                 if error is CancellationError || Task.isCancelled { return }
                 if platform == mode && searchQuery == q && suggest.suggestions.isEmpty && suggest.hits.isEmpty {
-                    self.error = error.localizedDescription
+                    self.searchError = error.localizedDescription
                 }
             }
         }
@@ -957,11 +979,14 @@ final class PlayerStore: ObservableObject {
         let mode = platform
         suggestTask?.cancel()
         searchTask?.cancel()
+        beginSearch()
         searchSubmitted = true
         searchQuery = q
+        loadingSuggestions = false
         loadingSearch = true
+        searchResults = nil
         suggest = SuggestResponse()
-        error = nil
+        searchError = nil
 
         searchTask = Task {
             do {
@@ -976,13 +1001,12 @@ final class PlayerStore: ObservableObject {
                     if mode == .SPOTIFY { recentSearchEntriesSp = updated } else { recentSearchEntriesYt = updated }
                     searchResults = res
                     loadingSearch = false
-                    error = nil
                 }
             } catch {
                 if error is CancellationError || Task.isCancelled { return }
                 if platform == mode && searchQuery.trimmingCharacters(in: .whitespacesAndNewlines) == q && searchSubmitted {
                     loadingSearch = false
-                    self.error = error.localizedDescription
+                    self.searchError = error.localizedDescription
                 }
             }
         }

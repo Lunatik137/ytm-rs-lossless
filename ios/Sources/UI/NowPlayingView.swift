@@ -26,7 +26,7 @@ struct NowPlayingView: View {
                 headerBar(track: track, accent: accent)
 
                 TabView(selection: $innerTab) {
-                    playerBody(track: track, accent: accent)
+                    playerBody(track: track, palette: activePalette)
                         .tag(NowPlayingInnerTab.PLAYER)
                     upNextBody(accent: accent)
                         .tag(NowPlayingInnerTab.UP_NEXT)
@@ -133,7 +133,8 @@ struct NowPlayingView: View {
     }
 
     @ViewBuilder
-    private func playerBody(track: TrackItem?, accent: Color) -> some View {
+    private func playerBody(track: TrackItem?, palette: ArtworkPalette) -> some View {
+        let accent = palette.accent
         let mixP = store.isMixing ? store.mixProgress.map { min(max($0, 0), 1) } : nil
         ScrollView(showsIndicators: false) {
             VStack(spacing: 18) {
@@ -332,8 +333,67 @@ struct NowPlayingView: View {
                             .background(Capsule().fill(Color.white.opacity(0.12)))
                     }
                 }
-                .padding(.bottom, 16)
+
+                let previewPosition = max(store.positionMs + Int64(store.settings.lyricsOffsetMs), 0)
+                let preview = store.lyrics.preview(at: previewPosition)
+                if !preview.isEmpty {
+                    lyricsPreview(preview, palette: palette)
+                        .padding(.horizontal, 16)
+                }
             }
+            .padding(.bottom, 16)
+        }
+    }
+
+    private func lyricsPreview(_ lines: [String], palette: ArtworkPalette) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Label("Xem trước lời bài hát", systemImage: "text.quote")
+                .font(.subheadline.weight(.semibold))
+                .accessibilityAddTraits(.isHeader)
+
+            ForEach(Array(lines.enumerated()), id: \.offset) { index, line in
+                Text(line)
+                    .font(.title3.weight(index == 0 ? .bold : .semibold))
+                    .foregroundStyle(.white.opacity(index == 0 ? 1 : 0.75))
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            Button {
+                openPlayerTab(.LYRICS)
+            } label: {
+                Label("Mở lời bài hát", systemImage: "arrow.up.right")
+                    .font(.callout.weight(.semibold))
+                    .padding(.horizontal, 12)
+                    .frame(minHeight: 44)
+                    .background(Color.white.opacity(0.16), in: Capsule())
+                    .contentShape(Capsule())
+            }
+            .buttonStyle(.plain)
+        }
+        .foregroundStyle(.white)
+        .padding(16)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background {
+            RoundedRectangle(cornerRadius: 20)
+                .fill(
+                    LinearGradient(
+                        colors: [palette.primary, palette.secondary],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    )
+                )
+        }
+        .overlay {
+            RoundedRectangle(cornerRadius: 20)
+                .strokeBorder(Color.white.opacity(0.12))
+                .allowsHitTesting(false)
+        }
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.25), value: palette)
+    }
+
+    private func openPlayerTab(_ tab: NowPlayingInnerTab) {
+        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.25)) {
+            innerTab = tab
         }
     }
 
@@ -440,9 +500,7 @@ struct NowPlayingView: View {
         HStack {
             ForEach(NowPlayingInnerTab.allCases, id: \.self) { t in
                 Button {
-                    withAnimation(.easeInOut(duration: 0.22)) {
-                        innerTab = t
-                    }
+                    openPlayerTab(t)
                 } label: {
                     VStack(spacing: 4) {
                         Text(t.rawValue)

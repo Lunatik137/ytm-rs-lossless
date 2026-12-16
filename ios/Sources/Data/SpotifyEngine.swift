@@ -633,19 +633,25 @@ final class SpotifyEngine {
             }
         }
         sr.albums.prefix(2).forEach { addTerm($0.title) }
+        sr.playlists.prefix(2).forEach { addTerm($0.title) }
+
+        let termOptions: String.CompareOptions = [.caseInsensitive, .diacriticInsensitive]
+        let matchingTerms = terms.filter { $0.text.range(of: q, options: termOptions) != nil }
+        let displayedTerms = matchingTerms.isEmpty ? terms : matchingTerms
 
         var seenHit = Set<String>()
-        let trackCards = sr.tracks.prefix(3).map { CardItem(title: $0.title, subtitle: $0.artist, thumb: $0.thumb, kind: "song", id: $0.id, track: $0) }
+        let trackCards = sr.tracks.prefix(5).map { CardItem(title: $0.title, subtitle: $0.artist, thumb: $0.thumb, kind: "song", id: $0.id, track: $0) }
         var rawHits: [CardItem] = topHits
+        rawHits.append(contentsOf: trackCards)
+        rawHits.append(contentsOf: sr.playlists.prefix(2))
         rawHits.append(contentsOf: sr.artists.prefix(2))
         rawHits.append(contentsOf: sr.albums.prefix(2))
-        rawHits.append(contentsOf: trackCards)
         let combined = rawHits.filter {
             seenHit.insert("\($0.kind):\($0.id)").inserted
         }
         return SuggestResponse(
-            suggestions: Array(terms.prefix(6)),
-            hits: Array(combined.prefix(6))
+            suggestions: Array(displayedTerms.prefix(5)),
+            hits: Array(combined.prefix(10))
         )
     }
 

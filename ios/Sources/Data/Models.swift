@@ -241,6 +241,20 @@ struct LyricsResponse: Codable, Hashable {
         case lines, plain, source
         case isWordSynced = "is_word_synced"
     }
+
+    func preview(at positionMs: Int64) -> [String] {
+        let visibleLines = lines.filter {
+            !$0.instrumental && !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+        if !visibleLines.isEmpty {
+            let first = visibleLines.lastIndex { $0.startMs <= positionMs } ?? visibleLines.startIndex
+            return visibleLines.dropFirst(first).prefix(4).map(\.text)
+        }
+        let plainLines = (plain ?? "").split(whereSeparator: \.isNewline)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        return Array(plainLines.prefix(4))
+    }
 }
 
 struct ResolvedAudio: Hashable, Identifiable {
