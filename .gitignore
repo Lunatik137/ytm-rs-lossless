@@ -24,6 +24,7 @@ android/.kotlin/
 android/build/
 android/app/build/
 ios/build/
+ios/Frameworks/SpotubeMySpoti.xcframework/
 ios/*.xcodeproj/
 *.log
 *.prev.log

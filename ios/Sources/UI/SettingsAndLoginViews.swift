@@ -17,6 +17,7 @@ private let SETTINGS_CATEGORIES: [SettingsCategory] = [
     SettingsCategory(id: "themes", group: "Giao diện", title: "Chủ đề & Đổi màu động", subtitle: "Đổi màu theo ảnh bìa, nền Mesh Kawarp, 6 preset", keywords: "theme color dynamic kawarp amoled mesh", systemIcon: "paintpalette.fill"),
     SettingsCategory(id: "appearance", group: "Giao diện", title: "Hiển thị & Biểu tượng", subtitle: "Badge chất lượng, giữ sáng màn hình, icon Warp", keywords: "appearance keep screen icon warp badge", systemIcon: "slider.horizontal.3"),
     SettingsCategory(id: "accounts", group: "Tài khoản & Nguồn", title: "Tài khoản & Nguồn nhạc", subtitle: "Google YT Music, Spotify, Qobuz 24-bit, Monochrome, NetEase", keywords: "account login google spotify qobuz monochrome netease jiosaavn", systemIcon: "person.crop.circle.fill"),
+    SettingsCategory(id: "myspoti", group: "Tài khoản & Nguồn", title: "Kho MySpoti", subtitle: "Thêm kho và quản lý extension nguồn phát", keywords: "myspoti extension plugin repo", systemIcon: "puzzlepiece.extension"),
     SettingsCategory(id: "app", group: "Ứng dụng", title: "Tải xuống, Bộ nhớ & Thông tin", subtitle: "Nhạc offline, xoá cache, lịch sử, phiên bản 0.4.5", keywords: "downloads storage cache history clear about version", systemIcon: "internaldrive.fill")
 ]
 
@@ -117,6 +118,7 @@ struct SettingsScreen: View {
 private struct SettingsDetailView: View {
     let section: String
     @ObservedObject var store: PlayerStore
+    @State private var showSourceOrder = false
 
     var body: some View {
         let s = store.settings
@@ -142,6 +144,8 @@ private struct SettingsDetailView: View {
             ScrollView(showsIndicators: false) {
                 VStack(alignment: .leading, spacing: 12) {
                     switch section {
+                    case "myspoti":
+                        MySpotiSettingsView()
                     case "playback":
                         sectionLabel("Chất lượng âm thanh")
                         choiceTile(
@@ -253,7 +257,7 @@ private struct SettingsDetailView: View {
                         toggleTile("Chuẩn hoá âm lượng", "Giữ mức âm lượng đồng đều giữa các bài", isOn: s.normalizeVolume, accent: accent) { v in
                             store.updateSettings { $0.normalizeVolume = v }
                         }
-                        toggleTile("Lưu cấu hình Equalizer", "Ghi nhớ cấu hình 5 băng tần (iOS phát qua AVPlayer chuẩn bit-accurate)", isOn: s.eqEnabled, accent: accent) { v in
+                        toggleTile("Equalizer", "Điều chỉnh 5 băng tần khi phát từ tệp hoặc luồng trực tiếp. Luồng HLS bỏ qua EQ.", isOn: s.eqEnabled, accent: accent) { v in
                             store.updateSettings { $0.eqEnabled = v }
                         }
                         sectionLabel("Preset Equalizer")
@@ -396,6 +400,14 @@ private struct SettingsDetailView: View {
                         toggleTile("QQ Music (FLAC / 320k)", "Nguồn FLAC 16-bit & 320k từ QQ Music", isOn: s.sourceQqMusic, accent: accent) { v in store.updateSettings { $0.sourceQqMusic = v } }
                         toggleTile("JioSaavn HQ 320k AAC", "Dự phòng 320k tốc độ cao", isOn: s.sourceJiosaavn, accent: accent) { v in store.updateSettings { $0.sourceJiosaavn = v } }
 
+                        Button { showSourceOrder = true } label: {
+                            Label("Thứ tự ưu tiên nguồn phát", systemImage: "list.number")
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 9)
+                                .playerGlass(cornerRadius: 16, interactive: true)
+                        }
+                        .buttonStyle(.plain)
+
                     case "app":
                         Button {
                             store.settingsSection = nil
@@ -451,6 +463,44 @@ private struct SettingsDetailView: View {
                 }
                 .padding(.horizontal, 16)
                 .padding(.bottom, 150)
+            }
+        }
+        .sheet(isPresented: $showSourceOrder) {
+            NavigationStack {
+                List {
+                    Section {
+                        ForEach(store.settings.orderedSources) { source in
+                            HStack {
+                                Text(source.label)
+                                Spacer()
+                                if !store.settings.isSourceEnabled(source) {
+                                    Text("Đã tắt").foregroundStyle(.secondary)
+                                }
+                            }
+                        }
+                        .onMove { indices, destination in
+                            store.updateSettings {
+                                var order = $0.orderedSources
+                                order.move(fromOffsets: indices, toOffset: destination)
+                                $0.preferredSourceOrder = order
+                            }
+                        }
+                    } footer: {
+                        Text("Kéo để đổi thứ tự. YouTube Music Direct là nguồn dự phòng cuối cùng.")
+                    }
+                    Button("Khôi phục chọn chất lượng tự động") {
+                        store.updateSettings { $0.preferredSourceOrder = [] }
+                    }
+                    .disabled(store.settings.preferredSourceOrder.isEmpty)
+                }
+                .environment(\.editMode, .constant(.active))
+                .navigationTitle("Thứ tự nguồn phát")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("Xong") { showSourceOrder = false }
+                    }
+                }
             }
         }
     }

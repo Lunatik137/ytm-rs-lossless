@@ -130,6 +130,22 @@ final class DownloadManager: NSObject, URLSessionDataDelegate {
             throw NSError(domain: "DownloadManager", code: -1, userInfo: [NSLocalizedDescriptionKey: "URL không hợp lệ"])
         }
 
+        if remoteUrl.isFileURL && audio.sourceId == .MYSPOTI {
+            do {
+                try fm.copyItem(at: remoteUrl, to: partUrl)
+                try Task.checkCancellation()
+                try fm.moveItem(at: partUrl, to: finalUrl)
+            } catch {
+                try? fm.removeItem(at: partUrl)
+                throw error
+            }
+            var item = track
+            item.localPath = finalUrl.path
+            upsertIndex(item)
+            onProgress(1)
+            return finalUrl
+        }
+
         if audio.isHls || audio.url.lowercased().contains(".m3u8") {
             throw NSError(domain: "DownloadManager", code: -2, userInfo: [NSLocalizedDescriptionKey: "Không hỗ trợ tải luồng HLS; hãy chuyển sang nguồn MP4/FLAC"])
         }
@@ -139,6 +155,9 @@ final class DownloadManager: NSObject, URLSessionDataDelegate {
 
         var req = URLRequest(url: remoteUrl)
         req.setValue(YtmEngine.visionOsUA, forHTTPHeaderField: "User-Agent")
+        for (name, value) in audio.httpHeaders {
+            req.setValue(value, forHTTPHeaderField: name)
+        }
 
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
@@ -272,7 +291,7 @@ final class DownloadManager: NSObject, URLSessionDataDelegate {
                 try fm.removeItem(at: transfer.finalUrl)
             }
             try fm.moveItem(at: transfer.tempUrl, to: transfer.finalUrl)
-            transfer.continuation.resume(returning: ())
+            transfer.continuation.resume()
         } catch {
             try? fm.removeItem(at: transfer.tempUrl)
             transfer.continuation.resume(throwing: error)

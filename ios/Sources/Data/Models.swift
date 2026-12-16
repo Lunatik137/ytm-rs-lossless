@@ -44,11 +44,13 @@ enum AudioSourceId: String, Codable, CaseIterable, Hashable, Identifiable {
     case JIOSAAVN = "jiosaavn"
     case YOUTUBE = "youtube"
     case OFFLINE = "offline"
+    case MYSPOTI = "myspoti"
 
     var id: String { rawValue }
 
     var label: String {
         switch self {
+        case .MYSPOTI: return "MySpoti"
         case .AUTO: return "Tự động (Lossless ưu tiên)"
         case .QOBUZ_HIRES: return "Qobuz Hi-Res (24-bit FLAC)"
         case .MONOCHROME: return "Monochrome (Tidal FLAC)"
@@ -257,6 +259,7 @@ struct ResolvedAudio: Hashable, Identifiable {
     var channels: Int? = 2
     var streamHost: String? = nil
     var resolveMs: Int64 = 0
+    var httpHeaders: [String: String] = [:]
 
     var id: String { "\(sourceId.rawValue):\(url)" }
 

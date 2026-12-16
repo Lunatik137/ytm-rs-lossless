@@ -59,7 +59,7 @@ pub struct ManifestAction {
     pub name: String,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SettingDef {
     pub key: String,
@@ -168,7 +168,7 @@ pub struct ExtSnapshot {
     pub logs: Vec<ExtLogEntry>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct ExtTrackInput {
     pub id: String,
     pub title: String,
@@ -297,9 +297,15 @@ impl ExtManager {
         self.source_epoch.load(Ordering::Acquire)
     }
 
-    #[cfg(test)]
+    #[allow(dead_code)]
     pub(crate) fn set_builtin_lossless_enabled(&self, enabled: bool) {
         self.builtin_lossless_enabled.store(enabled, Ordering::Release);
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn has_active_audio_source(&self) -> bool {
+        self.extensions.read().unwrap().iter()
+            .any(|entry| entry.enabled && entry.manifest.supports_hook("audio.source"))
     }
 
     pub fn abort_ahead_jobs(&self) {
@@ -1683,9 +1689,16 @@ fn read_ext_dir(dir: &Path) -> Option<(ExtManifest, String)> {
     let manifest_raw = std::fs::read_to_string(dir.join("manifest.json")).ok()?;
     let manifest: ExtManifest = serde_json::from_str(&manifest_raw).ok()?;
     anyhow_valid_id(&manifest.id).ok()?;
-    let entry_path = dir.join(&manifest.main);
+    let entry_path = extension_script(dir, &manifest.main).ok()?;
     let script = std::fs::read_to_string(entry_path).ok()?;
     Some((manifest, script))
+}
+
+fn extension_script(dir: &Path, main: &str) -> anyhow::Result<PathBuf> {
+    let root = dir.canonicalize()?;
+    let entry = root.join(main).canonicalize()?;
+    anyhow::ensure!(entry.starts_with(root) && entry.is_file(), "entry script must be inside its extension");
+    Ok(entry)
 }
 
 fn extract_headers(val: Option<&serde_json::Value>) -> Vec<(String, String)> {
@@ -1725,8 +1738,7 @@ fn install_from_folder(src: &Path, exts_dir: &Path) -> anyhow::Result<String> {
     let manifest_raw = std::fs::read_to_string(src.join("manifest.json"))?;
     let manifest: ExtManifest = serde_json::from_str(&manifest_raw)?;
     anyhow_valid_id(&manifest.id)?;
-    let entry = src.join(&manifest.main);
-    anyhow::ensure!(entry.exists(), "missing entry script {}", manifest.main);
+    extension_script(src, &manifest.main)?;
 
     let dest = exts_dir.join(&manifest.id);
     std::fs::create_dir_all(&dest)?;
@@ -1818,6 +1830,10 @@ pub(super) fn install_from_zip_bytes(
         if target_rel.as_os_str().is_empty() || target_rel.file_name().is_some_and(|n| n == "storage.json") {
             continue;
         }
+        anyhow::ensure!(
+            target_rel.components().all(|part| matches!(part, std::path::Component::Normal(_) | std::path::Component::CurDir)),
+            "unsafe path in extension archive"
+        );
         let out_path = dest.join(&target_rel);
         if entry.is_dir() {
             std::fs::create_dir_all(&out_path)?;
@@ -1830,11 +1846,7 @@ pub(super) fn install_from_zip_bytes(
         }
     }
 
-    anyhow::ensure!(
-        dest.join(&manifest.main).exists(),
-        "extracted archive is missing {}",
-        manifest.main
-    );
+    extension_script(&dest, &manifest.main)?;
     Ok(manifest.id)
 }
 

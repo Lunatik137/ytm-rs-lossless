@@ -15,7 +15,8 @@ final class LosslessResolver {
         self.fastSession = URLSession(configuration: cfg)
     }
 
-    func resolve(track: TrackItem, settings: AppSettings, preferredSource: AudioSourceId = .AUTO) async throws -> ResolveResult {
+    func resolve(track: TrackItem, settings: AppSettings, preferredSource: AudioSourceId = .AUTO,
+                 includeExtensions: Bool = true) async throws -> ResolveResult {
         let t0 = Date()
 
         // 1. Offline local file check (0ms)
@@ -62,6 +63,24 @@ final class LosslessResolver {
                 throw NSError(domain: "LosslessResolver", code: -3, userInfo: [NSLocalizedDescriptionKey: ytPair.1.outcome])
             }
             return ResolveResult(selected: yt, candidates: [yt], trace: [ytPair.1], totalMs: elapsedMsSince(t0))
+        }
+
+        if includeExtensions {
+            let extensionPair = await probeSingleSource(track: track, sourceId: .MYSPOTI, losslessOnly: true)
+            try Task.checkCancellation()
+            if let audio = extensionPair.0 {
+                return ResolveResult(selected: audio, candidates: [audio], trace: [extensionPair.1],
+                                     totalMs: elapsedMsSince(t0))
+            }
+        }
+
+        if !settings.preferredSourceOrder.isEmpty {
+            let result = await probeAllSources(track: track, settings: settings, includeExtensions: false)
+            guard let selected = result.candidates.first else {
+                throw URLError(.resourceUnavailable)
+            }
+            return ResolveResult(selected: selected, candidates: result.candidates,
+                                 trace: result.trace, totalMs: elapsedMsSince(t0))
         }
 
         // 3. Parallel tiered race matching Android/PC
@@ -166,27 +185,19 @@ final class LosslessResolver {
         }
     }
 
-    func probeAllSources(track: TrackItem, settings: AppSettings) async -> ResolveResult {
+    func probeAllSources(track: TrackItem, settings: AppSettings, includeExtensions: Bool = true) async -> ResolveResult {
         let t0 = Date()
-        let sources: [AudioSourceId] = [.QOBUZ_HIRES, .MONOCHROME, .NETEASE, .QQ_MUSIC, .JIOSAAVN, .YOUTUBE]
+        let extensions: [AudioSourceId] = includeExtensions ? [.MYSPOTI] : []
+        let sources = settings.qualityMode == .YTM_ONLY ? [.YOUTUBE] : extensions + settings.orderedSources + [.YOUTUBE]
 
         let pairs = await withTaskGroup(of: (Int, (ResolvedAudio?, ResolveTraceEntry)).self) { group in
             for (idx, sid) in sources.enumerated() {
                 group.addTask {
-                    let enabled: Bool
-                    switch sid {
-                    case .QOBUZ_HIRES: enabled = settings.sourceQobuzHiRes
-                    case .MONOCHROME: enabled = settings.sourceMonochrome
-                    case .NETEASE: enabled = settings.sourceNetease
-                    case .QQ_MUSIC: enabled = settings.sourceQqMusic
-                    case .JIOSAAVN: enabled = settings.sourceJiosaavn
-                    default: enabled = true
-                    }
-                    guard enabled else {
+                    guard settings.isSourceEnabled(sid) else {
                         return (idx, (nil, ResolveTraceEntry(sourceId: sid, sourceName: sid.label, elapsedMs: 0, matched: false, outcome: "Đã tắt trong Cài đặt")))
                     }
                     let task = Task { await self.probeSingleSource(track: track, sourceId: sid) }
-                    let res = await self.awaitWithTimeout(seconds: 5.5, task: task)
+                    let res = await self.awaitWithTimeout(seconds: sid == .MYSPOTI ? 19 : 5.5, task: task)
                         ?? (nil, ResolveTraceEntry(sourceId: sid, sourceName: sid.label, elapsedMs: 5500, matched: false, outcome: "Hết thời gian chờ"))
                     return (idx, res)
                 }
@@ -204,13 +215,16 @@ final class LosslessResolver {
         return ResolveResult(selected: selected, candidates: candidates, trace: trace, totalMs: elapsedMsSince(t0))
     }
 
-    private func probeSingleSource(track: TrackItem, sourceId: AudioSourceId) async -> (ResolvedAudio?, ResolveTraceEntry) {
+    private func probeSingleSource(track: TrackItem, sourceId: AudioSourceId,
+                                   losslessOnly: Bool = false) async -> (ResolvedAudio?, ResolveTraceEntry) {
         let t0 = Date()
         var resolved: ResolvedAudio? = nil
         var errorMessage: String? = nil
 
         do {
             switch sourceId {
+            case .MYSPOTI:
+                resolved = try await MySpoti.resolve(track, losslessOnly: losslessOnly)
             case .QOBUZ_HIRES:
                 resolved = await tryQobuzHiRes(track)
             case .MONOCHROME:

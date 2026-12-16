@@ -2,6 +2,39 @@ import XCTest
 @testable import YtmRsLossless
 
 final class CoreLogicTests: XCTestCase {
+    func testMySpotiBridgeLoadsTheBundledStoreCatalog() async throws {
+        let snapshot = try await MySpoti.manage("snapshot")
+        let entry = try XCTUnwrap(snapshot.entries.first { $0.id == "audio.lossless.flac" })
+        XCTAssertFalse(entry.name.isEmpty)
+        XCTAssertTrue(snapshot.repos.contains { $0.url == entry.repoUrl })
+    }
+
+    func testQueueMixKeepsPlayedTracksAndDuplicatesOutOfSuggestions() {
+        let seed = TrackItem(id: "seed", artist: "A", album: "Album")
+        let alreadyPlayed = TrackItem(id: "played", artist: "A", album: "Album")
+        let next = TrackItem(id: "next", artist: "A", album: "Album")
+        let unrelated = TrackItem(id: "other", artist: "A", album: "Other")
+        let result = QueueMix.album.candidates(
+            [seed, next, alreadyPlayed, unrelated, next], seed: seed, excluding: [alreadyPlayed]
+        )
+        XCTAssertEqual(result.map(\.id), ["next"])
+    }
+
+    func testQueueMixDiversifiesArtistsWithoutReorderingTheirTracks() {
+        let seed = TrackItem(id: "seed", artist: "A")
+        let tracks = [TrackItem(id: "a1", artist: "A"), TrackItem(id: "a2", artist: "A"),
+                      TrackItem(id: "b1", artist: "B"), TrackItem(id: "b2", artist: "B")]
+        XCTAssertEqual(QueueMix.ai.candidates(tracks, seed: seed, excluding: []).map(\.id),
+                       ["a1", "b1", "a2", "b2"])
+    }
+
+    func testSourcePriorityAppendsMissingBuiltInSourcesAndRemovesDuplicates() throws {
+        var settings = AppSettings()
+        settings.preferredSourceOrder = [.NETEASE, .NETEASE, .OFFLINE]
+        let restored = try JSONDecoder().decode(AppSettings.self, from: JSONEncoder().encode(settings))
+        XCTAssertEqual(restored.orderedSources, [.NETEASE, .QOBUZ_HIRES, .MONOCHROME, .QQ_MUSIC, .JIOSAAVN])
+        XCTAssertFalse(try JSONDecoder().decode(AppSettings.self, from: Data("{}".utf8)).lyricsRomanized)
+    }
 
     func testAppSettingsClampsOutOfRangeValues() {
         let raw = AppSettings(

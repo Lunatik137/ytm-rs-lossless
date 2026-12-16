@@ -67,6 +67,7 @@ struct WordFlowLayout: Layout {
 struct KaraokeLyricsView: View {
     @ObservedObject var store: PlayerStore
     @State private var userScrolledAway: Bool = false
+    @State private var romanizedLines: [String: String] = [:]
 
     var body: some View {
         let lyrics = store.lyrics
@@ -194,6 +195,18 @@ struct KaraokeLyricsView: View {
                 .padding(.horizontal, 16)
                 .padding(.vertical, 8)
         }
+        .task(id: settings.lyricsRomanized ? lyrics.lines.map(\.text) : []) {
+            var lines: [String: String] = [:]
+            if settings.lyricsRomanized {
+                for text in Set(lyrics.lines.map(\.text)) {
+                    if let romanized = text.applyingTransform(.toLatin, reverse: false),
+                       romanized != text {
+                        lines[text] = romanized
+                    }
+                }
+            }
+            romanizedLines = lines
+        }
     }
 
     @ViewBuilder
@@ -264,6 +277,12 @@ struct KaraokeLyricsView: View {
                     )
                 }
 
+                if settings.lyricsRomanized, let romanized = romanizedLines[line.text] {
+                    Text(romanized)
+                        .font(.system(size: 13.5 * CGFloat(settings.lyricsTextScale)))
+                        .foregroundColor(.white.opacity(isActive ? 0.78 : 0.45))
+                        .multilineTextAlignment(textAlign)
+                }
                 if let tr = line.translation, !tr.isEmpty {
                     Text(tr)
                         .font(.system(size: 13.5 * CGFloat(settings.lyricsTextScale)))
@@ -282,6 +301,14 @@ struct KaraokeLyricsView: View {
     private var lyricsControlStrip: some View {
         let s = store.settings
         return HStack(spacing: 8) {
+            Button {
+                store.updateSettings { $0.lyricsRomanized.toggle() }
+            } label: {
+                Image(systemName: "character.book.closed")
+                    .foregroundStyle(s.lyricsRomanized ? store.accentColor : Color.white)
+            }
+            .accessibilityLabel("Phiên âm lời bài hát")
+            .accessibilityAddTraits(s.lyricsRomanized ? .isSelected : [])
             Button {
                 let next = s.lyricsTranslateLang == "vi" ? "off" : "vi"
                 store.updateSettings { $0.lyricsTranslateLang = next }

@@ -373,6 +373,45 @@ struct NowPlayingView: View {
             .padding(.horizontal, 20)
             .padding(.vertical, 10)
 
+            HStack {
+                Menu {
+                    Button("Tương tự") { store.remixQueue(.similar) }
+                    Button("AI Mix") { store.remixQueue(.ai) }
+                    Button("Nghệ sĩ") { store.remixQueue(.artist) }
+                    Button("Album") { store.remixQueue(.album) }
+                    Menu("Tâm trạng") {
+                        ForEach(QueueMix.moods, id: \.self) { mood in
+                            Button(mood) { store.remixQueue(.mood(mood)) }
+                        }
+                    }
+                    Menu("Thể loại") {
+                        ForEach(QueueMix.genres, id: \.self) { genre in
+                            Button(genre) { store.remixQueue(.genre(genre)) }
+                        }
+                    }
+                } label: {
+                    Label(store.queueMix.title, systemImage: "line.3.horizontal.decrease")
+                }
+                Spacer()
+                if store.loadingQueueMix {
+                    ProgressView().tint(accent)
+                }
+                Button { store.remixQueue() } label: {
+                    Label("Phối lại", systemImage: "arrow.clockwise")
+                }
+            }
+            .font(.subheadline)
+            .padding(.horizontal, 20)
+            .padding(.bottom, 8)
+            .disabled(store.currentTrack == nil)
+
+            if let message = store.queueMixMessage {
+                Text(message)
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 20)
+            }
+
             ScrollView {
                 LazyVStack(spacing: 4) {
                     ForEach(Array(store.queue.enumerated()), id: \.offset) { idx, t in
@@ -420,6 +459,8 @@ struct NowPlayingView: View {
             }
         }
         .padding(.horizontal, 12)
+        .playerGlass(cornerRadius: 24)
+        .padding(.horizontal, 16)
         .padding(.bottom, 6)
     }
 
@@ -603,9 +644,12 @@ struct TrackDetailSheet: View {
     @ObservedObject var store: PlayerStore
     let track: TrackItem
     @Environment(\.dismiss) private var dismiss
+    @State private var editingPlaylist = false
 
     var body: some View {
         let active = store.activeAudio
+        let platform: PlatformMode = track.isSpotify ? .SPOTIFY : .YOUTUBE
+        let signedIn = track.isSpotify ? store.spotifySignedIn : store.ytmSignedIn
         NavigationStack {
             List {
                 Section {
@@ -625,6 +669,20 @@ struct TrackDetailSheet: View {
                                     .foregroundColor(AppColors.textMuted)
                             }
                         }
+                    }
+                }
+                .listRowBackground(Color.white.opacity(0.05))
+
+                Section {
+                    Button {
+                        editingPlaylist = true
+                    } label: {
+                        Label("Lưu vào playlist", systemImage: "text.badge.plus")
+                    }
+                    .disabled(!signedIn)
+                    if !signedIn {
+                        Text("Đăng nhập dịch vụ nhạc để lưu bài vào playlist.")
+                            .foregroundStyle(.secondary)
                     }
                 }
                 .listRowBackground(Color.white.opacity(0.05))
@@ -678,6 +736,9 @@ struct TrackDetailSheet: View {
             }
         }
         .preferredColorScheme(.dark)
+        .sheet(isPresented: $editingPlaylist) {
+            PlaylistEditorSheet(store: store, platform: platform, track: track)
+        }
     }
 
     private func detailRow(_ k: String, _ v: String) -> some View {
