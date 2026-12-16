@@ -5,24 +5,31 @@ import UIKit
 
 struct TopPlatformHeader: View {
     @ObservedObject var store: PlayerStore
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Namespace private var platformSelection
 
     var body: some View {
         let isSp = store.platform == .SPOTIFY
         let signedIn = isSp ? store.spotifySignedIn : store.ytmSignedIn
         let accent = isSp ? AppColors.spotifyGreen : AppColors.ytmAccent
 
-        HStack(spacing: 10) {
-            PlatformLogoBadge(platform: store.platform, size: 28)
+        HStack(spacing: 8) {
+            ZStack {
+                PlatformLogoBadge(platform: store.platform, size: 28)
+                    .id(store.platform)
+                    .transition(reduceMotion ? .identity : .opacity)
+            }
+            .animation(reduceMotion ? nil : .easeInOut(duration: 0.22), value: store.platform)
 
-            // Segmented YT / Spotify Switcher
             HStack(spacing: 2) {
                 platformTabButton("YT", target: .YOUTUBE, active: store.platform == .YOUTUBE, color: AppColors.ytmAccent)
                 platformTabButton("Spotify", target: .SPOTIFY, active: store.platform == .SPOTIFY, color: AppColors.spotifyGreen)
             }
-            .padding(3)
-            .playerGlass(cornerRadius: 20, interactive: true)
+            .padding(.horizontal, 3)
+            .playerGlass(cornerRadius: 22)
+            .animation(reduceMotion ? nil : .easeInOut(duration: 0.24), value: store.platform)
 
-            Spacer()
+            Spacer(minLength: 0)
 
             Text(store.settings.qualityMode == .AUTO_LOSSLESS ? "FLAC" : "YTM")
                 .font(.system(size: 11, weight: .bold))
@@ -44,8 +51,11 @@ struct TopPlatformHeader: View {
                             .frame(width: 7, height: 7)
                     }
                 }
-                .frame(width: 30, height: 30)
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
             }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Tài khoản")
 
             Button {
                 store.refreshAll()
@@ -53,8 +63,11 @@ struct TopPlatformHeader: View {
                 Image(systemName: "arrow.clockwise")
                     .font(.system(size: 17, weight: .semibold))
                     .foregroundColor(AppColors.textSecondary)
-                    .frame(width: 30, height: 30)
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
             }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Làm mới")
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 8)
@@ -68,10 +81,21 @@ struct TopPlatformHeader: View {
                 .font(.system(size: 12.5, weight: .bold))
                 .foregroundColor(active ? (target == .SPOTIFY ? .black : .white) : AppColors.textSecondary)
                 .padding(.horizontal, 12)
-                .padding(.vertical, 5)
-                .background(Capsule().fill(active ? color : Color.clear))
+                .frame(minWidth: 44, minHeight: 44)
+                .background {
+                    if active {
+                        Capsule()
+                            .fill(color)
+                            .padding(.vertical, 4)
+                            .matchedGeometryEffect(id: "platformSelection", in: platformSelection)
+                            .allowsHitTesting(false)
+                    }
+                }
+                .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .accessibilityLabel(target == .YOUTUBE ? "YouTube Music" : "Spotify")
+        .accessibilityAddTraits(active ? .isSelected : [])
     }
 }
 
@@ -181,7 +205,7 @@ struct HomeScreen: View {
                 }
             }
             .padding(.top, 4)
-            .padding(.bottom, 150)
+            .padding(.bottom, 12)
         }
     }
 
@@ -393,7 +417,7 @@ struct SearchScreen: View {
                         }
                     }
                 }
-                .padding(.bottom, 150)
+                .padding(.bottom, 12)
             }
             .scrollDismissesKeyboard(.immediately)
             .contentShape(Rectangle())
@@ -621,7 +645,7 @@ struct LibraryScreen: View {
                 }
             }
             .padding(.top, 6)
-            .padding(.bottom, 150)
+            .padding(.bottom, 12)
         }
         .sheet(isPresented: $creatingPlaylist) {
             PlaylistEditorSheet(store: store, platform: store.platform)
@@ -706,10 +730,10 @@ struct CollectionDetailView: View {
                         }
                     }
                 }
-                .padding(.bottom, 150)
+                .padding(.bottom, 12)
             }
         }
-        .background(Color(hex: 0x090A0F).ignoresSafeArea())
+        .background(Color(hex: 0x090A0F))
     }
 }
 
