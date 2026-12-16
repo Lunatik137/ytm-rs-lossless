@@ -120,7 +120,7 @@ struct HomeScreen: View {
 
     private func homeContent(width: CGFloat) -> some View {
         let accent = store.accentColor
-        ScrollView(showsIndicators: false) {
+        return ScrollView(showsIndicators: false) {
             LazyVStack(alignment: .leading, spacing: 14) {
                 if let err = store.error {
                     ErrorBannerView(message: err) { store.refreshAll() }
