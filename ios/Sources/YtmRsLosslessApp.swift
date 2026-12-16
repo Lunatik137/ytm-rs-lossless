@@ -16,11 +16,30 @@ struct YtmRsLosslessApp: App {
 struct RootView: View {
     @ObservedObject var store: PlayerStore
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.scenePhase) private var scenePhase
     @Namespace private var navigationSelection
+    @GestureState(resetTransaction: Transaction(animation: .spring(response: 0.32, dampingFraction: 0.84)))
+    private var miniPlayerDrag: CGSize = .zero
     @State private var hasAppeared = false
     @State private var keyboardVisible = false
 
     var body: some View {
+        ZStack {
+            mainInterface
+                .allowsHitTesting(!store.nowPlayingOpen)
+                .accessibilityHidden(store.nowPlayingOpen)
+
+            if store.nowPlayingOpen {
+                NowPlayingView(store: store)
+                    .transition(reduceMotion ? .opacity : .move(edge: .bottom))
+                    .zIndex(1)
+            }
+        }
+        .animation(reduceMotion ? .easeOut(duration: 0.16) : .spring(response: 0.38, dampingFraction: 0.90),
+                   value: store.nowPlayingOpen)
+    }
+
+    private var mainInterface: some View {
         VStack(spacing: 0) {
             VStack(spacing: 0) {
                 if store.tab != .SEARCH || !store.searchActive {
@@ -46,6 +65,9 @@ struct RootView: View {
         .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardDidHideNotification)) { _ in
             keyboardVisible = false
         }
+        .onChange(of: scenePhase) { phase in
+            if phase != .active { store.savePlaybackSession() }
+        }
         .background {
             Group {
                 if store.settings.themePreset == .AMOLED {
@@ -65,9 +87,6 @@ struct RootView: View {
             withAnimation(reduceMotion ? nil : .easeOut(duration: 0.32)) {
                 hasAppeared = true
             }
-        }
-        .fullScreenCover(isPresented: $store.nowPlayingOpen) {
-            NowPlayingView(store: store)
         }
         .sheet(item: Binding(
             get: { store.activeLogin.map { LoginIdent(platform: $0) } },
@@ -114,12 +133,14 @@ struct RootView: View {
     }
 
     private var screenContent: some View {
-        ZStack {
+        let direction: CGFloat = store.platform == .SPOTIFY ? 1 : -1
+        return ZStack {
             tabContent
                 .id(store.tab)
+                .id(store.platform)
                 .transition(reduceMotion ? .identity : .asymmetric(
-                    insertion: .opacity.combined(with: .offset(x: 12)),
-                    removal: .opacity
+                    insertion: .opacity.combined(with: .offset(x: 24 * direction)),
+                    removal: .opacity.combined(with: .offset(x: -12 * direction))
                 ))
                 .allowsHitTesting(store.collectionDetail == nil)
                 .accessibilityHidden(store.collectionDetail != nil)
@@ -134,6 +155,7 @@ struct RootView: View {
         .contentShape(Rectangle())
         .clipped()
         .animation(pageAnimation, value: store.tab)
+        .animation(pageAnimation, value: store.platform)
         .animation(pageAnimation, value: store.collectionDetail != nil)
     }
 
@@ -142,9 +164,6 @@ struct RootView: View {
         switch store.tab {
         case .HOME:
             HomeScreen(store: store)
-                .id(store.platform)
-                .transition(reduceMotion ? .identity : .opacity)
-                .animation(reduceMotion ? nil : .easeInOut(duration: 0.24), value: store.platform)
         case .SEARCH:
             SearchScreen(store: store)
         case .LIBRARY:
@@ -179,6 +198,7 @@ struct RootView: View {
         let dur = max(store.durationMs, 1)
         let frac = min(max(Double(store.positionMs) / Double(dur), 0), 1)
         let liked = store.likedIds.contains(track.id)
+        let palette = store.playingArtworkPalette ?? store.artworkPalette
 
         return VStack(spacing: 0) {
             HStack(spacing: 4) {
@@ -186,14 +206,12 @@ struct RootView: View {
                     store.nowPlayingOpen = true
                 } label: {
                     HStack(spacing: 11) {
-                        AsyncArtworkView(urlString: track.thumb, cornerRadius: 8)
+                        AsyncArtworkView(urlString: track.artworkURL, cornerRadius: 8, fallbackURLString: track.youtubeThumbnailURL)
                             .frame(width: 46, height: 46)
 
                         VStack(alignment: .leading, spacing: 2) {
-                            Text(track.title)
-                                .font(.system(size: 14, weight: .bold))
-                                .foregroundColor(.white)
-                                .lineLimit(1)
+                            MiniPlayerTitle(title: track.title, drag: miniPlayerDrag)
+                                .id(track.id)
                             let badge = (store.settings.showQualityBadge && !store.qualityBadge.isEmpty) ? " · \(store.qualityBadge)" : ""
                             Text("\(track.artist)\(badge)")
                                 .font(.system(size: 12))
@@ -205,6 +223,8 @@ struct RootView: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .highPriorityGesture(miniPlayerSwipe)
+                .accessibilityLabel("\(track.title), \(track.artist)")
                 .accessibilityHint("Mở trình phát")
 
                 Button { store.toggleLike(track) } label: {
@@ -246,7 +266,29 @@ struct RootView: View {
             .allowsHitTesting(false)
         }
         .clipShape(RoundedRectangle(cornerRadius: 14))
-        .playerGlass(cornerRadius: 14, tint: store.artworkPalette.primary.opacity(0.22))
+        .modifier(MiniPlayerSurface(glassEnabled: store.settings.navigationLiquidGlass, palette: palette))
+        .offset(y: miniPlayerLift)
+        .animation(pageAnimation, value: palette)
+    }
+
+    private var miniPlayerLift: CGFloat {
+        guard !reduceMotion, miniPlayerDrag.height < 0,
+              abs(miniPlayerDrag.height) > abs(miniPlayerDrag.width) else { return 0 }
+        return max(miniPlayerDrag.height * 0.72, -72)
+    }
+
+    private var miniPlayerSwipe: some Gesture {
+        DragGesture(minimumDistance: 8)
+            .updating($miniPlayerDrag) { gesture, state, _ in state = gesture.translation }
+            .onEnded { gesture in
+                let drag = gesture.translation
+                if drag.height < -28 && abs(drag.height) > abs(drag.width),
+                   drag.height < -54 || gesture.predictedEndTranslation.height < -95 {
+                    store.nowPlayingOpen = true
+                } else if drag.width > 90 && abs(drag.width) > abs(drag.height) * 1.4 {
+                    store.nextTrack()
+                }
+            }
     }
 
     private func bottomNavBar(accent: Color) -> some View {

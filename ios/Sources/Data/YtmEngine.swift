@@ -100,7 +100,7 @@ final class YtmEngine {
                 collectShelves(moodRoot, into: &moodShelves)
                 if !moodShelves.isEmpty {
                     let qp = deduplicateTracks(moodShelves.flatMap { $0.tracks }, limit: 12)
-                    return YtmHomeResponse(quickPicks: qp, shelves: moodShelves.filter { !$0.cards.isEmpty })
+                    return YtmHomeResponse(quickPicks: qp, shelves: moodShelves)
                 }
             }
             if let q = Self.moodQueries[mood] {
@@ -152,7 +152,23 @@ final class YtmEngine {
     func search(_ query: String) async throws -> SearchResponse {
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !q.isEmpty else { return SearchResponse() }
-        let root = try await callWebRemix("search", body: ["query": q])
+        async let songPage = try? callWebRemix("search", body: [
+            "query": q, "params": "EgWKAQIIAWoQEAMQBBAJEAoQBRAREBAQFQ%3D%3D"
+        ])
+        async let videoPage = try? searchVideos(q)
+        let generalRoot = try? await callWebRemix("search", body: ["query": q])
+        let songRoot = await songPage
+        let videoResults = await videoPage
+        guard generalRoot != nil || songRoot != nil || videoResults != nil else {
+            try Task.checkCancellation()
+            throw URLError(.badServerResponse)
+        }
+        var songTracks: [TrackItem] = []
+        if let songRoot {
+            collectAllTracks(songRoot, into: &songTracks)
+        }
+        let videos = videoResults ?? []
+        let root = generalRoot ?? [:]
         var shelves: [ShelfItem] = []
         collectShelves(root, into: &shelves)
 
@@ -197,13 +213,49 @@ final class YtmEngine {
             collectAllTracks(root, into: &tracks)
         }
 
+        let videoIDs = Set(videos.map(\.id))
+        let songs = deduplicateTracks(songTracks.isEmpty ? tracks.filter { !videoIDs.contains($0.id) } : songTracks, limit: 25)
+        let songIDs = Set(songs.map(\.id))
         return SearchResponse(
             query: q,
-            tracks: deduplicateTracks(tracks, limit: 25),
+            tracks: songs,
+            videos: deduplicateTracks(videos.filter { !songIDs.contains($0.id) }, limit: 12),
             albums: deduplicateCards(albums, limit: 15),
             artists: deduplicateCards(artists, limit: 12),
             playlists: deduplicateCards(playlists, limit: 15)
         )
+    }
+
+    func searchVideos(_ query: String) async throws -> [TrackItem] {
+        let root = try await callWebRemix("search", body: [
+            "query": query, "params": "EgWKAQIQAWoQEAMQBBAJEAoQBRAREBAQFQ%3D%3D"
+        ])
+        var tracks: [TrackItem] = []
+        collectAllTracks(root, into: &tracks)
+        return deduplicateTracks(tracks, limit: 20).map { track in
+            var video = track
+            video.youtubeVideoOnly = true
+            return video
+        }
+    }
+
+    func lyrics(for videoID: String) async throws -> String? {
+        let next = try await callWebRemix("next", body: ["videoId": videoID], authenticated: false)
+        let contents = JsonSafe.dict(next["contents"])
+        let watch = JsonSafe.dict(contents?["singleColumnMusicWatchNextResultsRenderer"])
+        let tabbed = JsonSafe.dict(watch?["tabbedRenderer"])
+        let renderer = JsonSafe.dict(tabbed?["watchNextTabbedResultsRenderer"])
+        let browseID = JsonSafe.dictArray(renderer?["tabs"]).lazy.compactMap { tab -> String? in
+            let endpoint = JsonSafe.dict(JsonSafe.dict(tab["tabRenderer"])?["endpoint"])
+            return JsonSafe.string(JsonSafe.dict(endpoint?["browseEndpoint"])?["browseId"])
+        }.first { $0.hasPrefix("MPLY") }
+        guard let browseID else { return nil }
+        let page = try await callWebRemix("browse", body: ["browseId": browseID], authenticated: false)
+        let sections = JsonSafe.dict(JsonSafe.dict(page["contents"])?["sectionListRenderer"])
+        let text = JsonSafe.dictArray(sections?["contents"]).map {
+            runsText(JsonSafe.dict($0["musicDescriptionShelfRenderer"])?["description"])
+        }.filter { !$0.isEmpty }.joined(separator: "\n")
+        return text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : text
     }
 
     func library() async -> YtmLibraryResponse {
@@ -308,7 +360,7 @@ final class YtmEngine {
             ]
         ]
         let visionRes = try? await callPlayer(body: visionBody, clientName: "101", clientVersion: "1.02", userAgent: Self.visionOsUA)
-        if let res = visionRes, let audio = extractStreamFromPlayer(res) {
+        if let res = visionRes, let audio = extractStreamFromPlayer(res, videoID: cleanId) {
             return audio
         }
 
@@ -330,7 +382,7 @@ final class YtmEngine {
             ]
         ]
         let iosRes = try? await callPlayer(body: iosBody, clientName: "92", clientVersion: "0.147.945", userAgent: Self.iosProducerUA)
-        if let res = iosRes, let audio = extractStreamFromPlayer(res) {
+        if let res = iosRes, let audio = extractStreamFromPlayer(res, videoID: cleanId) {
             return audio
         }
 
@@ -352,7 +404,7 @@ final class YtmEngine {
             ]
         ]
         let vrRes = try await callPlayer(body: vrBody, clientName: "28", clientVersion: "1.61.48", userAgent: Self.androidVrUA)
-        if let audio = extractStreamFromPlayer(vrRes) {
+        if let audio = extractStreamFromPlayer(vrRes, videoID: cleanId) {
             return audio
         }
 
@@ -363,7 +415,8 @@ final class YtmEngine {
     }
 
     /// Prioritize Apple-compatible `audio/mp4` (itag 140, 141, 139) and `hlsManifestUrl`; skip `audio/webm` which iOS AVPlayer cannot decode.
-    private func extractStreamFromPlayer(_ resp: [String: Any]) -> ResolvedAudio? {
+    private func extractStreamFromPlayer(_ resp: [String: Any], videoID: String) -> ResolvedAudio? {
+        guard JsonSafe.string(JsonSafe.dict(resp["videoDetails"])?["videoId"]) == videoID else { return nil }
         guard let sd = JsonSafe.dict(resp["streamingData"]) else { return nil }
         let formats = JsonSafe.dictArray(sd["adaptiveFormats"])
         let priority = [141, 140, 139]
@@ -421,7 +474,7 @@ final class YtmEngine {
 
     // MARK: - InnerTube HTTP
 
-    private func callWebRemix(_ endpoint: String, body: [String: Any]) async throws -> [String: Any] {
+    private func callWebRemix(_ endpoint: String, body: [String: Any], authenticated: Bool = true) async throws -> [String: Any] {
         var fullBody = body
         fullBody["context"] = [
             "client": [
@@ -444,7 +497,7 @@ final class YtmEngine {
         req.setValue("\(Self.origin)/", forHTTPHeaderField: "Referer")
         req.setValue(Self.visionOsUA, forHTTPHeaderField: "User-Agent")
 
-        if let ck = cookie?.trimmingCharacters(in: .whitespacesAndNewlines), !ck.isEmpty,
+        if authenticated, let ck = cookie?.trimmingCharacters(in: .whitespacesAndNewlines), !ck.isEmpty,
            let sapisid = extractSapisid(ck) {
             req.setValue(ck, forHTTPHeaderField: "Cookie")
             req.setValue(sapisidHash(sapisid), forHTTPHeaderField: "Authorization")
@@ -578,14 +631,14 @@ final class YtmEngine {
     private func collectCardShelfTracks(_ el: Any, into out: inout [TrackItem]) {
         if let dict = JsonSafe.dict(el) {
             if let cardShelf = JsonSafe.dict(dict["musicCardShelfRenderer"]) {
-                let videoId = JsonSafe.string(
-                    JsonSafe.dict(JsonSafe.dict(cardShelf["onTap"])?["watchEndpoint"])?["videoId"]
-                )
+                let watch = JsonSafe.dict(JsonSafe.dict(cardShelf["onTap"])?["watchEndpoint"])
+                let videoId = JsonSafe.string(watch?["videoId"])
                 let title = runsText(cardShelf["title"])
                 let sub = runsText(cardShelf["subtitle"])
                 let thumb = lastThumb(cardShelf["thumbnail"])
                 if let vid = videoId, !vid.isEmpty, !title.isEmpty {
-                    out.append(TrackItem(id: vid, title: title, artist: cleanArtistSub(sub), thumb: thumb))
+                    out.append(TrackItem(id: vid, title: title, artist: cleanArtistSub(sub), thumb: thumb,
+                                         youtubeVideoOnly: isVideoRecording(watch) ? true : nil))
                 }
             }
             for v in dict.values { collectCardShelfTracks(v, into: &out) }
@@ -606,8 +659,9 @@ final class YtmEngine {
                 if !title.isEmpty {
                     out.append(TrackItem(id: videoId, title: title,
                                          artist: cleanArtistSub(runsText(panel["longBylineText"])),
-                                         thumb: findFirstThumb(panel["thumbnail"] ?? panel),
-                                         durationSec: parseDurationFromSub(runsText(panel["lengthText"]))))
+                                         thumb: lastThumb(panel["thumbnail"]),
+                                         durationSec: parseDurationFromSub(runsText(panel["lengthText"])),
+                                         youtubeVideoOnly: isVideoRecording(JsonSafe.dict(JsonSafe.dict(panel["navigationEndpoint"])?["watchEndpoint"])) ? true : nil))
                 }
             }
             for v in dict.values { collectAllTracks(v, into: &out) }
@@ -665,28 +719,22 @@ final class YtmEngine {
         let subRaw = runsText(col1)
         let thumb = lastThumb(r["thumbnail"])
 
+        let overlay = JsonSafe.dict(JsonSafe.dict(r["overlay"])?["musicItemThumbnailOverlayRenderer"])
+        let playButton = JsonSafe.dict(JsonSafe.dict(overlay?["content"])?["musicPlayButtonRenderer"])
+        let playWatch = JsonSafe.dict(JsonSafe.dict(playButton?["playNavigationEndpoint"])?["watchEndpoint"])
+        let rowWatch = JsonSafe.dict(JsonSafe.dict(r["navigationEndpoint"])?["watchEndpoint"])
         let videoId = JsonSafe.string(JsonSafe.dict(r["playlistItemData"])?["videoId"])
-            ?? JsonSafe.string(
-                JsonSafe.dict(
-                    JsonSafe.dict(
-                        JsonSafe.dict(
-                            JsonSafe.dict(
-                                JsonSafe.dict(
-                                    JsonSafe.dict(r["overlay"])?["musicItemThumbnailOverlayRenderer"]
-                                )?["content"]
-                            )?["musicPlayButtonRenderer"]
-                        )?["playNavigationEndpoint"]
-                    )?["watchEndpoint"]
-                )?["videoId"]
-            )
-            ?? JsonSafe.string(
-                JsonSafe.dict(JsonSafe.dict(r["navigationEndpoint"])?["watchEndpoint"])?["videoId"]
-            )
+            ?? JsonSafe.string(playWatch?["videoId"])
+            ?? JsonSafe.string(rowWatch?["videoId"])
 
         if let vid = videoId, !vid.isEmpty {
             let durSec = parseDurationFromSub(subRaw) ?? parseDurationFromFixed(JsonSafe.array(r["fixedColumns"]))
             let artist = cleanArtistSub(subRaw)
-            return (TrackItem(id: vid, title: title, artist: artist, thumb: thumb, durationSec: durSec), nil)
+            let exactVideo = [playWatch, rowWatch].contains {
+                JsonSafe.string($0?["videoId"]) == vid && isVideoRecording($0)
+            }
+            return (TrackItem(id: vid, title: title, artist: artist, thumb: thumb, durationSec: durSec,
+                              youtubeVideoOnly: exactVideo ? true : nil), nil)
         }
 
         let browse = JsonSafe.dict(JsonSafe.dict(r["navigationEndpoint"])?["browseEndpoint"])
@@ -716,9 +764,12 @@ final class YtmEngine {
         let thumb = lastThumb(r["thumbnailRenderer"])
 
         let nav = JsonSafe.dict(r["navigationEndpoint"])
-        if let videoId = JsonSafe.string(JsonSafe.dict(nav?["watchEndpoint"])?["videoId"]), !videoId.isEmpty {
-            let tr = TrackItem(id: videoId, title: title, artist: cleanArtistSub(sub), thumb: thumb)
-            return CardItem(title: title, subtitle: sub, thumb: thumb, kind: "song", id: videoId, track: tr)
+        let watch = JsonSafe.dict(nav?["watchEndpoint"])
+        if let videoId = JsonSafe.string(watch?["videoId"]), !videoId.isEmpty {
+            let video = isVideoRecording(watch)
+            let tr = TrackItem(id: videoId, title: title, artist: cleanArtistSub(sub), thumb: thumb,
+                               youtubeVideoOnly: video ? true : nil)
+            return CardItem(title: title, subtitle: sub, thumb: thumb, kind: video ? "video" : "song", id: videoId, track: tr)
         }
         guard let browse = JsonSafe.dict(nav?["browseEndpoint"]),
               let browseId = JsonSafe.string(browse["browseId"]), !browseId.isEmpty else {
@@ -790,10 +841,20 @@ final class YtmEngine {
         guard let obj = JsonSafe.dict(el) else { return nil }
         let thumbs = JsonSafe.dictArray(
             JsonSafe.dict(JsonSafe.dict(obj["musicThumbnailRenderer"])?["thumbnail"])?["thumbnails"]
+                ?? JsonSafe.dict(JsonSafe.dict(obj["croppedSquareThumbnailRenderer"])?["thumbnail"])?["thumbnails"]
                 ?? JsonSafe.dict(obj["thumbnail"])?["thumbnails"]
                 ?? obj["thumbnails"]
         )
-        return Self.upscaleThumb(thumbs.last.flatMap { JsonSafe.string($0["url"]) }, px: 720)
+        return thumbs.reversed().compactMap { JsonSafe.string($0["url"]) }
+            .first { $0.hasPrefix("https://") || $0.hasPrefix("//") }
+            .map { $0.hasPrefix("//") ? "https:" + $0 : $0 }
+    }
+
+    private func isVideoRecording(_ endpoint: [String: Any]?) -> Bool {
+        let configs = JsonSafe.dict(endpoint?["watchEndpointMusicSupportedConfigs"])
+        let config = JsonSafe.dict(configs?["watchEndpointMusicConfig"])
+        let type = JsonSafe.string(config?["musicVideoType"])
+        return type == "MUSIC_VIDEO_TYPE_OMV" || type == "MUSIC_VIDEO_TYPE_UGC"
     }
 
     private func cleanArtistSub(_ sub: String) -> String {

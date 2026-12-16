@@ -21,7 +21,7 @@ final class LosslessResolver {
 
         // 1. Offline local file check (0ms)
         if preferredSource == .OFFLINE || preferredSource == .AUTO {
-            if let fileUrl = downloads.localFile(trackId: track.id) {
+            if let fileUrl = downloads.localFile(for: track) {
                 let ext = fileUrl.pathExtension.uppercased()
                 let size = (try? FileManager.default.attributesOfItem(atPath: fileUrl.path)[.size] as? NSNumber)?.int64Value
                 let audio = ResolvedAudio(
@@ -57,7 +57,7 @@ final class LosslessResolver {
             return ResolveResult(selected: audio, candidates: [audio], trace: [pair.1], totalMs: elapsedMsSince(t0))
         }
 
-        if settings.qualityMode == .YTM_ONLY {
+        if track.requiresExactYouTubeVideo || settings.qualityMode == .YTM_ONLY {
             let ytPair = await probeSingleSource(track: track, sourceId: .YOUTUBE)
             guard let yt = ytPair.0 else {
                 throw NSError(domain: "LosslessResolver", code: -3, userInfo: [NSLocalizedDescriptionKey: ytPair.1.outcome])
@@ -188,7 +188,8 @@ final class LosslessResolver {
     func probeAllSources(track: TrackItem, settings: AppSettings, includeExtensions: Bool = true) async -> ResolveResult {
         let t0 = Date()
         let extensions: [AudioSourceId] = includeExtensions ? [.MYSPOTI] : []
-        let sources = settings.qualityMode == .YTM_ONLY ? [.YOUTUBE] : extensions + settings.orderedSources + [.YOUTUBE]
+        let youtubeOnly = track.requiresExactYouTubeVideo || settings.qualityMode == .YTM_ONLY
+        let sources = youtubeOnly ? [.YOUTUBE] : extensions + settings.orderedSources + [.YOUTUBE]
 
         let pairs = await withTaskGroup(of: (Int, (ResolvedAudio?, ResolveTraceEntry)).self) { group in
             for (idx, sid) in sources.enumerated() {
@@ -239,7 +240,7 @@ final class LosslessResolver {
                 let vid = try await resolveYtmVideoId(track)
                 resolved = try await ytm.resolveAudioStream(videoId: vid)
             case .OFFLINE:
-                if let file = downloads.localFile(trackId: track.id) {
+                if let file = downloads.localFile(for: track) {
                     let ext = file.pathExtension.uppercased()
                     let size = (try? FileManager.default.attributesOfItem(atPath: file.path)[.size] as? NSNumber)?.int64Value
                     resolved = ResolvedAudio(
@@ -272,9 +273,7 @@ final class LosslessResolver {
     }
 
     private func resolveYtmVideoId(_ track: TrackItem) async throws -> String {
-        if !track.isSpotify && !track.id.isEmpty && !track.id.hasPrefix("sp:") {
-            return track.id
-        }
+        if let videoID = track.youtubeVideoID { return videoID }
         let query = LosslessMatching.buildQueries(track).first ?? track.title
         let res = try await ytm.search(query)
         let best = res.tracks.max { a, b in

@@ -8,6 +8,12 @@ struct NowPlayingView: View {
     @State private var innerTab: NowPlayingInnerTab = .PLAYER
     @State private var draggingFraction: Double? = nil
     @State private var showSleepSheet: Bool = false
+    @State private var pageDirection = 1
+    @State private var playerScrollAtTop = true
+    @GestureState(resetTransaction: Transaction(animation: .spring(response: 0.32, dampingFraction: 0.84)))
+    private var headerDrag: CGSize = .zero
+    @GestureState(resetTransaction: Transaction(animation: .spring(response: 0.32, dampingFraction: 0.84)))
+    private var artworkDrag: CGSize = .zero
 
     var body: some View {
         let track = store.currentTrack
@@ -25,22 +31,23 @@ struct NowPlayingView: View {
 
             VStack(spacing: 0) {
                 headerBar(track: track, accent: accent)
+                    .contentShape(Rectangle())
+                    .simultaneousGesture(playerSwipe($headerDrag))
 
-                TabView(selection: $innerTab) {
-                    playerBody(track: track, palette: activePalette)
-                        .tag(NowPlayingInnerTab.PLAYER)
-                    upNextBody(accent: accent)
-                        .tag(NowPlayingInnerTab.UP_NEXT)
-                    KaraokeLyricsView(store: store)
-                        .tag(NowPlayingInnerTab.LYRICS)
+                ZStack {
+                    playerPage(track: track, palette: activePalette)
+                        .id(innerTab)
+                        .transition(pageTransition)
+                        .offset(x: pageDragOffset)
                 }
-                .tabViewStyle(.page(indexDisplayMode: .never))
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .clipped()
                 .safeAreaInset(edge: .bottom, spacing: 0) {
                     bottomTabs(palette: activePalette)
                 }
             }
         }
+        .offset(y: dismissalOffset)
         .preferredColorScheme(.dark)
         .onChange(of: innerTab) { newTab in
             UIApplication.shared.isIdleTimerDisabled = (newTab == .LYRICS && store.settings.keepScreenOnLyrics)
@@ -63,6 +70,59 @@ struct NowPlayingView: View {
                 .presentationDetents([.medium, .large])
                 .presentationDragIndicator(.visible)
         }
+    }
+
+    @ViewBuilder
+    private func playerPage(track: TrackItem?, palette: ArtworkPalette) -> some View {
+        switch innerTab {
+        case .PLAYER: playerBody(track: track, palette: palette)
+        case .UP_NEXT: upNextBody(accent: palette.accent)
+        case .LYRICS: KaraokeLyricsView(store: store)
+        }
+    }
+
+    private var pageTransition: AnyTransition {
+        if reduceMotion { return .opacity }
+        return .asymmetric(
+            insertion: .move(edge: pageDirection > 0 ? .trailing : .leading).combined(with: .opacity),
+            removal: .move(edge: pageDirection > 0 ? .leading : .trailing).combined(with: .opacity)
+        )
+    }
+
+    private var playerDrag: CGSize {
+        if headerDrag != .zero { return headerDrag }
+        return playerScrollAtTop ? artworkDrag : .zero
+    }
+
+    private var dismissalOffset: CGFloat {
+        let drag = playerDrag
+        guard !reduceMotion, drag.height > abs(drag.width) else { return 0 }
+        return drag.height * 0.86
+    }
+
+    private var pageDragOffset: CGFloat {
+        let drag = playerDrag
+        guard !reduceMotion, abs(drag.width) > abs(drag.height) * 1.3 else { return 0 }
+        return min(max(drag.width * 0.45, -96), 96)
+    }
+
+    private func playerSwipe(_ state: GestureState<CGSize>, fromArtwork: Bool = false) -> some Gesture {
+        DragGesture(minimumDistance: 12)
+            .updating(state) { swipe, value, _ in value = swipe.translation }
+            .onEnded { swipe in
+                guard !fromArtwork || playerScrollAtTop else { return }
+                let drag = swipe.translation
+                if drag.height > max(38, abs(drag.width) * 1.25),
+                   drag.height > 95 || swipe.predictedEndTranslation.height > 150 {
+                    store.nowPlayingOpen = false
+                    return
+                }
+                let pages = NowPlayingInnerTab.allCases
+                guard abs(drag.width) > max(42, abs(drag.height) * 1.4),
+                      let current = pages.firstIndex(of: innerTab) else { return }
+                let next = current + (drag.width < 0 ? 1 : -1)
+                if pages.indices.contains(next) { openPlayerTab(pages[next]) }
+            }
     }
 
     private func headerBar(track: TrackItem?, accent: Color) -> some View {
@@ -141,7 +201,7 @@ struct NowPlayingView: View {
         ScrollView(showsIndicators: false) {
             VStack(spacing: 18) {
                 ZStack {
-                    AsyncArtworkView(urlString: track?.thumb, cornerRadius: 20, fallbackIcon: "music.note")
+                    AsyncArtworkView(urlString: track?.artworkURL, cornerRadius: 20, fallbackURLString: track?.youtubeThumbnailURL)
                     if let p = mixP, let prevThumb = store.previousTrackThumb, !prevThumb.isEmpty {
                         let fadeOut = Double(max(min(cos(p * Float.pi / 2.0), 1.0), 0.0))
                         if fadeOut > 0.01 {
@@ -152,9 +212,17 @@ struct NowPlayingView: View {
                 }
                 .frame(maxWidth: 330)
                 .aspectRatio(1, contentMode: .fit)
+                .contentShape(Rectangle())
+                .simultaneousGesture(playerSwipe($artworkDrag, fromArtwork: true))
                 .shadow(color: .black.opacity(0.55), radius: 24, y: 12)
                 .padding(.top, 14)
                 .padding(.horizontal, 28)
+                .background {
+                    GeometryReader { geometry in
+                        Color.clear.preference(key: PlayerScrollTopKey.self,
+                                               value: geometry.frame(in: .named("playerScroll")).minY >= -4)
+                    }
+                }
 
                 if let t = track {
                     HStack(alignment: .center, spacing: 12) {
@@ -201,6 +269,7 @@ struct NowPlayingView: View {
                         }
                     )
                     .tint(mixP != nil ? accent : .white)
+                    .disabled(store.durationMs <= 0 || store.isResolving)
 
                     HStack {
                         let shownMs = draggingFraction.map { Int64($0 * Double(store.durationMs)) } ?? store.positionMs
@@ -343,6 +412,8 @@ struct NowPlayingView: View {
             }
             .padding(.bottom, 16)
         }
+        .coordinateSpace(name: "playerScroll")
+        .onPreferenceChange(PlayerScrollTopKey.self) { playerScrollAtTop = $0 }
     }
 
     private func lyricsPreview(palette: ArtworkPalette) -> some View {
@@ -384,7 +455,10 @@ struct NowPlayingView: View {
     }
 
     private func openPlayerTab(_ tab: NowPlayingInnerTab) {
-        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.25)) {
+        let pages = NowPlayingInnerTab.allCases
+        guard let old = pages.firstIndex(of: innerTab), let next = pages.firstIndex(of: tab), old != next else { return }
+        withAnimation(reduceMotion ? .easeOut(duration: 0.15) : .spring(response: 0.34, dampingFraction: 0.90)) {
+            pageDirection = next > old ? 1 : -1
             innerTab = tab
         }
     }
@@ -574,6 +648,14 @@ struct NowPlayingView: View {
     }
 }
 
+private struct PlayerScrollTopKey: PreferenceKey {
+    static let defaultValue = true
+
+    static func reduce(value: inout Bool, nextValue: () -> Bool) {
+        value = value && nextValue()
+    }
+}
+
 private struct MixingLiquidBadge: View {
     let progress: Float
     let bpm: Float?
@@ -724,7 +806,7 @@ struct TrackDetailSheet: View {
             List {
                 Section {
                     HStack(spacing: 14) {
-                        AsyncArtworkView(urlString: track.thumb, cornerRadius: 12)
+                        AsyncArtworkView(urlString: track.artworkURL, cornerRadius: 12, fallbackURLString: track.youtubeThumbnailURL)
                             .frame(width: 68, height: 68)
                         VStack(alignment: .leading, spacing: 4) {
                             Text(track.title)

@@ -2,6 +2,37 @@ import XCTest
 @testable import YtmRsLossless
 
 final class CoreLogicTests: XCTestCase {
+    func testYouTubeVideoThumbnailFallbackDoesNotReplaceProvidedArtwork() {
+        let noArtwork = TrackItem(id: "NKrBzHU_6Fk", title: "Tựa bài")
+        XCTAssertEqual(noArtwork.artworkURL, "https://i.ytimg.com/vi/NKrBzHU_6Fk/hqdefault.jpg")
+        let withArtwork = TrackItem(id: noArtwork.id, thumb: "https://example.com/art.jpg")
+        XCTAssertEqual(withArtwork.artworkURL, "https://example.com/art.jpg")
+        XCTAssertNil(TrackItem(id: noArtwork.id, spotify: true).artworkURL)
+        XCTAssertNil(TrackItem(id: "MPREplaylist").youtubeThumbnailURL)
+        XCTAssertEqual(TrackItem(id: "yt:NKrBzHU_6Fk", thumb: "invalid").artworkURL, noArtwork.artworkURL)
+    }
+
+    func testExactYouTubeVideoKeepsIdentityForVideoResultsAndLegacyParodies() {
+        let video = TrackItem(id: "NKrBzHU_6Fk", title: "Music Video", youtubeVideoOnly: true)
+        let restoredParody = TrackItem(id: "NKrBzHU_6Fk", title: "Cha Tày Rồi Đúng Không (Cha Già Rồi Đúng Không Parody)")
+        let catalogSong = TrackItem(id: "NKrBzHU_6Fk", title: "Catalog song")
+        XCTAssertTrue(video.requiresExactYouTubeVideo)
+        XCTAssertTrue(restoredParody.requiresExactYouTubeVideo)
+        XCTAssertFalse(catalogSong.requiresExactYouTubeVideo)
+        XCTAssertFalse(TrackItem(id: "sp:spotify", youtubeVideoOnly: true).requiresExactYouTubeVideo)
+    }
+
+    func testPlaybackSessionKeepsCurrentTrackAndTimestampAfterEncoding() throws {
+        let snapshot = PlaybackSession(
+            queue: [TrackItem(id: "first"), TrackItem(id: "second")],
+            index: 1, positionMs: 31_250, durationMs: 180_000
+        )
+        let encoded = try JSONEncoder().encode(snapshot)
+        let restored = try JSONDecoder().decode(PlaybackSession.self, from: encoded)
+        XCTAssertEqual(restored.queue[restored.index].id, "second")
+        XCTAssertEqual(restored.positionMs, 31_250)
+    }
+
     func testKaraokeSelectsCurrentLineForTimedLyricsIncludingInstrumentals() {
         let lyrics = LyricsResponse(lines: [
             LyricLine(startMs: 1_000, text: "First"),

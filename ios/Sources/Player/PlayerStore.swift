@@ -15,6 +15,7 @@ final class PlayerStore: ObservableObject {
 
     @Published var settings: AppSettings = AppSettings()
     @Published var artworkPalette: ArtworkPalette = ArtworkPalette.base(platform: .SPOTIFY, preset: .KAWARP)
+    @Published private(set) var playingArtworkPalette: ArtworkPalette?
 
     @Published var ytmSignedIn: Bool = false
     @Published var spotifySignedIn: Bool = false
@@ -36,6 +37,8 @@ final class PlayerStore: ObservableObject {
     @Published var searchResults: SearchResponse? = nil
     @Published var recentSearchEntriesYt: [RecentSearchEntry] = []
     @Published var recentSearchEntriesSp: [RecentSearchEntry] = []
+    @Published private(set) var recentlyPlayedYouTubeArtists: [String] = []
+    @Published private(set) var discoveryVideos: [TrackItem] = []
 
     @Published var collectionDetail: CollectionDetail? = nil
     @Published var downloadedTracks: [TrackItem] = []
@@ -53,6 +56,10 @@ final class PlayerStore: ObservableObject {
     @Published var isBuffering: Bool = false
     @Published var isResolving: Bool = false
     @Published var positionMs: Int64 = 0
+    private var pendingResumeMs: Int64?
+    private var lastSessionSave: TimeInterval = 0
+    private var activeSeek: UUID?
+    private static let playbackSessionKey = "playback_session_v1"
     @Published var durationMs: Int64 = 0
     @Published var qualityBadge: String = ""
     @Published var sourceLabel: String = ""
@@ -100,6 +107,7 @@ final class PlayerStore: ObservableObject {
 
     // MARK: - Services
     private let defaults = UserDefaults.standard
+    private var lastRecordedListeningTrackID: String?
     private let session: URLSession
     private let ytm: YtmEngine
     private let spotify: SpotifyEngine
@@ -199,15 +207,20 @@ final class PlayerStore: ObservableObject {
         self.spotify = SpotifyEngine(session: sess, defaults: defaults)
         self.downloadManager = DownloadManager()
         self.resolver = LosslessResolver(ytm: ytm, downloads: downloadManager)
-        self.lyricsEngine = LyricsEngine(session: sess)
+        self.lyricsEngine = LyricsEngine(session: sess, ytm: ytm)
 
         restorePreferencesAndCaches()
+        restorePlaybackSession()
         wirePlayerCallbacks()
         refreshDownloads()
         refreshAll()
     }
 
     private func restorePreferencesAndCaches() {
+        if let saved = defaults.string(forKey: "catalog_platform"), let mode = PlatformMode(rawValue: saved) {
+            platform = mode
+        }
+        recentlyPlayedYouTubeArtists = defaults.stringArray(forKey: "ytm_recently_played_artists") ?? []
         let ytmCookie = defaults.string(forKey: "ytm_cookie")?.trimmingCharacters(in: .whitespacesAndNewlines)
         let spDc = defaults.string(forKey: "spotify_sp_dc")?.trimmingCharacters(in: .whitespacesAndNewlines)
         ytm.cookie = (ytmCookie?.isEmpty == false) ? ytmCookie : nil
@@ -285,16 +298,68 @@ final class PlayerStore: ObservableObject {
         likedIds = Set(ytmLibrary.liked.map { $0.id } + spotifyLibrary.likedTracks.map { $0.id })
     }
 
+    private func restorePlaybackSession() {
+        guard let data = defaults.data(forKey: Self.playbackSessionKey),
+              let saved = try? JSONDecoder().decode(PlaybackSession.self, from: data),
+              saved.queue.indices.contains(saved.index) else { return }
+        let track = saved.queue[saved.index]
+        queue = saved.queue
+        queueIndex = saved.index
+        durationMs = max(saved.durationMs, Int64(track.effectiveDurationSec) * 1_000, 0)
+        positionMs = min(max(saved.positionMs, 0), durationMs)
+        pendingResumeMs = positionMs
+        refreshArtworkPalette(track)
+        Task {
+            let fetched = await lyricsEngine.fetch(track: track)
+            if pendingResumeMs != nil && currentTrack?.id == track.id {
+                lyrics = fetched
+                applyTranslationIfNeeded(trackId: track.id, base: fetched, lang: settings.lyricsTranslateLang)
+            }
+        }
+    }
+
+    func savePlaybackSession(force: Bool = true) {
+        guard currentTrack != nil else { return }
+        let uptime = ProcessInfo.processInfo.systemUptime
+        guard force || uptime - lastSessionSave >= 5 else { return }
+        let lower = max(queueIndex - 40, 0)
+        let upper = min(queueIndex + 120, queue.count)
+        let snapshot = PlaybackSession(
+            queue: Array(queue[lower..<upper]), index: queueIndex - lower,
+            positionMs: positionMs, durationMs: durationMs
+        )
+        if let data = try? JSONEncoder().encode(snapshot) {
+            defaults.set(data, forKey: Self.playbackSessionKey)
+            lastSessionSave = uptime
+        }
+    }
+
     private func wirePlayerCallbacks() {
         playerEngine.onTick = { [weak self] posMs, playerDurMs, playing, buffering in
             guard let self, !self.isResolving else { return }
             self.isPlaying = playing
             self.isBuffering = buffering
+            if playing, !buffering, let track = self.currentTrack, track.id != self.lastRecordedListeningTrackID {
+                self.lastRecordedListeningTrackID = track.id
+                if track.youtubeVideoID != nil {
+                    let artist = track.artist.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !artist.isEmpty, artist != self.recentlyPlayedYouTubeArtists.first {
+                        var artists = self.recentlyPlayedYouTubeArtists
+                        artists.removeAll { $0.compare(artist, options: [.caseInsensitive, .diacriticInsensitive]) == .orderedSame }
+                        artists.insert(artist, at: 0)
+                        self.recentlyPlayedYouTubeArtists = Array(artists.prefix(24))
+                        self.defaults.set(self.recentlyPlayedYouTubeArtists, forKey: "ytm_recently_played_artists")
+                    }
+                }
+            }
 
             let fallbackDur = Int64(self.currentTrack?.effectiveDurationSec ?? 0) * 1000
             let effectiveDur = playerDurMs > 0 ? playerDurMs : (self.durationMs > 0 ? self.durationMs : fallbackDur)
             self.durationMs = effectiveDur
-            self.positionMs = effectiveDur > 0 ? min(max(posMs, 0), effectiveDur) : max(posMs, 0)
+            if self.activeSeek == nil && self.pendingResumeMs == nil {
+                self.positionMs = effectiveDur > 0 ? min(max(posMs, 0), effectiveDur) : max(posMs, 0)
+                self.savePlaybackSession(force: false)
+            }
 
             if let a = self.abLoopStartMs, let b = self.abLoopEndMs, b > a + 500, posMs >= b, playing {
                 self.playerEngine.seek(toMs: a)
@@ -507,7 +572,8 @@ final class PlayerStore: ObservableObject {
         previousTrackThumb = nil
         previousTrackPalette = nil
 
-        refreshArtworkPalette(nextTrack.thumb)
+        refreshArtworkPalette(nextTrack)
+        savePlaybackSession()
         if lyr.lines.isEmpty {
             Task {
                 let fetched = await lyricsEngine.fetch(track: nextTrack)
@@ -603,31 +669,37 @@ final class PlayerStore: ObservableObject {
                                         bassBoost: next.bassBoostStrength)
         }
         if prev.dynamicColor != next.dynamicColor || prev.themePreset != next.themePreset {
-            artworkPalette = ArtworkPalette.base(platform: platform, preset: next.themePreset)
-            if next.dynamicColor {
-                refreshArtworkPalette(currentTrack?.thumb)
-            }
+            refreshArtworkPalette(currentTrack)
         }
         if prev.lyricsTranslateLang != next.lyricsTranslateLang {
             applyTranslationIfNeeded(trackId: currentTrack?.id, base: lyrics, lang: next.lyricsTranslateLang)
         }
     }
 
-    private func refreshArtworkPalette(_ thumbUrl: String?) {
-        guard settings.dynamicColor,
-              let resolved = YtmEngine.upscaleThumb(thumbUrl, px: 720),
-              !resolved.isEmpty,
-              let url = URL(string: resolved) else {
+    private func refreshArtworkPalette(_ track: TrackItem?) {
+        paletteTask?.cancel()
+        let trackPlatform: PlatformMode = track.map { $0.isSpotify ? .SPOTIFY : .YOUTUBE } ?? platform
+        playingArtworkPalette = track.map { _ in ArtworkPalette.base(platform: trackPlatform, preset: settings.themePreset) }
+        guard let track,
+              let source = track.artworkURL else {
             artworkPalette = ArtworkPalette.base(platform: platform, preset: settings.themePreset)
             return
         }
-        paletteTask?.cancel()
+        artworkPalette = ArtworkPalette.base(platform: settings.dynamicColor ? trackPlatform : platform, preset: settings.themePreset)
+        let candidates = [source, track.youtubeThumbnailURL].compactMap { $0 }
         paletteTask = Task {
-            guard let (data, _) = try? await session.data(from: url),
-                  let image = UIImage(data: data),
-                  let extracted = ArtworkPalette.extract(from: image) else { return }
-            if !Task.isCancelled && settings.dynamicColor {
-                self.artworkPalette = extracted
+            var seen = Set<String>()
+            for candidate in candidates where seen.insert(candidate).inserted {
+                guard !Task.isCancelled else { return }
+                guard let url = URL(string: candidate),
+                      let (data, _) = try? await session.data(from: url),
+                      let image = UIImage(data: data),
+                      let extracted = ArtworkPalette.extract(from: image) else { continue }
+                if !Task.isCancelled && currentTrack?.id == track.id {
+                    playingArtworkPalette = extracted
+                    if settings.dynamicColor { artworkPalette = extracted }
+                }
+                return
             }
         }
     }
@@ -641,6 +713,7 @@ final class PlayerStore: ObservableObject {
         collectionTask?.cancel()
         searchSubmitted = false
         platform = to
+        defaults.set(to.rawValue, forKey: "catalog_platform")
         searchActive = false
         searchQuery = ""
         loadingSuggestions = false
@@ -674,6 +747,13 @@ final class PlayerStore: ObservableObject {
             loadLibraryIfNeeded()
         case .SETTINGS: break
         }
+    }
+
+    func loadDiscoveryVideos() async {
+        guard discoveryVideos.isEmpty,
+              let videos = try? await ytm.searchVideos("MV nhạc Việt mới nhất"),
+              !Task.isCancelled else { return }
+        discoveryVideos = Array(videos.prefix(8))
     }
 
     func openLogin(_ mode: PlatformMode) {
@@ -976,6 +1056,13 @@ final class PlayerStore: ObservableObject {
     func submitSearch(_ query: String? = nil) {
         let q = (query ?? searchQuery).trimmingCharacters(in: .whitespacesAndNewlines)
         guard !q.isEmpty else { return }
+        let matchOptions: String.CompareOptions = [.caseInsensitive, .diacriticInsensitive]
+        let sameQuery = q.compare(searchQuery.trimmingCharacters(in: .whitespacesAndNewlines), options: matchOptions) == .orderedSame
+        let instantHits = sameQuery ? suggest.hits : suggest.hits.filter {
+            [$0.title, $0.subtitle, "\($0.title) \($0.subtitle)"].contains {
+                $0.range(of: q, options: matchOptions) != nil
+            }
+        }
         let mode = platform
         suggestTask?.cancel()
         searchTask?.cancel()
@@ -984,7 +1071,13 @@ final class PlayerStore: ObservableObject {
         searchQuery = q
         loadingSuggestions = false
         loadingSearch = true
-        searchResults = nil
+        searchResults = instantHits.isEmpty ? nil : SearchResponse(
+            query: q,
+            tracks: instantHits.compactMap(\.track),
+            albums: instantHits.filter { $0.kind == "album" },
+            artists: instantHits.filter { $0.kind == "artist" },
+            playlists: instantHits.filter { $0.kind == "playlist" }
+        )
         suggest = SuggestResponse()
         searchError = nil
 
@@ -1140,6 +1233,8 @@ final class PlayerStore: ObservableObject {
     private func playCurrent(sourceOverride: AudioSourceId = .AUTO, seekToMsOnReady: Int64 = 0,
                              includeExtensions: Bool = true) {
         guard let track = currentTrack else { return }
+        pendingResumeMs = nil
+        activeSeek = nil
         activePlaySeq &+= 1
         let mySeq = activePlaySeq
 
@@ -1169,12 +1264,13 @@ final class PlayerStore: ObservableObject {
             resolveTrace = []
             abLoopStartMs = nil
             abLoopEndMs = nil
-            refreshArtworkPalette(track.thumb)
+            refreshArtworkPalette(track)
         }
         if !keepLyrics {
             lyrics = LyricsResponse()
         }
         error = nil
+        savePlaybackSession()
 
         playTask = Task {
             if !keepLyrics {
@@ -1254,30 +1350,38 @@ final class PlayerStore: ObservableObject {
     func togglePlayPause() {
         if isResolving { return }
         if !playerEngine.hasCurrentItem {
-            playCurrent()
+            playCurrent(seekToMsOnReady: pendingResumeMs ?? 0)
             return
         }
         if playerEngine.isPlaying {
             playerEngine.pause()
+            savePlaybackSession()
         } else {
             playerEngine.play()
         }
     }
 
     func seekToFraction(_ frac: Float) {
-        cancelMixState()
         guard durationMs > 0 else { return }
         let clampedFrac = Double(min(max(frac, 0), 1))
-        let target = Int64(clampedFrac * Double(durationMs))
-        playerEngine.seek(toMs: target)
-        positionMs = target
+        seekToMs(Int64(clampedFrac * Double(durationMs)))
     }
 
     func seekToMs(_ targetMs: Int64) {
         cancelMixState()
         let clamped = durationMs > 0 ? min(max(targetMs, 0), durationMs) : max(targetMs, 0)
-        playerEngine.seek(toMs: clamped)
         positionMs = clamped
+        if pendingResumeMs != nil {
+            pendingResumeMs = clamped
+        } else if playerEngine.hasCurrentItem {
+            let request = UUID()
+            activeSeek = request
+            playerEngine.seek(toMs: clamped) { [weak self] in
+                guard let self, self.activeSeek == request else { return }
+                self.activeSeek = nil
+            }
+        }
+        savePlaybackSession()
     }
 
     func nextTrack() {
@@ -1291,8 +1395,7 @@ final class PlayerStore: ObservableObject {
 
     func prevTrack() {
         if positionMs > 3000 {
-            playerEngine.seek(toMs: 0)
-            positionMs = 0
+            seekToMs(0)
             return
         }
         cancelMixState()
@@ -1462,14 +1565,15 @@ final class PlayerStore: ObservableObject {
             requestCancelDownload(track)
             return
         }
-        if downloadManager.localFile(trackId: track.id) != nil { return }
+        if downloadManager.localFile(for: track) != nil { return }
         downloadProgress[track.id] = -1
         error = nil
 
         let task = Task {
             do {
                 let resolved: ResolvedAudio
-                if let active = activeAudio, currentTrack?.id == track.id, !active.isLocal, !active.url.isEmpty {
+                if let active = activeAudio, currentTrack?.id == track.id, !active.isLocal, !active.url.isEmpty,
+                   !track.requiresExactYouTubeVideo || active.sourceId == .YOUTUBE {
                     resolved = active
                 } else {
                     resolved = try await resolver.resolve(track: track, settings: settings).selected

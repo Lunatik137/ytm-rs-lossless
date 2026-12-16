@@ -311,14 +311,20 @@ final class AudioPlayerEngine {
         }
     }
 
-    func seek(toMs targetMs: Int64) {
+    func seek(toMs targetMs: Int64, completion: (() -> Void)? = nil) {
         if mixingToken != nil || preparedToken != nil {
             cancelAutoMix()
             onMixInterrupted?()
         }
         let clamped = max(targetMs, 0)
         let cm = CMTime(value: clamped, timescale: 1000)
-        activePlayer.seek(to: cm, toleranceBefore: .zero, toleranceAfter: .zero)
+        if let completion {
+            activePlayer.seek(to: cm, toleranceBefore: .zero, toleranceAfter: .zero) { _ in
+                Task { @MainActor in completion() }
+            }
+        } else {
+            activePlayer.seek(to: cm, toleranceBefore: .zero, toleranceAfter: .zero)
+        }
     }
 
     // MARK: - Mix Progression & Atomic Swap

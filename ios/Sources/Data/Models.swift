@@ -75,12 +75,14 @@ struct TrackItem: Codable, Hashable, Identifiable {
     var spotify: Bool = false
     var isrc: String? = nil
     var localPath: String? = nil
+    var youtubeVideoOnly: Bool? = nil
 
     enum CodingKeys: String, CodingKey {
         case id, title, artist, album, thumb
         case durationSec = "duration_sec"
         case duration, explicit, spotify, isrc
         case localPath = "local_path"
+        case youtubeVideoOnly = "youtube_video_only"
     }
 
     var effectiveDurationSec: Int {
@@ -94,6 +96,30 @@ struct TrackItem: Codable, Hashable, Identifiable {
     var spotifyTrackId: String {
         id.hasPrefix("sp:") ? String(id.dropFirst(3)) : id
     }
+
+    var youtubeVideoID: String? {
+        let videoID = id.hasPrefix("yt:") ? String(id.dropFirst(3)) : id
+        guard !isSpotify, videoID.range(of: #"^[A-Za-z0-9_-]{11}$"#, options: .regularExpression) != nil else { return nil }
+        return videoID
+    }
+
+    var youtubeThumbnailURL: String? {
+        youtubeVideoID.map { "https://i.ytimg.com/vi/\($0)/hqdefault.jpg" }
+    }
+
+    var requiresExactYouTubeVideo: Bool {
+        guard youtubeVideoID != nil else { return false }
+        return youtubeVideoOnly == true
+            || title.range(of: #"\bparody\b"#, options: [.regularExpression, .caseInsensitive]) != nil
+    }
+
+    var artworkURL: String? {
+        if let thumb {
+            if thumb.hasPrefix("https://") { return thumb }
+            if thumb.hasPrefix("//") { return "https:" + thumb }
+        }
+        return youtubeThumbnailURL
+    }
 }
 
 struct CardItem: Codable, Hashable, Identifiable {
@@ -106,6 +132,13 @@ struct CardItem: Codable, Hashable, Identifiable {
     var track: TrackItem? = nil
 
     var uniqueKey: String { "\(kind):\(id):\(title)" }
+}
+
+struct PlaybackSession: Codable {
+    let queue: [TrackItem]
+    let index: Int
+    let positionMs: Int64
+    let durationMs: Int64
 }
 
 struct ShelfItem: Codable, Hashable, Identifiable {
@@ -141,6 +174,7 @@ struct RecentSearchEntry: Codable, Hashable, Identifiable {
 struct SearchResponse: Codable, Hashable {
     var query: String = ""
     var tracks: [TrackItem] = []
+    var videos: [TrackItem] = []
     var albums: [CardItem] = []
     var artists: [CardItem] = []
     var playlists: [CardItem] = []

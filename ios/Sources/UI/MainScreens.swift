@@ -24,6 +24,12 @@ struct TopPlatformHeader: View {
             }
             .padding(.horizontal, 3)
             .playerGlass(cornerRadius: 22)
+            .contentShape(Rectangle())
+            .simultaneousGesture(DragGesture(minimumDistance: 18).onEnded { swipe in
+                let drag = swipe.translation
+                guard abs(drag.width) > max(32, abs(drag.height) * 1.5) else { return }
+                store.switchPlatform(to: drag.width < 0 ? .SPOTIFY : .YOUTUBE)
+            })
             .animation(reduceMotion ? nil : .easeInOut(duration: 0.24), value: store.platform)
             .layoutPriority(1)
 
@@ -107,6 +113,12 @@ struct HomeScreen: View {
     @ObservedObject var store: PlayerStore
 
     var body: some View {
+        GeometryReader { bounds in
+            homeContent(width: bounds.size.width)
+        }
+    }
+
+    private func homeContent(width: CGFloat) -> some View {
         let accent = store.accentColor
         ScrollView(showsIndicators: false) {
             LazyVStack(alignment: .leading, spacing: 14) {
@@ -127,7 +139,7 @@ struct HomeScreen: View {
                                         .foregroundColor(sel ? .white : AppColors.textSecondary)
                                         .padding(.horizontal, 14)
                                         .padding(.vertical, 7)
-                                        .background(Capsule().fill(sel ? accent : Color.white.opacity(0.08)))
+                                        .background(sel ? accent.opacity(0.35) : Color.white.opacity(0.10), in: RoundedRectangle(cornerRadius: 10))
                                 }
                             }
                         }
@@ -138,33 +150,21 @@ struct HomeScreen: View {
                         loadingSpinner(accent: accent)
                     }
 
-                    if !store.ytmHome.quickPicks.isEmpty {
-                        SectionHeaderView(title: "Lựa chọn nhanh")
-                        ForEach(Array(store.ytmHome.quickPicks.enumerated()), id: \.offset) { idx, t in
-                            trackRow(t, queue: store.ytmHome.quickPicks, idx: idx, accent: accent)
+                    ForEach(store.ytmHome.shelves) { shelf in
+                        if !shelf.tracks.isEmpty {
+                            trackShelf(shelf.title, tracks: shelf.tracks, width: width, accent: accent)
+                        }
+                        let cards = shelf.cards.filter { $0.track == nil }
+                        if !cards.isEmpty {
+                            SectionHeaderView(title: shelf.title)
+                            CardShelfRow(cards: cards, artworkSize: min(190, max(124, width * 0.43))) { store.openCard($0) }
                         }
                     }
-
-                    ForEach(store.ytmHome.shelves) { shelf in
-                        if !shelf.cards.isEmpty {
-                            SectionHeaderView(title: shelf.title)
-                            CardShelfRow(cards: shelf.cards) { store.openCard($0) }
-                        } else if !shelf.tracks.isEmpty {
-                            SectionHeaderView(title: shelf.title)
-                            ForEach(Array(shelf.tracks.prefix(6).enumerated()), id: \.offset) { idx, t in
-                                trackRow(t, queue: shelf.tracks, idx: idx, accent: accent)
-                            }
-                        }
+                    if !store.ytmHome.quickPicks.isEmpty {
+                        quickTracks("Phát nhanh", tracks: store.ytmHome.quickPicks, columns: 3)
                     }
                 } else {
                     let spHome = store.spotifyHome
-                    if !spHome.greeting.isEmpty {
-                        Text(spHome.greeting)
-                            .font(.system(size: 24, weight: .bold))
-                            .foregroundColor(.white)
-                            .padding(.horizontal, 16)
-                    }
-
                     let filters = ["Tất cả", "Nhạc", "Playlist"]
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 8) {
@@ -189,27 +189,85 @@ struct HomeScreen: View {
 
                     if (store.selectedSpotifyFilter == "Tất cả" || store.selectedSpotifyFilter == "Nhạc"),
                        !spHome.recommendedTracks.isEmpty {
-                        SectionHeaderView(title: "Gợi ý hôm nay")
-                        ForEach(Array(spHome.recommendedTracks.enumerated()), id: \.offset) { idx, t in
-                            trackRow(t, queue: spHome.recommendedTracks, idx: idx, accent: AppColors.spotifyGreen)
-                        }
+                        quickTracks("Gợi ý hôm nay", tracks: spHome.recommendedTracks, columns: 2)
                     }
 
-                    if store.selectedSpotifyFilter == "Tất cả" || store.selectedSpotifyFilter == "Playlist" {
-                        ForEach(spHome.shelves) { shelf in
-                            let filteredCards = store.selectedSpotifyFilter == "Playlist"
-                                ? shelf.cards.filter { $0.kind == "playlist" || $0.kind == "album" }
-                                : shelf.cards
-                            if !filteredCards.isEmpty {
-                                SectionHeaderView(title: shelf.title)
-                                CardShelfRow(cards: filteredCards) { store.openCard($0) }
-                            }
+                    ForEach(spHome.shelves) { shelf in
+                        let cards = store.selectedSpotifyFilter == "Playlist"
+                            ? shelf.cards.filter { $0.kind == "playlist" }
+                            : shelf.cards
+                        if !cards.isEmpty {
+                            SectionHeaderView(title: shelf.title)
+                            CardShelfRow(cards: cards, artworkSize: min(166, max(116, width * 0.37))) { store.openCard($0) }
                         }
                     }
                 }
             }
             .padding(.top, 4)
             .padding(.bottom, 12)
+        }
+    }
+
+    private func trackShelf(_ title: String, tracks: [TrackItem], width: CGFloat, accent: Color) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text(title.isEmpty ? "Tuyển tập bài hát" : title)
+                    .font(.title3.bold())
+                    .accessibilityAddTraits(.isHeader)
+                Spacer(minLength: 8)
+                Button {
+                    store.playQueue(tracks, startIndex: 0)
+                } label: {
+                    Label("Phát tất cả", systemImage: "play.fill")
+                        .font(.caption.weight(.semibold))
+                        .padding(.horizontal, 10)
+                        .frame(minHeight: 34)
+                        .background(accent.opacity(0.16), in: Capsule())
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.horizontal, 16)
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                LazyHStack(alignment: .top, spacing: 0) {
+                    ForEach(Array(stride(from: 0, to: min(tracks.count, 18), by: 3)), id: \.self) { start in
+                        VStack(spacing: 2) {
+                            ForEach(start..<min(start + 3, tracks.count), id: \.self) { index in
+                                trackRow(tracks[index], queue: tracks, idx: index, accent: accent)
+                            }
+                        }
+                        .frame(width: max(240, width - 30))
+                    }
+                }
+            }
+        }
+    }
+
+    private func quickTracks(_ title: String, tracks: [TrackItem], columns: Int) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            SectionHeaderView(title: title)
+            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: columns), spacing: 8) {
+                ForEach(Array(tracks.prefix(6).enumerated()), id: \.offset) { index, track in
+                    Button {
+                        store.playQueue(tracks, startIndex: index)
+                    } label: {
+                        VStack(alignment: .leading, spacing: 5) {
+                            AsyncArtworkView(urlString: track.artworkURL, cornerRadius: 10, fallbackURLString: track.youtubeThumbnailURL)
+                                .aspectRatio(columns == 2 ? 1.65 : 1, contentMode: .fit)
+                            Text(track.title)
+                                .font(.caption.weight(.semibold))
+                                .lineLimit(1)
+                                .padding(.horizontal, 6)
+                                .padding(.bottom, 6)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 16)
         }
     }
 
@@ -243,6 +301,10 @@ struct SearchScreen: View {
     @ObservedObject var store: PlayerStore
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @FocusState private var searchFieldFocused: Bool
+    @State private var showsAllHistory = false
+    @State private var confirmsClearHistory = false
+
+    private var isYouTube: Bool { store.platform == .YOUTUBE }
 
     private func dismissKeyboard() {
         searchFieldFocused = false
@@ -250,7 +312,7 @@ struct SearchScreen: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            if !store.searchActive {
+            if !store.searchActive && !isYouTube {
                 Text("Tìm kiếm")
                     .font(.largeTitle.bold())
                     .accessibilityAddTraits(.isHeader)
@@ -274,7 +336,19 @@ struct SearchScreen: View {
         }
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.28), value: store.searchActive)
         .onChange(of: store.searchActive) { active in
-            if !active { dismissKeyboard() }
+            if !active {
+                dismissKeyboard()
+                showsAllHistory = false
+            }
+        }
+        .confirmationDialog("Xóa toàn bộ lịch sử tìm kiếm?", isPresented: $confirmsClearHistory, titleVisibility: .visible) {
+            Button("Xóa toàn bộ lịch sử tìm kiếm", role: .destructive) {
+                store.clearSearchHistory()
+                showsAllHistory = false
+            }
+            Button("Hủy", role: .cancel) {}
+        } message: {
+            Text("Áp dụng cho cả YouTube Music và Spotify.")
         }
     }
 
@@ -285,7 +359,7 @@ struct SearchScreen: View {
                     .foregroundStyle(store.searchActive ? AppColors.textSecondary : store.accentColor)
                     .accessibilityHidden(true)
                 TextField(
-                    "Tìm bài hát, nghệ sĩ, album",
+                    isYouTube ? "Nhập để tìm trên YouTube Music" : "Tìm bài hát, nghệ sĩ, album",
                     text: Binding(get: { store.searchQuery }, set: store.onSearchQueryChanged)
                 )
                 .focused($searchFieldFocused)
@@ -298,6 +372,7 @@ struct SearchScreen: View {
                 }
                 .autocorrectionDisabled()
                 .textInputAutocapitalization(.never)
+                .frame(maxWidth: .infinity, alignment: .leading)
                 .allowsHitTesting(store.searchActive)
                 .accessibilityHidden(!store.searchActive)
 
@@ -315,9 +390,10 @@ struct SearchScreen: View {
                     .accessibilityLabel("Xóa từ khóa")
                 }
             }
-            .padding(.horizontal, 14)
+            .padding(.leading, 14)
+            .padding(.trailing, 3)
             .frame(minHeight: 50)
-            .background(Color.white.opacity(store.searchActive ? 0.08 : 0.14), in: RoundedRectangle(cornerRadius: 16))
+            .background(Color.white.opacity(store.searchActive ? 0.08 : 0.14), in: RoundedRectangle(cornerRadius: isYouTube ? 25 : 16))
             .overlay {
                 if !store.searchActive {
                     Button {
@@ -379,32 +455,20 @@ struct SearchScreen: View {
 
     @ViewBuilder
     private func submittedResults(_ res: SearchResponse) -> some View {
-        if res.tracks.isEmpty && res.artists.isEmpty && res.albums.isEmpty && res.playlists.isEmpty {
+        let options: String.CompareOptions = [.anchored, .caseInsensitive, .diacriticInsensitive]
+        let startsWithQuery: (TrackItem) -> Bool = { $0.title.range(of: res.query, options: options) != nil }
+        let preferVideo = res.videos.contains(where: startsWithQuery) && !res.tracks.contains(where: startsWithQuery)
+        if res.tracks.isEmpty && res.videos.isEmpty && res.artists.isEmpty && res.albums.isEmpty && res.playlists.isEmpty {
             searchHint("Không tìm thấy kết quả")
         }
+        if preferVideo {
+            resultTracks("Video nhạc", tracks: res.videos)
+        }
         if !res.tracks.isEmpty {
-            SectionHeaderView(title: "Bài hát")
-            ForEach(Array(res.tracks.enumerated()), id: \.offset) { idx, t in
-                TrackRowView(
-                    track: t,
-                    highlight: store.currentTrack?.id == t.id,
-                    accent: store.accentColor,
-                    isDownloaded: store.downloadedTracks.contains { $0.id == t.id },
-                    downloadProgress: store.downloadProgress[t.id],
-                    onDownload: {
-                        dismissKeyboard()
-                        store.downloadTrack(t)
-                    },
-                    onInfo: {
-                        dismissKeyboard()
-                        store.probeCurrentTrackSources(force: false)
-                        store.detailTrack = t
-                    }
-                ) {
-                    dismissKeyboard()
-                    store.playFromSearch(res.tracks, startIndex: idx)
-                }
-            }
+            resultTracks("Bài hát", tracks: res.tracks)
+        }
+        if !preferVideo && !res.videos.isEmpty {
+            resultTracks("Video nhạc", tracks: res.videos)
         }
         if !res.artists.isEmpty {
             SectionHeaderView(title: "Nghệ sĩ")
@@ -430,9 +494,36 @@ struct SearchScreen: View {
     }
 
     @ViewBuilder
+    private func resultTracks(_ title: String, tracks: [TrackItem]) -> some View {
+        SectionHeaderView(title: title)
+        ForEach(Array(tracks.enumerated()), id: \.offset) { idx, t in
+            TrackRowView(
+                track: t,
+                highlight: store.currentTrack?.id == t.id,
+                accent: store.accentColor,
+                isDownloaded: store.downloadedTracks.contains { $0.id == t.id },
+                downloadProgress: store.downloadProgress[t.id],
+                onDownload: {
+                    dismissKeyboard()
+                    store.downloadTrack(t)
+                },
+                onInfo: {
+                    dismissKeyboard()
+                    store.probeCurrentTrackSources(force: false)
+                    store.detailTrack = t
+                }
+            ) {
+                dismissKeyboard()
+                store.playFromSearch(tracks, startIndex: idx)
+            }
+        }
+    }
+
+    @ViewBuilder
     private var liveResults: some View {
         let hasQuery = !store.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        if !hasQuery && store.recentSearchEntries.isEmpty {
+        let artists = isYouTube ? store.recentlyPlayedYouTubeArtists : []
+        if !hasQuery && store.recentSearchEntries.isEmpty && artists.isEmpty {
             searchHint("Nhập tên bài hát, nghệ sĩ, album hoặc danh sách phát.")
         } else if hasQuery && !store.loadingSearch && !store.loadingSuggestions
                     && store.searchError == nil && store.suggest.suggestions.isEmpty && store.suggest.hits.isEmpty {
@@ -440,7 +531,7 @@ struct SearchScreen: View {
         }
         if !hasQuery && !store.recentSearchEntries.isEmpty {
             SectionHeaderView(title: "Tìm kiếm gần đây")
-            ForEach(store.recentSearchEntries) { entry in
+            ForEach(store.recentSearchEntries.prefix(showsAllHistory ? store.recentSearchEntries.count : 5)) { entry in
                 if let track = entry.track {
                     recentSearchTrackRow(
                         track: track,
@@ -462,15 +553,39 @@ struct SearchScreen: View {
                     }
                 }
             }
+            if store.recentSearchEntries.count > 5 {
+                Button(showsAllHistory ? "Thu gọn" : "Xem thêm") {
+                    withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.22)) {
+                        showsAllHistory.toggle()
+                    }
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(store.accentColor)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 8)
+            }
+            Button("Xóa toàn bộ lịch sử tìm kiếm", role: .destructive) {
+                confirmsClearHistory = true
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(AppColors.textSecondary)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 8)
+        }
+        if !hasQuery && !artists.isEmpty {
+            SectionHeaderView(title: "Có thể bạn thích")
+            ForEach(artists.prefix(8), id: \.self) { artist in
+                suggestionRow(text: artist, isHistory: false, isCompletion: true) {
+                    dismissKeyboard()
+                    store.submitSearch(artist)
+                }
+            }
         }
         ForEach(store.suggest.suggestions) { term in
             suggestionRow(
                 text: term.text,
                 isHistory: term.forget != nil,
-                onFill: {
-                    store.onSearchQueryChanged(term.text)
-                    searchFieldFocused = true
-                }
+                isCompletion: true
             ) {
                 dismissKeyboard()
                 store.submitSearch(term.text)
@@ -484,7 +599,7 @@ struct SearchScreen: View {
                     store.openSearchHit(hit)
                 } label: {
                     HStack(spacing: 12) {
-                        AsyncArtworkView(urlString: hit.thumb, cornerRadius: hit.round ? 24 : 8)
+                        AsyncArtworkView(urlString: hit.track?.artworkURL ?? hit.thumb, cornerRadius: hit.round ? 24 : 8, fallbackURLString: hit.track?.youtubeThumbnailURL)
                             .frame(width: 48, height: 48)
                         VStack(alignment: .leading, spacing: 2) {
                             Text(hit.title)
@@ -520,7 +635,7 @@ struct SearchScreen: View {
         text: String,
         isHistory: Bool,
         onDelete: (() -> Void)? = nil,
-        onFill: (() -> Void)? = nil,
+        isCompletion: Bool = false,
         action: @escaping () -> Void
     ) -> some View {
         HStack(spacing: 8) {
@@ -530,10 +645,15 @@ struct SearchScreen: View {
                         .font(.system(size: 15))
                         .foregroundColor(AppColors.textSecondary)
                         .frame(width: 22)
-                    suggestionText(text, emphasizeCompletion: onFill != nil)
+                    suggestionText(text, emphasizeCompletion: isCompletion)
                         .font(.body)
                         .lineLimit(1)
                     Spacer()
+                    if isCompletion {
+                        Image(systemName: "arrow.turn.down.left")
+                            .foregroundStyle(AppColors.textSecondary)
+                            .accessibilityHidden(true)
+                    }
                 }
                 .frame(minHeight: 44)
                 .contentShape(Rectangle())
@@ -550,16 +670,6 @@ struct SearchScreen: View {
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("Xóa tìm kiếm \(text)")
-            } else if let onFill {
-                Button(action: onFill) {
-                    Image(systemName: "arrow.up.left")
-                        .font(.system(size: 15))
-                        .foregroundStyle(AppColors.textSecondary)
-                        .frame(width: 44, height: 44)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Điền từ khóa \(text)")
             }
         }
         .padding(.leading, 18)
@@ -589,7 +699,7 @@ struct SearchScreen: View {
         HStack(spacing: 8) {
             Button(action: onTap) {
                 HStack(spacing: 12) {
-                    AsyncArtworkView(urlString: YtmEngine.upscaleThumb(track.thumb, px: 544), cornerRadius: 8)
+                    AsyncArtworkView(urlString: track.artworkURL, cornerRadius: 8, fallbackURLString: track.youtubeThumbnailURL)
                         .frame(width: 46, height: 46)
                     VStack(alignment: .leading, spacing: 2) {
                         Text(track.title)
@@ -896,7 +1006,7 @@ struct TrackRowView: View {
 
     var body: some View {
         HStack(spacing: 12) {
-            AsyncArtworkView(urlString: track.thumb, cornerRadius: 8)
+            AsyncArtworkView(urlString: track.artworkURL, cornerRadius: 8, fallbackURLString: track.youtubeThumbnailURL)
                 .frame(width: 50, height: 50)
 
             VStack(alignment: .leading, spacing: 3) {
@@ -957,6 +1067,7 @@ struct TrackRowView: View {
 
 struct CardShelfRow: View {
     let cards: [CardItem]
+    var artworkSize: CGFloat = 136
     let onTap: (CardItem) -> Void
 
     var body: some View {
@@ -965,8 +1076,8 @@ struct CardShelfRow: View {
                 ForEach(cards, id: \.uniqueKey) { c in
                     Button { onTap(c) } label: {
                         VStack(alignment: c.round ? .center : .leading, spacing: 6) {
-                            AsyncArtworkView(urlString: c.thumb, cornerRadius: c.round ? 68 : 12)
-                                .frame(width: 136, height: 136)
+                            AsyncArtworkView(urlString: c.track?.artworkURL ?? c.thumb, cornerRadius: c.round ? artworkSize / 2 : 12, fallbackURLString: c.track?.youtubeThumbnailURL)
+                                .frame(width: artworkSize, height: artworkSize)
                             Text(c.title)
                                 .font(.system(size: 13.5, weight: .semibold))
                                 .foregroundColor(.white)
@@ -978,7 +1089,7 @@ struct CardShelfRow: View {
                                     .lineLimit(1)
                             }
                         }
-                        .frame(width: 136)
+                        .frame(width: artworkSize)
                     }
                     .buttonStyle(.plain)
                 }
