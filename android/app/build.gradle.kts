@@ -21,8 +21,8 @@ android {
             "android.intent.category.DEFAULT" else "android.intent.category.LAUNCHER"
         minSdk = 26
         targetSdk = 35
-        versionCode = 51
-        versionName = "0.4.11"
+        versionCode = 52
+        versionName = "0.4.12"
     }
 
     val releaseKeystorePath = System.getenv("ANDROID_KEYSTORE_PATH")

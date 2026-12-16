@@ -725,58 +725,71 @@ fn render_platform_header(app: &mut App, ui: &mut Ui, heading: &str) {
         super::transfer::badge(ui, r);
         ui.add_space(8.0);
         page_title(ui, heading);
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if pill(ui, crate::tr!("nav-refresh"), None, false).clicked() {
-                match &app.page {
-                    Page::SpotifyHome => {
-                        app.spotify_ui.home_loading = true;
-                        app.spotify_ui.home_error = None;
-                        app.backend.request(Req::SpotifyHome);
-                    }
-                    Page::SpotifyLibrary => {
-                        app.spotify_ui.library_loading = true;
-                        app.spotify_ui.library_error = None;
-                        app.backend.request(Req::SpotifyLibrary);
-                    }
-                    _ => {}
+
+        // The actions share the title's wrapping layout when the content pane is narrow.
+        if app.backend.spotify().has_cookie() {
+            if name.is_some() || av_url.is_some() {
+                let avatar_size = 22.0;
+                let name_gap = 6.0;
+                let side_margin = 8;
+                let border = 1.0;
+                let name_font = theme::semibold(12.5);
+                let name_width = name.as_ref().map_or(0.0, |name| {
+                    name_gap + ui.painter().layout_no_wrap(name.clone(), name_font.clone(), theme::text()).size().x
+                });
+                let chip_width = avatar_size + name_width + 2.0 * (f32::from(side_margin) + border);
+                if chip_width > ui.available_size_before_wrap().x {
+                    ui.end_row();
+                }
+                let chip_resp = egui::Frame::new()
+                    .fill(theme::with_alpha(SPOTIFY_GREEN, 0.14))
+                    .stroke(egui::Stroke::new(border, theme::with_alpha(SPOTIFY_GREEN, 0.35)))
+                    .corner_radius(15.0)
+                    .inner_margin(egui::Margin::symmetric(side_margin, 3))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = name_gap;
+                            let (ar, _) = ui.allocate_exact_size(vec2(avatar_size, avatar_size), Sense::hover());
+                            let initial = name.as_deref().and_then(|n| n.chars().next()).unwrap_or('S');
+                            ui.painter().circle_filled(ar.center(), 11.0, theme::lerp_color(SPOTIFY_GREEN, Color32::BLACK, 0.5));
+                            ui.painter().text(ar.center(), Align2::CENTER_CENTER, initial, theme::bold(11.0), Color32::WHITE);
+                            if let Some(u) = &av_url {
+                                widgets::paint_remote(ui, u, ar, 11.0, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+                            }
+                            if let Some(n) = &name {
+                                ui.add(egui::Label::new(RichText::new(n).font(name_font).color(theme::text())).truncate());
+                            }
+                        });
+                    })
+                    .response
+                    .interact(Sense::click())
+                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                if chip_resp.clicked() {
+                    app.actions.push(Action::Go(Page::SpotifyLibrary));
                 }
             }
-            if app.backend.spotify().has_cookie() {
-                if pill(ui, crate::tr!("spotify-new-playlist"), Some(icon::LIST_PLUS), false).clicked() {
-                    open_create_playlist_dialog(app, Vec::new());
-                }
-                if name.is_some() || av_url.is_some() {
-                    let chip_resp = egui::Frame::new()
-                        .fill(theme::with_alpha(SPOTIFY_GREEN, 0.14))
-                        .stroke(egui::Stroke::new(1.0, theme::with_alpha(SPOTIFY_GREEN, 0.35)))
-                        .corner_radius(15.0)
-                        .inner_margin(egui::Margin::symmetric(8, 3))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 6.0;
-                                let (ar, _) = ui.allocate_exact_size(vec2(22.0, 22.0), Sense::hover());
-                                let initial = name.as_deref().and_then(|n| n.chars().next()).unwrap_or('S');
-                                ui.painter().circle_filled(ar.center(), 11.0, theme::lerp_color(SPOTIFY_GREEN, Color32::BLACK, 0.5));
-                                ui.painter().text(ar.center(), Align2::CENTER_CENTER, initial, theme::bold(11.0), Color32::WHITE);
-                                if let Some(u) = &av_url {
-                                    widgets::paint_remote(ui, u, ar, 11.0, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
-                                }
-                                if let Some(n) = &name {
-                                    ui.label(RichText::new(n).font(theme::semibold(12.5)).color(theme::text()));
-                                }
-                            });
-                        })
-                        .response
-                        .interact(Sense::click())
-                        .on_hover_cursor(egui::CursorIcon::PointingHand);
-                    if chip_resp.clicked() {
-                        app.actions.push(Action::Go(Page::SpotifyLibrary));
-                    }
-                }
-            } else if pill(ui, crate::tr!("transfer-sign-in-spotify"), Some(icon::CIRCLE_USER), false).clicked() {
-                app.start_spotify_sign_in(ui.ctx());
+            if pill(ui, crate::tr!("spotify-new-playlist"), Some(icon::LIST_PLUS), false).clicked() {
+                open_create_playlist_dialog(app, Vec::new());
             }
-        });
+        } else if pill(ui, crate::tr!("transfer-sign-in-spotify"), Some(icon::CIRCLE_USER), false).clicked() {
+            app.start_spotify_sign_in(ui.ctx());
+        }
+
+        if pill(ui, crate::tr!("nav-refresh"), None, false).clicked() {
+            match &app.page {
+                Page::SpotifyHome => {
+                    app.spotify_ui.home_loading = true;
+                    app.spotify_ui.home_error = None;
+                    app.backend.request(Req::SpotifyHome);
+                }
+                Page::SpotifyLibrary => {
+                    app.spotify_ui.library_loading = true;
+                    app.spotify_ui.library_error = None;
+                    app.backend.request(Req::SpotifyLibrary);
+                }
+                _ => {}
+            }
+        }
     });
 }
 
