@@ -3,11 +3,11 @@ options:
   bundleIdPrefix: com.ytmrs
   deploymentTarget:
     iOS: "16.0"
-  xcodeVersion: "16.0"
+  xcodeVersion: "26.0"
 
 settings:
   base:
-    SWIFT_VERSION: "5.9"
+    SWIFT_VERSION: "5.0"
     MARKETING_VERSION: "0.4.5"
     CURRENT_PROJECT_VERSION: "45"
     TARGETED_DEVICE_FAMILY: "1,2"
@@ -20,16 +20,26 @@ targets:
   YtmRsLossless:
     type: application
     platform: iOS
+    scheme:
+      testTargets:
+        - YtmRsLosslessTests
     sources:
       - path: Sources
     resources:
       - path: Resources/Assets.xcassets
+    dependencies:
+      - framework: Frameworks/SpotubeMySpoti.xcframework
+        embed: false
+      - sdk: Security.framework
+      - sdk: SystemConfiguration.framework
+      - sdk: libresolv.tbd
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.ytmrs.lossless
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         INFOPLIST_FILE: Resources/Info.plist
         ENABLE_BITCODE: "NO"
+        SWIFT_OBJC_BRIDGING_HEADER: MySpotiCore/include/SpotubeMySpoti.h
     info:
       path: Resources/Info.plist
       properties:

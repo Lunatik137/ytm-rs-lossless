@@ -399,7 +399,10 @@ fn run_vm_loop(
                         self.0.user_interactive.store(false, Ordering::Relaxed);
                     }
                 }
-                let interactive = matches!(event.as_str(), "button" | "page:command" | "auth:manual");
+                let interactive = matches!(event.as_str(), "button" | "page:command" | "auth:manual")
+                    || (cfg!(target_os = "ios") && event == "setting"
+                        && serde_json::from_str::<serde_json::Value>(&arg_json)
+                            .is_ok_and(|arg| arg["pressed"] == true));
                 shared.user_interactive.store(interactive, Ordering::Relaxed);
                 let _ig = InteractiveGuard(shared.clone());
                 let ctrl = JobControl::new(0, event.clone(), false, Instant::now() + timeout, None);
@@ -419,7 +422,12 @@ fn boot_context(
     can_auth: bool,
 ) -> anyhow::Result<(Runtime, Context)> {
     let rt = Runtime::new()?;
-    rt.set_max_stack_size(32 << 20);
+    if cfg!(target_os = "ios") {
+        rt.set_max_stack_size(256 << 10);
+        rt.set_memory_limit(64 << 20);
+    } else {
+        rt.set_max_stack_size(32 << 20);
+    }
     let ctx = Context::full(&rt)?;
     let boot_ctrl = JobControl::new(0, "boot".into(), false, Instant::now() + BOOT_TIMEOUT, None);
     set_watchdog(&rt, &boot_ctrl);
@@ -899,6 +907,36 @@ fn spawn_auth_window(
 ) -> String {
     let seq = shared.auth_seq.fetch_add(1, Ordering::Relaxed) + 1;
     let auth_id = format!("auth-{seq}");
+
+    #[cfg(target_os = "ios")]
+    if shared.user_interactive.load(Ordering::Relaxed) {
+        let shared = shared.clone();
+        let tx = tx_weak.clone();
+        let id = auth_id.clone();
+        let extension = shared.id.clone();
+        let completion = Box::new(move |response: Option<String>| {
+            if response.is_some() {
+                (shared.on_auth_verified)(&shared.id);
+            }
+            let event = match response {
+                Some(url) => serde_json::json!({ "id": id, "url": url }),
+                None => serde_json::json!({ "id": id, "error": "cancelled" }),
+            };
+            if let Some(queue) = tx.upgrade()
+                && let Some(sender) = queue.lock().unwrap().as_ref()
+            {
+                let _ = sender.send(VmJob::Emit {
+                    event: "auth".into(),
+                    arg_json: event.to_string(),
+                    timeout: Duration::from_secs(25),
+                });
+            }
+        });
+        if !crate::auth::begin(auth_id.clone(), &extension, &_url, &_callback, completion) {
+            emit_auth_error(tx_weak, &auth_id, "invalid or busy");
+        }
+        return auth_id;
+    }
 
     // WebView verification popups are disabled on PC so extensions never hijack playback
     // or require periodic WebView prompts; keyless lanes continue unaffected.

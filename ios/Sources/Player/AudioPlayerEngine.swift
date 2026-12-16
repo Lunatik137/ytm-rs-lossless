@@ -7,6 +7,11 @@ import UIKit
 final class AudioPlayerEngine {
     private let deckA = AVPlayer()
     private let deckB = AVPlayer()
+    private let equalizer = PlaybackEqualizer()
+    private var equalizerEnabled = false
+    private var equalizerPreparing: Set<ObjectIdentifier> = []
+    private var deckAIsHls = false
+    private var deckBIsHls = false
     private var activeIsA: Bool = true
 
     private var activePlayer: AVPlayer { activeIsA ? deckA : deckB }
@@ -93,6 +98,8 @@ final class AudioPlayerEngine {
         seekToMs: Int64,
         speed: Float,
         normalizeVolume: Bool,
+        isHls: Bool,
+        headers: [String: String] = [:],
         track: TrackItem
     ) {
         configureAudioSession()
@@ -104,7 +111,7 @@ final class AudioPlayerEngine {
         clearActiveObservers()
 
         let asset = AVURLAsset(url: url, options: [
-            "AVURLAssetHTTPHeaderFieldsKey": ["User-Agent": YtmEngine.visionOsUA]
+            "AVURLAssetHTTPHeaderFieldsKey": ["User-Agent": YtmEngine.visionOsUA].merging(headers) { _, value in value }
         ])
         let item = AVPlayerItem(asset: asset)
         item.preferredForwardBufferDuration = 12.0
@@ -113,6 +120,8 @@ final class AudioPlayerEngine {
         attachActiveItemObservers(item: item, track: track)
 
         activePlayer.replaceCurrentItem(with: item)
+        setStreamFormat(for: activePlayer, isHls: isHls)
+        attachEqualizer(to: activePlayer)
         if seekToMs > 0 {
             let cm = CMTime(value: seekToMs, timescale: 1000)
             activePlayer.seek(to: cm, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
@@ -133,6 +142,8 @@ final class AudioPlayerEngine {
         token: MixPrepareToken,
         url: URL,
         seekToMs: Int64,
+        isHls: Bool,
+        headers: [String: String] = [:],
         nextTrack: TrackItem
     ) {
         if mixingToken != nil { return }
@@ -142,7 +153,7 @@ final class AudioPlayerEngine {
         standbyNextTrack = nextTrack
 
         let asset = AVURLAsset(url: url, options: [
-            "AVURLAssetHTTPHeaderFieldsKey": ["User-Agent": YtmEngine.visionOsUA]
+            "AVURLAssetHTTPHeaderFieldsKey": ["User-Agent": YtmEngine.visionOsUA].merging(headers) { _, value in value }
         ])
         let item = AVPlayerItem(asset: asset)
         item.preferredForwardBufferDuration = 14.0
@@ -191,6 +202,8 @@ final class AudioPlayerEngine {
 
         standbyPlayer.volume = 0
         standbyPlayer.replaceCurrentItem(with: item)
+        setStreamFormat(for: standbyPlayer, isHls: isHls)
+        attachEqualizer(to: standbyPlayer)
     }
 
     func isStandbyReady(for token: MixPrepareToken) -> Bool {
@@ -260,6 +273,41 @@ final class AudioPlayerEngine {
         baseVolume = normalize ? 0.92 : 1.0
         if mixingToken == nil {
             activePlayer.volume = baseVolume
+        }
+    }
+
+    func applyEqualizer(enabled: Bool, bands: [Int], bassBoost: Int) {
+        var gains = bands
+        if !gains.isEmpty { gains[0] = min(1_200, gains[0] + bassBoost) }
+        equalizerEnabled = enabled || bassBoost > 0
+        equalizer.update(enabled: equalizerEnabled, gains: gains)
+        if equalizerEnabled {
+            attachEqualizer(to: deckA)
+            attachEqualizer(to: deckB)
+        } else {
+            deckA.currentItem?.audioMix = nil
+            deckB.currentItem?.audioMix = nil
+        }
+    }
+
+    private func setStreamFormat(for player: AVPlayer, isHls: Bool) {
+        if player === deckA { deckAIsHls = isHls }
+        else { deckBIsHls = isHls }
+    }
+
+    private func attachEqualizer(to player: AVPlayer) {
+        let isHls = player === deckA ? deckAIsHls : deckBIsHls
+        guard equalizerEnabled, !isHls, let item = player.currentItem, item.audioMix == nil else { return }
+        let key = ObjectIdentifier(item)
+        guard equalizerPreparing.insert(key).inserted else { return }
+        Task { [weak self, weak player, weak item] in
+            guard let self else { return }
+            defer { self.equalizerPreparing.remove(key) }
+            guard let item,
+                  let tracks = try? await item.asset.loadTracks(withMediaType: .audio),
+                  let track = tracks.first,
+                  self.equalizerEnabled, player?.currentItem === item else { return }
+            item.audioMix = self.equalizer.makeMix(for: track)
         }
     }
 

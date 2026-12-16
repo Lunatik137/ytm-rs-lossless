@@ -43,6 +43,9 @@ final class PlayerStore: ObservableObject {
     @Published var queue: [TrackItem] = []
     @Published var queueIndex: Int = 0
     @Published var queueVersion: UInt64 = 0
+    @Published private(set) var queueMix: QueueMix = .similar
+    @Published private(set) var loadingQueueMix = false
+    @Published private(set) var queueMixMessage: String?
     @Published var isPlaying: Bool = false
     @Published var isBuffering: Bool = false
     @Published var isResolving: Bool = false
@@ -114,6 +117,8 @@ final class PlayerStore: ObservableObject {
     private var translateTask: Task<Void, Never>?
     private var downloadTasks: [String: Task<Void, Never>] = [:]
     private var sleepTimerTask: Task<Void, Never>?
+    private var queueMixTask: Task<Void, Never>?
+    private var queueMixRequest = UUID()
     private var activePlaySeq: UInt64 = 0
     private var activePrepareToken: MixPrepareToken? = nil
     private var activePlan: AutoMixPlan? = nil
@@ -207,6 +212,8 @@ final class PlayerStore: ObservableObject {
 
         let loadedSettings = AppSettings.load(defaults: defaults)
         settings = loadedSettings
+        playerEngine.applyEqualizer(enabled: loadedSettings.eqEnabled, bands: loadedSettings.eqBandsMb,
+                                    bassBoost: loadedSettings.bassBoostStrength)
         artworkPalette = ArtworkPalette.base(platform: .YOUTUBE, preset: loadedSettings.themePreset)
         ytmSignedIn = ytm.isSignedIn
         spotifySignedIn = spotify.isSignedIn
@@ -320,6 +327,10 @@ final class PlayerStore: ObservableObject {
         }
         playerEngine.onError = { [weak self] msg in
             guard let self else { return }
+            if self.activeAudio?.sourceId == .MYSPOTI, self.activeSourceOverride == .AUTO, !self.isResolving {
+                self.playCurrent(seekToMsOnReady: self.positionMs, includeExtensions: false)
+                return
+            }
             self.cancelMixState()
             self.isBuffering = false
             self.isResolving = false
@@ -339,7 +350,8 @@ final class PlayerStore: ObservableObject {
         let remMs = max(durMs - posMs, 0)
 
         // Tail PCM scan (~30s before end) off main actor
-        if let active = activeAudio, !active.isHls, remMs <= 30_000, tailScanKey != active.url, let url = URL(string: active.url) {
+        if let active = activeAudio, !active.isHls, active.httpHeaders.isEmpty,
+           remMs <= 30_000, tailScanKey != active.url, let url = URL(string: active.url) {
             let key = active.url
             tailScanKey = key
             tailScanTask?.cancel()
@@ -413,7 +425,8 @@ final class PlayerStore: ObservableObject {
                 self.preparedLyrics = fetchedLyr
 
                 var headBeat: BeatAnalysis? = nil
-                if self.settings.transitionMode == .AUTOMIX, !stream.isHls, let url = URL(string: stream.url) {
+                if self.settings.transitionMode == .AUTOMIX, !stream.isHls, stream.httpHeaders.isEmpty,
+                   let url = URL(string: stream.url) {
                     headBeat = await AudioPcmAnalyzerActor.shared.analyzeHead(key: stream.url, url: url, isHls: stream.isHls)
                     if let headBeat {
                         self.cachedHeadSync[stream.url] = headBeat
@@ -440,6 +453,8 @@ final class PlayerStore: ObservableObject {
                     token: token,
                     url: streamUrl,
                     seekToMs: Int64(hint.entrySkipMs),
+                    isHls: stream.isHls,
+                    headers: stream.httpHeaders,
                     nextTrack: nextTrack
                 )
             } catch {
@@ -551,7 +566,12 @@ final class PlayerStore: ObservableObject {
             return
         }
         if settings.autoplay {
-            nextTrack()
+            if queueIndex + 1 < queue.count {
+                nextTrack()
+            } else {
+                isPlaying = false
+                remixQueue(playWhenReady: true)
+            }
         } else {
             isPlaying = false
             positionMs = 0
@@ -573,6 +593,11 @@ final class PlayerStore: ObservableObject {
         }
         if prev.normalizeVolume != next.normalizeVolume {
             playerEngine.applyVolume(normalize: next.normalizeVolume)
+        }
+        if prev.eqEnabled != next.eqEnabled || prev.eqBandsMb != next.eqBandsMb ||
+            prev.bassBoostStrength != next.bassBoostStrength {
+            playerEngine.applyEqualizer(enabled: next.eqEnabled, bands: next.eqBandsMb,
+                                        bassBoost: next.bassBoostStrength)
         }
         if prev.dynamicColor != next.dynamicColor || prev.themePreset != next.themePreset {
             artworkPalette = ArtworkPalette.base(platform: platform, preset: next.themePreset)
@@ -974,6 +999,7 @@ final class PlayerStore: ObservableObject {
         if mode == .SPOTIFY { recentSearchEntriesSp = updated } else { recentSearchEntriesYt = updated }
         nowPlayingOpen = true
         playQueue(tracks, startIndex: idx)
+        if tracks.count == 1 && settings.autoplay { remixQueue() }
     }
 
     func openSearchHit(_ card: CardItem) {
@@ -988,6 +1014,7 @@ final class PlayerStore: ObservableObject {
 
     func playQueue(_ tracks: [TrackItem], startIndex: Int = 0) {
         guard !tracks.isEmpty else { return }
+        cancelQueueMix()
         cancelMixState()
         queue = tracks
         queueIndex = min(max(startIndex, 0), tracks.count - 1)
@@ -997,6 +1024,66 @@ final class PlayerStore: ObservableObject {
 
     func playTrack(_ track: TrackItem) {
         playQueue([track], startIndex: 0)
+        if settings.autoplay { remixQueue() }
+    }
+
+    func remixQueue(_ mode: QueueMix? = nil, playWhenReady: Bool = false) {
+        guard let seed = currentTrack else { return }
+        if let mode { queueMix = mode }
+        cancelQueueMix()
+        let request = queueMixRequest
+        let revision = queueVersion
+        let mode = queueMix
+        let played = Array(queue.prefix(queueIndex + 1))
+        loadingQueueMix = true
+        queueMixTask = Task {
+            defer {
+                if queueMixRequest == request { loadingQueueMix = false }
+            }
+            var candidates: [TrackItem] = []
+            if mode == .similar || mode == .ai {
+                candidates = (try? await (seed.isSpotify ? spotify.radio(for: seed) : ytm.radio(for: seed))) ?? []
+            }
+            guard !Task.isCancelled, queueVersion == revision else { return }
+            if candidates.isEmpty || mode == .ai {
+                let query = mode.query(for: seed)
+                guard !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                    queueMixMessage = "Bài này thiếu thông tin để tạo hàng chờ theo chế độ đã chọn."
+                    return
+                }
+                let results = try? await (seed.isSpotify ? spotify.search(query) : ytm.search(query))
+                let cards: [CardItem]
+                switch mode {
+                case .album: cards = results?.albums ?? []
+                case .artist: cards = results?.artists ?? []
+                default: cards = []
+                }
+                if let card = cards.first(where: { $0.title.caseInsensitiveCompare(mode == .album ? (seed.album ?? "") : seed.artist) == .orderedSame }) {
+                    let detail = try? await (seed.isSpotify
+                        ? spotify.collection(id: card.id, kind: card.kind, fallbackTitle: card.title, fallbackThumb: card.thumb)
+                        : ytm.collection(browseId: card.id, kind: card.kind, fallbackTitle: card.title, fallbackThumb: card.thumb))
+                    candidates += detail?.tracks ?? []
+                }
+                candidates += results?.tracks ?? []
+            }
+            guard !Task.isCancelled, queueVersion == revision, currentTrack?.id == seed.id else { return }
+            let upcoming = mode.candidates(candidates, seed: seed, excluding: played)
+            guard !upcoming.isEmpty else {
+                queueMixMessage = "Không tìm thấy bài phù hợp để phối hàng chờ."
+                return
+            }
+            cancelMixState()
+            queue = played + upcoming
+            queueVersion &+= 1
+            if playWhenReady && settings.autoplay { nextTrack() }
+        }
+    }
+
+    private func cancelQueueMix() {
+        queueMixTask?.cancel()
+        queueMixRequest = UUID()
+        loadingQueueMix = false
+        queueMixMessage = nil
     }
 
     func switchActiveSource(_ sourceId: AudioSourceId) {
@@ -1026,7 +1113,8 @@ final class PlayerStore: ObservableObject {
         }
     }
 
-    private func playCurrent(sourceOverride: AudioSourceId = .AUTO, seekToMsOnReady: Int64 = 0) {
+    private func playCurrent(sourceOverride: AudioSourceId = .AUTO, seekToMsOnReady: Int64 = 0,
+                             includeExtensions: Bool = true) {
         guard let track = currentTrack else { return }
         activePlaySeq &+= 1
         let mySeq = activePlaySeq
@@ -1076,7 +1164,8 @@ final class PlayerStore: ObservableObject {
             }
 
             do {
-                let res = try await resolver.resolve(track: track, settings: settings, preferredSource: sourceOverride)
+                let res = try await resolver.resolve(track: track, settings: settings, preferredSource: sourceOverride,
+                                                     includeExtensions: includeExtensions)
                 guard !Task.isCancelled && activePlaySeq == mySeq && currentTrack?.id == track.id else { return }
                 let stream = res.selected
                 let dur = stream.durationMs > 0 ? stream.durationMs : fallbackDur
@@ -1100,6 +1189,8 @@ final class PlayerStore: ObservableObject {
                         seekToMs: seekToMsOnReady,
                         speed: settings.playbackSpeed,
                         normalizeVolume: settings.normalizeVolume,
+                        isHls: stream.isHls,
+                        headers: stream.httpHeaders,
                         track: track
                     )
                 } else {
@@ -1166,8 +1257,9 @@ final class PlayerStore: ObservableObject {
     }
 
     func nextTrack() {
-        cancelMixState()
         guard queueIndex + 1 < queue.count else { return }
+        cancelQueueMix()
+        cancelMixState()
         queueIndex += 1
         queueVersion &+= 1
         playCurrent()
@@ -1181,6 +1273,7 @@ final class PlayerStore: ObservableObject {
         }
         cancelMixState()
         guard queueIndex > 0 else { return }
+        cancelQueueMix()
         queueIndex -= 1
         queueVersion &+= 1
         playCurrent()
@@ -1303,6 +1396,42 @@ final class PlayerStore: ObservableObject {
     }
 
     // MARK: - Offline Downloads + Cancel Dialog
+
+    func playlists(on mode: PlatformMode) async -> [CardItem] {
+        if mode == .SPOTIFY { return (await spotify.library()).playlists }
+        return (await ytm.library()).playlists
+    }
+
+    func createPlaylist(title: String, on mode: PlatformMode, firstTrack: TrackItem?) async throws {
+        let title = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !title.isEmpty else { return }
+        if mode == .SPOTIFY {
+            let id = try await spotify.createPlaylist(title: title)
+            if let firstTrack {
+                do {
+                    try await spotify.addToPlaylist(id, track: firstTrack)
+                } catch {
+                    if platform == mode { loadLibrary() }
+                    throw NSError(domain: "Playlist", code: 1, userInfo: [
+                        NSLocalizedDescriptionKey: "Đã tạo playlist nhưng chưa thêm được bài. Hãy chọn playlist vừa tạo để thêm lại."
+                    ])
+                }
+            }
+        } else {
+            try await ytm.createPlaylist(title: title, firstTrack: firstTrack)
+        }
+        if platform == mode { loadLibrary() }
+        statusMessage = firstTrack == nil ? "Đã tạo playlist" : "Đã tạo playlist và thêm bài hát"
+    }
+
+    func addToPlaylist(_ playlist: CardItem, track: TrackItem) async throws {
+        if track.isSpotify {
+            try await spotify.addToPlaylist(playlist.id, track: track)
+        } else {
+            try await ytm.addToPlaylist(playlist, track: track)
+        }
+        statusMessage = "Đã thêm bài hát vào playlist"
+    }
 
     func downloadTrack(_ track: TrackItem) {
         if downloadProgress[track.id] != nil {

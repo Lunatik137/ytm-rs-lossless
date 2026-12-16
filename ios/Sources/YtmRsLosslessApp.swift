@@ -45,25 +45,7 @@ struct RootView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
 
-            VStack(spacing: 8) {
-                if let msg = store.statusMessage, !store.nowPlayingOpen {
-                    Text(msg)
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundColor(.white)
-                        .lineLimit(1)
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 8)
-                        .background(Capsule().fill(Color(hex: 0x1B2621).opacity(0.96)).overlay(Capsule().stroke(AppColors.spotifyGreen.opacity(0.4), lineWidth: 1)))
-                        .padding(.horizontal, 16)
-                }
-
-                if let cur = store.currentTrack {
-                    miniPlayerBar(track: cur, accent: accent)
-                        .padding(.horizontal, 12)
-                }
-
-                bottomNavBar(accent: accent)
-            }
+            bottomControls(accent: accent)
         }
         .fullScreenCover(isPresented: $store.nowPlayingOpen) {
             NowPlayingView(store: store)
@@ -105,6 +87,36 @@ struct RootView: View {
             if let t = store.cancelDownloadCandidate {
                 Text("Dừng tải xuống bài \"\(t.title)\"? Phần dữ liệu đang tải dở sẽ bị xoá.")
             }
+        }
+    }
+
+    @ViewBuilder
+    private func bottomControls(accent: Color) -> some View {
+        if #available(iOS 26, *) {
+            GlassEffectContainer(spacing: 6) { bottomControlStack(accent: accent) }
+        } else {
+            bottomControlStack(accent: accent)
+        }
+    }
+
+    private func bottomControlStack(accent: Color) -> some View {
+        VStack(spacing: 8) {
+            if let msg = store.statusMessage, !store.nowPlayingOpen {
+                Text(msg)
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundColor(.white)
+                    .lineLimit(1)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .playerGlass(cornerRadius: 20)
+                    .padding(.horizontal, 16)
+            }
+            if let cur = store.currentTrack {
+                miniPlayerBar(track: cur, accent: accent)
+                    .padding(.horizontal, 12)
+            }
+
+            bottomNavBar(accent: accent)
         }
     }
 
@@ -165,12 +177,8 @@ struct RootView: View {
             }
             .frame(height: 2.5)
         }
-        .background(
-            RoundedRectangle(cornerRadius: 14)
-                .fill(store.artworkPalette.primary.opacity(0.55))
-                .background(RoundedRectangle(cornerRadius: 14).fill(Color(hex: 0x12141A).opacity(0.92)))
-        )
         .clipShape(RoundedRectangle(cornerRadius: 14))
+        .playerGlass(cornerRadius: 14, tint: store.artworkPalette.primary.opacity(0.22), interactive: true)
         .contentShape(Rectangle())
         .onTapGesture {
             store.nowPlayingOpen = true
@@ -200,8 +208,10 @@ struct RootView: View {
             }
         }
         .padding(.horizontal, 8)
+        .padding(.vertical, 3)
+        .playerGlass(cornerRadius: 27)
+        .padding(.horizontal, 12)
         .padding(.bottom, 2)
-        .background(Color(hex: 0x0A0B0F).opacity(0.96).ignoresSafeArea(edges: .bottom))
     }
 }
 

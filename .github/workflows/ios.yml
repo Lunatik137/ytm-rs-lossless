@@ -12,9 +12,12 @@ concurrency:
 
 jobs:
   build-ios-ipa:
-    runs-on: macos-15
+    runs-on: macos-26
     steps:
       - uses: actions/checkout@v4
+
+      - name: Build MySpoti for device and simulator
+        run: bash ios/MySpotiCore/build-ios.sh
 
       - name: Generate Xcode Project (XcodeGen)
         working-directory: ios
@@ -76,7 +79,8 @@ jobs:
       - name: Package Unsigned IPA
         working-directory: ios
         run: |
-          VER="$(sed -nE 's/.*MARKETING_VERSION:\s*"([^"]+)".*/\1/p' project.yml | head -n1)"
+          VER="$(sed -nE 's/.*MARKETING_VERSION:[[:space:]]*"([^"]+)".*/\1/p' project.yml | head -n1)"
+          test -n "$VER"
           mkdir -p build/ipa/Payload ../dist
           cp -R build/Build/Products/Release-iphoneos/YtmRsLossless.app build/ipa/Payload/
           (cd build/ipa && zip -qry "../../../dist/Spotube-${VER}-ios-unsigned.ipa" Payload)

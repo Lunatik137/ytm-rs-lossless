@@ -240,6 +240,40 @@ final class YtmEngine {
         )
     }
 
+    func createPlaylist(title: String, firstTrack: TrackItem?) async throws {
+        guard isSignedIn else { throw URLError(.userAuthenticationRequired) }
+        var body: [String: Any] = ["title": title, "description": "", "privacyStatus": "PRIVATE"]
+        if let firstTrack {
+            body["videoIds"] = [firstTrack.id.hasPrefix("yt:") ? String(firstTrack.id.dropFirst(3)) : firstTrack.id]
+        }
+        let response = try await callWebRemix("playlist/create", body: body)
+        guard JsonSafe.string(response["playlistId"])?.isEmpty == false else {
+            throw URLError(.badServerResponse)
+        }
+    }
+
+    func addToPlaylist(_ playlist: CardItem, track: TrackItem) async throws {
+        guard isSignedIn else { throw URLError(.userAuthenticationRequired) }
+        let videoId = track.id.hasPrefix("yt:") ? String(track.id.dropFirst(3)) : track.id
+        let playlistId = playlist.id.hasPrefix("VL") ? String(playlist.id.dropFirst(2)) : playlist.id
+        let response = try await callWebRemix("browse/edit_playlist", body: [
+            "playlistId": playlistId,
+            "actions": [["action": "ACTION_ADD_VIDEO", "addedVideoId": videoId,
+                         "dedupeOption": "DEDUPE_OPTION_DROP_DUPLICATE"]]
+        ])
+        guard JsonSafe.string(response["status"]) == "STATUS_SUCCEEDED" else {
+            throw URLError(.badServerResponse)
+        }
+    }
+
+    func radio(for track: TrackItem) async throws -> [TrackItem] {
+        let id = track.id.hasPrefix("yt:") ? String(track.id.dropFirst(3)) : track.id
+        let response = try await callWebRemix("next", body: ["videoId": id, "playlistId": "RDAMVM" + id])
+        var tracks: [TrackItem] = []
+        collectAllTracks(response, into: &tracks)
+        return deduplicateTracks(tracks, limit: 40)
+    }
+
     func setLiked(videoId: String, like: Bool) async -> Bool {
         guard isSignedIn else { return false }
         let cleanId = (videoId.hasPrefix("yt:") ? String(videoId.dropFirst(3)) : videoId)
@@ -565,6 +599,16 @@ final class YtmEngine {
             if let r = JsonSafe.dict(dict["musicResponsiveListItemRenderer"]),
                let tr = parseResponsiveItem(r)?.0 {
                 out.append(tr)
+            }
+            if let panel = JsonSafe.dict(dict["playlistPanelVideoRenderer"]),
+               let videoId = JsonSafe.string(panel["videoId"]) {
+                let title = runsText(panel["title"])
+                if !title.isEmpty {
+                    out.append(TrackItem(id: videoId, title: title,
+                                         artist: cleanArtistSub(runsText(panel["longBylineText"])),
+                                         thumb: findFirstThumb(panel["thumbnail"] ?? panel),
+                                         durationSec: parseDurationFromSub(runsText(panel["lengthText"]))))
+                }
             }
             for v in dict.values { collectAllTracks(v, into: &out) }
         } else if let arr = JsonSafe.array(el) {

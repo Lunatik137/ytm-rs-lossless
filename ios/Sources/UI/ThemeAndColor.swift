@@ -1,4 +1,18 @@
 import SwiftUI
+
+extension View {
+    @ViewBuilder
+    func playerGlass(cornerRadius: CGFloat, tint: Color? = nil, interactive: Bool = false) -> some View {
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        if #available(iOS 26, *) {
+            let glass = tint.map { Glass.regular.tint($0) } ?? .regular
+            self.glassEffect(interactive ? glass.interactive() : glass, in: shape)
+        } else {
+            self.background(.regularMaterial, in: shape)
+                .background(tint ?? .clear, in: shape)
+        }
+    }
+}
 import UIKit
 
 enum AppColors {

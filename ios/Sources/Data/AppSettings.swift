@@ -99,6 +99,7 @@ struct AppSettings: Codable, Hashable {
     var lyricsWordWave: Bool = true
     var lyricsOffsetMs: Int = 0
     var lyricsTranslateLang: String = "off"
+    var lyricsRomanized = false
 
     // 4. Look & Feel - Themes & Appearance
     var dynamicColor: Bool = true
@@ -113,14 +114,35 @@ struct AppSettings: Codable, Hashable {
     var sourceNetease: Bool = true
     var sourceQqMusic: Bool = true
     var sourceJiosaavn: Bool = true
+    var preferredSourceOrder: [AudioSourceId] = []
+
+    static let builtInSources: [AudioSourceId] = [.QOBUZ_HIRES, .MONOCHROME, .NETEASE, .QQ_MUSIC, .JIOSAAVN]
+
+    var orderedSources: [AudioSourceId] {
+        var seen = Set<AudioSourceId>()
+        return (preferredSourceOrder + Self.builtInSources).filter {
+            Self.builtInSources.contains($0) && seen.insert($0).inserted
+        }
+    }
+
+    func isSourceEnabled(_ source: AudioSourceId) -> Bool {
+        switch source {
+        case .QOBUZ_HIRES: return sourceQobuzHiRes
+        case .MONOCHROME: return sourceMonochrome
+        case .NETEASE: return sourceNetease
+        case .QQ_MUSIC: return sourceQqMusic
+        case .JIOSAAVN: return sourceJiosaavn
+        default: return true
+        }
+    }
 
     enum CodingKeys: String, CodingKey {
         case qualityMode, autoplay, playbackSpeed, transitionMode, crossfadeDurationSec
         case normalizeVolume, eqEnabled, eqPreset, eqBandsMb, bassBoostStrength
         case lyricsTextScale, lyricsBold, lyricsCentered, lyricsGlow, lyricsDimDistant
-        case lyricsBlurDistant, lyricsWordWave, lyricsOffsetMs, lyricsTranslateLang
+        case lyricsBlurDistant, lyricsWordWave, lyricsOffsetMs, lyricsTranslateLang, lyricsRomanized
         case dynamicColor, kawarpMesh, themePreset, showQualityBadge, keepScreenOnLyrics
-        case sourceQobuzHiRes, sourceMonochrome, sourceNetease, sourceQqMusic, sourceJiosaavn
+        case sourceQobuzHiRes, sourceMonochrome, sourceNetease, sourceQqMusic, sourceJiosaavn, preferredSourceOrder
     }
 
     func clamped() -> AppSettings {
@@ -177,6 +199,7 @@ extension AppSettings {
         lyricsWordWave = try c.decodeIfPresent(Bool.self, forKey: .lyricsWordWave) ?? true
         lyricsOffsetMs = try c.decodeIfPresent(Int.self, forKey: .lyricsOffsetMs) ?? 0
         lyricsTranslateLang = try c.decodeIfPresent(String.self, forKey: .lyricsTranslateLang) ?? "off"
+        lyricsRomanized = try c.decodeIfPresent(Bool.self, forKey: .lyricsRomanized) ?? false
         dynamicColor = try c.decodeIfPresent(Bool.self, forKey: .dynamicColor) ?? true
         kawarpMesh = try c.decodeIfPresent(Bool.self, forKey: .kawarpMesh) ?? true
         themePreset = try c.decodeIfPresent(ThemePreset.self, forKey: .themePreset) ?? .KAWARP
@@ -187,5 +210,6 @@ extension AppSettings {
         sourceNetease = try c.decodeIfPresent(Bool.self, forKey: .sourceNetease) ?? true
         sourceQqMusic = try c.decodeIfPresent(Bool.self, forKey: .sourceQqMusic) ?? true
         sourceJiosaavn = try c.decodeIfPresent(Bool.self, forKey: .sourceJiosaavn) ?? true
+        preferredSourceOrder = (try? c.decode([AudioSourceId].self, forKey: .preferredSourceOrder)) ?? []
     }
 }

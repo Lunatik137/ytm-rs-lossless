@@ -20,7 +20,7 @@ struct TopPlatformHeader: View {
                 platformTabButton("Spotify", target: .SPOTIFY, active: store.platform == .SPOTIFY, color: AppColors.spotifyGreen)
             }
             .padding(3)
-            .background(Capsule().fill(Color.white.opacity(0.08)))
+            .playerGlass(cornerRadius: 20, interactive: true)
 
             Spacer()
 
@@ -490,6 +490,7 @@ struct SearchScreen: View {
 
 struct LibraryScreen: View {
     @ObservedObject var store: PlayerStore
+    @State private var creatingPlaylist = false
 
     var body: some View {
         let accent = store.accentColor
@@ -497,6 +498,16 @@ struct LibraryScreen: View {
 
         ScrollView(showsIndicators: false) {
             LazyVStack(alignment: .leading, spacing: 10) {
+                if signedIn {
+                    Button { creatingPlaylist = true } label: {
+                        Label("Tạo playlist", systemImage: "plus")
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 9)
+                            .playerGlass(cornerRadius: 18, interactive: true)
+                    }
+                    .buttonStyle(.plain)
+                    .padding(.horizontal, 16)
+                }
                 if !signedIn {
                     HStack(spacing: 12) {
                         VStack(alignment: .leading, spacing: 3) {
@@ -611,6 +622,9 @@ struct LibraryScreen: View {
             }
             .padding(.top, 6)
             .padding(.bottom, 150)
+        }
+        .sheet(isPresented: $creatingPlaylist) {
+            PlaylistEditorSheet(store: store, platform: store.platform)
         }
     }
 }
