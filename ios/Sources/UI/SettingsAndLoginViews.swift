@@ -378,6 +378,16 @@ private struct SettingsDetailView: View {
                         }
 
                     case "appearance":
+                        if #available(iOS 26, *) {
+                            toggleTile(
+                                "Liquid Glass cho thanh điều hướng",
+                                "Tắt để dùng nền chuyển sắc tối",
+                                isOn: s.navigationLiquidGlass,
+                                accent: accent
+                            ) { enabled in
+                                store.updateSettings { $0.navigationLiquidGlass = enabled }
+                            }
+                        }
                         toggleTile("Hiện badge chất lượng trên Mini-Player", "Hiển thị FLAC 24b / HQ 320k / AAC", isOn: s.showQualityBadge, accent: accent) { v in
                             store.updateSettings { $0.showQualityBadge = v }
                         }

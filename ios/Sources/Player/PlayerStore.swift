@@ -4,7 +4,7 @@ import UIKit
 
 @MainActor
 final class PlayerStore: ObservableObject {
-    @Published var platform: PlatformMode = .YOUTUBE
+    @Published var platform: PlatformMode = .SPOTIFY
     @Published var tab: MainTab = .HOME
     @Published var loadingHome: Bool = false
     @Published var loadingLibrary: Bool = false
@@ -14,7 +14,7 @@ final class PlayerStore: ObservableObject {
     @Published var statusMessage: String? = nil
 
     @Published var settings: AppSettings = AppSettings()
-    @Published var artworkPalette: ArtworkPalette = ArtworkPalette.base(platform: .YOUTUBE, preset: .KAWARP)
+    @Published var artworkPalette: ArtworkPalette = ArtworkPalette.base(platform: .SPOTIFY, preset: .KAWARP)
 
     @Published var ytmSignedIn: Bool = false
     @Published var spotifySignedIn: Bool = false
@@ -217,7 +217,7 @@ final class PlayerStore: ObservableObject {
         settings = loadedSettings
         playerEngine.applyEqualizer(enabled: loadedSettings.eqEnabled, bands: loadedSettings.eqBandsMb,
                                     bassBoost: loadedSettings.bassBoostStrength)
-        artworkPalette = ArtworkPalette.base(platform: .YOUTUBE, preset: loadedSettings.themePreset)
+        artworkPalette = ArtworkPalette.base(platform: platform, preset: loadedSettings.themePreset)
         ytmSignedIn = ytm.isSignedIn
         spotifySignedIn = spotify.isSignedIn
 

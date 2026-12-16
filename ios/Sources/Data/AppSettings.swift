@@ -105,6 +105,7 @@ struct AppSettings: Codable, Hashable {
     var dynamicColor: Bool = true
     var kawarpMesh: Bool = true
     var themePreset: ThemePreset = .KAWARP
+    var navigationLiquidGlass: Bool = true
     var showQualityBadge: Bool = true
     var keepScreenOnLyrics: Bool = true
 
@@ -141,7 +142,7 @@ struct AppSettings: Codable, Hashable {
         case normalizeVolume, eqEnabled, eqPreset, eqBandsMb, bassBoostStrength
         case lyricsTextScale, lyricsBold, lyricsCentered, lyricsGlow, lyricsDimDistant
         case lyricsBlurDistant, lyricsWordWave, lyricsOffsetMs, lyricsTranslateLang, lyricsRomanized
-        case dynamicColor, kawarpMesh, themePreset, showQualityBadge, keepScreenOnLyrics
+        case dynamicColor, kawarpMesh, themePreset, navigationLiquidGlass, showQualityBadge, keepScreenOnLyrics
         case sourceQobuzHiRes, sourceMonochrome, sourceNetease, sourceQqMusic, sourceJiosaavn, preferredSourceOrder
     }
 
@@ -203,6 +204,7 @@ extension AppSettings {
         dynamicColor = try c.decodeIfPresent(Bool.self, forKey: .dynamicColor) ?? true
         kawarpMesh = try c.decodeIfPresent(Bool.self, forKey: .kawarpMesh) ?? true
         themePreset = try c.decodeIfPresent(ThemePreset.self, forKey: .themePreset) ?? .KAWARP
+        navigationLiquidGlass = try c.decodeIfPresent(Bool.self, forKey: .navigationLiquidGlass) ?? true
         showQualityBadge = try c.decodeIfPresent(Bool.self, forKey: .showQualityBadge) ?? true
         keepScreenOnLyrics = try c.decodeIfPresent(Bool.self, forKey: .keepScreenOnLyrics) ?? true
         sourceQobuzHiRes = try c.decodeIfPresent(Bool.self, forKey: .sourceQobuzHiRes) ?? true

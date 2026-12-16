@@ -2,7 +2,7 @@ import XCTest
 @testable import YtmRsLossless
 
 final class CoreLogicTests: XCTestCase {
-    func testLyricsPreviewStartsAtCurrentLineAndSkipsInstrumentals() {
+    func testKaraokeSelectsCurrentLineForTimedLyricsIncludingInstrumentals() {
         let lyrics = LyricsResponse(lines: [
             LyricLine(startMs: 1_000, text: "First"),
             LyricLine(startMs: 2_000, text: "♪", instrumental: true),
@@ -11,15 +11,27 @@ final class CoreLogicTests: XCTestCase {
             LyricLine(startMs: 5_000, text: "Fourth"),
             LyricLine(startMs: 6_000, text: "Fifth")
         ])
-        XCTAssertEqual(lyrics.preview(at: 0), ["First", "Second", "Third", "Fourth"])
-        XCTAssertEqual(lyrics.preview(at: 3_500), ["Second", "Third", "Fourth", "Fifth"])
-        XCTAssertEqual(lyrics.preview(at: 7_000), ["Fifth"])
+        XCTAssertNil(lyrics.activeLineIndex(at: 0))
+        XCTAssertEqual(lyrics.activeLineIndex(at: 2_000), 1)
+        XCTAssertEqual(lyrics.activeLineIndex(at: 3_500), 2)
+        XCTAssertEqual(lyrics.activeLineIndex(at: 7_000), 5)
     }
 
     func testLyricsPreviewFallsBackToNonEmptyPlainLines() {
         let lyrics = LyricsResponse(plain: "  First\n\n Second\r\nThird\nFourth\nFifth")
-        XCTAssertEqual(lyrics.preview(at: 60_000), ["First", "Second", "Third", "Fourth"])
-        XCTAssertTrue(LyricsResponse().preview(at: 0).isEmpty)
+        XCTAssertEqual(lyrics.plainPreviewLines, ["First", "Second", "Third", "Fourth"])
+        XCTAssertTrue(LyricsResponse().plainPreviewLines.isEmpty)
+    }
+
+    func testNavigationGlassDefaultsOnAndRemembersExplicitOff() throws {
+        let decoder = JSONDecoder()
+        let legacy = try decoder.decode(AppSettings.self, from: Data("{}".utf8))
+        XCTAssertTrue(legacy.navigationLiquidGlass)
+
+        var settings = AppSettings()
+        settings.navigationLiquidGlass = false
+        let saved = try JSONEncoder().encode(settings)
+        XCTAssertFalse(try decoder.decode(AppSettings.self, from: saved).navigationLiquidGlass)
     }
 
     func testMySpotiBridgeLoadsTheBundledStoreCatalog() async throws {

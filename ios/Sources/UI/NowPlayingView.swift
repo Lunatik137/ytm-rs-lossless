@@ -4,6 +4,7 @@ import UIKit
 struct NowPlayingView: View {
     @ObservedObject var store: PlayerStore
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Namespace private var navigationSelection
     @State private var innerTab: NowPlayingInnerTab = .PLAYER
     @State private var draggingFraction: Double? = nil
     @State private var showSleepSheet: Bool = false
@@ -35,8 +36,9 @@ struct NowPlayingView: View {
                 }
                 .tabViewStyle(.page(indexDisplayMode: .never))
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-
-                bottomTabs(accent: accent)
+                .safeAreaInset(edge: .bottom, spacing: 0) {
+                    bottomTabs(palette: activePalette)
+                }
             }
         }
         .preferredColorScheme(.dark)
@@ -334,10 +336,8 @@ struct NowPlayingView: View {
                     }
                 }
 
-                let previewPosition = max(store.positionMs + Int64(store.settings.lyricsOffsetMs), 0)
-                let preview = store.lyrics.preview(at: previewPosition)
-                if !preview.isEmpty {
-                    lyricsPreview(preview, palette: palette)
+                if !store.lyrics.lines.isEmpty || !store.lyrics.plainPreviewLines.isEmpty {
+                    lyricsPreview(palette: palette)
                         .padding(.horizontal, 16)
                 }
             }
@@ -345,18 +345,15 @@ struct NowPlayingView: View {
         }
     }
 
-    private func lyricsPreview(_ lines: [String], palette: ArtworkPalette) -> some View {
+    private func lyricsPreview(palette: ArtworkPalette) -> some View {
         VStack(alignment: .leading, spacing: 12) {
             Label("Xem trước lời bài hát", systemImage: "text.quote")
                 .font(.subheadline.weight(.semibold))
                 .accessibilityAddTraits(.isHeader)
 
-            ForEach(Array(lines.enumerated()), id: \.offset) { index, line in
-                Text(line)
-                    .font(.title3.weight(index == 0 ? .bold : .semibold))
-                    .foregroundStyle(.white.opacity(index == 0 ? 1 : 0.75))
-                    .fixedSize(horizontal: false, vertical: true)
-            }
+            KaraokeLyricsView(store: store, compact: true)
+                .id(store.currentTrack?.id)
+                .allowsHitTesting(false)
 
             Button {
                 openPlayerTab(.LYRICS)
@@ -383,11 +380,6 @@ struct NowPlayingView: View {
                     )
                 )
         }
-        .overlay {
-            RoundedRectangle(cornerRadius: 20)
-                .strokeBorder(Color.white.opacity(0.12))
-                .allowsHitTesting(false)
-        }
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.25), value: palette)
     }
 
@@ -404,7 +396,9 @@ struct NowPlayingView: View {
     }
 
     private func upNextBody(accent: Color) -> some View {
-        VStack(spacing: 0) {
+        let autoMixEnabled = store.settings.transitionMode == .AUTOMIX
+
+        return VStack(spacing: 0) {
             HStack(spacing: 12) {
                 Text("Tiếp theo (\(store.queue.count))")
                     .font(.system(size: 17, weight: .bold))
@@ -421,14 +415,25 @@ struct NowPlayingView: View {
                         .foregroundColor(store.repeatOne ? accent : .white.opacity(0.65))
                 }
                 Button { store.toggleAutoMixFromUpNext() } label: {
-                    let amOn = store.settings.transitionMode == .AUTOMIX
-                    Text("AutoMix")
+                    Text(autoMixEnabled ? "AutoMix · Bật" : "AutoMix · Tắt")
                         .font(.system(size: 12, weight: .semibold))
-                        .foregroundColor(.white)
-                        .padding(.horizontal, 11)
-                        .padding(.vertical, 5)
-                        .background(Capsule().fill(amOn ? accent.opacity(0.32) : Color.white.opacity(0.12)))
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .foregroundColor(autoMixEnabled ? .white : AppColors.textSecondary)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(autoMixEnabled ? accent.opacity(0.32) : Color.white.opacity(0.08), in: Capsule())
+                        .overlay {
+                            Capsule()
+                                .strokeBorder(Color.white.opacity(autoMixEnabled ? 0.72 : 0), lineWidth: 1)
+                                .allowsHitTesting(false)
+                        }
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
                 }
+                .buttonStyle(.plain)
+                .accessibilityLabel("AutoMix")
+                .accessibilityValue(Text(autoMixEnabled ? "Đang bật" : "Đang tắt"))
             }
             .padding(.horizontal, 20)
             .padding(.vertical, 10)
@@ -496,30 +501,37 @@ struct NowPlayingView: View {
         }
     }
 
-    private func bottomTabs(accent: Color) -> some View {
-        HStack {
+    private func bottomTabs(palette: ArtworkPalette) -> some View {
+        let glassEnabled = store.settings.navigationLiquidGlass
+
+        return HStack(spacing: 0) {
             ForEach(NowPlayingInnerTab.allCases, id: \.self) { t in
+                let selected = innerTab == t
                 Button {
                     openPlayerTab(t)
                 } label: {
-                    VStack(spacing: 4) {
+                    VStack(spacing: 5) {
                         Text(t.rawValue)
-                            .font(.system(size: 12, weight: innerTab == t ? .bold : .medium))
-                            .foregroundColor(innerTab == t ? .white : AppColors.textSecondary)
-                        Rectangle()
-                            .fill(innerTab == t ? accent : Color.clear)
-                            .frame(width: 28, height: 2.5)
-                            .cornerRadius(2)
+                            .font(.system(size: 12, weight: selected ? .bold : .medium))
+                            .foregroundColor(selected ? .white : AppColors.textSecondary)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.8)
+                        Capsule()
+                            .fill(selected ? palette.accent : Color.clear)
+                            .frame(width: 22, height: 2)
                     }
                     .frame(maxWidth: .infinity)
-                    .padding(.vertical, 10)
+                    .frame(minHeight: 44)
+                    .navigationSelection(selected, glassEnabled: glassEnabled, accent: palette.accent, namespace: navigationSelection)
+                    .contentShape(Rectangle())
                 }
+                .buttonStyle(.plain)
+                .accessibilityAddTraits(selected ? .isSelected : [])
             }
         }
-        .padding(.horizontal, 12)
-        .playerGlass(cornerRadius: 24)
-        .padding(.horizontal, 16)
-        .padding(.bottom, 6)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 4)
+        .navigationDock(base: palette.darkBase, glassEnabled: glassEnabled)
     }
 
     private func sleepTimerSheet(accent: Color) -> some View {

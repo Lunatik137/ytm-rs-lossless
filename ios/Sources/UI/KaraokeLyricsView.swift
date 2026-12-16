@@ -66,6 +66,8 @@ struct WordFlowLayout: Layout {
 
 struct KaraokeLyricsView: View {
     @ObservedObject var store: PlayerStore
+    var compact = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var userScrolledAway: Bool = false
     @State private var romanizedLines: [String: String] = [:]
 
@@ -75,55 +77,20 @@ struct KaraokeLyricsView: View {
         let effectivePosMs = max(store.positionMs + Int64(settings.lyricsOffsetMs), 0)
 
         VStack(spacing: 0) {
-            HStack {
-                Text(lyricsSourceTitle(lyrics))
-                    .font(.system(size: 13.5, weight: .semibold))
-                    .foregroundColor(.white.opacity(0.88))
-                    .lineLimit(1)
-                Spacer()
-                if store.translatingLyrics {
-                    HStack(spacing: 6) {
-                        ProgressView().tint(store.accentColor).scaleEffect(0.75)
-                        Text("Đang dịch...")
-                            .font(.system(size: 12))
-                            .foregroundColor(AppColors.textSecondary)
-                    }
-                }
+            if !compact {
+                header(lyrics)
             }
-            .padding(.horizontal, 20)
-            .padding(.top, 8)
-            .padding(.bottom, 4)
 
             if lyrics.lines.isEmpty {
-                ScrollView {
-                    if let plain = lyrics.plain, !plain.isEmpty {
-                        Text(plain)
-                            .font(.system(size: 18 * CGFloat(settings.lyricsTextScale), weight: settings.lyricsBold ? .semibold : .regular))
-                            .foregroundColor(.white.opacity(0.88))
-                            .multilineTextAlignment(settings.lyricsCentered ? .center : .leading)
-                            .frame(maxWidth: .infinity, alignment: settings.lyricsCentered ? .center : .leading)
-                            .padding(.horizontal, 24)
-                            .padding(.vertical, 24)
-                    } else {
-                        VStack(spacing: 12) {
-                            Image(systemName: "text.quote")
-                                .font(.system(size: 40))
-                                .foregroundColor(AppColors.textSecondary.opacity(0.6))
-                            Text("Chưa có lời cho bài hát này")
-                                .font(.system(size: 15))
-                                .foregroundColor(AppColors.textSecondary)
-                        }
-                        .frame(maxWidth: .infinity)
-                        .padding(.top, 96)
-                    }
-                }
+                plainLyrics(lyrics, settings: settings)
             } else {
-                let activeIdx = resolveActiveIndex(lines: lyrics.lines, posMs: effectivePosMs)
+                let activeIdx = lyrics.activeLineIndex(at: effectivePosMs) ?? -1
+                let scrollAnchor = compact ? UnitPoint(x: 0.5, y: 0.12) : .center
                 ScrollViewReader { proxy in
                     ZStack(alignment: .bottom) {
                         ScrollView(showsIndicators: false) {
                             LazyVStack(alignment: settings.lyricsCentered ? .center : .leading, spacing: 14) {
-                                Color.clear.frame(height: 56)
+                                Color.clear.frame(height: compact ? 4 : 56)
                                 ForEach(Array(lyrics.lines.enumerated()), id: \.offset) { idx, line in
                                     lyricLineView(
                                         line: line,
@@ -140,9 +107,9 @@ struct KaraokeLyricsView: View {
                                         store.seekToMs(line.startMs)
                                     }
                                 }
-                                Color.clear.frame(height: 110)
+                                Color.clear.frame(height: compact ? 164 : 110)
                             }
-                            .padding(.horizontal, 20)
+                            .padding(.horizontal, compact ? 0 : 20)
                         }
                         .simultaneousGesture(
                             DragGesture().onChanged { _ in
@@ -150,15 +117,18 @@ struct KaraokeLyricsView: View {
                             }
                         )
                         .onChange(of: activeIdx) { newIdx in
-                            guard !userScrolledAway, newIdx >= 0 else { return }
-                            withAnimation(.spring(response: 0.52, dampingFraction: 0.88)) {
-                                proxy.scrollTo(newIdx, anchor: .center)
+                            guard !userScrolledAway, newIdx >= 0 || compact else { return }
+                            withAnimation(reduceMotion ? nil : .spring(response: 0.52, dampingFraction: 0.88)) {
+                                proxy.scrollTo(max(newIdx, 0), anchor: scrollAnchor)
                             }
+                        }
+                        .onAppear {
+                            if compact { proxy.scrollTo(max(activeIdx, 0), anchor: scrollAnchor) }
                         }
                         .mask(
                             LinearGradient(
                                 stops: [
-                                    .init(color: .clear, location: 0.0),
+                                    .init(color: compact ? .black : .clear, location: 0.0),
                                     .init(color: .black, location: 0.08),
                                     .init(color: .black, location: 0.88),
                                     .init(color: .clear, location: 1.0)
@@ -168,10 +138,10 @@ struct KaraokeLyricsView: View {
                             )
                         )
 
-                        if userScrolledAway && activeIdx >= 0 {
+                        if !compact && userScrolledAway && activeIdx >= 0 {
                             Button {
                                 userScrolledAway = false
-                                withAnimation(.spring(response: 0.48, dampingFraction: 0.88)) {
+                                withAnimation(reduceMotion ? nil : .spring(response: 0.48, dampingFraction: 0.88)) {
                                     proxy.scrollTo(activeIdx, anchor: .center)
                                 }
                             } label: {
@@ -189,11 +159,14 @@ struct KaraokeLyricsView: View {
                         }
                     }
                 }
+                .frame(height: compact ? 164 : nil)
             }
 
-            lyricsControlStrip
-                .padding(.horizontal, 16)
-                .padding(.vertical, 8)
+            if !compact {
+                lyricsControlStrip
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 8)
+            }
         }
         .task(id: settings.lyricsRomanized ? lyrics.lines.map(\.text) : []) {
             var lines: [String: String] = [:]
@@ -207,6 +180,60 @@ struct KaraokeLyricsView: View {
             }
             romanizedLines = lines
         }
+    }
+
+    private func header(_ lyrics: LyricsResponse) -> some View {
+        HStack {
+            Text(lyricsSourceTitle(lyrics))
+                .font(.system(size: 13.5, weight: .semibold))
+                .foregroundColor(.white.opacity(0.88))
+                .lineLimit(1)
+            Spacer()
+            if store.translatingLyrics {
+                HStack(spacing: 6) {
+                    ProgressView().tint(store.accentColor).scaleEffect(0.75)
+                    Text("?ang d?ch?")
+                        .font(.system(size: 12))
+                        .foregroundColor(AppColors.textSecondary)
+                }
+            }
+        }
+        .padding(.horizontal, 20)
+        .padding(.top, 8)
+        .padding(.bottom, 4)
+    }
+
+    @ViewBuilder
+    private func plainLyrics(_ lyrics: LyricsResponse, settings: AppSettings) -> some View {
+        if compact {
+            plainLyricText(lyrics.plainPreviewLines.joined(separator: "\n"), settings: settings)
+        } else {
+            ScrollView {
+                if let plain = lyrics.plain, !plain.isEmpty {
+                    plainLyricText(plain, settings: settings)
+                        .padding(24)
+                } else {
+                    VStack(spacing: 12) {
+                        Image(systemName: "text.quote")
+                            .font(.system(size: 40))
+                            .foregroundColor(AppColors.textSecondary.opacity(0.6))
+                        Text("Ch?a c? l?i cho b?i h?t n?y")
+                            .font(.system(size: 15))
+                            .foregroundColor(AppColors.textSecondary)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.top, 96)
+                }
+            }
+        }
+    }
+
+    private func plainLyricText(_ text: String, settings: AppSettings) -> some View {
+        Text(text)
+            .font(.system(size: 18 * CGFloat(settings.lyricsTextScale), weight: settings.lyricsBold ? .semibold : .regular))
+            .foregroundColor(.white.opacity(0.88))
+            .multilineTextAlignment(settings.lyricsCentered ? .center : .leading)
+            .frame(maxWidth: .infinity, alignment: settings.lyricsCentered ? .center : .leading)
     }
 
     @ViewBuilder
@@ -294,7 +321,7 @@ struct KaraokeLyricsView: View {
             .scaleEffect(isActive ? 1.0 : 0.91, anchor: settings.lyricsCentered ? .center : .leading)
             .opacity(lineOpacity)
             .blur(radius: blurRadius)
-            .animation(.interpolatingSpring(stiffness: 190, damping: 24), value: activeIdx)
+            .animation(reduceMotion ? nil : .interpolatingSpring(stiffness: 190, damping: 24), value: activeIdx)
         }
     }
 
@@ -380,13 +407,6 @@ struct KaraokeLyricsView: View {
         return "Lời bài hát · \(src)"
     }
 
-    private func resolveActiveIndex(lines: [LyricLine], posMs: Int64) -> Int {
-        var found = -1
-        for (i, l) in lines.enumerated() {
-            if l.startMs <= posMs { found = i } else { break }
-        }
-        return found
-    }
 }
 
 private func buildInlineDisplayWords(_ line: LyricLine) -> [(word: LyricWord, shown: String)] {
