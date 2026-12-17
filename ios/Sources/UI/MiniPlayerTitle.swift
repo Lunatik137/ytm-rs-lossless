@@ -4,8 +4,11 @@ import UIKit
 struct MiniPlayerTitle: View {
     let title: String
     let manualDrag: CGFloat?
+    let active: Bool
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.scenePhase) private var scenePhase
     @State private var playhead = Date()
+    @State private var suspendedAt: Date?
     @State private var resumePhase: Double = 0
     @State private var scrubOrigin: CGFloat?
     private let pause: Double = 1.65
@@ -17,8 +20,8 @@ struct MiniPlayerTitle: View {
             if reduceMotion || overflow < 1 {
                 titleText.frame(maxWidth: .infinity, alignment: .leading)
             } else {
-                TimelineView(.animation(paused: manualDrag != nil)) { timeline in
-                    let automatic = titleOffset(at: timeline.date, overflow: overflow)
+                TimelineView(.animation(paused: manualDrag != nil || !animatesTitle)) { timeline in
+                    let automatic = titleOffset(at: suspendedAt ?? timeline.date, overflow: overflow)
                     let offset = manualDrag.map { scrubbedOffset(from: scrubOrigin ?? automatic, drag: $0, overflow: overflow) }
                         ?? automatic
                     titleText
@@ -40,7 +43,17 @@ struct MiniPlayerTitle: View {
             }
         }
         .frame(height: 19)
+        .onChange(of: animatesTitle) { animating in
+            if animating, let suspendedAt {
+                playhead = playhead.addingTimeInterval(Date().timeIntervalSince(suspendedAt))
+                self.suspendedAt = nil
+            } else if !animating {
+                suspendedAt = Date()
+            }
+        }
     }
+
+    private var animatesTitle: Bool { active && scenePhase == .active }
 
     private var titleText: some View {
         Text(title)

@@ -55,12 +55,13 @@ final class PlayerStore: ObservableObject {
     @Published var isPlaying: Bool = false
     @Published var isBuffering: Bool = false
     @Published var isResolving: Bool = false
-    @Published var positionMs: Int64 = 0
+    let playbackClock = PlaybackClock()
+    var positionMs: Int64 { playbackClock.time.positionMs }
+    var durationMs: Int64 { playbackClock.time.durationMs }
     private var pendingResumeMs: Int64?
     private var lastSessionSave: TimeInterval = 0
     private var activeSeek: UUID?
     private static let playbackSessionKey = "playback_session_v1"
-    @Published var durationMs: Int64 = 0
     @Published var qualityBadge: String = ""
     @Published var sourceLabel: String = ""
     @Published var activeAudio: ResolvedAudio? = nil
@@ -305,8 +306,8 @@ final class PlayerStore: ObservableObject {
         let track = saved.queue[saved.index]
         queue = saved.queue
         queueIndex = saved.index
-        durationMs = max(saved.durationMs, Int64(track.effectiveDurationSec) * 1_000, 0)
-        positionMs = min(max(saved.positionMs, 0), durationMs)
+        let restoredDuration = max(saved.durationMs, Int64(track.effectiveDurationSec) * 1_000, 0)
+        playbackClock.update(positionMs: min(max(saved.positionMs, 0), restoredDuration), durationMs: restoredDuration)
         pendingResumeMs = positionMs
         refreshArtworkPalette(track)
         Task {
@@ -337,8 +338,8 @@ final class PlayerStore: ObservableObject {
     private func wirePlayerCallbacks() {
         playerEngine.onTick = { [weak self] posMs, playerDurMs, playing, buffering in
             guard let self, !self.isResolving else { return }
-            self.isPlaying = playing
-            self.isBuffering = buffering
+            if self.isPlaying != playing { self.isPlaying = playing }
+            if self.isBuffering != buffering { self.isBuffering = buffering }
             if playing, !buffering, let track = self.currentTrack, track.id != self.lastRecordedListeningTrackID {
                 self.lastRecordedListeningTrackID = track.id
                 if track.youtubeVideoID != nil {
@@ -355,11 +356,10 @@ final class PlayerStore: ObservableObject {
 
             let fallbackDur = Int64(self.currentTrack?.effectiveDurationSec ?? 0) * 1000
             let effectiveDur = playerDurMs > 0 ? playerDurMs : (self.durationMs > 0 ? self.durationMs : fallbackDur)
-            self.durationMs = effectiveDur
-            if self.activeSeek == nil && self.pendingResumeMs == nil {
-                self.positionMs = effectiveDur > 0 ? min(max(posMs, 0), effectiveDur) : max(posMs, 0)
-                self.savePlaybackSession(force: false)
-            }
+            let followsPlayer = self.activeSeek == nil && self.pendingResumeMs == nil
+            let position = effectiveDur > 0 ? min(max(posMs, 0), effectiveDur) : max(posMs, 0)
+            self.playbackClock.update(positionMs: followsPlayer ? position : nil, durationMs: effectiveDur)
+            if followsPlayer { self.savePlaybackSession(force: false) }
 
             if let a = self.abLoopStartMs, let b = self.abLoopEndMs, b > a + 500, posMs >= b, playing {
                 self.playerEngine.seek(toMs: a)
@@ -381,8 +381,8 @@ final class PlayerStore: ObservableObject {
         }
         playerEngine.onMixProgress = { [weak self] p in
             guard let self else { return }
-            self.mixState = .mixing
-            self.mixProgress = p
+            if self.mixState != .mixing { self.mixState = .mixing }
+            if self.mixProgress != p { self.mixProgress = p }
         }
         playerEngine.onMixCompleted = { [weak self] tok in
             self?.promoteCompletedMix(token: tok)
@@ -444,18 +444,15 @@ final class PlayerStore: ObservableObject {
         }
 
         if activePrepareToken == tok, playerEngine.isStandbyReady(for: tok) {
-            let headKey = preparedStream?.url ?? nextTrack.id
-            let cachedHeadTask = preparedStream
             let plan = AutoMixPlanner.planAutoMix(
                 mode: mode,
                 crossfadeSecs: settings.crossfadeDurationSec,
                 repeatOne: repeatOne,
                 sequentialAlbum: AutoMixPlanner.isSequentialAlbumPair(curr: curr, next: nextTrack, shuffled: shuffleEnabled),
                 tailA: tailBeat,
-                headB: cachedHeadSync[headKey],
+                headB: preparedHeadBeat,
                 remainingAMs: remMs
             )
-            _ = cachedHeadTask
             activePlan = plan
             if plan.blendMs > 0 && remMs <= Int64(plan.blendMs) {
                 if playerEngine.beginAutoMix(token: tok, plan: plan, normalizeVolume: settings.normalizeVolume) {
@@ -469,7 +466,7 @@ final class PlayerStore: ObservableObject {
         }
     }
 
-    private var cachedHeadSync: [String: BeatAnalysis] = [:]
+    private var preparedHeadBeat: BeatAnalysis?
 
     private func prepareUpcomingTrackB(token: MixPrepareToken, nextIdx: Int, nextTrack: TrackItem) {
         prepareTask?.cancel()
@@ -477,6 +474,7 @@ final class PlayerStore: ObservableObject {
         preparedNextIdx = nextIdx
         preparedStream = nil
         preparedLyrics = nil
+        preparedHeadBeat = nil
         promotedToken = nil
         mixState = .preparing
 
@@ -496,9 +494,6 @@ final class PlayerStore: ObservableObject {
                 if self.settings.transitionMode == .AUTOMIX, !stream.isHls, stream.httpHeaders.isEmpty,
                    let url = URL(string: stream.url) {
                     headBeat = await AudioPcmAnalyzerActor.shared.analyzeHead(key: stream.url, url: url, isHls: stream.isHls)
-                    if let headBeat {
-                        self.cachedHeadSync[stream.url] = headBeat
-                    }
                 }
                 guard !Task.isCancelled, self.activePrepareToken == token, self.queueVersion == token.queueVersion else {
                     return
@@ -508,6 +503,7 @@ final class PlayerStore: ObservableObject {
                     self.mixState = .idle
                     return
                 }
+                self.preparedHeadBeat = headBeat
                 let hint = AutoMixPlanner.planAutoMix(
                     mode: self.settings.transitionMode,
                     crossfadeSecs: self.settings.crossfadeDurationSec,
@@ -552,6 +548,7 @@ final class PlayerStore: ObservableObject {
         activePlan = nil
         preparedStream = nil
         preparedLyrics = nil
+        preparedHeadBeat = nil
         tailScanKey = nil
         tailBeat = nil
 
@@ -560,8 +557,7 @@ final class PlayerStore: ObservableObject {
         isPlaying = true
         isResolving = false
         isBuffering = false
-        durationMs = newDur
-        positionMs = playerEngine.currentPositionMs
+        playbackClock.update(positionMs: playerEngine.currentPositionMs, durationMs: newDur)
         activeAudio = stream
         qualityBadge = stream.qualityBadge()
         sourceLabel = stream.sourceLabel
@@ -596,6 +592,7 @@ final class PlayerStore: ObservableObject {
         preparedNextIdx = -1
         preparedStream = nil
         preparedLyrics = nil
+        preparedHeadBeat = nil
         promotedToken = nil
         playerEngine.cancelAutoMix()
         let wasMixing = isMixing
@@ -643,7 +640,7 @@ final class PlayerStore: ObservableObject {
             }
         } else {
             isPlaying = false
-            positionMs = 0
+            playbackClock.update(positionMs: 0)
         }
     }
 
@@ -1254,8 +1251,7 @@ final class PlayerStore: ObservableObject {
         isPlaying = false
         isResolving = true
         isBuffering = true
-        positionMs = seekToMsOnReady
-        durationMs = fallbackDur
+        playbackClock.update(positionMs: seekToMsOnReady, durationMs: fallbackDur)
         qualityBadge = "Đang dò nguồn..."
         sourceLabel = sourceOverride != .AUTO ? sourceOverride.label : ""
         activeSourceOverride = sourceOverride
@@ -1296,7 +1292,7 @@ final class PlayerStore: ObservableObject {
                     if seen.insert(cand.sourceId).inserted { merged.append(cand) }
                 }
                 isResolving = false
-                durationMs = dur
+                playbackClock.update(durationMs: dur)
                 activeAudio = stream
                 availableSources = merged
                 if !res.trace.isEmpty { resolveTrace = res.trace }
@@ -1371,7 +1367,7 @@ final class PlayerStore: ObservableObject {
     func seekToMs(_ targetMs: Int64) {
         cancelMixState()
         let clamped = durationMs > 0 ? min(max(targetMs, 0), durationMs) : max(targetMs, 0)
-        positionMs = clamped
+        playbackClock.update(positionMs: clamped)
         if pendingResumeMs != nil {
             pendingResumeMs = clamped
         } else if playerEngine.hasCurrentItem {

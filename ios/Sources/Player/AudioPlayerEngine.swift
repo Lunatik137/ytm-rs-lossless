@@ -54,6 +54,7 @@ final class AudioPlayerEngine {
     private var baseVolume: Float = 1.0
     private var lastLoadedArtworkUrl: String?
     private var lastLoadedArtwork: MPMediaItemArtwork?
+    private var lastNowPlayingTiming: NowPlayingTiming?
 
     init() {
         configureAudioSession()
@@ -134,6 +135,7 @@ final class AudioPlayerEngine {
             activePlayer.playImmediately(atRate: desiredRate)
         }
         updateNowPlayingMetadata(track: track)
+        syncNowPlayingTiming(force: true)
     }
 
     // MARK: - Dual-Deck AutoMix
@@ -266,6 +268,7 @@ final class AudioPlayerEngine {
                 let mult = AutoMixPlanner.automixTempoAt(p, initialRatio: plan.initialTempoRatio)
                 standbyPlayer.rate = desiredRate * mult
             }
+            syncNowPlayingTiming(force: true)
         }
     }
 
@@ -318,12 +321,15 @@ final class AudioPlayerEngine {
         }
         let clamped = max(targetMs, 0)
         let cm = CMTime(value: clamped, timescale: 1000)
-        if let completion {
-            activePlayer.seek(to: cm, toleranceBefore: .zero, toleranceAfter: .zero) { _ in
-                Task { @MainActor in completion() }
+        let player = activePlayer
+        let item = player.currentItem
+        player.seek(to: cm, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] completed in
+            Task { @MainActor in
+                if completed, let self, self.activePlayer === player, player.currentItem === item {
+                    self.syncNowPlayingTiming(force: true)
+                }
+                completion?()
             }
-        } else {
-            activePlayer.seek(to: cm, toleranceBefore: .zero, toleranceAfter: .zero)
         }
     }
 
@@ -384,6 +390,7 @@ final class AudioPlayerEngine {
             updateNowPlayingMetadata(track: track)
         }
         observeActivePlayerState()
+        syncNowPlayingTiming(force: true)
 
         mixingToken = nil
         activePlan = nil
@@ -564,6 +571,7 @@ final class AudioPlayerEngine {
                 let playing = p.timeControlStatus == .playing
                 let buffering = p.timeControlStatus == .waitingToPlayAtSpecifiedRate
                 self.onTick?(posMs, durMs, playing, buffering)
+                self.updateNowPlayingPlaybackProgress(posSec: posSec, durSec: durSec, rate: playing ? self.desiredRate : 0)
             }
         }
     }
@@ -599,12 +607,44 @@ final class AudioPlayerEngine {
         }
     }
 
-    private func updateNowPlayingPlaybackProgress(posSec: Double, durSec: Double, rate: Float) {
+    private func syncNowPlayingTiming(force: Bool) {
+        guard let item = activePlayer.currentItem else { return }
+        updateNowPlayingPlaybackProgress(
+            posSec: CMTimeGetSeconds(activePlayer.currentTime()),
+            durSec: CMTimeGetSeconds(item.duration),
+            rate: isPlaying ? desiredRate : 0,
+            force: force
+        )
+    }
+
+    private func updateNowPlayingPlaybackProgress(posSec: Double, durSec: Double, rate: Float, force: Bool = false) {
         guard activePlayer.currentItem != nil else { return }
+        let position = posSec.isFinite ? max(posSec, 0) : 0
+        let duration = durSec.isFinite ? max(durSec, 0) : 0
+        let timing = NowPlayingTiming(position: position, duration: duration, rate: rate,
+                                     uptime: ProcessInfo.processInfo.systemUptime)
+        if !force, let lastNowPlayingTiming, !timing.needsSync(after: lastNowPlayingTiming) { return }
+        lastNowPlayingTiming = timing
+
         var info = MPNowPlayingInfoCenter.default().nowPlayingInfo ?? [:]
-        if posSec.isFinite && posSec >= 0 { info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = posSec }
-        if durSec.isFinite && durSec > 0 { info[MPMediaItemPropertyPlaybackDuration] = durSec }
+        info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = position
+        info[MPMediaItemPropertyPlaybackDuration] = duration > 0 ? duration : nil
         info[MPNowPlayingInfoPropertyPlaybackRate] = rate
         MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+    }
+}
+
+struct NowPlayingTiming {
+    let position: Double
+    let duration: Double
+    let rate: Float
+    let uptime: TimeInterval
+
+    func needsSync(after previous: NowPlayingTiming) -> Bool {
+        if rate != previous.rate || duration != previous.duration { return true }
+        let elapsed = max(uptime - previous.uptime, 0)
+        let projected = previous.position + elapsed * Double(previous.rate)
+        let expected = duration > 0 ? min(projected, duration) : projected
+        return abs(position - expected) > 0.75
     }
 }
