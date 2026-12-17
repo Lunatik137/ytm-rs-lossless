@@ -73,11 +73,17 @@ struct KaraokeLyricsView: View {
     @State private var romanizedLines: [String: String] = [:]
 
     var body: some View {
+        PlaybackTimeView(clock: store.playbackClock, active: followsPlayback && store.nowPlayingOpen) { time in
+            lyricsContent(positionMs: time.positionMs)
+        }
+    }
+
+    private func lyricsContent(positionMs: Int64) -> some View {
         let lyrics = store.lyrics
         let settings = store.settings
-        let effectivePosMs = max(store.positionMs + Int64(settings.lyricsOffsetMs), 0)
+        let effectivePosMs = max(positionMs + Int64(settings.lyricsOffsetMs), 0)
 
-        VStack(spacing: 0) {
+        return VStack(spacing: 0) {
             if !compact {
                 header(lyrics)
             }
@@ -113,8 +119,11 @@ struct KaraokeLyricsView: View {
                             .padding(.horizontal, compact ? 0 : 20)
                         }
                         .simultaneousGesture(
-                            DragGesture().onChanged { _ in
-                                if !userScrolledAway { userScrolledAway = true }
+                            DragGesture().onChanged { swipe in
+                                let drag = swipe.translation
+                                if followsPlayback && !userScrolledAway && abs(drag.height) > abs(drag.width) * 1.2 {
+                                    userScrolledAway = true
+                                }
                             }
                         )
                         .onChange(of: activeIdx) { newIdx in

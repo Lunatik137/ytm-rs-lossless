@@ -127,7 +127,8 @@ struct RootView: View {
                 } else {
                     KawarpMeshBackground(
                         palette: store.artworkPalette,
-                        animate: store.settings.kawarpMesh && !reduceMotion
+                        animate: store.settings.kawarpMesh && !reduceMotion,
+                        isVisible: !store.nowPlayingOpen || playerTravel > 0
                     )
                 }
             }
@@ -256,8 +257,6 @@ struct RootView: View {
     }
 
     private func miniPlayerBar(track: TrackItem, accent: Color, height: CGFloat) -> some View {
-        let dur = max(store.durationMs, 1)
-        let frac = min(max(Double(store.positionMs) / Double(dur), 0), 1)
         let liked = store.likedIds.contains(track.id)
         let palette = store.playingArtworkPalette ?? store.artworkPalette
 
@@ -271,7 +270,8 @@ struct RootView: View {
                             .frame(width: 46, height: 46)
 
                         VStack(alignment: .leading, spacing: 2) {
-                            MiniPlayerTitle(title: track.title, manualDrag: miniTitleDrag)
+                            MiniPlayerTitle(title: track.title, manualDrag: miniTitleDrag,
+                                            active: !store.nowPlayingOpen || playerTravel > 0)
                                 .id(track.id)
                             let badge = (store.settings.showQualityBadge && !store.qualityBadge.isEmpty) ? " · \(store.qualityBadge)" : ""
                             Text("\(track.artist)\(badge)")
@@ -316,10 +316,13 @@ struct RootView: View {
             .padding(.horizontal, 10)
             .padding(.vertical, 8)
 
-            GeometryReader { geo in
-                ZStack(alignment: .leading) {
-                    Rectangle().fill(Color.white.opacity(0.14))
-                    Rectangle().fill(accent).frame(width: geo.size.width * CGFloat(frac))
+            PlaybackTimeView(clock: store.playbackClock, active: !store.nowPlayingOpen || playerTravel > 0) { time in
+                GeometryReader { geo in
+                    let fraction = min(max(Double(time.positionMs) / Double(max(time.durationMs, 1)), 0), 1)
+                    ZStack(alignment: .leading) {
+                        Rectangle().fill(Color.white.opacity(0.14))
+                        Rectangle().fill(accent).frame(width: geo.size.width * CGFloat(fraction))
+                    }
                 }
             }
             .frame(height: 2.5)

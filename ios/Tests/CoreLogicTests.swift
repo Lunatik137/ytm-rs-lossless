@@ -1,7 +1,59 @@
 import XCTest
+import Combine
 @testable import YtmRsLossless
 
 final class CoreLogicTests: XCTestCase {
+    @MainActor
+    func testPlayerPageHoldsItsOffsetForSmallTouchJitterAndResetsAfterSettling() {
+        let motion = PlayerPageMotion()
+        motion.track(-128)
+        motion.track(-127.8)
+        motion.track(-128.1)
+        XCTAssertEqual(motion.dragOffset, -128)
+        motion.track(-133)
+        XCTAssertEqual(motion.dragOffset, -133)
+        motion.reset()
+        XCTAssertEqual(motion.dragOffset, 0)
+    }
+
+    func testPlayerPageSwipeMovesBetweenQueueAndLyricsInBothDirections() {
+        XCTAssertEqual(NowPlayingPageSwipe.targetIndex(from: 0, count: 3, width: 400, translation: -120, projected: -135), 1)
+        XCTAssertEqual(NowPlayingPageSwipe.targetIndex(from: 1, count: 3, width: 400, translation: -45, projected: -180), 2)
+        XCTAssertEqual(NowPlayingPageSwipe.targetIndex(from: 2, count: 3, width: 400, translation: 45, projected: 180), 1)
+        XCTAssertEqual(NowPlayingPageSwipe.targetIndex(from: 1, count: 3, width: 400, translation: 120, projected: 135), 0)
+    }
+
+    func testPlayerPageSwipeStaysOnPageForShortDragsAndAtEitherBoundary() {
+        XCTAssertEqual(NowPlayingPageSwipe.targetIndex(from: 1, count: 3, width: 400, translation: -25, projected: -53), 1)
+        XCTAssertEqual(NowPlayingPageSwipe.targetIndex(from: 0, count: 3, width: 400, translation: 650, projected: 850), 0)
+        XCTAssertEqual(NowPlayingPageSwipe.targetIndex(from: 2, count: 3, width: 400, translation: -650, projected: -850), 2)
+    }
+
+    @MainActor
+    func testPlaybackClockPublishesOneSnapshotAndSkipsUnchangedTicks() {
+        let clock = PlaybackClock()
+        var snapshots: [PlaybackTime] = []
+        let subscription = clock.$time.dropFirst().sink { snapshots.append($0) }
+
+        clock.update(positionMs: 1_250, durationMs: 180_000)
+        clock.update(positionMs: 1_250, durationMs: 180_000)
+        clock.update(positionMs: 34_000)
+
+        XCTAssertEqual(snapshots, [
+            PlaybackTime(positionMs: 1_250, durationMs: 180_000),
+            PlaybackTime(positionMs: 34_000, durationMs: 180_000)
+        ])
+        subscription.cancel()
+    }
+
+    func testNowPlayingTimingSyncsWhenRateDurationOrPositionChangesUnexpectedly() {
+        let last = NowPlayingTiming(position: 10, duration: 180, rate: 1.5, uptime: 100)
+        XCTAssertFalse(NowPlayingTiming(position: 13, duration: 180, rate: 1.5, uptime: 102).needsSync(after: last))
+        XCTAssertTrue(NowPlayingTiming(position: 13, duration: 180, rate: 0, uptime: 102).needsSync(after: last))
+        XCTAssertTrue(NowPlayingTiming(position: 13, duration: 181, rate: 1.5, uptime: 102).needsSync(after: last))
+        XCTAssertTrue(NowPlayingTiming(position: 35, duration: 180, rate: 1.5, uptime: 102).needsSync(after: last))
+    }
+
     func testMiniPlayerSwipesChangeTrackInBothDirections() {
         XCTAssertEqual(MiniPlayerTrackSwipe(translation: 76, projected: 80), .previous)
         XCTAssertEqual(MiniPlayerTrackSwipe(translation: -76, projected: -80), .next)

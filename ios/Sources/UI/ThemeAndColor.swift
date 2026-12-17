@@ -169,39 +169,17 @@ struct ArtworkPalette: Hashable {
 struct KawarpMeshBackground: View {
     let palette: ArtworkPalette
     let animate: Bool
-    @State private var phase: Bool = false
+    var isVisible = true
+    @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
+        let moving = animate && isVisible && scenePhase == .active
         ZStack {
             palette.darkBase.ignoresSafeArea()
-            GeometryReader { geo in
-                let w = geo.size.width
-                let h = geo.size.height
-                ZStack {
-                    Circle()
-                        .fill(palette.primary.opacity(animate ? 0.62 : 0.42))
-                        .frame(width: w * 0.95, height: w * 0.95)
-                        .offset(x: animate ? (phase ? -w * 0.22 : -w * 0.08) : -w * 0.16,
-                                y: animate ? (phase ? -h * 0.22 : -h * 0.14) : -h * 0.18)
-                        .blur(radius: 75)
-
-                    Circle()
-                        .fill(palette.secondary.opacity(animate ? 0.55 : 0.36))
-                        .frame(width: w * 0.90, height: w * 0.90)
-                        .offset(x: animate ? (phase ? w * 0.24 : w * 0.10) : w * 0.18,
-                                y: animate ? (phase ? h * 0.10 : -h * 0.02) : h * 0.05)
-                        .blur(radius: 85)
-
-                    Circle()
-                        .fill(palette.accent.opacity(animate ? 0.30 : 0.16))
-                        .frame(width: w * 0.72, height: w * 0.72)
-                        .offset(x: animate ? (phase ? -w * 0.05 : w * 0.14) : 0,
-                                y: animate ? (phase ? h * 0.32 : h * 0.22) : h * 0.28)
-                        .blur(radius: 90)
-                }
-                .frame(width: w, height: h)
-            }
-            .ignoresSafeArea()
+            KawarpGlow(palette: palette, vivid: animate, moving: moving)
+                .id(moving)
+                .transition(.identity)
+                .ignoresSafeArea()
             LinearGradient(
                 colors: [Color.black.opacity(0.18), Color.black.opacity(0.45), palette.darkBase.opacity(0.92)],
                 startPoint: .top,
@@ -209,8 +187,45 @@ struct KawarpMeshBackground: View {
             )
             .ignoresSafeArea()
         }
+    }
+}
+
+private struct KawarpGlow: View {
+    let palette: ArtworkPalette
+    let vivid: Bool
+    let moving: Bool
+    @State private var phase = false
+
+    var body: some View {
+        GeometryReader { geo in
+            let w = geo.size.width
+            let h = geo.size.height
+            ZStack {
+                Circle()
+                    .fill(palette.primary.opacity(vivid ? 0.62 : 0.42))
+                    .frame(width: w * 0.95, height: w * 0.95)
+                    .offset(x: moving ? (phase ? -w * 0.22 : -w * 0.08) : -w * 0.16,
+                            y: moving ? (phase ? -h * 0.22 : -h * 0.14) : -h * 0.18)
+                    .blur(radius: 75)
+
+                Circle()
+                    .fill(palette.secondary.opacity(vivid ? 0.55 : 0.36))
+                    .frame(width: w * 0.90, height: w * 0.90)
+                    .offset(x: moving ? (phase ? w * 0.24 : w * 0.10) : w * 0.18,
+                            y: moving ? (phase ? h * 0.10 : -h * 0.02) : h * 0.05)
+                    .blur(radius: 85)
+
+                Circle()
+                    .fill(palette.accent.opacity(vivid ? 0.30 : 0.16))
+                    .frame(width: w * 0.72, height: w * 0.72)
+                    .offset(x: moving ? (phase ? -w * 0.05 : w * 0.14) : 0,
+                            y: moving ? (phase ? h * 0.32 : h * 0.22) : h * 0.28)
+                    .blur(radius: 90)
+            }
+            .frame(width: w, height: h)
+        }
         .onAppear {
-            if animate {
+            if moving {
                 withAnimation(.easeInOut(duration: 7.0).repeatForever(autoreverses: true)) {
                     phase = true
                 }
