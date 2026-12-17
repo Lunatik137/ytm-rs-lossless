@@ -1,5 +1,7 @@
 import SwiftUI
 import UIKit
+import CoreTransferable
+import UniformTypeIdentifiers
 
 struct NowPlayingView: View {
     @ObservedObject var store: PlayerStore
@@ -9,13 +11,14 @@ struct NowPlayingView: View {
     @State private var innerTab: NowPlayingInnerTab = .PLAYER
     @State private var showSleepSheet: Bool = false
     @State private var playerScrollAtTop = true
-    @GestureState private var dismissSwipeActive = false
+    @GestureState private var surfaceSwipeActive = false
     @GestureState private var legacySwipeActive = false
-    @State private var dismissSwipeAxis: PlayerDragAxis?
+    @State private var surfaceSwipeMode: PlayerSurfaceSwipe?
     @State private var legacySwipeAxis: PlayerDragAxis?
     @State private var pageMotion = PlayerPageMotion()
     @State private var isPaging = false
     @State private var resumePageUpdatesTask: Task<Void, Never>?
+    @State private var queueDropTarget: Int?
 
     var body: some View {
         let track = store.currentTrack
@@ -36,7 +39,7 @@ struct NowPlayingView: View {
                     VStack(spacing: 0) {
                         headerBar(track: track, accent: accent)
                             .contentShape(Rectangle())
-                            .simultaneousGesture(dismissSwipe())
+                            .simultaneousGesture(surfaceSwipe())
 
                         playerPages(track: track, palette: activePalette)
                     }
@@ -50,10 +53,13 @@ struct NowPlayingView: View {
         .onPreferenceChange(PlayerScrubberFrameKey.self) { frame in
             pageMotion.scrubberFrame = frame
         }
-        .onChange(of: dismissSwipeActive) { active in
+        .onPreferenceChange(PlayerArtworkFrameKey.self) { frame in
+            pageMotion.artworkFrame = frame
+        }
+        .onChange(of: surfaceSwipeActive) { active in
             if !active {
                 Task { @MainActor in
-                    if !dismissSwipeActive && dismissSwipeAxis != nil { finishDismissSwipe() }
+                    if !surfaceSwipeActive { cancelSurfaceSwipe() }
                 }
             }
         }
@@ -99,7 +105,7 @@ struct NowPlayingView: View {
                 if reduceMotion {
                     ZStack {
                         ForEach(tabs.indices, id: \.self) { index in
-                            playerPage(tabs[index], track: track, palette: palette)
+                            playerPage(tabs[index], track: track, palette: palette, width: bounds.size.width)
                                 .frame(width: bounds.size.width, height: bounds.size.height)
                                 .opacity(index == selected ? 1 : 0)
                                 .allowsHitTesting(index == selected)
@@ -109,7 +115,7 @@ struct NowPlayingView: View {
                 } else {
                     HStack(spacing: 0) {
                         ForEach(tabs.indices, id: \.self) { index in
-                            playerPage(tabs[index], track: track, palette: palette)
+                            playerPage(tabs[index], track: track, palette: palette, width: bounds.size.width)
                                 .frame(width: bounds.size.width, height: bounds.size.height)
                                 .allowsHitTesting(index == selected)
                                 .accessibilityHidden(index != selected)
@@ -124,9 +130,9 @@ struct NowPlayingView: View {
     }
 
     @ViewBuilder
-    private func playerPage(_ tab: NowPlayingInnerTab, track: TrackItem?, palette: ArtworkPalette) -> some View {
+    private func playerPage(_ tab: NowPlayingInnerTab, track: TrackItem?, palette: ArtworkPalette, width: CGFloat) -> some View {
         switch tab {
-        case .PLAYER: playerBody(track: track, palette: palette)
+        case .PLAYER: playerBody(track: track, palette: palette, width: width)
         case .UP_NEXT: upNextBody(accent: palette.accent)
         case .LYRICS:
             KaraokeLyricsView(store: store, followsPlayback: innerTab == .LYRICS && !isPaging)
@@ -138,7 +144,7 @@ struct NowPlayingView: View {
         let pages = content().contentShape(Rectangle())
         if #available(iOS 18.0, *) {
             pages.gesture(HorizontalPlayerPan(
-                excludesPoint: { innerTab == .PLAYER && pageMotion.scrubberFrame.contains($0) },
+                excludesPoint: excludesPageSwipe,
                 changed: { updatePageSwipe($0, width: width) },
                 ended: { finishPageSwipe($0, projected: $1, width: width) },
                 cancelled: settlePageSwipe
@@ -148,13 +154,17 @@ struct NowPlayingView: View {
         }
     }
 
+    private func excludesPageSwipe(_ point: CGPoint) -> Bool {
+        innerTab == .PLAYER && (pageMotion.scrubberFrame.contains(point) || pageMotion.artworkFrame.contains(point))
+    }
+
     private func legacyPageSwipe(width: CGFloat) -> some Gesture {
         DragGesture(minimumDistance: 12, coordinateSpace: .global)
             .updating($legacySwipeActive) { _, active, _ in active = true }
             .onChanged { swipe in
                 let drag = swipe.translation
                 if legacySwipeAxis == nil {
-                    if innerTab == .PLAYER && pageMotion.scrubberFrame.contains(swipe.startLocation) { return }
+                    if excludesPageSwipe(swipe.startLocation) { return }
                     if abs(drag.width) > abs(drag.height) * 1.2 {
                         legacySwipeAxis = .horizontal
                     } else if abs(drag.height) > abs(drag.width) * 1.2 {
@@ -171,7 +181,7 @@ struct NowPlayingView: View {
     }
 
     private func updatePageSwipe(_ translation: CGFloat, width: CGFloat) {
-        guard dismissSwipeAxis != .vertical, !reduceMotion else { return }
+        guard surfaceSwipeMode != .dismiss, !reduceMotion else { return }
         if let resumePageUpdatesTask {
             resumePageUpdatesTask.cancel()
             self.resumePageUpdatesTask = nil
@@ -183,7 +193,7 @@ struct NowPlayingView: View {
 
     private func finishPageSwipe(_ translation: CGFloat, projected: CGFloat, width: CGFloat) {
         let pages = NowPlayingInnerTab.allCases
-        guard dismissSwipeAxis != .vertical, let current = pages.firstIndex(of: innerTab) else {
+        guard surfaceSwipeMode != .dismiss, let current = pages.firstIndex(of: innerTab) else {
             settlePageSwipe()
             return
         }
@@ -210,33 +220,45 @@ struct NowPlayingView: View {
         }
     }
 
-    private func dismissSwipe(fromArtwork: Bool = false) -> some Gesture {
-        DragGesture(minimumDistance: 10, coordinateSpace: .named("playerPresentation"))
-            .updating($dismissSwipeActive) { _, active, _ in active = true }
+    private func surfaceSwipe(artworkPageWidth: CGFloat? = nil) -> some Gesture {
+        let fromArtwork = artworkPageWidth != nil
+        return DragGesture(minimumDistance: 10, coordinateSpace: .named("playerPresentation"))
+            .updating($surfaceSwipeActive) { _, active, _ in active = true }
             .onChanged { swipe in
                 let drag = swipe.translation
-                if dismissSwipeAxis == nil {
-                    if drag.height > abs(drag.width) * 1.35 && (!fromArtwork || playerScrollAtTop) {
-                        dismissSwipeAxis = .vertical
-                    } else if abs(drag.width) > abs(drag.height) * 1.2 || drag.height < 0 {
-                        dismissSwipeAxis = .horizontal
-                    }
+                if surfaceSwipeMode == nil {
+                    surfaceSwipeMode = PlayerSurfaceSwipe(
+                        translation: drag, allowsPaging: fromArtwork, allowsDismissal: !fromArtwork || playerScrollAtTop
+                    )
                 }
-                if dismissSwipeAxis == .vertical { onDismissDrag(max(drag.height, 0)) }
+                if surfaceSwipeMode == .page, let artworkPageWidth {
+                    updatePageSwipe(drag.width, width: artworkPageWidth)
+                } else if surfaceSwipeMode == .dismiss {
+                    onDismissDrag(max(drag.height, 0))
+                }
             }
             .onEnded { swipe in
-                defer { finishDismissSwipe() }
-                guard dismissSwipeAxis == .vertical else { return }
+                defer { surfaceSwipeMode = nil }
                 let drag = swipe.translation
-                if drag.height > 100 || (drag.height > 25 && swipe.predictedEndTranslation.height > 145) {
-                    store.nowPlayingOpen = false
+                if surfaceSwipeMode == .page, let artworkPageWidth {
+                    finishPageSwipe(drag.width, projected: swipe.predictedEndTranslation.width, width: artworkPageWidth)
+                } else if surfaceSwipeMode == .dismiss {
+                    if drag.height > 100 || (drag.height > 25 && swipe.predictedEndTranslation.height > 145) {
+                        store.nowPlayingOpen = false
+                    } else {
+                        onDismissDrag(nil)
+                    }
                 }
             }
     }
 
-    private func finishDismissSwipe() {
-        if dismissSwipeAxis == .vertical && store.nowPlayingOpen { onDismissDrag(nil) }
-        dismissSwipeAxis = nil
+    private func cancelSurfaceSwipe() {
+        if surfaceSwipeMode == .page {
+            settlePageSwipe()
+        } else if surfaceSwipeMode == .dismiss && store.nowPlayingOpen {
+            onDismissDrag(nil)
+        }
+        surfaceSwipeMode = nil
     }
 
     private func headerBar(track: TrackItem?, accent: Color) -> some View {
@@ -309,7 +331,7 @@ struct NowPlayingView: View {
     }
 
     @ViewBuilder
-    private func playerBody(track: TrackItem?, palette: ArtworkPalette) -> some View {
+    private func playerBody(track: TrackItem?, palette: ArtworkPalette, width: CGFloat) -> some View {
         let accent = palette.accent
         let mixP = store.isMixing ? store.mixProgress.map { min(max($0, 0), 1) } : nil
         ScrollView(showsIndicators: false) {
@@ -326,8 +348,14 @@ struct NowPlayingView: View {
                 }
                 .frame(maxWidth: 330)
                 .aspectRatio(1, contentMode: .fit)
+                .background {
+                    GeometryReader { geometry in
+                        Color.clear.preference(key: PlayerArtworkFrameKey.self, value: geometry.frame(in: .global))
+                    }
+                    .allowsHitTesting(false)
+                }
                 .contentShape(Rectangle())
-                .simultaneousGesture(dismissSwipe(fromArtwork: true))
+                .simultaneousGesture(surfaceSwipe(artworkPageWidth: width))
                 .shadow(color: .black.opacity(0.55), radius: 24, y: 12)
                 .padding(.top, 14)
                 .padding(.horizontal, 28)
@@ -351,15 +379,7 @@ struct NowPlayingView: View {
                                 .lineLimit(1)
                         }
                         Spacer()
-                        Button {
-                            store.toggleLike(t)
-                        } label: {
-                            let liked = store.likedIds.contains(t.id)
-                            Image(systemName: liked ? "heart.fill" : "heart")
-                                .font(.system(size: 22))
-                                .foregroundColor(liked ? accent : .white.opacity(0.85))
-                                .frame(width: 40, height: 40)
-                        }
+                        PlaylistSaveButton(store: store, library: store.personalLibrary, track: t, accent: accent)
                     }
                     .padding(.horizontal, 24)
                 }
@@ -649,12 +669,34 @@ struct NowPlayingView: View {
                             isDownloaded: store.downloadedTracks.contains { $0.id == t.id },
                             downloadProgress: store.downloadProgress[t.id],
                             onDownload: { store.downloadTrack(t) },
+                            queueDrag: QueueTrackDrag(index: idx, revision: store.queueVersion),
                             onInfo: {
                                 store.probeCurrentTrackSources(force: false)
                                 store.detailTrack = t
                             }
                         ) {
                             store.playQueue(store.queue, startIndex: idx)
+                        }
+                        .background {
+                            if queueDropTarget == idx {
+                                RoundedRectangle(cornerRadius: 10)
+                                    .fill(accent.opacity(0.18))
+                                    .padding(.horizontal, 10)
+                            }
+                        }
+                        .dropDestination(for: QueueTrackDrag.self) { items, _ in
+                            guard let source = items.first, source.revision == store.queueVersion else { return false }
+                            store.moveQueueTrack(from: source.index, to: idx, revision: source.revision)
+                            return true
+                        } isTargeted: { targeted in
+                            if targeted { queueDropTarget = idx }
+                            else if queueDropTarget == idx { queueDropTarget = nil }
+                        }
+                        .accessibilityAction(named: Text("Đưa lên một vị trí")) {
+                            store.moveQueueTrack(from: idx, to: idx - 1, revision: store.queueVersion)
+                        }
+                        .accessibilityAction(named: Text("Đưa xuống một vị trí")) {
+                            store.moveQueueTrack(from: idx, to: idx + 1, revision: store.queueVersion)
                         }
                     }
                 }
@@ -733,6 +775,23 @@ struct NowPlayingView: View {
         .padding(20)
         .background(Color(hex: 0x101218).ignoresSafeArea())
         .preferredColorScheme(.dark)
+    }
+}
+
+struct QueueTrackDrag: Codable, Transferable {
+    let index: Int
+    let revision: UInt64
+
+    static var transferRepresentation: some TransferRepresentation {
+        CodableRepresentation(contentType: UTType(exportedAs: "com.ytmrs.lossless.queue-track", conformingTo: .data))
+    }
+}
+
+private struct PlayerArtworkFrameKey: PreferenceKey {
+    static let defaultValue = CGRect.null
+
+    static func reduce(value: inout CGRect, nextValue: () -> CGRect) {
+        value = value.union(nextValue())
     }
 }
 
@@ -950,8 +1009,6 @@ struct TrackDetailSheet: View {
 
     var body: some View {
         let active = store.activeAudio
-        let platform: PlatformMode = track.isSpotify ? .SPOTIFY : .YOUTUBE
-        let signedIn = track.isSpotify ? store.spotifySignedIn : store.ytmSignedIn
         NavigationStack {
             List {
                 Section {
@@ -980,11 +1037,6 @@ struct TrackDetailSheet: View {
                         editingPlaylist = true
                     } label: {
                         Label("Lưu vào playlist", systemImage: "text.badge.plus")
-                    }
-                    .disabled(!signedIn)
-                    if !signedIn {
-                        Text("Đăng nhập dịch vụ nhạc để lưu bài vào playlist.")
-                            .foregroundStyle(.secondary)
                     }
                 }
                 .listRowBackground(Color.white.opacity(0.05))
@@ -1039,7 +1091,7 @@ struct TrackDetailSheet: View {
         }
         .preferredColorScheme(.dark)
         .sheet(isPresented: $editingPlaylist) {
-            PlaylistEditorSheet(store: store, platform: platform, track: track)
+            PlaylistEditorSheet(store: store, library: store.personalLibrary, track: track)
         }
     }
 

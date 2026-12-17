@@ -3,6 +3,35 @@ import Combine
 @testable import YtmRsLossless
 
 final class CoreLogicTests: XCTestCase {
+    func testQueueReorderingPreservesThePlayingTrackAcrossItsOriginalPosition() {
+        XCTAssertEqual(PlayerStore.playingIndexAfterMove(3, from: 1, to: 5), 2)
+        XCTAssertEqual(PlayerStore.playingIndexAfterMove(3, from: 5, to: 1), 4)
+        XCTAssertEqual(PlayerStore.playingIndexAfterMove(3, from: 3, to: 5), 5)
+        XCTAssertEqual(PlayerStore.playingIndexAfterMove(3, from: 4, to: 6), 3)
+    }
+
+    func testArtworkSwipePagesHorizontallyAndPreservesVerticalGestures() {
+        XCTAssertEqual(PlayerSurfaceSwipe(translation: CGSize(width: -72, height: 12),
+                                          allowsPaging: true, allowsDismissal: false), .page)
+        XCTAssertEqual(PlayerSurfaceSwipe(translation: CGSize(width: 72, height: -12),
+                                          allowsPaging: true, allowsDismissal: true), .page)
+        XCTAssertEqual(PlayerSurfaceSwipe(translation: CGSize(width: 5, height: 70),
+                                          allowsPaging: true, allowsDismissal: true), .dismiss)
+        XCTAssertEqual(PlayerSurfaceSwipe(translation: CGSize(width: 5, height: 70),
+                                          allowsPaging: true, allowsDismissal: false), .scroll)
+        XCTAssertEqual(PlayerSurfaceSwipe(translation: CGSize(width: 5, height: -70),
+                                          allowsPaging: true, allowsDismissal: true), .scroll)
+    }
+
+    func testArtworkURLsNormalizeProviderReferencesAndKeepDistinctFallbacks() {
+        let fallback = "https://i.ytimg.com/vi/NKrBzHU_6Fk/hqdefault.jpg"
+        XCTAssertEqual(ArtworkURL.candidates(primary: "//i.ytimg.com/vi/NKrBzHU_6Fk/hqdefault.jpg", fallback: fallback)
+            .map(\.absoluteString), [fallback, "https://i.ytimg.com/vi/NKrBzHU_6Fk/mqdefault.jpg"])
+        XCTAssertEqual(ArtworkURL.remote(" spotify:image:cover123 ")?.absoluteString, "https://i.scdn.co/image/cover123")
+        XCTAssertEqual(ArtworkURL.remote("http://i.scdn.co/image/cover123")?.absoluteString, "https://i.scdn.co/image/cover123")
+        XCTAssertNil(ArtworkURL.remote("file:///tmp/cover.png"))
+    }
+
     @MainActor
     func testPlayerPageHoldsItsOffsetForSmallTouchJitterAndResetsAfterSettling() {
         let motion = PlayerPageMotion()

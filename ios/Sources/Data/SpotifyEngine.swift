@@ -1098,10 +1098,12 @@ final class SpotifyEngine {
     }
 
     private func pickPfCoverSources(_ sourcesValue: Any?) -> String? {
-        let list = JsonSafe.dictArray(sourcesValue)
-        guard !list.isEmpty else { return nil }
-        let best = list.max { (JsonSafe.int($0["width"]) ?? 0) < (JsonSafe.int($1["width"]) ?? 0) }
-        return best.flatMap { JsonSafe.string($0["url"]) } ?? list.last.flatMap { JsonSafe.string($0["url"]) }
+        JsonSafe.dictArray(sourcesValue)
+            .compactMap { source -> (url: URL, width: Int)? in
+                guard let url = ArtworkURL.remote(JsonSafe.string(source["url"])) else { return nil }
+                return (url, JsonSafe.int(source["width"]) ?? 0)
+            }
+            .max { $0.width < $1.width }?.url.absoluteString
     }
 
     private func between(_ text: String, start: String, end: String) -> String? {

@@ -4,6 +4,7 @@ import UIKit
 
 @MainActor
 final class PlayerStore: ObservableObject {
+    let personalLibrary = PersonalLibrary()
     @Published var platform: PlatformMode = .SPOTIFY
     @Published var tab: MainTab = .HOME
     @Published var loadingHome: Bool = false
@@ -16,6 +17,7 @@ final class PlayerStore: ObservableObject {
     @Published var settings: AppSettings = AppSettings()
     @Published var artworkPalette: ArtworkPalette = ArtworkPalette.base(platform: .SPOTIFY, preset: .KAWARP)
     @Published private(set) var playingArtworkPalette: ArtworkPalette?
+    @Published private(set) var artworkRefreshGeneration: UInt = 0
 
     @Published var ytmSignedIn: Bool = false
     @Published var spotifySignedIn: Bool = false
@@ -42,7 +44,6 @@ final class PlayerStore: ObservableObject {
 
     @Published var collectionDetail: CollectionDetail? = nil
     @Published var downloadedTracks: [TrackItem] = []
-    @Published var likedIds: Set<String> = []
     @Published var downloadProgress: [String: Float] = [:]
     @Published var cancelDownloadCandidate: TrackItem? = nil
 
@@ -296,7 +297,6 @@ final class PlayerStore: ObservableObject {
             likedTracks: mergedSpLiked,
             playlists: cachedSpLib.playlists
         )
-        likedIds = Set(ytmLibrary.liked.map { $0.id } + spotifyLibrary.likedTracks.map { $0.id })
     }
 
     private func restorePlaybackSession() {
@@ -337,7 +337,7 @@ final class PlayerStore: ObservableObject {
 
     private func wirePlayerCallbacks() {
         playerEngine.onTick = { [weak self] posMs, playerDurMs, playing, buffering in
-            guard let self, !self.isResolving else { return }
+            guard let self, self.currentTrack != nil, !self.isResolving else { return }
             if self.isPlaying != playing { self.isPlaying = playing }
             if self.isBuffering != buffering { self.isBuffering = buffering }
             if playing, !buffering, let track = self.currentTrack, track.id != self.lastRecordedListeningTrackID {
@@ -778,7 +778,6 @@ final class PlayerStore: ObservableObject {
         let localOnly = localLikedYt.filter { !localUnlikedIds.contains($0.id) }
         ytmLibrary = YtmLibraryResponse(liked: localOnly)
         if let d = try? JSONEncoder().encode(ytmLibrary) { defaults.set(d, forKey: "cache_ytm_lib") }
-        likedIds = Set(ytmLibrary.liked.map { $0.id } + spotifyLibrary.likedTracks.map { $0.id })
         if platform == .YOUTUBE { loadHome(force: true) }
     }
 
@@ -801,7 +800,6 @@ final class PlayerStore: ObservableObject {
         let localOnly = localLikedSp.filter { !localUnlikedIds.contains($0.id) }
         spotifyLibrary = SpotifyLibraryResponse(likedTotal: localOnly.count, likedTracks: localOnly)
         if let d = try? JSONEncoder().encode(spotifyLibrary) { defaults.set(d, forKey: "cache_sp_lib") }
-        likedIds = Set(ytmLibrary.liked.map { $0.id } + spotifyLibrary.likedTracks.map { $0.id })
         if platform == .SPOTIFY { loadHome(force: true) }
     }
 
@@ -825,6 +823,7 @@ final class PlayerStore: ObservableObject {
     }
 
     func refreshAll() {
+        artworkRefreshGeneration &+= 1
         loadHome(force: true)
         loadLibrary(force: true)
     }
@@ -862,7 +861,10 @@ final class PlayerStore: ObservableObject {
         defaults.removeObject(forKey: "cache_sp_home")
         defaults.removeObject(forKey: "cache_ytm_lib")
         defaults.removeObject(forKey: "cache_sp_lib")
-        refreshAll()
+        Task {
+            await ArtworkLoader.shared.clearCache()
+            refreshAll()
+        }
     }
 
     func refreshDownloads() {
@@ -928,7 +930,6 @@ final class PlayerStore: ObservableObject {
                 let merged = YtmLibraryResponse(liked: mergedLiked, playlists: remoteLib.playlists)
                 if let d = try? JSONEncoder().encode(merged) { defaults.set(d, forKey: "cache_ytm_lib") }
                 ytmLibrary = merged
-                likedIds = Set(merged.liked.map { $0.id } + spotifyLibrary.likedTracks.map { $0.id })
             } else {
                 let remoteLib = spotify.isSignedIn ? await spotify.library() : SpotifyLibraryResponse()
                 let mergedLiked = Self.mergeLikedTracks(remote: remoteLib.likedTracks, local: localLikedSp, unlikedIds: localUnlikedIds)
@@ -939,7 +940,6 @@ final class PlayerStore: ObservableObject {
                 )
                 if let d = try? JSONEncoder().encode(merged) { defaults.set(d, forKey: "cache_sp_lib") }
                 spotifyLibrary = merged
-                likedIds = Set(ytmLibrary.liked.map { $0.id } + merged.likedTracks.map { $0.id })
             }
             loadingLibrary = false
         }
@@ -1135,6 +1135,27 @@ final class PlayerStore: ObservableObject {
         queueIndex = min(max(startIndex, 0), tracks.count - 1)
         queueVersion &+= 1
         playCurrent()
+    }
+
+    func moveQueueTrack(from source: Int, to destination: Int, revision: UInt64) {
+        guard revision == queueVersion, source != destination,
+              queue.indices.contains(source), queue.indices.contains(destination) else { return }
+        cancelQueueMix()
+        cancelMixState()
+        var reordered = queue
+        let track = reordered.remove(at: source)
+        reordered.insert(track, at: destination)
+        queueIndex = Self.playingIndexAfterMove(queueIndex, from: source, to: destination)
+        queue = reordered
+        queueVersion &+= 1
+        savePlaybackSession()
+    }
+
+    nonisolated static func playingIndexAfterMove(_ index: Int, from source: Int, to destination: Int) -> Int {
+        if index == source { return destination }
+        if source < index && index <= destination { return index - 1 }
+        if destination <= index && index < source { return index + 1 }
+        return index
     }
 
     func playTrack(_ track: TrackItem) {
@@ -1344,6 +1365,46 @@ final class PlayerStore: ObservableObject {
         }
     }
 
+    func stopPlayback() {
+        activePlaySeq &+= 1
+        playTask?.cancel()
+        probeTask?.cancel()
+        paletteTask?.cancel()
+        translateTask?.cancel()
+        cancelQueueMix()
+        cancelMixState()
+        setSleepTimerMinutes(0)
+        playerEngine.stopImmediately(clearNowPlaying: true)
+
+        queue = []
+        queueIndex = 0
+        queueVersion &+= 1
+        pendingResumeMs = nil
+        activeSeek = nil
+        playbackClock.update(positionMs: 0, durationMs: 0)
+        isPlaying = false
+        isResolving = false
+        isBuffering = false
+        probingSources = false
+        translatingLyrics = false
+        nowPlayingOpen = false
+        sourceSheetOpen = false
+        lyrics = LyricsResponse()
+        activeAudio = nil
+        activeSourceOverride = .AUTO
+        qualityBadge = ""
+        sourceLabel = ""
+        availableSources = []
+        resolveTrace = []
+        resolveMs = 0
+        tailScanKey = nil
+        tailBeat = nil
+        abLoopStartMs = nil
+        abLoopEndMs = nil
+        refreshArtworkPalette(nil)
+        defaults.removeObject(forKey: Self.playbackSessionKey)
+    }
+
     func togglePlayPause() {
         if isResolving { return }
         if !playerEngine.hasCurrentItem {
@@ -1456,74 +1517,16 @@ final class PlayerStore: ObservableObject {
         }
     }
 
-    func toggleLike(_ track: TrackItem) {
-        let nowLiked = !likedIds.contains(track.id)
-        if nowLiked {
-            likedIds.insert(track.id)
-            localUnlikedIds.remove(track.id)
-        } else {
-            likedIds.remove(track.id)
-            localUnlikedIds.insert(track.id)
-        }
-        defaults.set(localUnlikedIds.joined(separator: "\n"), forKey: "local_unliked_ids")
-
-        if track.isSpotify {
-            localLikedSp = nowLiked
-                ? ([track] + localLikedSp.filter { $0.id != track.id })
-                : localLikedSp.filter { $0.id != track.id }
-            if let d = try? JSONEncoder().encode(localLikedSp) { defaults.set(d, forKey: "local_liked_sp") }
-
-            let hadBefore = spotifyLibrary.likedTracks.contains { $0.id == track.id }
-            let updatedTracks = nowLiked
-                ? ([track] + spotifyLibrary.likedTracks.filter { $0.id != track.id })
-                : spotifyLibrary.likedTracks.filter { $0.id != track.id }
-            let newTotal: Int
-            if nowLiked {
-                newTotal = max(spotifyLibrary.likedTotal + (hadBefore ? 0 : 1), updatedTracks.count)
-            } else {
-                newTotal = spotifyLibrary.likedTotal > updatedTracks.count
-                    ? max(0, spotifyLibrary.likedTotal - 1)
-                    : updatedTracks.count
-            }
-            spotifyLibrary = SpotifyLibraryResponse(
-                likedTotal: newTotal,
-                likedTracks: updatedTracks,
-                playlists: spotifyLibrary.playlists
-            )
-            if let d = try? JSONEncoder().encode(spotifyLibrary) { defaults.set(d, forKey: "cache_sp_lib") }
-        } else {
-            localLikedYt = nowLiked
-                ? ([track] + localLikedYt.filter { $0.id != track.id })
-                : localLikedYt.filter { $0.id != track.id }
-            if let d = try? JSONEncoder().encode(localLikedYt) { defaults.set(d, forKey: "local_liked_yt") }
-
-            let updatedTracks = nowLiked
-                ? ([track] + ytmLibrary.liked.filter { $0.id != track.id })
-                : ytmLibrary.liked.filter { $0.id != track.id }
-            ytmLibrary = YtmLibraryResponse(liked: updatedTracks, playlists: ytmLibrary.playlists)
-            if let d = try? JSONEncoder().encode(ytmLibrary) { defaults.set(d, forKey: "cache_ytm_lib") }
-        }
-
-        statusMessage = nowLiked ? "Đã thêm vào Bài hát đã thích" : "Đã bỏ khỏi Bài hát đã thích"
-
-        Task {
-            if track.isSpotify {
-                if spotify.isSignedIn {
-                    _ = await spotify.setLiked(spotifyTrackId: track.spotifyTrackId, like: nowLiked)
-                }
-            } else {
-                if ytm.isSignedIn {
-                    _ = await ytm.setLiked(videoId: track.id, like: nowLiked)
-                }
-            }
-        }
-    }
-
     // MARK: - Offline Downloads + Cancel Dialog
 
     func playlists(on mode: PlatformMode) async -> [CardItem] {
         if mode == .SPOTIFY { return (await spotify.library()).playlists }
         return (await ytm.library()).playlists
+    }
+
+    func searchLibraryCatalog(_ query: String, on mode: PlatformMode) async throws -> SearchResponse {
+        if mode == .SPOTIFY { return try await spotify.search(query) }
+        return try await ytm.search(query)
     }
 
     func createPlaylist(title: String, on mode: PlatformMode, firstTrack: TrackItem?) async throws {

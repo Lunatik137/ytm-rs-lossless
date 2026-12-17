@@ -334,18 +334,33 @@ struct AsyncArtworkView: View {
     var cornerRadius: CGFloat = 10
     var fallbackIcon: String = "music.note"
     var fallbackURLString: String? = nil
+    @Environment(\.displayScale) private var displayScale
+    @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.artworkRefreshGeneration) private var refreshGeneration
+    @State private var loaded: LoadedArtwork?
 
     var body: some View {
         GeometryReader { bounds in
-            let smaller = fallbackURLString?.replacingOccurrences(of: "/hqdefault.jpg", with: "/mqdefault.jpg")
-            let urls = [urlString, fallbackURLString, smaller].compactMap { value -> URL? in
-                guard let value, let url = URL(string: value), url.scheme == "https", url.host != nil else { return nil }
-                return url
-            }.reduce(into: [URL]()) { candidates, url in
-                if !candidates.contains(url) { candidates.append(url) }
+            let urls = ArtworkURL.candidates(primary: urlString, fallback: fallbackURLString)
+            let displayedPixels = max(bounds.size.width, bounds.size.height) * displayScale
+            let maximumPixels = [160, 320, 640, 1024].first { CGFloat($0) >= displayedPixels } ?? 1024
+            let request = ArtworkRequest(urls: urls, maximumPixels: maximumPixels,
+                                         isActive: scenePhase == .active, refreshGeneration: refreshGeneration)
+            Group {
+                if let loaded, loaded.urls == urls {
+                    Image(uiImage: loaded.image).resizable().scaledToFill()
+                } else {
+                    placeholder
+                }
             }
-            ArtworkImage(candidates: urls[...], placeholder: placeholder)
             .frame(width: bounds.size.width, height: bounds.size.height)
+            .task(id: request) {
+                guard request.isActive, !urls.isEmpty else { return }
+                if let loaded, loaded.urls == urls, loaded.maximumPixels >= maximumPixels { return }
+                guard let image = await ArtworkLoader.shared.image(from: urls, maximumPixels: maximumPixels),
+                      !Task.isCancelled else { return }
+                loaded = LoadedArtwork(urls: urls, maximumPixels: maximumPixels, image: image)
+            }
         }
         .clipShape(RoundedRectangle(cornerRadius: cornerRadius))
         .accessibilityHidden(true)
@@ -358,27 +373,29 @@ struct AsyncArtworkView: View {
                 .foregroundColor(AppColors.textSecondary)
         }
     }
+
+    private struct ArtworkRequest: Equatable {
+        let urls: [URL]
+        let maximumPixels: Int
+        let isActive: Bool
+        let refreshGeneration: UInt
+    }
+
+    private struct LoadedArtwork {
+        let urls: [URL]
+        let maximumPixels: Int
+        let image: UIImage
+    }
 }
 
-private struct ArtworkImage<Placeholder: View>: View {
-    let candidates: ArraySlice<URL>
-    let placeholder: Placeholder
+private struct ArtworkRefreshKey: EnvironmentKey {
+    static let defaultValue: UInt = 0
+}
 
-    var body: some View {
-        if let url = candidates.first {
-            AsyncImage(url: url) { phase in
-                switch phase {
-                case .success(let image):
-                    image.resizable().scaledToFill()
-                case .failure(_):
-                    ArtworkImage(candidates: candidates.dropFirst(), placeholder: placeholder)
-                default:
-                    placeholder
-                }
-            }
-        } else {
-            placeholder
-        }
+extension EnvironmentValues {
+    var artworkRefreshGeneration: UInt {
+        get { self[ArtworkRefreshKey.self] }
+        set { self[ArtworkRefreshKey.self] = newValue }
     }
 }
 

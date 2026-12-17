@@ -8,6 +8,7 @@ struct YtmRsLosslessApp: App {
     var body: some Scene {
         WindowGroup {
             RootView(store: store)
+                .environment(\.artworkRefreshGeneration, store.artworkRefreshGeneration)
                 .preferredColorScheme(.dark)
         }
     }
@@ -21,6 +22,7 @@ struct RootView: View {
     @GestureState private var miniGestureActive = false
     @State private var miniAxis: PlayerDragAxis?
     @State private var miniTrackOffset: CGFloat = 0
+    @State private var miniVerticalOffset: CGFloat = 0
     @State private var miniTitleDrag: CGFloat?
     @State private var playerMounted = false
     @State private var playerTravel: CGFloat = 1
@@ -229,7 +231,7 @@ struct RootView: View {
         case .SEARCH:
             SearchScreen(store: store)
         case .LIBRARY:
-            LibraryScreen(store: store)
+            LibraryScreen(store: store, library: store.personalLibrary)
         case .SETTINGS:
             SettingsScreen(store: store)
         }
@@ -250,6 +252,7 @@ struct RootView: View {
             if let cur = store.currentTrack {
                 miniPlayerBar(track: cur, accent: accent, height: playerHeight)
                     .padding(.horizontal, 12)
+                    .transition(reduceMotion ? .opacity : .offset(y: 44).combined(with: .opacity))
             }
 
             bottomNavBar(accent: accent)
@@ -257,7 +260,6 @@ struct RootView: View {
     }
 
     private func miniPlayerBar(track: TrackItem, accent: Color, height: CGFloat) -> some View {
-        let liked = store.likedIds.contains(track.id)
         let palette = store.playingArtworkPalette ?? store.artworkPalette
 
         return VStack(spacing: 0) {
@@ -287,15 +289,7 @@ struct RootView: View {
                 .accessibilityLabel("\(track.title), \(track.artist)")
                 .accessibilityHint("Mở trình phát")
 
-                Button { store.toggleLike(track) } label: {
-                    Image(systemName: liked ? "heart.fill" : "heart")
-                        .font(.system(size: 19))
-                        .foregroundColor(liked ? accent : AppColors.textSecondary)
-                        .frame(width: 44, height: 44)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(liked ? "Bỏ thích" : "Thích")
+                PlaylistSaveButton(store: store, library: store.personalLibrary, track: track, accent: accent)
 
                 Button { store.togglePlayPause() } label: {
                     ZStack {
@@ -330,10 +324,11 @@ struct RootView: View {
         }
         .clipShape(RoundedRectangle(cornerRadius: 14))
         .modifier(MiniPlayerSurface(glassEnabled: store.settings.navigationLiquidGlass, palette: palette))
-        .offset(x: reduceMotion ? 0 : miniTrackOffset)
+        .offset(x: reduceMotion ? 0 : miniTrackOffset, y: reduceMotion ? 0 : miniVerticalOffset)
         .animation(pageAnimation, value: palette)
         .contentShape(Rectangle())
         .highPriorityGesture(miniPlayerSwipe(height: height))
+        .accessibilityAction(named: Text("Dừng phát")) { store.stopPlayback() }
     }
 
     private func miniPlayerSwipe(height: CGFloat) -> some Gesture {
@@ -344,6 +339,7 @@ struct RootView: View {
                 if miniAxis == nil { miniAxis = PlayerDragAxis(drag) }
                 switch miniAxis {
                 case .vertical:
+                    miniVerticalOffset = min(max(drag.height, 0) * 0.8, 96)
                     guard drag.height < 0 || playerMounted else { return }
                     playerMounted = true
                     playerTravel = 1 - min(max(-drag.height / height, 0), 1)
@@ -359,7 +355,9 @@ struct RootView: View {
                 let projected = swipe.predictedEndTranslation
                 switch miniAxis {
                 case .vertical:
-                    if drag.height < -82 || (drag.height < -24 && projected.height < -125) {
+                    if drag.height > 64 || (drag.height > 22 && projected.height > 110) {
+                        withAnimation(.easeOut(duration: 0.22)) { store.stopPlayback() }
+                    } else if drag.height < -82 || (drag.height < -24 && projected.height < -125) {
                         store.nowPlayingOpen = true
                     }
                 case .horizontal:
@@ -379,7 +377,10 @@ struct RootView: View {
         let wasVertical = miniAxis == .vertical
         miniAxis = nil
         miniTitleDrag = nil
-        withAnimation(reduceMotion ? nil : .spring(response: 0.26, dampingFraction: 0.88)) { miniTrackOffset = 0 }
+        withAnimation(reduceMotion ? nil : .spring(response: 0.26, dampingFraction: 0.88)) {
+            miniTrackOffset = 0
+            miniVerticalOffset = 0
+        }
         if wasVertical { updatePlayerPresentation(open: store.nowPlayingOpen) }
     }
 

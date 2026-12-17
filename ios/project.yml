@@ -46,6 +46,18 @@ targets:
         CFBundleDisplayName: Spotube
         CFBundleShortVersionString: "0.4.5"
         CFBundleVersion: "45"
+        UTExportedTypeDeclarations:
+          - UTTypeIdentifier: com.ytmrs.lossless.playlist
+            UTTypeDescription: Spotube Playlist
+            UTTypeConformsTo:
+              - public.json
+            UTTypeTagSpecification:
+              public.filename-extension:
+                - spotubeplaylist
+          - UTTypeIdentifier: com.ytmrs.lossless.queue-track
+            UTTypeDescription: Spotube Queue Track
+            UTTypeConformsTo:
+              - public.data
         UILaunchScreen: {}
         UIBackgroundModes:
           - audio

@@ -766,150 +766,10 @@ struct SearchScreen: View {
     }
 }
 
-struct LibraryScreen: View {
-    @ObservedObject var store: PlayerStore
-    @State private var creatingPlaylist = false
-
-    var body: some View {
-        let accent = store.accentColor
-        let signedIn = store.platform == .SPOTIFY ? store.spotifySignedIn : store.ytmSignedIn
-
-        ScrollView(showsIndicators: false) {
-            LazyVStack(alignment: .leading, spacing: 10) {
-                if signedIn {
-                    Button { creatingPlaylist = true } label: {
-                        Label("Tạo playlist", systemImage: "plus")
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 9)
-                            .playerGlass(cornerRadius: 18, interactive: true)
-                    }
-                    .buttonStyle(.plain)
-                    .padding(.horizontal, 16)
-                }
-                if !signedIn {
-                    HStack(spacing: 12) {
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text("Đồng bộ thư viện \(store.platform == .SPOTIFY ? "Spotify" : "YouTube Music")")
-                                .font(.system(size: 15, weight: .bold))
-                                .foregroundColor(.white)
-                            Text("Đăng nhập để xem bài hát đã thích và playlist cá nhân.")
-                                .font(.system(size: 12.5))
-                                .foregroundColor(AppColors.textSecondary)
-                        }
-                        Spacer()
-                        Button {
-                            store.openLogin(store.platform)
-                        } label: {
-                            Text("Đăng nhập")
-                                .font(.system(size: 13, weight: .bold))
-                                .foregroundColor(.black)
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 8)
-                                .background(Capsule().fill(.white))
-                        }
-                    }
-                    .padding(14)
-                    .background(RoundedRectangle(cornerRadius: 14).fill(Color.white.opacity(0.07)))
-                    .padding(.horizontal, 16)
-                }
-
-                if !store.downloadedTracks.isEmpty {
-                    SectionHeaderView(title: "Đã tải xuống (\(store.downloadedTracks.count))")
-                    ForEach(Array(store.downloadedTracks.enumerated()), id: \.offset) { idx, t in
-                        TrackRowView(
-                            track: t,
-                            highlight: store.currentTrack?.id == t.id,
-                            accent: accent,
-                            isDownloaded: true,
-                            downloadProgress: store.downloadProgress[t.id],
-                            onDownload: { store.downloadTrack(t) },
-                            onDeleteDownload: { store.deleteDownload(t.id) },
-                            onInfo: {
-                                store.probeCurrentTrackSources(force: false)
-                                store.detailTrack = t
-                            }
-                        ) {
-                            store.playQueue(store.downloadedTracks, startIndex: idx)
-                        }
-                    }
-                }
-
-                let liked = store.platform == .SPOTIFY ? store.spotifyLibrary.likedTracks : store.ytmLibrary.liked
-                let playlists = store.platform == .SPOTIFY ? store.spotifyLibrary.playlists : store.ytmLibrary.playlists
-
-                if !liked.isEmpty {
-                    Button {
-                        store.playQueue(liked, startIndex: 0)
-                    } label: {
-                        HStack(spacing: 14) {
-                            Image(systemName: "heart.fill")
-                                .font(.system(size: 26))
-                                .foregroundColor(.white)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("Bài hát đã thích")
-                                    .font(.system(size: 17, weight: .bold))
-                                    .foregroundColor(.white)
-                                let count = (store.platform == .SPOTIFY && store.spotifyLibrary.likedTotal > 0)
-                                    ? store.spotifyLibrary.likedTotal
-                                    : liked.count
-                                Text("\(count) bài hát")
-                                    .font(.system(size: 12.5))
-                                    .foregroundColor(.white.opacity(0.86))
-                            }
-                            Spacer()
-                            Image(systemName: "play.fill")
-                                .font(.system(size: 15))
-                                .foregroundColor(.white.opacity(0.9))
-                        }
-                        .padding(16)
-                        .background(
-                            RoundedRectangle(cornerRadius: 14)
-                                .fill(LinearGradient(
-                                    colors: [Color(hex: 0x4A32B8), Color(hex: 0x6B4FE0)],
-                                    startPoint: .leading,
-                                    endPoint: .trailing
-                                ))
-                        )
-                    }
-                    .buttonStyle(.plain)
-                    .padding(.horizontal, 16)
-
-                    SectionHeaderView(title: "Bài hát đã thích")
-                    ForEach(Array(liked.enumerated()), id: \.offset) { idx, t in
-                        TrackRowView(
-                            track: t,
-                            highlight: store.currentTrack?.id == t.id,
-                            accent: accent,
-                            isDownloaded: store.downloadedTracks.contains { $0.id == t.id },
-                            downloadProgress: store.downloadProgress[t.id],
-                            onDownload: { store.downloadTrack(t) },
-                            onInfo: {
-                                store.probeCurrentTrackSources(force: false)
-                                store.detailTrack = t
-                            }
-                        ) {
-                            store.playQueue(liked, startIndex: idx)
-                        }
-                    }
-                }
-
-                if !playlists.isEmpty {
-                    SectionHeaderView(title: "Playlist")
-                    CardShelfRow(cards: playlists) { store.openCard($0) }
-                }
-            }
-            .padding(.top, 6)
-            .padding(.bottom, 12)
-        }
-        .sheet(isPresented: $creatingPlaylist) {
-            PlaylistEditorSheet(store: store, platform: store.platform)
-        }
-    }
-}
-
 struct CollectionDetailView: View {
     @ObservedObject var store: PlayerStore
     let detail: CollectionDetail
+    @State private var sharing = false
 
     var body: some View {
         let accent = store.accentColor
@@ -926,6 +786,14 @@ struct CollectionDetailView: View {
                     .foregroundColor(.white)
                     .lineLimit(1)
                 Spacer()
+                if detail.playlistShareURL != nil {
+                    Button { sharing = true } label: {
+                        Image(systemName: "square.and.arrow.up")
+                            .frame(width: 44, height: 44)
+                            .accessibilityLabel("Chia sẻ playlist")
+                    }
+                    .disabled(store.loadingCollection)
+                }
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 6)
@@ -988,6 +856,11 @@ struct CollectionDetailView: View {
             }
         }
         .background(Color(hex: 0x090A0F))
+        .sheet(isPresented: $sharing) {
+            if let link = detail.playlistShareURL {
+                PlaylistShareSheet(content: PlaylistShareContent(detail: detail, link: link))
+            }
+        }
     }
 }
 
@@ -1035,6 +908,7 @@ struct TrackRowView: View {
     let downloadProgress: Float?
     let onDownload: () -> Void
     var onDeleteDownload: (() -> Void)? = nil
+    var queueDrag: QueueTrackDrag? = nil
     let onInfo: () -> Void
     let onTap: () -> Void
 
@@ -1074,6 +948,15 @@ struct TrackRowView: View {
                     size: 34,
                     action: onDownload
                 )
+                if let queueDrag {
+                    Image(systemName: "line.3.horizontal")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(AppColors.textSecondary)
+                        .frame(width: 36, height: 44)
+                        .contentShape(Rectangle())
+                        .accessibilityLabel("Kéo để đổi vị trí")
+                        .draggable(queueDrag)
+                }
                 Button(action: onInfo) {
                     Image(systemName: "info.circle")
                         .font(.system(size: 17))

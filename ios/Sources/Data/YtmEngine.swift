@@ -845,9 +845,7 @@ final class YtmEngine {
                 ?? JsonSafe.dict(obj["thumbnail"])?["thumbnails"]
                 ?? obj["thumbnails"]
         )
-        return thumbs.reversed().compactMap { JsonSafe.string($0["url"]) }
-            .first { $0.hasPrefix("https://") || $0.hasPrefix("//") }
-            .map { $0.hasPrefix("//") ? "https:" + $0 : $0 }
+        return thumbs.reversed().compactMap { ArtworkURL.remote(JsonSafe.string($0["url"])) }.first?.absoluteString
     }
 
     private func isVideoRecording(_ endpoint: [String: Any]?) -> Bool {
