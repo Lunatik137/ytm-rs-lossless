@@ -66,14 +66,14 @@ struct LibraryCatalogPicker: View {
     private func trackPicker(_ playlistID: UUID) -> some View {
         NavigationStack {
             VStack(spacing: 12) {
-                Picker("Ngu?n t?m ki?m", selection: $mode) {
+                Picker("Nguồn tìm kiếm", selection: $mode) {
                     Text("Spotify").tag(PlatformMode.SPOTIFY)
                     Text("YouTube Music").tag(PlatformMode.YOUTUBE)
                 }
                 .pickerStyle(.segmented)
                 .padding(.horizontal, 16)
 
-                TextField("T?m b?i h?t", text: $query)
+                TextField("Tìm bài hát", text: $query)
                     .submitLabel(.search)
                     .padding(12)
                     .background(.white.opacity(0.09), in: RoundedRectangle(cornerRadius: 12))
@@ -88,10 +88,10 @@ struct LibraryCatalogPicker: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
             .padding(.top, 8)
-            .navigationTitle("Th?m b?i h?t")
+            .navigationTitle("Thêm bài hát")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("??ng") { dismiss() } }
+                ToolbarItem(placement: .cancellationAction) { Button("Đóng") { dismiss() } }
             }
         }
     }
@@ -139,12 +139,12 @@ struct LibraryCatalogPicker: View {
                         .frame(width: 48, height: 44)
                         .background(.white.opacity(0.10), in: RoundedRectangle(cornerRadius: 15))
                 }
-                .accessibilityLabel("??ng")
+                .accessibilityLabel("Đóng")
 
                 Spacer()
 
                 Menu {
-                    Picker("Ngu?n t?m ki?m", selection: $mode) {
+                    Picker("Nguồn tìm kiếm", selection: $mode) {
                         Text("Spotify").tag(PlatformMode.SPOTIFY)
                         Text("YouTube Music").tag(PlatformMode.YOUTUBE)
                     }
@@ -155,11 +155,11 @@ struct LibraryCatalogPicker: View {
                         .frame(minHeight: 44)
                         .background(.white.opacity(0.10), in: Capsule())
                 }
-                .accessibilityHint("??i ngu?n t?m ki?m")
+                .accessibilityHint("Đổi nguồn tìm kiếm")
             }
             .buttonStyle(.plain)
 
-            Text("Ch?n ngh? s? b?n th?ch")
+            Text("Chọn nghệ sĩ bạn thích")
                 .font(.system(.largeTitle, design: .rounded, weight: .heavy))
                 .fixedSize(horizontal: false, vertical: true)
                 .accessibilityAddTraits(.isHeader)
@@ -168,7 +168,7 @@ struct LibraryCatalogPicker: View {
                 Image(systemName: "magnifyingglass")
                     .font(.body.weight(.semibold))
                     .accessibilityHidden(true)
-                TextField("T?m ngh? s?", text: $query, prompt: Text("T?m ngh? s?").foregroundStyle(Color(hex: 0x4D5769)))
+                TextField("Tìm nghệ sĩ", text: $query, prompt: Text("Tìm nghệ sĩ").foregroundColor(Color(hex: 0x4D5769)))
                     .focused($artistSearchFocused)
                     .submitLabel(.search)
                     .onSubmit { artistSearchFocused = false }
@@ -178,7 +178,7 @@ struct LibraryCatalogPicker: View {
                             .frame(width: 44, height: 44)
                     }
                     .buttonStyle(.plain)
-                    .accessibilityLabel("X?a t? kh?a")
+                    .accessibilityLabel("Xóa từ khóa")
                 }
             }
             .foregroundStyle(Color(hex: 0x172030))
@@ -217,7 +217,7 @@ struct LibraryCatalogPicker: View {
             .background(Color(hex: 0x91E2D4), in: RoundedRectangle(cornerRadius: 18))
         }
         .buttonStyle(.plain)
-        .accessibilityHint(selected.isEmpty ? "??ng m?n h?nh" : "L?u ngh? s? ?? ch?n")
+        .accessibilityHint(selected.isEmpty ? "Đóng màn hình" : "Lưu nghệ sĩ đã chọn")
         .frame(maxWidth: .infinity)
         .padding(.vertical, 12)
         .background(Color(hex: 0x111722))
@@ -235,7 +235,7 @@ struct LibraryCatalogPicker: View {
                             .background(.white.opacity(0.09), in: Capsule())
                     }
                     .buttonStyle(.plain)
-                    .accessibilityLabel("B? ch?n \(artist.card.title)")
+                    .accessibilityLabel("Bỏ chọn \(artist.card.title)")
                 }
             }
             .padding(.horizontal, 18)
@@ -246,10 +246,10 @@ struct LibraryCatalogPicker: View {
     private func catalogResults<Content: View>(@ViewBuilder content: () -> Content) -> some View {
         if !term.isEmpty && !ready {
             ProgressView().padding(36)
-                .accessibilityLabel("?ang t?m ki?m")
+                .accessibilityLabel("Đang tìm kiếm")
         } else if !term.isEmpty && searchFailed {
-            message("Kh?ng th? t?m ki?m. H?y ki?m tra k?t n?i r?i th? l?i.")
-            Button("Th? l?i") { retry += 1 }
+            message("Không thể tìm kiếm. Hãy kiểm tra kết nối rồi thử lại.")
+            Button("Thử lại") { retry += 1 }
         } else {
             content()
         }
@@ -266,7 +266,7 @@ struct LibraryCatalogPicker: View {
         let selectedIDs = Set(selected.map(\.id))
         return VStack {
             if artists.isEmpty {
-                message(term.isEmpty ? "Nh?p t?n ?? t?m ngh? s? mu?n l?u." : "Kh?ng t?m th?y ngh? s?.")
+                message(term.isEmpty ? "Nhập tên để tìm nghệ sĩ muốn lưu." : "Không tìm thấy nghệ sĩ.")
             } else {
                 LazyVGrid(columns: columns, spacing: 25) {
                     ForEach(artists) { artist in
@@ -328,7 +328,7 @@ struct LibraryCatalogPicker: View {
         }
         .buttonStyle(.plain)
         .disabled(saved)
-        .accessibilityValue(saved ? "?? l?u" : chosen ? "?? ch?n" : "Ch?a ch?n")
+        .accessibilityValue(saved ? "Đã lưu" : chosen ? "Đã chọn" : "Chưa chọn")
     }
 
     @ViewBuilder
