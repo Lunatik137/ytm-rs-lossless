@@ -67,6 +67,7 @@ struct WordFlowLayout: Layout {
 struct KaraokeLyricsView: View {
     @ObservedObject var store: PlayerStore
     var compact = false
+    var followsPlayback = true
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var userScrolledAway: Bool = false
     @State private var romanizedLines: [String: String] = [:]
@@ -117,13 +118,18 @@ struct KaraokeLyricsView: View {
                             }
                         )
                         .onChange(of: activeIdx) { newIdx in
-                            guard !userScrolledAway, newIdx >= 0 || compact else { return }
+                            guard followsPlayback, !userScrolledAway, newIdx >= 0 || compact else { return }
                             withAnimation(reduceMotion ? nil : .spring(response: 0.52, dampingFraction: 0.88)) {
                                 proxy.scrollTo(max(newIdx, 0), anchor: scrollAnchor)
                             }
                         }
                         .onAppear {
                             if compact { proxy.scrollTo(max(activeIdx, 0), anchor: scrollAnchor) }
+                        }
+                        .onChange(of: followsPlayback) { active in
+                            if active && !userScrolledAway {
+                                proxy.scrollTo(max(activeIdx, 0), anchor: scrollAnchor)
+                            }
                         }
                         .mask(
                             LinearGradient(
@@ -192,7 +198,7 @@ struct KaraokeLyricsView: View {
             if store.translatingLyrics {
                 HStack(spacing: 6) {
                     ProgressView().tint(store.accentColor).scaleEffect(0.75)
-                    Text("?ang d?ch?")
+                    Text("Đang dịch…")
                         .font(.system(size: 12))
                         .foregroundColor(AppColors.textSecondary)
                 }
@@ -217,7 +223,7 @@ struct KaraokeLyricsView: View {
                         Image(systemName: "text.quote")
                             .font(.system(size: 40))
                             .foregroundColor(AppColors.textSecondary.opacity(0.6))
-                        Text("Ch?a c? l?i cho b?i h?t n?y")
+                        Text("Chưa có lời cho bài hát này")
                             .font(.system(size: 15))
                             .foregroundColor(AppColors.textSecondary)
                     }

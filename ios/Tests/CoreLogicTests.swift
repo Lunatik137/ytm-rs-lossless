@@ -2,6 +2,15 @@ import XCTest
 @testable import YtmRsLossless
 
 final class CoreLogicTests: XCTestCase {
+    func testMiniPlayerSwipesChangeTrackInBothDirections() {
+        XCTAssertEqual(MiniPlayerTrackSwipe(translation: 76, projected: 80), .previous)
+        XCTAssertEqual(MiniPlayerTrackSwipe(translation: -76, projected: -80), .next)
+        XCTAssertEqual(MiniPlayerTrackSwipe(translation: 30, projected: 130), .previous)
+        XCTAssertEqual(MiniPlayerTrackSwipe(translation: -30, projected: -130), .next)
+        XCTAssertNil(MiniPlayerTrackSwipe(translation: 25, projected: 42))
+        XCTAssertNil(MiniPlayerTrackSwipe(translation: 30, projected: -140))
+    }
+
     func testYouTubeVideoThumbnailFallbackDoesNotReplaceProvidedArtwork() {
         let noArtwork = TrackItem(id: "NKrBzHU_6Fk", title: "Tựa bài")
         XCTAssertEqual(noArtwork.artworkURL, "https://i.ytimg.com/vi/NKrBzHU_6Fk/hqdefault.jpg")

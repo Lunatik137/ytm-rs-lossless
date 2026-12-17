@@ -118,7 +118,7 @@ final class PlayerStore: ObservableObject {
 
     private var suggestTask: Task<Void, Never>?
     private var searchTask: Task<Void, Never>?
-    private var searchSubmitted = false
+    @Published private(set) var searchSubmitted = false
     private var collectionTask: Task<Void, Never>?
     private var playTask: Task<Void, Never>?
     private var prepareTask: Task<Void, Never>?
@@ -1007,6 +1007,7 @@ final class PlayerStore: ObservableObject {
     }
 
     func onSearchQueryChanged(_ q: String) {
+        guard !searchSubmitted || q != searchQuery else { return }
         suggestTask?.cancel()
         searchTask?.cancel()
         searchSubmitted = false
@@ -1393,14 +1394,14 @@ final class PlayerStore: ObservableObject {
         playCurrent()
     }
 
-    func prevTrack() {
-        if positionMs > 3000 {
+    func prevTrack(restartCurrent: Bool = true) {
+        if restartCurrent && positionMs > 3000 {
             seekToMs(0)
             return
         }
-        cancelMixState()
         guard queueIndex > 0 else { return }
         cancelQueueMix()
+        cancelMixState()
         queueIndex -= 1
         queueVersion &+= 1
         playCurrent()

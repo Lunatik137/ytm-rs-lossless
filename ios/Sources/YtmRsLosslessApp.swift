@@ -18,44 +18,96 @@ struct RootView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.scenePhase) private var scenePhase
     @Namespace private var navigationSelection
-    @GestureState(resetTransaction: Transaction(animation: .spring(response: 0.32, dampingFraction: 0.84)))
-    private var miniPlayerDrag: CGSize = .zero
+    @GestureState private var miniGestureActive = false
+    @State private var miniAxis: PlayerDragAxis?
+    @State private var miniTrackOffset: CGFloat = 0
+    @State private var miniTitleDrag: CGFloat?
+    @State private var playerMounted = false
+    @State private var playerTravel: CGFloat = 1
     @State private var hasAppeared = false
     @State private var keyboardVisible = false
+    @State private var visitedTabs: Set<MainTab> = [.HOME]
 
     var body: some View {
-        ZStack {
-            mainInterface
-                .allowsHitTesting(!store.nowPlayingOpen)
-                .accessibilityHidden(store.nowPlayingOpen)
+        GeometryReader { bounds in
+            let height = max(bounds.size.height + bounds.safeAreaInsets.bottom, 1)
+            ZStack {
+                mainInterface(playerHeight: height)
+                    .allowsHitTesting(!store.nowPlayingOpen)
+                    .accessibilityHidden(store.nowPlayingOpen)
 
-            if store.nowPlayingOpen {
-                NowPlayingView(store: store)
-                    .transition(reduceMotion ? .opacity : .move(edge: .bottom))
-                    .zIndex(1)
+                if playerMounted {
+                    NowPlayingView(store: store, onDismissDrag: { distance in
+                        guard store.nowPlayingOpen else { return }
+                        if let distance {
+                            playerTravel = min(max(distance / height, 0), 1)
+                        } else {
+                            withAnimation(playerAnimation) { playerTravel = 0 }
+                        }
+                    })
+                    .offset(y: reduceMotion ? 0 : playerTravel * height)
+                    .opacity(reduceMotion ? 1 - Double(playerTravel) : 1)
+                    .allowsHitTesting(store.nowPlayingOpen && miniAxis == nil)
+                    .accessibilityHidden(!store.nowPlayingOpen)
+                    .transition(.identity)
+                    .onAppear {
+                        if store.nowPlayingOpen { updatePlayerPresentation(open: true) }
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .coordinateSpace(name: "playerPresentation")
+            .onAppear { updatePlayerPresentation(open: store.nowPlayingOpen) }
+            .onChange(of: store.nowPlayingOpen) { updatePlayerPresentation(open: $0) }
+            .onChange(of: miniGestureActive) { active in
+                if !active {
+                    Task { @MainActor in
+                        if !miniGestureActive && miniAxis != nil { finishMiniDrag() }
+                    }
+                }
+            }
+            .task(id: shouldUnmountPlayer) {
+                guard shouldUnmountPlayer else { return }
+                try? await Task.sleep(nanoseconds: 420_000_000)
+                if !Task.isCancelled && shouldUnmountPlayer { playerMounted = false }
             }
         }
-        .animation(reduceMotion ? .easeOut(duration: 0.16) : .spring(response: 0.38, dampingFraction: 0.90),
-                   value: store.nowPlayingOpen)
     }
 
-    private var mainInterface: some View {
+    private var shouldUnmountPlayer: Bool {
+        playerMounted && !store.nowPlayingOpen && miniAxis != .vertical && playerTravel >= 1
+    }
+
+    private var playerAnimation: Animation {
+        reduceMotion ? .easeOut(duration: 0.16) : .easeOut(duration: 0.32)
+    }
+
+    private func updatePlayerPresentation(open: Bool) {
+        if open && !playerMounted {
+            playerMounted = true
+            return
+        }
+        withAnimation(playerAnimation) { playerTravel = open ? 0 : 1 }
+    }
+
+    private func mainInterface(playerHeight: CGFloat) -> some View {
         VStack(spacing: 0) {
             VStack(spacing: 0) {
-                if store.tab != .SEARCH || !store.searchActive {
-                    TopPlatformHeader(store: store)
-                        .transition(.opacity)
+                VStack(spacing: 0) {
+                    if store.tab != .SEARCH || !store.searchActive {
+                        TopPlatformHeader(store: store)
+                            .transition(.opacity)
+                    }
                 }
+                .animation(pageAnimation, value: store.searchActive)
                 screenContent
             }
             .opacity(hasAppeared || reduceMotion ? 1 : 0)
             .offset(y: hasAppeared || reduceMotion ? 0 : 12)
             .contentShape(Rectangle())
             .clipped()
-            .animation(pageAnimation, value: store.searchActive)
-
             if !keyboardVisible {
-                bottomControls(accent: store.accentColor)
+                bottomControls(accent: store.accentColor, playerHeight: playerHeight)
                     .transition(.identity)
             }
         }
@@ -133,17 +185,27 @@ struct RootView: View {
     }
 
     private var screenContent: some View {
-        let direction: CGFloat = store.platform == .SPOTIFY ? 1 : -1
-        return ZStack {
-            tabContent
-                .id(store.tab)
-                .id(store.platform)
-                .transition(reduceMotion ? .identity : .asymmetric(
-                    insertion: .opacity.combined(with: .offset(x: 24 * direction)),
-                    removal: .opacity.combined(with: .offset(x: -12 * direction))
-                ))
-                .allowsHitTesting(store.collectionDetail == nil)
-                .accessibilityHidden(store.collectionDetail != nil)
+        ZStack {
+            ZStack {
+                ForEach(MainTab.allCases, id: \.self) { tab in
+                    let selected = tab == store.tab
+                    if selected || visitedTabs.contains(tab) {
+                        tabContent(tab)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            .opacity(selected ? 1 : 0)
+                            .allowsHitTesting(selected)
+                            .accessibilityHidden(!selected)
+                            .transition(.opacity)
+                    }
+                }
+            }
+            .animation(pageAnimation, value: store.tab)
+            .onAppear { _ = visitedTabs.insert(store.tab) }
+            .onChange(of: store.tab) { _ = visitedTabs.insert($0) }
+            .id(store.platform)
+            .transition(.opacity)
+            .allowsHitTesting(store.collectionDetail == nil)
+            .accessibilityHidden(store.collectionDetail != nil)
 
             if let detail = store.collectionDetail {
                 CollectionDetailView(store: store, detail: detail)
@@ -154,14 +216,13 @@ struct RootView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .contentShape(Rectangle())
         .clipped()
-        .animation(pageAnimation, value: store.tab)
         .animation(pageAnimation, value: store.platform)
         .animation(pageAnimation, value: store.collectionDetail != nil)
     }
 
     @ViewBuilder
-    private var tabContent: some View {
-        switch store.tab {
+    private func tabContent(_ tab: MainTab) -> some View {
+        switch tab {
         case .HOME:
             HomeScreen(store: store)
         case .SEARCH:
@@ -173,7 +234,7 @@ struct RootView: View {
         }
     }
 
-    private func bottomControls(accent: Color) -> some View {
+    private func bottomControls(accent: Color, playerHeight: CGFloat) -> some View {
         VStack(spacing: 6) {
             if let msg = store.statusMessage, !store.nowPlayingOpen {
                 Text(msg)
@@ -186,7 +247,7 @@ struct RootView: View {
                     .padding(.horizontal, 16)
             }
             if let cur = store.currentTrack {
-                miniPlayerBar(track: cur, accent: accent)
+                miniPlayerBar(track: cur, accent: accent, height: playerHeight)
                     .padding(.horizontal, 12)
             }
 
@@ -194,7 +255,7 @@ struct RootView: View {
         }
     }
 
-    private func miniPlayerBar(track: TrackItem, accent: Color) -> some View {
+    private func miniPlayerBar(track: TrackItem, accent: Color, height: CGFloat) -> some View {
         let dur = max(store.durationMs, 1)
         let frac = min(max(Double(store.positionMs) / Double(dur), 0), 1)
         let liked = store.likedIds.contains(track.id)
@@ -210,7 +271,7 @@ struct RootView: View {
                             .frame(width: 46, height: 46)
 
                         VStack(alignment: .leading, spacing: 2) {
-                            MiniPlayerTitle(title: track.title, drag: miniPlayerDrag)
+                            MiniPlayerTitle(title: track.title, manualDrag: miniTitleDrag)
                                 .id(track.id)
                             let badge = (store.settings.showQualityBadge && !store.qualityBadge.isEmpty) ? " · \(store.qualityBadge)" : ""
                             Text("\(track.artist)\(badge)")
@@ -223,7 +284,6 @@ struct RootView: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .highPriorityGesture(miniPlayerSwipe)
                 .accessibilityLabel("\(track.title), \(track.artist)")
                 .accessibilityHint("Mở trình phát")
 
@@ -267,28 +327,57 @@ struct RootView: View {
         }
         .clipShape(RoundedRectangle(cornerRadius: 14))
         .modifier(MiniPlayerSurface(glassEnabled: store.settings.navigationLiquidGlass, palette: palette))
-        .offset(y: miniPlayerLift)
+        .offset(x: reduceMotion ? 0 : miniTrackOffset)
         .animation(pageAnimation, value: palette)
+        .contentShape(Rectangle())
+        .highPriorityGesture(miniPlayerSwipe(height: height))
     }
 
-    private var miniPlayerLift: CGFloat {
-        guard !reduceMotion, miniPlayerDrag.height < 0,
-              abs(miniPlayerDrag.height) > abs(miniPlayerDrag.width) else { return 0 }
-        return max(miniPlayerDrag.height * 0.72, -72)
-    }
-
-    private var miniPlayerSwipe: some Gesture {
-        DragGesture(minimumDistance: 8)
-            .updating($miniPlayerDrag) { gesture, state, _ in state = gesture.translation }
-            .onEnded { gesture in
-                let drag = gesture.translation
-                if drag.height < -28 && abs(drag.height) > abs(drag.width),
-                   drag.height < -54 || gesture.predictedEndTranslation.height < -95 {
-                    store.nowPlayingOpen = true
-                } else if drag.width > 90 && abs(drag.width) > abs(drag.height) * 1.4 {
-                    store.nextTrack()
+    private func miniPlayerSwipe(height: CGFloat) -> some Gesture {
+        DragGesture(minimumDistance: 10, coordinateSpace: .named("playerPresentation"))
+            .updating($miniGestureActive) { _, active, _ in active = true }
+            .onChanged { swipe in
+                let drag = swipe.translation
+                if miniAxis == nil { miniAxis = PlayerDragAxis(drag) }
+                switch miniAxis {
+                case .vertical:
+                    guard drag.height < 0 || playerMounted else { return }
+                    playerMounted = true
+                    playerTravel = 1 - min(max(-drag.height / height, 0), 1)
+                case .horizontal:
+                    miniTitleDrag = drag.width
+                    miniTrackOffset = min(max(drag.width * 0.55, -112), 112)
+                case nil:
+                    break
                 }
             }
+            .onEnded { swipe in
+                let drag = swipe.translation
+                let projected = swipe.predictedEndTranslation
+                switch miniAxis {
+                case .vertical:
+                    if drag.height < -82 || (drag.height < -24 && projected.height < -125) {
+                        store.nowPlayingOpen = true
+                    }
+                case .horizontal:
+                    switch MiniPlayerTrackSwipe(translation: drag.width, projected: projected.width) {
+                    case .next: store.nextTrack()
+                    case .previous: store.prevTrack(restartCurrent: false)
+                    case nil: break
+                    }
+                case nil:
+                    break
+                }
+                finishMiniDrag()
+            }
+    }
+
+    private func finishMiniDrag() {
+        let wasVertical = miniAxis == .vertical
+        miniAxis = nil
+        miniTitleDrag = nil
+        withAnimation(reduceMotion ? nil : .spring(response: 0.26, dampingFraction: 0.88)) { miniTrackOffset = 0 }
+        if wasVertical { updatePlayerPresentation(open: store.nowPlayingOpen) }
     }
 
     private func bottomNavBar(accent: Color) -> some View {
@@ -319,6 +408,26 @@ struct RootView: View {
         .padding(.top, 4)
         .navigationDock(base: store.artworkPalette.darkBase, glassEnabled: glassEnabled)
         .animation(pageAnimation, value: store.tab)
+    }
+}
+
+enum PlayerDragAxis: Equatable {
+    case horizontal
+    case vertical
+
+    init(_ translation: CGSize) {
+        self = abs(translation.width) > abs(translation.height) ? .horizontal : .vertical
+    }
+}
+
+enum MiniPlayerTrackSwipe: Equatable {
+    case previous
+    case next
+
+    init?(translation: CGFloat, projected: CGFloat) {
+        let fastSwipe = abs(translation) > 20 && abs(projected) > 108 && translation * projected > 0
+        guard abs(translation) > 64 || fastSwipe else { return nil }
+        self = translation < 0 ? .next : .previous
     }
 }
 
