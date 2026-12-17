@@ -137,7 +137,7 @@ struct NowPlayingView: View {
     private func withPageSwipe<Content: View>(width: CGFloat, @ViewBuilder content: () -> Content) -> some View {
         let pages = content().contentShape(Rectangle())
         if #available(iOS 18.0, *) {
-            pages.simultaneousGesture(HorizontalPlayerPan(
+            pages.gesture(HorizontalPlayerPan(
                 excludesPoint: { innerTab == .PLAYER && pageMotion.scrubberFrame.contains($0) },
                 changed: { updatePageSwipe($0, width: width) },
                 ended: { finishPageSwipe($0, projected: $1, width: width) },
