@@ -3,17 +3,16 @@ import UIKit
 
 struct NowPlayingView: View {
     @ObservedObject var store: PlayerStore
+    let onDismissDrag: (CGFloat?) -> Void
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Namespace private var navigationSelection
     @State private var innerTab: NowPlayingInnerTab = .PLAYER
     @State private var draggingFraction: Double? = nil
     @State private var showSleepSheet: Bool = false
-    @State private var pageDirection = 1
     @State private var playerScrollAtTop = true
-    @GestureState(resetTransaction: Transaction(animation: .spring(response: 0.32, dampingFraction: 0.84)))
-    private var headerDrag: CGSize = .zero
-    @GestureState(resetTransaction: Transaction(animation: .spring(response: 0.32, dampingFraction: 0.84)))
-    private var artworkDrag: CGSize = .zero
+    @GestureState private var swipeActive = false
+    @State private var swipeAxis: PlayerDragAxis?
+    @State private var pageDragOffset: CGFloat = 0
 
     var body: some View {
         let track = store.currentTrack
@@ -32,23 +31,22 @@ struct NowPlayingView: View {
             VStack(spacing: 0) {
                 headerBar(track: track, accent: accent)
                     .contentShape(Rectangle())
-                    .simultaneousGesture(playerSwipe($headerDrag))
+                    .simultaneousGesture(playerSwipe())
 
-                ZStack {
-                    playerPage(track: track, palette: activePalette)
-                        .id(innerTab)
-                        .transition(pageTransition)
-                        .offset(x: pageDragOffset)
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .clipped()
-                .safeAreaInset(edge: .bottom, spacing: 0) {
-                    bottomTabs(palette: activePalette)
+                playerPages(track: track, palette: activePalette)
+                    .safeAreaInset(edge: .bottom, spacing: 0) {
+                        bottomTabs(palette: activePalette)
+                    }
+            }
+        }
+        .preferredColorScheme(.dark)
+        .onChange(of: swipeActive) { active in
+            if !active {
+                Task { @MainActor in
+                    if !swipeActive && swipeAxis != nil { finishSwipe() }
                 }
             }
         }
-        .offset(y: dismissalOffset)
-        .preferredColorScheme(.dark)
         .onChange(of: innerTab) { newTab in
             UIApplication.shared.isIdleTimerDisabled = (newTab == .LYRICS && store.settings.keepScreenOnLyrics)
         }
@@ -72,57 +70,82 @@ struct NowPlayingView: View {
         }
     }
 
-    @ViewBuilder
-    private func playerPage(track: TrackItem?, palette: ArtworkPalette) -> some View {
-        switch innerTab {
-        case .PLAYER: playerBody(track: track, palette: palette)
-        case .UP_NEXT: upNextBody(accent: palette.accent)
-        case .LYRICS: KaraokeLyricsView(store: store)
+    private func playerPages(track: TrackItem?, palette: ArtworkPalette) -> some View {
+        GeometryReader { bounds in
+            let tabs = NowPlayingInnerTab.allCases
+            let selected = tabs.firstIndex(of: innerTab) ?? 0
+            ZStack {
+                ForEach(tabs.indices, id: \.self) { index in
+                    let visible = index == selected
+                    playerPage(tabs[index], track: track, palette: palette)
+                        .frame(width: bounds.size.width, height: bounds.size.height)
+                        .offset(x: reduceMotion ? 0 : CGFloat(index - selected) * bounds.size.width + pageDragOffset)
+                        .opacity(reduceMotion && !visible ? 0 : 1)
+                        .allowsHitTesting(visible)
+                        .accessibilityHidden(!visible)
+                }
+            }
+            .clipped()
         }
     }
 
-    private var pageTransition: AnyTransition {
-        if reduceMotion { return .opacity }
-        return .asymmetric(
-            insertion: .move(edge: pageDirection > 0 ? .trailing : .leading).combined(with: .opacity),
-            removal: .move(edge: pageDirection > 0 ? .leading : .trailing).combined(with: .opacity)
-        )
+    @ViewBuilder
+    private func playerPage(_ tab: NowPlayingInnerTab, track: TrackItem?, palette: ArtworkPalette) -> some View {
+        switch tab {
+        case .PLAYER: playerBody(track: track, palette: palette)
+        case .UP_NEXT: upNextBody(accent: palette.accent)
+        case .LYRICS: KaraokeLyricsView(store: store, followsPlayback: innerTab == .LYRICS)
+        }
     }
 
-    private var playerDrag: CGSize {
-        if headerDrag != .zero { return headerDrag }
-        return playerScrollAtTop ? artworkDrag : .zero
-    }
-
-    private var dismissalOffset: CGFloat {
-        let drag = playerDrag
-        guard !reduceMotion, drag.height > abs(drag.width) else { return 0 }
-        return drag.height * 0.86
-    }
-
-    private var pageDragOffset: CGFloat {
-        let drag = playerDrag
-        guard !reduceMotion, abs(drag.width) > abs(drag.height) * 1.3 else { return 0 }
-        return min(max(drag.width * 0.45, -96), 96)
-    }
-
-    private func playerSwipe(_ state: GestureState<CGSize>, fromArtwork: Bool = false) -> some Gesture {
-        DragGesture(minimumDistance: 12)
-            .updating(state) { swipe, value, _ in value = swipe.translation }
-            .onEnded { swipe in
-                guard !fromArtwork || playerScrollAtTop else { return }
+    private func playerSwipe(fromArtwork: Bool = false) -> some Gesture {
+        DragGesture(minimumDistance: 10, coordinateSpace: .named("playerPresentation"))
+            .updating($swipeActive) { _, active, _ in active = true }
+            .onChanged { swipe in
                 let drag = swipe.translation
-                if drag.height > max(38, abs(drag.width) * 1.25),
-                   drag.height > 95 || swipe.predictedEndTranslation.height > 150 {
-                    store.nowPlayingOpen = false
+                if swipeAxis == nil {
+                    guard !fromArtwork || (playerScrollAtTop && (drag.height > 0 || abs(drag.width) > abs(drag.height))) else {
+                        return
+                    }
+                    swipeAxis = PlayerDragAxis(drag)
+                }
+                switch swipeAxis {
+                case .vertical:
+                    onDismissDrag(max(drag.height, 0))
+                case .horizontal:
+                    let atEnd = (innerTab == .PLAYER && drag.width > 0)
+                        || (innerTab == .LYRICS && drag.width < 0)
+                    let distance = drag.width * (atEnd ? 0.18 : 0.75)
+                    pageDragOffset = min(max(distance, -160), 160)
+                case nil:
+                    break
+                }
+            }
+            .onEnded { swipe in
+                defer { finishSwipe() }
+                let drag = swipe.translation
+                if swipeAxis == .vertical {
+                    if drag.height > 100 || (drag.height > 25 && swipe.predictedEndTranslation.height > 145) {
+                        store.nowPlayingOpen = false
+                    }
                     return
                 }
                 let pages = NowPlayingInnerTab.allCases
-                guard abs(drag.width) > max(42, abs(drag.height) * 1.4),
+                guard swipeAxis == .horizontal, abs(drag.width) > 48,
                       let current = pages.firstIndex(of: innerTab) else { return }
                 let next = current + (drag.width < 0 ? 1 : -1)
                 if pages.indices.contains(next) { openPlayerTab(pages[next]) }
             }
+    }
+
+    private func finishSwipe() {
+        if swipeAxis == .vertical && store.nowPlayingOpen { onDismissDrag(nil) }
+        swipeAxis = nil
+        if pageDragOffset != 0 {
+            withAnimation(reduceMotion ? nil : .spring(response: 0.29, dampingFraction: 0.95)) {
+                pageDragOffset = 0
+            }
+        }
     }
 
     private func headerBar(track: TrackItem?, accent: Color) -> some View {
@@ -213,7 +236,7 @@ struct NowPlayingView: View {
                 .frame(maxWidth: 330)
                 .aspectRatio(1, contentMode: .fit)
                 .contentShape(Rectangle())
-                .simultaneousGesture(playerSwipe($artworkDrag, fromArtwork: true))
+                .simultaneousGesture(playerSwipe(fromArtwork: true))
                 .shadow(color: .black.opacity(0.55), radius: 24, y: 12)
                 .padding(.top, 14)
                 .padding(.horizontal, 28)
@@ -422,7 +445,7 @@ struct NowPlayingView: View {
                 .font(.subheadline.weight(.semibold))
                 .accessibilityAddTraits(.isHeader)
 
-            KaraokeLyricsView(store: store, compact: true)
+            KaraokeLyricsView(store: store, compact: true, followsPlayback: innerTab == .PLAYER)
                 .id(store.currentTrack?.id)
                 .allowsHitTesting(false)
 
@@ -455,11 +478,10 @@ struct NowPlayingView: View {
     }
 
     private func openPlayerTab(_ tab: NowPlayingInnerTab) {
-        let pages = NowPlayingInnerTab.allCases
-        guard let old = pages.firstIndex(of: innerTab), let next = pages.firstIndex(of: tab), old != next else { return }
-        withAnimation(reduceMotion ? .easeOut(duration: 0.15) : .spring(response: 0.34, dampingFraction: 0.90)) {
-            pageDirection = next > old ? 1 : -1
+        guard innerTab != tab else { return }
+        withAnimation(reduceMotion ? .easeOut(duration: 0.15) : .spring(response: 0.35, dampingFraction: 0.98)) {
             innerTab = tab
+            pageDragOffset = 0
         }
     }
 

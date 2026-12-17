@@ -187,9 +187,19 @@ struct HomeScreen: View {
                         loadingSpinner(accent: AppColors.spotifyGreen)
                     }
 
-                    if (store.selectedSpotifyFilter == "Tất cả" || store.selectedSpotifyFilter == "Nhạc"),
-                       !spHome.recommendedTracks.isEmpty {
-                        quickTracks("Gợi ý hôm nay", tracks: spHome.recommendedTracks, columns: 2)
+                    if !spHome.recommendedTracks.isEmpty {
+                        switch store.selectedSpotifyFilter {
+                        case "Tất cả":
+                            quickTracks("Gợi ý hôm nay", tracks: spHome.recommendedTracks, columns: 2)
+                        case "Nhạc":
+                            let tracks = Array(spHome.recommendedTracks.prefix(10))
+                            SectionHeaderView(title: "Gợi ý hôm nay")
+                            ForEach(Array(tracks.enumerated()), id: \.element.id) { index, track in
+                                trackRow(track, queue: tracks, idx: index, accent: AppColors.spotifyGreen)
+                            }
+                        default:
+                            EmptyView()
+                        }
                     }
 
                     ForEach(spHome.shelves) { shelf in
@@ -301,12 +311,27 @@ struct SearchScreen: View {
     @ObservedObject var store: PlayerStore
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @FocusState private var searchFieldFocused: Bool
+    @State private var editingQuery = false
     @State private var showsAllHistory = false
     @State private var confirmsClearHistory = false
 
     private var isYouTube: Bool { store.platform == .YOUTUBE }
 
     private func dismissKeyboard() {
+        editingQuery = false
+        searchFieldFocused = false
+    }
+
+    private func editQuery() {
+        store.beginSearch()
+        editingQuery = true
+        searchFieldFocused = true
+    }
+
+    private func submitQuery(_ query: String) {
+        guard !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        editingQuery = false
+        store.submitSearch(query)
         searchFieldFocused = false
     }
 
@@ -334,7 +359,6 @@ struct SearchScreen: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .animation(reduceMotion ? nil : .easeInOut(duration: 0.28), value: store.searchActive)
         .onChange(of: store.searchActive) { active in
             if !active {
                 dismissKeyboard()
@@ -360,26 +384,36 @@ struct SearchScreen: View {
                     .accessibilityHidden(true)
                 TextField(
                     isYouTube ? "Nhập để tìm trên YouTube Music" : "Tìm bài hát, nghệ sĩ, album",
-                    text: Binding(get: { store.searchQuery }, set: store.onSearchQueryChanged)
+                    text: Binding(get: { store.searchQuery }, set: { query in
+                        if editingQuery { store.onSearchQueryChanged(query) }
+                    })
                 )
                 .focused($searchFieldFocused)
                 .font(.body)
                 .tint(store.accentColor)
                 .submitLabel(.search)
                 .onSubmit {
-                    dismissKeyboard()
-                    store.submitSearch()
+                    submitQuery(store.searchQuery)
                 }
                 .autocorrectionDisabled()
                 .textInputAutocapitalization(.never)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .allowsHitTesting(store.searchActive)
-                .accessibilityHidden(!store.searchActive)
+                .allowsHitTesting(editingQuery)
+                .accessibilityHidden(!editingQuery)
+                .overlay {
+                    if !editingQuery {
+                        Button(action: editQuery) {
+                            Rectangle().fill(.clear).contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(store.searchQuery.isEmpty ? "Tìm bài hát, nghệ sĩ, album" : store.searchQuery)
+                    }
+                }
 
                 if store.searchActive && !store.searchQuery.isEmpty {
                     Button {
                         store.onSearchQueryChanged("")
-                        searchFieldFocused = true
+                        editQuery()
                     } label: {
                         Image(systemName: "xmark.circle.fill")
                             .foregroundStyle(AppColors.textSecondary)
@@ -396,10 +430,7 @@ struct SearchScreen: View {
             .background(Color.white.opacity(store.searchActive ? 0.08 : 0.14), in: RoundedRectangle(cornerRadius: isYouTube ? 25 : 16))
             .overlay {
                 if !store.searchActive {
-                    Button {
-                        store.beginSearch()
-                        searchFieldFocused = true
-                    } label: {
+                    Button(action: editQuery) {
                         Rectangle().fill(.clear).contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
@@ -426,31 +457,37 @@ struct SearchScreen: View {
     }
 
     private var searchResults: some View {
-        ScrollView {
-            LazyVStack(alignment: .leading, spacing: 6) {
-                if let error = store.searchError {
-                    ErrorBannerView(message: error) {
-                        dismissKeyboard()
-                        store.retrySearch()
+        ScrollViewReader { proxy in
+            ScrollView {
+                Color.clear.frame(height: 0).id("searchTop")
+                LazyVStack(alignment: .leading, spacing: 6) {
+                    if let error = store.searchError {
+                        ErrorBannerView(message: error) {
+                            dismissKeyboard()
+                            store.retrySearch()
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.top, 4)
                     }
-                    .padding(.horizontal, 16)
-                    .padding(.top, 4)
+                    if store.loadingSearch || store.loadingSuggestions {
+                        ProgressView()
+                            .tint(store.accentColor)
+                            .frame(maxWidth: .infinity)
+                            .padding(20)
+                    }
+                    if let results = store.searchResults {
+                        submittedResults(results)
+                    } else if !store.searchSubmitted {
+                        liveResults
+                    }
                 }
-                if store.loadingSearch || store.loadingSuggestions {
-                    ProgressView()
-                        .tint(store.accentColor)
-                        .frame(maxWidth: .infinity)
-                        .padding(20)
-                }
-                if let results = store.searchResults {
-                    submittedResults(results)
-                } else {
-                    liveResults
-                }
+                .padding(.bottom, 12)
             }
-            .padding(.bottom, 12)
+            .onChange(of: store.searchSubmitted) { submitted in
+                if submitted { proxy.scrollTo("searchTop", anchor: .top) }
+            }
+            .scrollDismissesKeyboard(.interactively)
         }
-        .scrollDismissesKeyboard(.interactively)
     }
 
     @ViewBuilder
@@ -548,8 +585,7 @@ struct SearchScreen: View {
                         isHistory: true,
                         onDelete: { store.removeRecentSearchEntry(entry) }
                     ) {
-                        dismissKeyboard()
-                        store.submitSearch(entry.query)
+                        submitQuery(entry.query)
                     }
                 }
             }
@@ -576,8 +612,7 @@ struct SearchScreen: View {
             SectionHeaderView(title: "Có thể bạn thích")
             ForEach(artists.prefix(8), id: \.self) { artist in
                 suggestionRow(text: artist, isHistory: false, isCompletion: true) {
-                    dismissKeyboard()
-                    store.submitSearch(artist)
+                    submitQuery(artist)
                 }
             }
         }
@@ -587,8 +622,7 @@ struct SearchScreen: View {
                 isHistory: term.forget != nil,
                 isCompletion: true
             ) {
-                dismissKeyboard()
-                store.submitSearch(term.text)
+                submitQuery(term.text)
             }
         }
         if !store.suggest.hits.isEmpty {

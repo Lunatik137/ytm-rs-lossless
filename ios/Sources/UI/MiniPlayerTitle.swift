@@ -3,40 +3,63 @@ import UIKit
 
 struct MiniPlayerTitle: View {
     let title: String
-    let drag: CGSize
+    let manualDrag: CGFloat?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var cycleStart = Date()
+    @State private var playhead = Date()
+    @State private var resumePhase: Double = 0
+    @State private var scrubOrigin: CGFloat?
+    private let pause: Double = 1.65
 
     var body: some View {
         let titleWidth = (title as NSString).size(withAttributes: [.font: UIFont.boldSystemFont(ofSize: 14)]).width
         GeometryReader { bounds in
             let overflow = max(titleWidth - bounds.size.width, 0)
-            TimelineView(.animation(minimumInterval: 1.0 / 30, paused: reduceMotion || overflow < 1 || drag != .zero)) { timeline in
-                let offset = titleOffset(at: timeline.date, overflow: overflow)
-                Text(title)
-                    .font(.system(size: 14, weight: .bold))
-                    .foregroundStyle(.white)
-                    .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: false)
-                    .offset(x: -offset)
-                    .frame(width: bounds.size.width, height: bounds.size.height, alignment: .leading)
-                    .clipped()
+            if reduceMotion || overflow < 1 {
+                titleText.frame(maxWidth: .infinity, alignment: .leading)
+            } else {
+                TimelineView(.animation(paused: manualDrag != nil)) { timeline in
+                    let automatic = titleOffset(at: timeline.date, overflow: overflow)
+                    let offset = manualDrag.map { scrubbedOffset(from: scrubOrigin ?? automatic, drag: $0, overflow: overflow) }
+                        ?? automatic
+                    titleText
+                        .fixedSize(horizontal: true, vertical: false)
+                        .offset(x: -offset)
+                        .frame(width: bounds.size.width, height: bounds.size.height, alignment: .leading)
+                        .clipped()
+                }
+                .onChange(of: manualDrag) { [previous = manualDrag] current in
+                    if current != nil && scrubOrigin == nil {
+                        scrubOrigin = titleOffset(at: Date(), overflow: overflow)
+                    } else if current == nil, let origin = scrubOrigin, let previous {
+                        let offset = scrubbedOffset(from: origin, drag: previous, overflow: overflow)
+                        resumePhase = pause + travelTime(overflow) * Double(offset / overflow)
+                        playhead = Date().addingTimeInterval(pause)
+                        scrubOrigin = nil
+                    }
+                }
             }
         }
         .frame(height: 19)
-        .onChange(of: drag == .zero) { stopped in
-            if stopped { cycleStart = Date() }
-        }
+    }
+
+    private var titleText: some View {
+        Text(title)
+            .font(.system(size: 14, weight: .bold))
+            .foregroundStyle(.white)
+            .lineLimit(1)
+    }
+
+    private func travelTime(_ overflow: CGFloat) -> Double {
+        max(Double(overflow) / 38, 0.6)
+    }
+
+    private func scrubbedOffset(from origin: CGFloat, drag: CGFloat, overflow: CGFloat) -> CGFloat {
+        min(max(origin - drag, 0), overflow)
     }
 
     private func titleOffset(at date: Date, overflow: CGFloat) -> CGFloat {
-        if drag != .zero {
-            return min(max(-drag.width * 2, 0), overflow)
-        }
-        guard !reduceMotion, overflow >= 1 else { return 0 }
-        let pause = 1.8
-        let travel = max(Double(overflow) / 34, 0.5)
-        let elapsed = max(date.timeIntervalSince(cycleStart), 0)
+        let travel = travelTime(overflow)
+        let elapsed = resumePhase + max(date.timeIntervalSince(playhead), 0)
         let phase = elapsed.truncatingRemainder(dividingBy: 2 * (pause + travel))
         let forward = min(max((phase - pause) / travel, 0), 1)
         let backward = min(max((phase - 2 * pause - travel) / travel, 0), 1)
