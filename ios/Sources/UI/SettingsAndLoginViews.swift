@@ -407,7 +407,7 @@ private struct SettingsDetailView: View {
                         )
                         accountTile(
                             name: "Spotify",
-                            subtitle: store.spotifySignedIn ? "Đã đăng nhập — đồng bộ Playlist & Bài hát đã thích" : "Đang dùng chế độ Khách (vẫn nghe nhạc bình thường)",
+                            subtitle: store.spotifySignedIn ? "Đã đăng nhập · Đồng bộ playlist Spotify" : "Đang dùng chế độ Khách (vẫn nghe nhạc bình thường)",
                             signedIn: store.spotifySignedIn,
                             accent: AppColors.spotifyGreen,
                             onSignIn: { store.openLogin(.SPOTIFY) },

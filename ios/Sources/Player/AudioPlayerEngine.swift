@@ -88,10 +88,16 @@ final class AudioPlayerEngine {
         return Int64(sec * 1000.0)
     }
 
-    func stopImmediately() {
+    func stopImmediately(clearNowPlaying: Bool = false) {
         cancelAutoMix()
         activePlayer.pause()
         activePlayer.replaceCurrentItem(with: nil)
+        if clearNowPlaying {
+            clearActiveObservers()
+            artworkTask?.cancel()
+            lastNowPlayingTiming = nil
+            MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+        }
     }
 
     func loadAndPlay(
@@ -125,9 +131,9 @@ final class AudioPlayerEngine {
         attachEqualizer(to: activePlayer)
         if seekToMs > 0 {
             let cm = CMTime(value: seekToMs, timescale: 1000)
-            activePlayer.seek(to: cm, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
+            activePlayer.seek(to: cm, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] completed in
                 Task { @MainActor in
-                    guard let self else { return }
+                    guard completed, let self, self.activePlayer.currentItem === item else { return }
                     self.activePlayer.playImmediately(atRate: self.desiredRate)
                 }
             }
@@ -440,7 +446,7 @@ final class AudioPlayerEngine {
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor in
-                guard let self else { return }
+                guard let self, self.activePlayer.currentItem === item else { return }
                 if let tok = self.mixingToken, !self.promoted {
                     self.completeAtomicSwap(token: tok)
                 } else {
@@ -455,7 +461,7 @@ final class AudioPlayerEngine {
             queue: .main
         ) { [weak self] note in
             Task { @MainActor in
-                guard let self else { return }
+                guard let self, self.activePlayer.currentItem === item else { return }
                 if self.mixingToken != nil {
                     self.cancelAutoMix()
                     self.onMixInterrupted?()
@@ -597,6 +603,7 @@ final class AudioPlayerEngine {
                       let img = UIImage(data: data) else { return }
                 let artwork = MPMediaItemArtwork(boundsSize: img.size) { _ in img }
                 await MainActor.run {
+                    guard !Task.isCancelled, self.activePlayer.currentItem != nil else { return }
                     self.lastLoadedArtworkUrl = thumbStr
                     self.lastLoadedArtwork = artwork
                     var latest = MPNowPlayingInfoCenter.default().nowPlayingInfo ?? [:]

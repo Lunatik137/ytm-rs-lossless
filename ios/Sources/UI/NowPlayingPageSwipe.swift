@@ -21,9 +21,28 @@ enum NowPlayingPageSwipe {
     }
 }
 
+enum PlayerSurfaceSwipe: Equatable {
+    case page
+    case dismiss
+    case scroll
+
+    init?(translation: CGSize, allowsPaging: Bool, allowsDismissal: Bool) {
+        let horizontal = abs(translation.width)
+        let vertical = abs(translation.height)
+        if horizontal > vertical * 1.2 {
+            self = allowsPaging ? .page : .scroll
+        } else if vertical > horizontal * 1.35 {
+            self = translation.height > 0 && allowsDismissal ? .dismiss : .scroll
+        } else {
+            return nil
+        }
+    }
+}
+
 final class PlayerPageMotion: ObservableObject {
     @Published private(set) var dragOffset: CGFloat = 0
     var scrubberFrame = CGRect.null
+    var artworkFrame = CGRect.null
 
     func track(_ offset: CGFloat) {
         guard abs(offset - dragOffset) >= 0.35 else { return }

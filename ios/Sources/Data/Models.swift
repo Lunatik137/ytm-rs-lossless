@@ -24,7 +24,7 @@ enum MainTab: String, CaseIterable, Hashable {
         switch self {
         case .HOME: return "house.fill"
         case .SEARCH: return "magnifyingglass"
-        case .LIBRARY: return "music.note.list"
+        case .LIBRARY: return "books.vertical"
         case .SETTINGS: return "gearshape.fill"
         }
     }
@@ -114,11 +114,7 @@ struct TrackItem: Codable, Hashable, Identifiable {
     }
 
     var artworkURL: String? {
-        if let thumb {
-            if thumb.hasPrefix("https://") { return thumb }
-            if thumb.hasPrefix("//") { return "https:" + thumb }
-        }
-        return youtubeThumbnailURL
+        ArtworkURL.remote(thumb)?.absoluteString ?? youtubeThumbnailURL
     }
 }
 
@@ -229,6 +225,19 @@ struct CollectionDetail: Codable, Hashable, Identifiable {
     var thumb: String? = nil
     var tracks: [TrackItem] = []
     var platform: PlatformMode = .YOUTUBE
+
+    var playlistShareURL: URL? {
+        guard kind == "playlist" else { return nil }
+        if platform == .SPOTIFY {
+            let playlistID = id.hasPrefix("spotify:playlist:") ? String(id.dropFirst("spotify:playlist:".count)) : id
+            guard playlistID.range(of: #"^[A-Za-z0-9]{22}$"#, options: .regularExpression) != nil else { return nil }
+            return URL(string: "https://open.spotify.com/playlist/\(playlistID)")
+        }
+        let playlistID = id.hasPrefix("VL") ? String(id.dropFirst(2)) : id
+        guard playlistID.range(of: #"^[A-Za-z0-9_-]+$"#, options: .regularExpression) != nil,
+              playlistID != "LM" else { return nil }
+        return URL(string: "https://music.youtube.com/playlist?list=\(playlistID)")
+    }
 }
 
 struct LyricWord: Codable, Hashable, Identifiable {
