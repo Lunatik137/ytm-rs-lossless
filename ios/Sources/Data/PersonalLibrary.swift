@@ -42,6 +42,18 @@ struct SavedArtist: Codable, Identifiable, Hashable {
     var id: String { "\(platform.rawValue):\(card.id)" }
 }
 
+enum LibraryEntryID: Codable, Hashable {
+    case playlist(UUID)
+    case artist(String)
+    case providerPlaylist(PlatformMode, String)
+
+    static func providerPlaylist(_ card: CardItem, on mode: PlatformMode) -> Self {
+        let prefix = mode == .SPOTIFY ? "spotify:playlist:" : "VL"
+        let id = card.id.hasPrefix(prefix) ? String(card.id.dropFirst(prefix.count)) : card.id
+        return .providerPlaylist(mode, id)
+    }
+}
+
 extension UTType {
     static let spotubePlaylist = UTType(exportedAs: "com.ytmrs.lossless.playlist")
 }
@@ -71,6 +83,8 @@ final class PersonalLibrary: ObservableObject {
     private struct Contents: Codable {
         var playlists: [PersonalPlaylist] = []
         var artists: [SavedArtist] = []
+        var pins: Set<LibraryEntryID>?
+        var hiddenPlaylists: Set<LibraryEntryID>?
     }
 
     @Published private var contents = Contents()
@@ -79,6 +93,18 @@ final class PersonalLibrary: ObservableObject {
 
     var playlists: [PersonalPlaylist] { contents.playlists }
     var artists: [SavedArtist] { contents.artists }
+
+    func isPinned(_ item: LibraryEntryID) -> Bool {
+        contents.pins?.contains(item) == true
+    }
+
+    func isHidden(_ playlist: LibraryEntryID) -> Bool {
+        contents.hiddenPlaylists?.contains(playlist) == true
+    }
+
+    func hasHiddenPlaylists(on platform: PlatformMode) -> Bool {
+        !hiddenPlaylists(on: platform).isEmpty
+    }
 
     init(file: URL = URL.applicationSupportDirectory.appendingPathComponent("Spotube/Library.json")) {
         self.file = file
@@ -101,6 +127,44 @@ final class PersonalLibrary: ObservableObject {
             updated.playlists.insert(draft, at: 0)
         }
         try save(updated)
+    }
+
+    func togglePin(_ item: LibraryEntryID) throws {
+        var updated = contents
+        var pins = contents.pins ?? []
+        if pins.remove(item) == nil { pins.insert(item) }
+        updated.pins = pins
+        try save(updated)
+    }
+
+    func removePlaylist(_ playlistID: UUID) throws {
+        var updated = contents
+        updated.playlists.removeAll { $0.id == playlistID }
+        updated.pins?.remove(.playlist(playlistID))
+        try save(updated)
+    }
+
+    func hideProviderPlaylist(_ card: CardItem, on platform: PlatformMode) throws {
+        let item = LibraryEntryID.providerPlaylist(card, on: platform)
+        var updated = contents
+        updated.pins?.remove(item)
+        var hidden = updated.hiddenPlaylists ?? []
+        hidden.insert(item)
+        updated.hiddenPlaylists = hidden
+        try save(updated)
+    }
+
+    func restoreHiddenPlaylists(on platform: PlatformMode) throws {
+        var updated = contents
+        updated.hiddenPlaylists?.subtract(hiddenPlaylists(on: platform))
+        try save(updated)
+    }
+
+    private func hiddenPlaylists(on platform: PlatformMode) -> Set<LibraryEntryID> {
+        Set((contents.hiddenPlaylists ?? []).filter {
+            if case .providerPlaylist(let source, _) = $0 { return source == platform }
+            return false
+        })
     }
 
     func setMembership(for track: TrackItem, selected: Set<UUID>) throws {
@@ -134,6 +198,7 @@ final class PersonalLibrary: ObservableObject {
     func removeArtist(_ artist: SavedArtist) throws {
         var updated = contents
         updated.artists.removeAll { $0.id == artist.id }
+        updated.pins?.remove(.artist(artist.id))
         try save(updated)
     }
 

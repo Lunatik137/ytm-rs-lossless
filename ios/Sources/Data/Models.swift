@@ -176,6 +176,11 @@ struct SearchResponse: Codable, Hashable {
     var playlists: [CardItem] = []
 }
 
+struct ArtistSearchPage {
+    let artists: [CardItem]
+    let continuation: String?
+}
+
 struct YtmHomeResponse: Codable, Hashable {
     var quickPicks: [TrackItem] = []
     var shelves: [ShelfItem] = []

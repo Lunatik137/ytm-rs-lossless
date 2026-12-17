@@ -13,6 +13,8 @@ struct LibraryCatalogPicker: View {
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @FocusState private var artistSearchFocused: Bool
     @State private var mode: PlatformMode
     @State private var query = ""
     @State private var retry = 0
@@ -20,12 +22,16 @@ struct LibraryCatalogPicker: View {
     @State private var completedRequest: Request?
     @State private var searchFailed = false
     @State private var selected: [SavedArtist] = []
+    @State private var artistSuggestions: [PlatformMode: [CardItem]] = [:]
+    @State private var nextArtistPage: String?
+    @State private var loadedArtistPages = Set<String>()
+    @State private var loadingMoreArtists = false
+    @State private var artistPageTask: Task<Void, Never>?
     @State private var error: String?
 
     private var term: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
     private var request: Request { Request(term: term, mode: mode, retry: retry) }
     private var ready: Bool { completedRequest == request }
-    private var choosingArtists: Bool { playlistID == nil }
     private var suggestedArtists: [CardItem] {
         let shelves = mode == .SPOTIFY ? store.spotifyHome.shelves : store.ytmHome.shelves
         return shelves.flatMap(\.cards).filter { $0.kind == "artist" }
@@ -40,122 +46,289 @@ struct LibraryCatalogPicker: View {
 
     var body: some View {
         let activeRequest = request
-        return NavigationStack {
+        let suggestionMode: PlatformMode? = term.isEmpty ? mode : nil
+        return Group {
+            if let playlistID {
+                trackPicker(playlistID)
+            } else {
+                artistPicker
+                    .task(id: suggestionMode) {
+                        if let suggestionMode { await fillArtistSuggestions(for: suggestionMode) }
+                    }
+            }
+        }
+        .tint(store.accentColor)
+        .libraryError($error)
+        .task(id: activeRequest) { await search(activeRequest) }
+        .onDisappear { artistPageTask?.cancel() }
+    }
+
+    private func trackPicker(_ playlistID: UUID) -> some View {
+        NavigationStack {
             VStack(spacing: 12) {
-                Picker("Nguồn tìm kiếm", selection: $mode) {
+                Picker("Ngu?n t?m ki?m", selection: $mode) {
                     Text("Spotify").tag(PlatformMode.SPOTIFY)
                     Text("YouTube Music").tag(PlatformMode.YOUTUBE)
                 }
                 .pickerStyle(.segmented)
                 .padding(.horizontal, 16)
 
-                TextField(choosingArtists ? "Tìm tên nghệ sĩ" : "Tìm bài hát", text: $query)
+                TextField("T?m b?i h?t", text: $query)
                     .submitLabel(.search)
                     .padding(12)
                     .background(.white.opacity(0.09), in: RoundedRectangle(cornerRadius: 12))
                     .padding(.horizontal, 16)
 
-                if !selected.isEmpty && choosingArtists {
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 8) {
-                            ForEach(selected) { artist in
-                                Button { toggle(artist) } label: {
-                                    Label(artist.card.title, systemImage: "xmark")
-                                        .font(.subheadline.weight(.semibold))
-                                        .padding(.horizontal, 12)
-                                        .padding(.vertical, 7)
-                                        .background(store.accentColor.opacity(0.2), in: Capsule())
-                                }
-                                .buttonStyle(.plain)
-                                .accessibilityLabel("Bỏ chọn \(artist.card.title)")
-                                .transition(reduceMotion ? .opacity : .offset(y: 12).combined(with: .opacity))
-                            }
-                        }
-                        .padding(.horizontal, 16)
-                    }
-                }
-
                 ScrollView {
-                    if !term.isEmpty && !ready {
-                        ProgressView().padding(36)
-                    } else if !term.isEmpty && searchFailed {
-                        message("Không thể tìm kiếm. Hãy kiểm tra kết nối rồi thử lại.")
-                        Button("Thử lại") { retry += 1 }
-                    } else if let playlistID {
+                    catalogResults {
                         trackResults(playlistID)
-                    } else {
-                        artistResults
-                            .transition(reduceMotion ? .opacity : .offset(y: 16).combined(with: .opacity))
                     }
                 }
                 .scrollDismissesKeyboard(.interactively)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
             .padding(.top, 8)
-            .navigationTitle(choosingArtists ? "Thêm nghệ sĩ" : "Thêm bài hát")
+            .navigationTitle("Th?m b?i h?t")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("Đóng") { dismiss() } }
-                if choosingArtists {
-                    ToolbarItem(placement: .confirmationAction) {
-                        Button("Lưu") { saveArtists() }.disabled(selected.isEmpty)
-                    }
-                }
+                ToolbarItem(placement: .cancellationAction) { Button("??ng") { dismiss() } }
             }
         }
-        .tint(store.accentColor)
-        .libraryError($error)
-        .task(id: activeRequest) { await search(activeRequest) }
+    }
+
+    private var artistPicker: some View {
+        VStack(spacing: 0) {
+            artistHeader
+            ScrollView {
+                VStack(spacing: 14) {
+                    if !selected.isEmpty {
+                        selectedArtists
+                    }
+                    catalogResults {
+                        artistResults
+                            .transition(reduceMotion ? .opacity : .offset(y: 14).combined(with: .opacity))
+                    }
+                }
+                .padding(.top, 12)
+                .padding(.bottom, 12)
+            }
+            .scrollDismissesKeyboard(.interactively)
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                artistFooter
+            }
+        }
+        .frame(maxWidth: 660)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background {
+            LinearGradient(
+                colors: [Color(hex: 0x172030), Color(hex: 0x0D1018), Color(hex: 0x0D1018)],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            )
+            .ignoresSafeArea()
+        }
+        .preferredColorScheme(.dark)
+    }
+
+    private var artistHeader: some View {
+        VStack(alignment: .leading, spacing: 13) {
+            HStack {
+                Button { dismiss() } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 17, weight: .semibold))
+                        .frame(width: 48, height: 44)
+                        .background(.white.opacity(0.10), in: RoundedRectangle(cornerRadius: 15))
+                }
+                .accessibilityLabel("??ng")
+
+                Spacer()
+
+                Menu {
+                    Picker("Ngu?n t?m ki?m", selection: $mode) {
+                        Text("Spotify").tag(PlatformMode.SPOTIFY)
+                        Text("YouTube Music").tag(PlatformMode.YOUTUBE)
+                    }
+                } label: {
+                    Label(mode == .SPOTIFY ? "Spotify" : "YouTube Music", systemImage: "chevron.down")
+                        .font(.subheadline.weight(.semibold))
+                        .padding(.horizontal, 14)
+                        .frame(minHeight: 44)
+                        .background(.white.opacity(0.10), in: Capsule())
+                }
+                .accessibilityHint("??i ngu?n t?m ki?m")
+            }
+            .buttonStyle(.plain)
+
+            Text("Ch?n ngh? s? b?n th?ch")
+                .font(.system(.largeTitle, design: .rounded, weight: .heavy))
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityAddTraits(.isHeader)
+
+            HStack(spacing: 12) {
+                Image(systemName: "magnifyingglass")
+                    .font(.body.weight(.semibold))
+                    .accessibilityHidden(true)
+                TextField("T?m ngh? s?", text: $query, prompt: Text("T?m ngh? s?").foregroundStyle(Color(hex: 0x4D5769)))
+                    .focused($artistSearchFocused)
+                    .submitLabel(.search)
+                    .onSubmit { artistSearchFocused = false }
+                if !query.isEmpty {
+                    Button { query = ""; artistSearchFocused = true } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .frame(width: 44, height: 44)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("X?a t? kh?a")
+                }
+            }
+            .foregroundStyle(Color(hex: 0x172030))
+            .tint(Color(hex: 0x1B5A66))
+            .padding(.leading, 15)
+            .padding(.trailing, query.isEmpty ? 15 : 4)
+            .frame(minHeight: 48)
+            .background(Color(hex: 0xE3E9F4), in: RoundedRectangle(cornerRadius: 15))
+        }
+        .padding(.horizontal, 18)
+        .padding(.vertical, 10)
+    }
+
+    private var artistFooter: some View {
+        Button {
+            if selected.isEmpty {
+                dismiss()
+            } else {
+                saveArtists()
+            }
+        } label: {
+            HStack(spacing: 8) {
+                Text("Xong")
+                    .fontWeight(.bold)
+                if !selected.isEmpty {
+                    Text("\(selected.count)")
+                        .font(.subheadline.weight(.bold).monospacedDigit())
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(.black.opacity(0.13), in: Capsule())
+                }
+            }
+            .foregroundStyle(Color(hex: 0x102832))
+            .padding(.horizontal, 28)
+            .frame(minWidth: 144, minHeight: 50)
+            .background(Color(hex: 0x91E2D4), in: RoundedRectangle(cornerRadius: 18))
+        }
+        .buttonStyle(.plain)
+        .accessibilityHint(selected.isEmpty ? "??ng m?n h?nh" : "L?u ngh? s? ?? ch?n")
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 12)
+        .background(Color(hex: 0x111722))
+    }
+
+    private var selectedArtists: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(selected) { artist in
+                    Button { toggle(artist) } label: {
+                        Label(artist.card.title, systemImage: "xmark")
+                            .font(.subheadline.weight(.semibold))
+                            .padding(.horizontal, 12)
+                            .frame(minHeight: 44)
+                            .background(.white.opacity(0.09), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("B? ch?n \(artist.card.title)")
+                }
+            }
+            .padding(.horizontal, 18)
+        }
+    }
+
+    @ViewBuilder
+    private func catalogResults<Content: View>(@ViewBuilder content: () -> Content) -> some View {
+        if !term.isEmpty && !ready {
+            ProgressView().padding(36)
+                .accessibilityLabel("?ang t?m ki?m")
+        } else if !term.isEmpty && searchFailed {
+            message("Kh?ng th? t?m ki?m. H?y ki?m tra k?t n?i r?i th? l?i.")
+            Button("Th? l?i") { retry += 1 }
+        } else {
+            content()
+        }
     }
 
     private var artistResults: some View {
-        let cards = term.isEmpty ? suggestedArtists : results.artists
+        let cards = term.isEmpty ? suggestedArtists + (artistSuggestions[mode] ?? []) : results.artists
         var ids = Set<String>()
         let artists = cards.filter { !$0.id.isEmpty && ids.insert($0.id).inserted }
             .map { SavedArtist(platform: mode, card: $0) }
+        let columns = Array(repeating: GridItem(.flexible(), spacing: 16, alignment: .top),
+                            count: dynamicTypeSize.isAccessibilitySize ? 2 : 3)
+        let savedIDs = Set(library.artists.map(\.id))
+        let selectedIDs = Set(selected.map(\.id))
         return VStack {
             if artists.isEmpty {
-                message(term.isEmpty ? "Nhập tên để tìm nghệ sĩ muốn lưu." : "Không tìm thấy nghệ sĩ.")
+                message(term.isEmpty ? "Nh?p t?n ?? t?m ngh? s? mu?n l?u." : "Kh?ng t?m th?y ngh? s?.")
             } else {
-                LazyVGrid(columns: [GridItem(.adaptive(minimum: 102), spacing: 12)], spacing: 16) {
+                LazyVGrid(columns: columns, spacing: 25) {
                     ForEach(artists) { artist in
-                        let saved = library.artists.contains { $0.id == artist.id }
-                        let chosen = selected.contains { $0.id == artist.id }
-                        Button { toggle(artist) } label: {
-                            VStack(spacing: 8) {
-                                AsyncArtworkView(urlString: artist.card.thumb, cornerRadius: 42)
-                                    .frame(width: 84, height: 84)
-                                    .overlay(alignment: .bottomTrailing) {
-                                        if saved || chosen {
-                                            Image(systemName: "checkmark.circle.fill")
-                                                .font(.title3)
-                                                .padding(4)
-                                                .background(Color(hex: 0x151723), in: Circle())
-                                        }
-                                    }
-                                    .scaleEffect(chosen && !reduceMotion ? 1.07 : 1)
-                                    .offset(y: chosen && !reduceMotion ? -5 : 0)
-                                Text(artist.card.title)
-                                    .font(.subheadline.weight(.semibold))
-                                    .foregroundStyle(.primary)
-                                    .lineLimit(2)
-                                    .multilineTextAlignment(.center)
-                            }
-                            .frame(maxWidth: .infinity)
-                            .padding(8)
-                            .background(.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 16))
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(saved)
-                        .accessibilityValue(saved ? "Đã lưu" : chosen ? "Đã chọn" : "")
+                        artistCell(artist, saved: savedIDs.contains(artist.id), chosen: selectedIDs.contains(artist.id))
                     }
                 }
-                .padding(16)
-                .id(term)
-                .transition(reduceMotion ? .opacity : .offset(y: 14).combined(with: .opacity))
+                .padding(.horizontal, 18)
+            }
+            if !term.isEmpty, let nextArtistPage {
+                Button {
+                    loadMoreArtists(after: nextArtistPage)
+                } label: {
+                    if loadingMoreArtists {
+                        ProgressView().padding(8)
+                    } else {
+                        Text("Xem thêm nghệ sĩ").font(.subheadline.weight(.semibold)).padding(8)
+                    }
+                }
+                .disabled(loadingMoreArtists)
             }
         }
-        .animation(reduceMotion ? nil : .spring(response: 0.32, dampingFraction: 0.79), value: artists)
+    }
+
+    private func artistCell(_ artist: SavedArtist, saved: Bool, chosen: Bool) -> some View {
+        Button { toggle(artist) } label: {
+            VStack(spacing: 9) {
+                Color.clear
+                    .aspectRatio(1, contentMode: .fit)
+                    .overlay {
+                        AsyncArtworkView(urlString: artist.card.thumb, cornerRadius: 0, fallbackIcon: "person.fill")
+                            .clipShape(Circle())
+                    }
+                    .overlay {
+                        if chosen {
+                            Circle().strokeBorder(Color(hex: 0x91E2D4), lineWidth: 3)
+                        }
+                    }
+                    .overlay(alignment: .bottomTrailing) {
+                        if chosen || saved {
+                            Image(systemName: "checkmark")
+                                .font(.system(size: 12, weight: .bold))
+                                .foregroundStyle(Color(hex: 0x102832))
+                                .frame(width: 28, height: 28)
+                                .background(Color(hex: chosen ? 0x91E2D4 : 0xCCD6E5), in: Circle())
+                                .padding(2)
+                                .background(Color(hex: 0x101723), in: Circle())
+                                .accessibilityHidden(true)
+                        }
+                    }
+                    .scaleEffect(chosen && !reduceMotion ? 1.05 : 1)
+                    .offset(y: chosen && !reduceMotion ? -4 : 0)
+                Text(artist.card.title)
+                    .font(.subheadline.weight(.semibold))
+                    .lineLimit(2)
+                    .multilineTextAlignment(.center)
+            }
+            .frame(maxWidth: .infinity, alignment: .top)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(saved)
+        .accessibilityValue(saved ? "?? l?u" : chosen ? "?? ch?n" : "Ch?a ch?n")
     }
 
     @ViewBuilder
@@ -199,8 +372,35 @@ struct LibraryCatalogPicker: View {
         Text(text).foregroundStyle(.secondary).padding(24)
     }
 
+    private func fillArtistSuggestions(for source: PlatformMode) async {
+        let recent = source == .SPOTIFY
+            ? store.spotifyHome.recentlyPlayed.map(\.artist)
+            : store.recentlyPlayedYouTubeArtists
+        let starterNames = ["Shiki", "Obito", "JustaTee", "BigDaddy", "tlinh", "SOOBIN", "Vũ.", "Orange",
+                            "HIEUTHUHAI", "Sơn Tùng M-TP", "Mỹ Tâm", "Đen", "Hoàng Thùy Linh", "MIN"]
+        var known = suggestedArtists + (artistSuggestions[source] ?? [])
+        var seen = Set(known.map { $0.title.lowercased() })
+        let names = Array(recent.prefix(3)) + starterNames
+
+        for name in names where !name.isEmpty && seen.insert(name.lowercased()).inserted {
+            guard !Task.isCancelled, source == mode, term.isEmpty else { return }
+            guard let response = try? await store.searchLibraryArtists(name, on: source),
+                  !Task.isCancelled, source == mode, term.isEmpty,
+                  let artist = response.artists.first(where: {
+                      !$0.id.isEmpty && $0.title.compare(name, options: [.caseInsensitive, .diacriticInsensitive]) == .orderedSame
+                  }),
+                  !known.contains(where: { $0.id == artist.id }) else { continue }
+            known.append(artist)
+            artistSuggestions[source, default: []].append(artist)
+        }
+    }
+
     private func search(_ pending: Request) async {
         guard pending == request else { return }
+        artistPageTask?.cancel()
+        nextArtistPage = nil
+        loadedArtistPages.removeAll()
+        loadingMoreArtists = false
         if pending.term.isEmpty {
             completedRequest = pending
             searchFailed = false
@@ -211,16 +411,47 @@ struct LibraryCatalogPicker: View {
         searchFailed = false
         do {
             try await Task.sleep(nanoseconds: 240_000_000)
-            let response = try await store.searchLibraryCatalog(pending.term, on: pending.mode)
+            let response: SearchResponse
+            let continuation: String?
+            if playlistID == nil {
+                let page = try await store.searchLibraryArtists(pending.term, on: pending.mode)
+                response = SearchResponse(query: pending.term, artists: page.artists)
+                continuation = page.continuation
+            } else {
+                response = try await store.searchLibraryCatalog(pending.term, on: pending.mode)
+                continuation = nil
+            }
             guard !Task.isCancelled, pending == request else { return }
             withAnimation(reduceMotion ? nil : .spring(response: 0.36, dampingFraction: 0.74)) {
                 results = response
+                nextArtistPage = continuation
                 completedRequest = pending
             }
         } catch {
             guard !Task.isCancelled, pending == request else { return }
             searchFailed = true
             completedRequest = pending
+        }
+    }
+
+    private func loadMoreArtists(after token: String) {
+        guard !loadingMoreArtists else { return }
+        let pending = request
+        loadingMoreArtists = true
+        artistPageTask = Task {
+            do {
+                let page = try await store.searchLibraryArtists(pending.term, on: pending.mode, continuation: token)
+                guard !Task.isCancelled, pending == request, completedRequest == pending else { return }
+                var ids = Set(results.artists.map(\.id))
+                results.artists.append(contentsOf: page.artists.filter { ids.insert($0.id).inserted })
+                loadedArtistPages.insert(token)
+                nextArtistPage = page.continuation.flatMap { loadedArtistPages.contains($0) ? nil : $0 }
+                loadingMoreArtists = false
+            } catch {
+                guard !Task.isCancelled, pending == request, completedRequest == pending else { return }
+                loadingMoreArtists = false
+                self.error = error.localizedDescription
+            }
         }
     }
 

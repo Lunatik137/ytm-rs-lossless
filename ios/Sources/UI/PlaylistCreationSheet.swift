@@ -1,0 +1,151 @@
+import SwiftUI
+
+struct PlaylistCreationSheet: View {
+    let suggestedTitle: String
+    let create: (String) async throws -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @FocusState private var editingName: Bool
+    @State private var name = ""
+    @State private var saving = false
+    @State private var error: String?
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 20) {
+                Button { dismiss() } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 17, weight: .semibold))
+                        .frame(width: 46, height: 44)
+                        .playerGlass(cornerRadius: 14, interactive: true)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Đóng")
+                .disabled(saving)
+                .frame(maxWidth: .infinity, alignment: .trailing)
+
+                Text("Đặt tên danh sách phát")
+                    .font(.system(.largeTitle, design: .rounded, weight: .heavy))
+                    .accessibilityAddTraits(.isHeader)
+
+                TextField("Tên danh sách phát", text: $name, prompt: Text(suggestedTitle).foregroundColor(.white.opacity(0.55)))
+                    .font(.title3.weight(.semibold))
+                    .padding(15)
+                    .frame(minHeight: 55)
+                    .background(.black.opacity(0.18), in: RoundedRectangle(cornerRadius: 14))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 14)
+                            .strokeBorder(Color(hex: 0x91E2D4).opacity(editingName ? 0.75 : 0.28), lineWidth: 1)
+                            .allowsHitTesting(false)
+                    }
+                    .tint(Color(hex: 0x91E2D4))
+                    .textInputAutocapitalization(.sentences)
+                    .submitLabel(.done)
+                    .focused($editingName)
+                    .onSubmit(save)
+                    .disabled(saving)
+
+                Button(action: save) {
+                    HStack(spacing: 8) {
+                        if saving { ProgressView().tint(Color(hex: 0x102832)) }
+                        Text("Tạo").font(.headline)
+                    }
+                    .foregroundStyle(Color(hex: 0x102832))
+                    .padding(.horizontal, 28)
+                    .frame(minWidth: 136, minHeight: 50)
+                    .background(Color(hex: 0x91E2D4), in: RoundedRectangle(cornerRadius: 17))
+                }
+                .buttonStyle(.plain)
+                .disabled(saving)
+                .frame(maxWidth: .infinity)
+            }
+            .padding(24)
+            .frame(maxWidth: 480)
+            .frame(maxWidth: .infinity)
+        }
+        .playlistSheetBackground()
+        .preferredColorScheme(.dark)
+        .presentationDetents([.large])
+        .interactiveDismissDisabled(saving)
+        .libraryError($error)
+        .task {
+            await Task.yield()
+            if !Task.isCancelled { editingName = true }
+        }
+    }
+
+    private func save() {
+        guard !saving else { return }
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        saving = true
+        Task {
+            defer { saving = false }
+            do {
+                try await create(trimmed.isEmpty ? suggestedTitle : trimmed)
+                dismiss()
+            } catch {
+                self.error = error.localizedDescription
+            }
+        }
+    }
+
+    static func nextTitle(from titles: [String]) -> String {
+        let existing = Set(titles.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() })
+        let base = "Danh sách phát của tôi"
+        if !existing.contains(base.lowercased()) { return base }
+
+        var index = 2
+        while existing.contains("\(base.lowercased()) \(index)") { index += 1 }
+        return "\(base) \(index)"
+    }
+}
+
+struct PlaylistActionRow: View {
+    let title: String
+    var subtitle: String? = nil
+    let icon: String
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 14) {
+                Image(systemName: icon)
+                    .font(.system(size: 18, weight: .medium))
+                    .foregroundStyle(Color(hex: 0xAEE7DC))
+                    .frame(width: 44, height: 44)
+                    .background(Color(hex: 0xAEE7DC).opacity(0.10), in: RoundedRectangle(cornerRadius: 13))
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(title).font(.headline)
+                    if let subtitle {
+                        Text(subtitle).font(.subheadline).foregroundStyle(.secondary)
+                    }
+                }
+                Spacer(minLength: 8)
+                Image(systemName: "chevron.right")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .accessibilityHidden(true)
+            }
+            .padding(.vertical, 6)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+struct PlaylistActionSheet<Content: View>: View {
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 7, content: content)
+                .padding(.horizontal, 20)
+                .padding(.vertical, 24)
+        }
+        .playlistSheetBackground()
+        .preferredColorScheme(.dark)
+        .presentationDetents([.medium, .large])
+        .presentationDragIndicator(.visible)
+    }
+}

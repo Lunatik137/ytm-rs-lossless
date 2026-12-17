@@ -45,7 +45,8 @@ struct PlaylistEditorSheet: View {
     private var mode: PlatformMode { track.isSpotify ? .SPOTIFY : .YOUTUBE }
 
     var body: some View {
-        NavigationStack {
+        let visiblePlaylists = remotePlaylists.filter { !library.isHidden(.providerPlaylist($0, on: mode)) }
+        return NavigationStack {
             List {
                 Section {
                     Button { creating = true } label: {
@@ -71,10 +72,10 @@ struct PlaylistEditorSheet: View {
                 } header: {
                     Text(track.title).textCase(nil)
                 }
-                if loading || !remotePlaylists.isEmpty {
+                if loading || !visiblePlaylists.isEmpty {
                     Section(mode == .SPOTIFY ? "Playlist Spotify" : "Playlist YouTube Music") {
                         if loading { ProgressView() }
-                        ForEach(remotePlaylists, id: \.uniqueKey) { playlist in
+                        ForEach(visiblePlaylists, id: \.uniqueKey) { playlist in
                             Button { addRemote(playlist) } label: {
                                 HStack {
                                     Text(playlist.title).foregroundStyle(.primary)
@@ -87,6 +88,7 @@ struct PlaylistEditorSheet: View {
                     }
                 }
             }
+            .scrollContentBackground(.hidden)
             .navigationTitle("Lưu vào playlist")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -97,12 +99,16 @@ struct PlaylistEditorSheet: View {
             }
         }
         .tint(store.accentColor)
+        .playlistSheetBackground()
+        .presentationDetents([.medium, .large])
         .presentationDragIndicator(.visible)
         .interactiveDismissDisabled(saving)
         .sheet(isPresented: $creating) {
-            PlaylistForm(library: library, draft: PersonalPlaylist(title: ""), didSave: { id in
-                selected.insert(id)
-            })
+            PlaylistCreationSheet(suggestedTitle: PlaylistCreationSheet.nextTitle(from: library.playlists.map(\.title))) { title in
+                let playlist = PersonalPlaylist(title: title)
+                try library.savePlaylist(playlist)
+                selected.insert(playlist.id)
+            }
         }
         .libraryError($error)
         .task {
@@ -169,67 +175,63 @@ struct PlaylistCover: View {
 
 struct PlaylistForm: View {
     let library: PersonalLibrary
-    private let createRemotely: ((String) async throws -> Void)?
-    private let didSave: ((UUID) -> Void)?
+    let coverOnly: Bool
     @State private var draft: PersonalPlaylist
 
     @Environment(\.dismiss) private var dismiss
     @State private var photo: PhotosPickerItem?
     @State private var loadingPhoto = false
-    @State private var saving = false
     @State private var error: String?
 
-    init(library: PersonalLibrary, draft: PersonalPlaylist,
-         createRemotely: ((String) async throws -> Void)? = nil, didSave: ((UUID) -> Void)? = nil) {
+    init(library: PersonalLibrary, draft: PersonalPlaylist, coverOnly: Bool = false) {
         self.library = library
-        self.createRemotely = createRemotely
-        self.didSave = didSave
+        self.coverOnly = coverOnly
         _draft = State(initialValue: draft)
     }
 
     var body: some View {
         NavigationStack {
             Form {
-                if createRemotely == nil {
-                    Section("Ảnh bìa") {
-                        HStack(spacing: 16) {
-                            PlaylistCover(playlist: draft, size: 80)
-                            VStack(alignment: .leading, spacing: 8) {
-                                PhotosPicker(selection: $photo, matching: .images) {
-                                    Label("Chọn ảnh", systemImage: "photo")
+                Section("Ảnh bìa") {
+                    HStack(spacing: 16) {
+                        PlaylistCover(playlist: draft, size: 80)
+                        VStack(alignment: .leading, spacing: 8) {
+                            PhotosPicker(selection: $photo, matching: .images) {
+                                Label("Chọn ảnh", systemImage: "photo")
+                            }
+                            if loadingPhoto { ProgressView() }
+                            if draft.cover != nil {
+                                Button("Dùng ảnh mặc định") {
+                                    draft.cover = nil
+                                    photo = nil
                                 }
-                                if loadingPhoto { ProgressView() }
-                                if draft.cover != nil {
-                                    Button("Dùng ảnh mặc định") {
-                                        draft.cover = nil
-                                        photo = nil
-                                    }
-                                    .buttonStyle(.borderless)
-                                }
+                                .buttonStyle(.borderless)
                             }
                         }
                     }
                 }
-                Section("Thông tin playlist") {
-                    TextField("Tên playlist", text: $draft.title)
-                    if createRemotely == nil {
+                if !coverOnly {
+                    Section("Thông tin playlist") {
+                        TextField("Tên playlist", text: $draft.title)
                         TextField("Mô tả", text: $draft.description, axis: .vertical)
                             .lineLimit(3...6)
                     }
                 }
             }
-            .disabled(saving)
-            .navigationTitle(library.playlists.contains { $0.id == draft.id } ? "Chỉnh sửa playlist" : "Tạo playlist")
+            .scrollContentBackground(.hidden)
+            .navigationTitle(coverOnly ? "Đổi ảnh bìa" : "Tên và mô tả")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("Hủy") { dismiss() }.disabled(saving) }
+                ToolbarItem(placement: .cancellationAction) { Button("Hủy") { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Lưu") { save() }
-                        .disabled(saving || loadingPhoto || draft.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        .disabled(loadingPhoto || draft.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
             }
         }
-        .interactiveDismissDisabled(saving)
+        .playlistSheetBackground()
+        .presentationDetents([.height(420), .large])
+        .presentationDragIndicator(.visible)
         .libraryError($error)
         .task(id: photo) {
             loadingPhoto = photo != nil
@@ -253,25 +255,17 @@ struct PlaylistForm: View {
     }
 
     private func save() {
-        draft.title = draft.title.trimmingCharacters(in: .whitespacesAndNewlines)
-        draft.description = draft.description.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let createRemotely {
-            saving = true
-            let title = draft.title
-            Task {
-                defer { saving = false }
-                do {
-                    try await createRemotely(title)
-                    dismiss()
-                } catch {
-                    self.error = error.localizedDescription
-                }
-            }
+        guard var playlist = library.playlists.first(where: { $0.id == draft.id }) else {
+            error = "Không tìm thấy playlist trong thư viện."
             return
         }
+        if !coverOnly {
+            playlist.title = draft.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            playlist.description = draft.description.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        playlist.cover = draft.cover
         do {
-            try library.savePlaylist(draft)
-            didSave?(draft.id)
+            try library.savePlaylist(playlist)
             dismiss()
         } catch {
             self.error = error.localizedDescription

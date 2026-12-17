@@ -177,26 +177,21 @@ final class YtmEngine {
 
         var tracks: [TrackItem] = topHits
         var albums: [CardItem] = []
-        var artists: [CardItem] = []
         var playlists: [CardItem] = []
 
         for shelf in shelves {
             let tLower = shelf.title.lowercased()
             for tr in shelf.tracks {
-                if tLower.contains("artist") {
-                    artists.append(CardItem(title: tr.title, subtitle: tr.artist.isEmpty ? "Artist" : tr.artist, thumb: tr.thumb, kind: "artist", id: tr.id, round: true))
-                } else if tLower.contains("album") {
+                if tLower.contains("album") {
                     albums.append(CardItem(title: tr.title, subtitle: tr.artist, thumb: tr.thumb, kind: "album", id: tr.id))
                 } else if tLower.contains("playlist") {
                     playlists.append(CardItem(title: tr.title, subtitle: tr.artist, thumb: tr.thumb, kind: "playlist", id: tr.id))
-                } else if !tr.id.isEmpty && !tr.id.hasPrefix("UC") && !tr.id.hasPrefix("MPRE") && !tr.id.hasPrefix("VL") {
+                } else if !tLower.contains("artist") && !tr.id.isEmpty && !tr.id.hasPrefix("UC") && !tr.id.hasPrefix("MPRE") && !tr.id.hasPrefix("VL") {
                     tracks.append(tr)
                 }
             }
             for c in shelf.cards {
                 switch c.kind.lowercased() {
-                case "artist":
-                    var copy = c; copy.round = true; artists.append(copy)
                 case "album":
                     albums.append(c)
                 case "playlist":
@@ -221,9 +216,26 @@ final class YtmEngine {
             tracks: songs,
             videos: deduplicateTracks(videos.filter { !songIDs.contains($0.id) }, limit: 12),
             albums: deduplicateCards(albums, limit: 15),
-            artists: deduplicateCards(artists, limit: 12),
+            artists: parseArtistSearchPage(root).artists,
             playlists: deduplicateCards(playlists, limit: 15)
         )
+    }
+
+    func searchArtists(_ query: String, continuation: String? = nil) async throws -> ArtistSearchPage {
+        let body = ["query": query, "params": "EgWKAQIgAWoMEA4QChADEAQQCRAF"]
+        if let continuation {
+            let root = try await callWebRemix("search", body: body, continuation: continuation)
+            return parseArtistSearchPage(root)
+        }
+
+        let filtered = try? await callWebRemix("search", body: body)
+        try Task.checkCancellation()
+        if let filtered {
+            let page = parseArtistSearchPage(filtered)
+            if !page.artists.isEmpty || page.continuation != nil { return page }
+        }
+        let root = try await callWebRemix("search", body: ["query": query])
+        return ArtistSearchPage(artists: parseArtistSearchPage(root).artists, continuation: nil)
     }
 
     func searchVideos(_ query: String) async throws -> [TrackItem] {
@@ -474,7 +486,8 @@ final class YtmEngine {
 
     // MARK: - InnerTube HTTP
 
-    private func callWebRemix(_ endpoint: String, body: [String: Any], authenticated: Bool = true) async throws -> [String: Any] {
+    private func callWebRemix(_ endpoint: String, body: [String: Any], authenticated: Bool = true,
+                              continuation: String? = nil) async throws -> [String: Any] {
         var fullBody = body
         fullBody["context"] = [
             "client": [
@@ -484,7 +497,12 @@ final class YtmEngine {
                 "gl": "US"
             ]
         ]
-        guard let url = URL(string: "\(Self.origin)/youtubei/v1/\(endpoint)?prettyPrint=false") else {
+        var components = URLComponents(string: "\(Self.origin)/youtubei/v1/\(endpoint)?prettyPrint=false")
+        if let continuation {
+            components?.queryItems?.append(URLQueryItem(name: "ctoken", value: continuation))
+            components?.queryItems?.append(URLQueryItem(name: "continuation", value: continuation))
+        }
+        guard let url = components?.url else {
             throw NSError(domain: "YtmEngine", code: -1, userInfo: [NSLocalizedDescriptionKey: "Invalid YTM URL"])
         }
         var req = URLRequest(url: url)
@@ -564,6 +582,59 @@ final class YtmEngine {
     }
 
     // MARK: - JSON Recursive Parsers
+
+    func parseArtistSearchPage(_ root: [String: Any]) -> ArtistSearchPage {
+        var cards: [CardItem] = []
+        var continuation: String?
+
+        func visit(_ value: Any) {
+            if let object = JsonSafe.dict(value) {
+                for key in ["musicResponsiveListItemRenderer", "musicTwoRowItemRenderer", "musicCardShelfRenderer"] {
+                    if let row = JsonSafe.dict(object[key]), let artist = parseArtistSearchCard(row) {
+                        cards.append(artist)
+                    }
+                }
+                if continuation == nil {
+                    let legacy = JsonSafe.dict(JsonSafe.dictArray(object["continuations"]).first?["nextContinuationData"])
+                    let item = JsonSafe.dict(object["continuationItemRenderer"])
+                    let endpoint = JsonSafe.dict(item?["continuationEndpoint"])
+                    let command = JsonSafe.dict(endpoint?["continuationCommand"])
+                    continuation = JsonSafe.string(legacy?["continuation"]) ?? JsonSafe.string(command?["token"])
+                }
+                for child in object.values { visit(child) }
+            } else if let children = JsonSafe.array(value) {
+                for child in children { visit(child) }
+            }
+        }
+        visit(root)
+
+        var seen = Set<String>()
+        return ArtistSearchPage(artists: cards.filter { seen.insert($0.id).inserted }, continuation: continuation)
+    }
+
+    private func parseArtistSearchCard(_ row: [String: Any]) -> CardItem? {
+        let flex = JsonSafe.dictArray(row["flexColumns"])
+        let titleColumn = JsonSafe.dict(flex.first?["musicResponsiveListItemFlexColumnRenderer"])
+        let subtitleColumn = flex.dropFirst().first.flatMap { JsonSafe.dict($0["musicResponsiveListItemFlexColumnRenderer"]) }
+        let titleText = row["title"] ?? titleColumn?["text"]
+        let title = runsText(titleText)
+        guard !title.isEmpty else { return nil }
+
+        let titleRun = JsonSafe.dictArray(JsonSafe.dict(titleText)?["runs"]).first
+        let endpoints = [row["navigationEndpoint"], row["onTap"], titleRun?["navigationEndpoint"]]
+        for endpoint in endpoints {
+            let browse = JsonSafe.dict(JsonSafe.dict(endpoint)?["browseEndpoint"])
+            guard let id = JsonSafe.string(browse?["browseId"]), !id.isEmpty else { continue }
+            let configs = JsonSafe.dict(browse?["browseEndpointContextSupportedConfigs"])
+            let music = JsonSafe.dict(configs?["browseEndpointContextMusicConfig"])
+            let type = JsonSafe.string(music?["pageType"]).orEmpty
+            guard type.contains("ARTIST") || (type.isEmpty && id.hasPrefix("UC")) else { continue }
+            return CardItem(title: title, subtitle: runsText(row["subtitle"] ?? subtitleColumn?["text"]),
+                            thumb: lastThumb(row["thumbnail"] ?? row["thumbnailRenderer"]),
+                            kind: "artist", id: id, round: true)
+        }
+        return nil
+    }
 
     private func findMoodParam(_ el: Any, mood: String) -> String? {
         if let dict = JsonSafe.dict(el) {

@@ -1,14 +1,18 @@
 import SwiftUI
 
 struct PersonalPlaylistView: View {
+    private enum Panel: String, Identifiable {
+        case actions, edit, cover, add, share
+        var id: Self { self }
+    }
+
     @ObservedObject var store: PlayerStore
     @ObservedObject var library: PersonalLibrary
     let playlistID: UUID
 
     @Environment(\.dismiss) private var dismiss
-    @State private var editing = false
-    @State private var adding = false
-    @State private var sharing = false
+    @State private var panel: Panel?
+    @State private var nextPanel: Panel?
     @State private var details: TrackItem?
 
     var body: some View {
@@ -42,7 +46,7 @@ struct PersonalPlaylistView: View {
                                 }
                                 .buttonStyle(.borderedProminent)
                             }
-                            Button { adding = true } label: {
+                            Button { panel = .add } label: {
                                 Label("Thêm bài hát", systemImage: "plus")
                             }
                             .buttonStyle(.bordered)
@@ -60,24 +64,63 @@ struct PersonalPlaylistView: View {
                 .toolbar {
                     ToolbarItem(placement: .cancellationAction) { Button("Đóng") { dismiss() } }
                     ToolbarItemGroup(placement: .primaryAction) {
-                        Button { editing = true } label: { Image(systemName: "pencil").accessibilityLabel("Chỉnh sửa playlist") }
-                        Button { sharing = true } label: {
+                        Button { panel = .share } label: {
                             Image(systemName: "square.and.arrow.up").accessibilityLabel("Chia sẻ playlist")
+                        }
+                        Button { panel = .actions } label: {
+                            Image(systemName: "ellipsis").accessibilityLabel("Tùy chọn playlist")
                         }
                     }
                 }
-                .sheet(isPresented: $editing) { PlaylistForm(library: library, draft: playlist) }
-                .sheet(isPresented: $adding) {
-                    LibraryCatalogPicker(store: store, library: library, mode: store.platform, playlistID: playlistID)
-                }
                 .sheet(item: $details) { TrackDetailSheet(store: store, track: $0) }
-                .sheet(isPresented: $sharing) {
-                    PlaylistShareSheet(content: PlaylistShareContent(playlist: playlist))
+                .sheet(item: $panel, onDismiss: advancePanel) { destination in
+                    switch destination {
+                    case .actions:
+                        actions(for: playlist)
+                    case .edit, .cover:
+                        PlaylistForm(library: library, draft: playlist, coverOnly: destination == .cover)
+                    case .add:
+                        LibraryCatalogPicker(store: store, library: library, mode: store.platform, playlistID: playlistID)
+                    case .share:
+                        PlaylistShareSheet(content: PlaylistShareContent(playlist: playlist))
+                    }
                 }
             } else {
                 Button("Đóng") { dismiss() }
             }
         }
         .tint(store.accentColor)
+    }
+
+    private func actions(for playlist: PersonalPlaylist) -> some View {
+        PlaylistActionSheet {
+            HStack(spacing: 14) {
+                PlaylistCover(playlist: playlist, size: 54)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(playlist.title).font(.headline).lineLimit(2)
+                    Text("\(playlist.tracks.count) bài hát").font(.subheadline).foregroundStyle(.secondary)
+                }
+            }
+            .accessibilityElement(children: .combine)
+            .accessibilityAddTraits(.isHeader)
+            .padding(.bottom, 8)
+
+            Divider().padding(.bottom, 4)
+            PlaylistActionRow(title: "Chia sẻ", icon: "square.and.arrow.up") { dismissActions(to: .share) }
+            PlaylistActionRow(title: "Thêm bài hát", icon: "plus.circle") { dismissActions(to: .add) }
+            PlaylistActionRow(title: "Tên và mô tả", icon: "pencil") { dismissActions(to: .edit) }
+            PlaylistActionRow(title: "Đổi ảnh bìa", icon: "photo") { dismissActions(to: .cover) }
+        }
+    }
+
+    private func dismissActions(to destination: Panel) {
+        nextPanel = destination
+        panel = nil
+    }
+
+    private func advancePanel() {
+        guard let nextPanel else { return }
+        self.nextPanel = nil
+        panel = nextPanel
     }
 }
