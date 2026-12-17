@@ -35,17 +35,6 @@ struct TopPlatformHeader: View {
 
             Spacer(minLength: 0)
 
-            ViewThatFits(in: .horizontal) {
-                Text(store.settings.qualityMode == .AUTO_LOSSLESS ? "FLAC" : "YTM")
-                    .font(.system(size: 11, weight: .bold))
-                    .foregroundColor(store.accentColor)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
-                    .background(Capsule().fill(store.accentColor.opacity(0.18)))
-                    .fixedSize(horizontal: true, vertical: false)
-                Color.clear.frame(width: 0, height: 0).accessibilityHidden(true)
-            }
-
             Button {
                 store.openLogin(store.platform)
             } label: {
@@ -64,18 +53,6 @@ struct TopPlatformHeader: View {
             }
             .buttonStyle(.plain)
             .accessibilityLabel("Tài khoản")
-
-            Button {
-                store.refreshAll()
-            } label: {
-                Image(systemName: "arrow.clockwise")
-                    .font(.system(size: 17, weight: .semibold))
-                    .foregroundColor(AppColors.textSecondary)
-                    .frame(width: 44, height: 44)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Làm mới")
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 8)
@@ -215,6 +192,9 @@ struct HomeScreen: View {
             }
             .padding(.top, 4)
             .padding(.bottom, 12)
+        }
+        .refreshable {
+            await store.refreshAll().value
         }
     }
 

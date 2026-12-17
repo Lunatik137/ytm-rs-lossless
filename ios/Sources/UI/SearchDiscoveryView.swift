@@ -48,6 +48,13 @@ struct SearchDiscoveryView: View {
             }
             .padding(.bottom, 12)
         }
+        .refreshable {
+            let refresh = await store.refreshAll()
+            if !isSpotify {
+                await store.loadDiscoveryVideos(force: true)
+            }
+            await refresh.value
+        }
         .task(id: isSpotify) {
             if !isSpotify { await store.loadDiscoveryVideos() }
         }

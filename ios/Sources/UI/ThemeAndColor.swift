@@ -2,6 +2,17 @@ import SwiftUI
 
 extension View {
     @ViewBuilder
+    func playlistSheetBackground() -> some View {
+        if #available(iOS 26, *) {
+            self
+        } else if #available(iOS 16.4, *) {
+            self.presentationBackground(.regularMaterial)
+        } else {
+            self.background(.regularMaterial)
+        }
+    }
+
+    @ViewBuilder
     func playerGlass(cornerRadius: CGFloat, tint: Color? = nil, interactive: Bool = false) -> some View {
         let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
         if #available(iOS 26, *) {

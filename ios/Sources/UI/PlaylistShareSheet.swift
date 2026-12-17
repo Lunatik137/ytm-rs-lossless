@@ -75,7 +75,6 @@ struct PlaylistShareSheet: View {
                 }
                 .padding(.vertical, 12)
             }
-            .background(Color(hex: 0x101119))
             .navigationTitle("Chia sẻ playlist")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -84,7 +83,9 @@ struct PlaylistShareSheet: View {
                 }
             }
         }
+        .playlistSheetBackground()
         .preferredColorScheme(.dark)
+        .presentationDetents([.height(620), .large])
         .presentationDragIndicator(.visible)
         .task { await loadArtwork() }
     }

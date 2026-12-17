@@ -667,12 +667,33 @@ final class SpotifyEngine {
         return ranked
     }
 
-    private func searchDesktopRaw(_ q: String, limit: Int, topResults: Int) async throws -> (SearchResponse, [CardItem]) {
-        let pf = try? await pathfinder(
+    func searchArtists(_ query: String, continuation: String? = nil) async throws -> ArtistSearchPage {
+        if let continuation, continuation.hasPrefix("web:"),
+           let offset = Int(continuation.dropFirst("web:".count)) {
+            return try await searchWebArtists(query, offset: offset)
+        }
+
+        let offset = continuation.flatMap { Int($0) } ?? 0
+        let limit = 20
+        do {
+            let result = try await desktopSearch(query, offset: offset, limit: limit, topResults: offset == 0 ? 5 : 0)
+            guard let page = parseDesktopArtistPage(result, offset: offset, limit: limit) else {
+                throw URLError(.badServerResponse)
+            }
+            return page
+        } catch {
+            try Task.checkCancellation()
+            guard offset == 0 else { throw error }
+            return try await searchWebArtists(query, offset: 0)
+        }
+    }
+
+    private func desktopSearch(_ query: String, offset: Int, limit: Int, topResults: Int) async throws -> [String: Any] {
+        try await pathfinder(
             "searchDesktop",
             variables: [
-                "searchTerm": q,
-                "offset": 0,
+                "searchTerm": query,
+                "offset": offset,
                 "limit": limit,
                 "numberOfTopResults": topResults,
                 "includeAudiobooks": false,
@@ -682,7 +703,45 @@ final class SpotifyEngine {
                 "includeAuthors": false
             ]
         )
+    }
 
+    func parseDesktopArtistPage(_ response: [String: Any], offset: Int, limit: Int) -> ArtistSearchPage? {
+        guard let search = JsonSafe.dict(JsonSafe.dict(response["data"])?["searchV2"]),
+              let artists = JsonSafe.dict(search["artists"]),
+              let items = JsonSafe.array(artists["items"]) else { return nil }
+        let top = offset == 0 ? JsonSafe.dictArray(JsonSafe.dict(search["topResultsV2"])?["itemsV2"]) : []
+        let topArtists = top.compactMap { parsePfArtistCard($0) }
+        let cards = items.compactMap { parsePfArtistCard(JsonSafe.dict($0)) }
+        let consumed = offset + items.count
+        let advertisedOffset = JsonSafe.int(JsonSafe.dict(artists["pagingInfo"])?["nextOffset"])
+        let total = JsonSafe.int(artists["totalCount"])
+        let more = total.map { consumed < $0 } ?? (items.count >= limit)
+        let next = advertisedOffset.flatMap { $0 > offset ? $0 : nil }
+            ?? (!items.isEmpty && more ? consumed : nil)
+        var ids = Set<String>()
+        return ArtistSearchPage(artists: (topArtists + cards).filter { ids.insert($0.id).inserted },
+                                continuation: next.map { String($0) })
+    }
+
+    private func searchWebArtists(_ query: String, offset: Int) async throws -> ArtistSearchPage {
+        var url = URLComponents(string: "https://api.spotify.com/v1/search")
+        let limit = min(10, 1000 - offset)
+        guard offset >= 0, limit > 0 else { return ArtistSearchPage(artists: [], continuation: nil) }
+        url?.queryItems = [URLQueryItem(name: "q", value: query), URLQueryItem(name: "type", value: "artist"),
+                           URLQueryItem(name: "limit", value: String(limit)), URLQueryItem(name: "offset", value: String(offset))]
+        guard let urlString = url?.url?.absoluteString else { throw URLError(.badURL) }
+        let response = try await webApiGet(urlString)
+        guard let artists = JsonSafe.dict(response["artists"]) else { throw URLError(.badServerResponse) }
+        let nextURL = JsonSafe.string(artists["next"]).flatMap { URLComponents(string: $0) }
+        let nextValue = nextURL?.queryItems?.first { $0.name == "offset" }?.value
+        let next = nextValue.flatMap { Int($0) }
+        let continuation = next.flatMap { $0 > offset && $0 < 1000 ? "web:\($0)" : nil }
+        return ArtistSearchPage(artists: JsonSafe.dictArray(artists["items"]).compactMap(parseRestArtistCard),
+                                continuation: continuation)
+    }
+
+    private func searchDesktopRaw(_ q: String, limit: Int, topResults: Int) async throws -> (SearchResponse, [CardItem]) {
+        let pf = try? await desktopSearch(q, offset: 0, limit: limit, topResults: topResults)
         if let s = JsonSafe.dict(JsonSafe.dict(pf?["data"])?["searchV2"]) {
             let tracks = JsonSafe.dictArray(JsonSafe.dict(s["tracksV2"])?["items"]).compactMap { row -> TrackItem? in
                 guard let item = JsonSafe.dict(row["item"]) else { return nil }
@@ -692,7 +751,7 @@ final class SpotifyEngine {
                 return parsePfTrack(data, uriHint: uri)
             }
             let artists = JsonSafe.dictArray(JsonSafe.dict(s["artists"])?["items"]).compactMap {
-                parsePfArtistCard(JsonSafe.dict($0["data"]))
+                parsePfArtistCard($0)
             }
             let albums = JsonSafe.dictArray(JsonSafe.dict(s["albumsV2"])?["items"]).compactMap {
                 parsePfAlbumCard(JsonSafe.dict($0["data"]))
@@ -711,7 +770,9 @@ final class SpotifyEngine {
                         CardItem(title: $0.title, subtitle: "Song · \($0.artist)", thumb: $0.thumb, kind: "song", id: $0.id, track: $0)
                     }
                 }
-                if tn.localizedCaseInsensitiveContains("Artist") { return parsePfArtistCard(data) }
+                if tn.localizedCaseInsensitiveContains("Artist") || uri?.hasPrefix("spotify:artist:") == true {
+                    return parsePfArtistCard(wrap)
+                }
                 if tn.localizedCaseInsensitiveContains("Album") { return parsePfAlbumCard(data) }
                 if tn.localizedCaseInsensitiveContains("Playlist") { return parsePfPlaylistCard(data) }
                 return nil
@@ -721,13 +782,9 @@ final class SpotifyEngine {
 
         let queryCharacters = CharacterSet.urlQueryAllowed.subtracting(CharacterSet(charactersIn: "&+=?#;"))
         let encQ = q.addingPercentEncoding(withAllowedCharacters: queryCharacters) ?? q
-        let v = try await webApiGet("https://api.spotify.com/v1/search?q=\(encQ)&type=track,artist,album,playlist&limit=\(limit)")
+        let v = try await webApiGet("https://api.spotify.com/v1/search?q=\(encQ)&type=track,artist,album,playlist&limit=\(min(limit, 10))")
         let tracks = JsonSafe.dictArray(JsonSafe.dict(v["tracks"])?["items"]).compactMap { parseRestTrack($0) }
-        let artists = JsonSafe.dictArray(JsonSafe.dict(v["artists"])?["items"]).compactMap { o -> CardItem? in
-            guard let id = JsonSafe.string(o["id"]), let name = JsonSafe.string(o["name"]) else { return nil }
-            let thumb = JsonSafe.dictArray(o["images"]).first.flatMap { JsonSafe.string($0["url"]) }
-            return CardItem(title: name, subtitle: "Artist", thumb: thumb, kind: "artist", id: id, round: true)
-        }
+        let artists = JsonSafe.dictArray(JsonSafe.dict(v["artists"])?["items"]).compactMap(parseRestArtistCard)
         let albums = JsonSafe.dictArray(JsonSafe.dict(v["albums"])?["items"]).compactMap { o -> CardItem? in
             guard let id = JsonSafe.string(o["id"]), let name = JsonSafe.string(o["name"]) else { return nil }
             let art = JsonSafe.dictArray(o["artists"]).compactMap { JsonSafe.string($0["name"]) }.joined(separator: ", ")
@@ -1043,11 +1100,24 @@ final class SpotifyEngine {
         )
     }
 
-    private func parsePfArtistCard(_ data: [String: Any]?) -> CardItem? {
-        guard let data = data, let uri = JsonSafe.string(data["uri"]),
-              let name = JsonSafe.string(JsonSafe.dict(data["profile"])?["name"]) else { return nil }
-        let id = uri.split(separator: ":").last.map(String.init) ?? ""
+    private func parsePfArtistCard(_ row: [String: Any]?) -> CardItem? {
+        guard let row else { return nil }
+        let item = JsonSafe.dict(row["item"]) ?? row
+        let rawData = JsonSafe.dict(item["data"]) ?? item
+        let data = JsonSafe.dict(rawData["artist"]) ?? rawData
+        let uri = JsonSafe.string(data["uri"]) ?? JsonSafe.string(item["uri"]) ?? JsonSafe.string(item["_uri"])
+        let name = JsonSafe.string(JsonSafe.dict(data["profile"])?["name"]) ?? JsonSafe.string(data["name"])
+        guard let uri, uri.hasPrefix("spotify:artist:"), let name, !name.isEmpty else { return nil }
+        let id = String(uri.dropFirst("spotify:artist:".count))
+        guard !id.isEmpty else { return nil }
         let thumb = pickPfCoverSources(JsonSafe.dict(JsonSafe.dict(data["visuals"])?["avatarImage"])?["sources"])
+        return CardItem(title: name, subtitle: "Artist", thumb: thumb, kind: "artist", id: id, round: true)
+    }
+
+    private func parseRestArtistCard(_ artist: [String: Any]) -> CardItem? {
+        guard let id = JsonSafe.string(artist["id"]), !id.isEmpty,
+              let name = JsonSafe.string(artist["name"]), !name.isEmpty else { return nil }
+        let thumb = JsonSafe.dictArray(artist["images"]).first.flatMap { JsonSafe.string($0["url"]) }
         return CardItem(title: name, subtitle: "Artist", thumb: thumb, kind: "artist", id: id, round: true)
     }
 

@@ -746,8 +746,8 @@ final class PlayerStore: ObservableObject {
         }
     }
 
-    func loadDiscoveryVideos() async {
-        guard discoveryVideos.isEmpty,
+    func loadDiscoveryVideos(force: Bool = false) async {
+        guard force || discoveryVideos.isEmpty,
               let videos = try? await ytm.searchVideos("MV nhạc Việt mới nhất"),
               !Task.isCancelled else { return }
         discoveryVideos = Array(videos.prefix(8))
@@ -822,10 +822,15 @@ final class PlayerStore: ObservableObject {
         selectedSpotifyFilter = filter
     }
 
-    func refreshAll() {
+    @discardableResult
+    func refreshAll() -> Task<Void, Never> {
         artworkRefreshGeneration &+= 1
-        loadHome(force: true)
-        loadLibrary(force: true)
+        let homeRefresh = loadHome(force: true)
+        let libraryRefresh = loadLibrary(force: true)
+        return Task {
+            await homeRefresh?.value
+            await libraryRefresh?.value
+        }
     }
 
     func clearSearchHistory() {
@@ -878,7 +883,8 @@ final class PlayerStore: ObservableObject {
         if empty { loadHome(force: false) }
     }
 
-    func loadHome(force: Bool = true, moodOverride: String? = nil) {
+    @discardableResult
+    func loadHome(force: Bool = true, moodOverride: String? = nil) -> Task<Void, Never>? {
         let mode = platform
         let mood = moodOverride ?? {
             switch selectedYtmMood {
@@ -890,8 +896,8 @@ final class PlayerStore: ObservableObject {
             default: return "All"
             }
         }()
-        if !force && loadingHome { return }
-        Task {
+        if !force && loadingHome { return nil }
+        return Task {
             loadingHome = true
             error = nil
             do {
@@ -919,10 +925,11 @@ final class PlayerStore: ObservableObject {
         if empty { loadLibrary(force: false) }
     }
 
-    func loadLibrary(force: Bool = true) {
+    @discardableResult
+    func loadLibrary(force: Bool = true) -> Task<Void, Never>? {
         let mode = platform
-        if !force && loadingLibrary { return }
-        Task {
+        if !force && loadingLibrary { return nil }
+        return Task {
             loadingLibrary = true
             if mode == .YOUTUBE {
                 let remoteLib = ytm.isSignedIn ? await ytm.library() : YtmLibraryResponse()
@@ -1527,6 +1534,11 @@ final class PlayerStore: ObservableObject {
     func searchLibraryCatalog(_ query: String, on mode: PlatformMode) async throws -> SearchResponse {
         if mode == .SPOTIFY { return try await spotify.search(query) }
         return try await ytm.search(query)
+    }
+
+    func searchLibraryArtists(_ query: String, on mode: PlatformMode, continuation: String? = nil) async throws -> ArtistSearchPage {
+        if mode == .SPOTIFY { return try await spotify.searchArtists(query, continuation: continuation) }
+        return try await ytm.searchArtists(query, continuation: continuation)
     }
 
     func createPlaylist(title: String, on mode: PlatformMode, firstTrack: TrackItem?) async throws {

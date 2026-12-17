@@ -3,6 +3,53 @@ import XCTest
 
 final class PersonalLibraryTests: XCTestCase {
     @MainActor
+    func testOlderLibraryCanSavePinsAndRemovingAnItemClearsItsPin() throws {
+        let file = temporaryFile()
+        defer { try? FileManager.default.removeItem(at: file.deletingLastPathComponent()) }
+        try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data(#"{"playlists":[],"artists":[]}"#.utf8).write(to: file)
+        let library = PersonalLibrary(file: file)
+        let playlist = PersonalPlaylist(title: "Playlist")
+        let artist = SavedArtist(platform: .SPOTIFY, card: CardItem(title: "Artist", kind: "artist", id: "artist"))
+        try library.savePlaylist(playlist)
+        try library.addArtists([artist])
+        try library.togglePin(.playlist(playlist.id))
+        try library.togglePin(.artist(artist.id))
+
+        let reopened = PersonalLibrary(file: file)
+        XCTAssertTrue(reopened.isPinned(.playlist(playlist.id)))
+        XCTAssertTrue(reopened.isPinned(.artist(artist.id)))
+
+        try reopened.removePlaylist(playlist.id)
+        try reopened.removeArtist(artist)
+        let afterRemoval = PersonalLibrary(file: file)
+        XCTAssertTrue(afterRemoval.playlists.isEmpty)
+        XCTAssertTrue(afterRemoval.artists.isEmpty)
+        XCTAssertFalse(afterRemoval.isPinned(.playlist(playlist.id)))
+        XCTAssertFalse(afterRemoval.isPinned(.artist(artist.id)))
+    }
+
+    @MainActor
+    func testHiddenPlaylistsPersistAndAreRestoredByProvider() throws {
+        let file = temporaryFile()
+        defer { try? FileManager.default.removeItem(at: file.deletingLastPathComponent()) }
+        let library = PersonalLibrary(file: file)
+        let spotify = CardItem(id: "spotify:playlist:saved")
+        let spotifyAlias = CardItem(id: "saved")
+        let youtube = CardItem(id: "VLsaved")
+        try library.togglePin(.providerPlaylist(spotify, on: .SPOTIFY))
+        try library.hideProviderPlaylist(spotify, on: .SPOTIFY)
+        try library.hideProviderPlaylist(youtube, on: .YOUTUBE)
+
+        let reopened = PersonalLibrary(file: file)
+        XCTAssertFalse(reopened.isPinned(.providerPlaylist(spotifyAlias, on: .SPOTIFY)))
+        XCTAssertTrue(reopened.isHidden(.providerPlaylist(spotifyAlias, on: .SPOTIFY)))
+        try reopened.restoreHiddenPlaylists(on: .SPOTIFY)
+        XCTAssertFalse(reopened.isHidden(.providerPlaylist(spotify, on: .SPOTIFY)))
+        XCTAssertTrue(reopened.isHidden(.providerPlaylist(youtube, on: .YOUTUBE)))
+    }
+
+    @MainActor
     func testSelectingPlaylistsDoesNotDuplicateProviderAliasesAndPersistsAcrossLaunches() throws {
         let file = temporaryFile()
         defer { try? FileManager.default.removeItem(at: file.deletingLastPathComponent()) }
