@@ -1,4 +1,6 @@
 import SwiftUI
+import CoreTransferable
+import UniformTypeIdentifiers
 import PhotosUI
 import ImageIO
 import UIKit
@@ -174,22 +176,28 @@ struct PlaylistForm: View {
     let library: PersonalLibrary
     let platform: PlatformMode
     let coverOnly: Bool
-    private let initialCover: Data?
+    @State private var original: PersonalPlaylist
     @State private var draft: PersonalPlaylist
 
     @Environment(\.dismiss) private var dismiss
+    @FocusState private var metadataFocus: MetadataField?
     @State private var photo: PhotosPickerItem?
-    @State private var loadingPhoto = false
-    @State private var designingCover = false
-    @State private var savedDesign = false
     @State private var confirmingDiscard = false
     @State private var error: String?
+
+    private enum MetadataField: Hashable { case title, description }
+
+    private var loadingPhoto: Bool { photo != nil }
+    private var coverChanged: Bool { draft.cover != original.cover }
+    private var hasUnsavedChanges: Bool {
+        loadingPhoto || coverChanged || draft.title != original.title || draft.description != original.description
+    }
 
     init(library: PersonalLibrary, draft: PersonalPlaylist, platform: PlatformMode, coverOnly: Bool = false) {
         self.library = library
         self.platform = platform
         self.coverOnly = coverOnly
-        initialCover = draft.cover
+        _original = State(initialValue: draft)
         _draft = State(initialValue: draft)
     }
 
@@ -197,20 +205,6 @@ struct PlaylistForm: View {
         Group {
             if coverOnly {
                 coverEditor
-                    .interactiveDismissDisabled(draft.cover != initialCover || loadingPhoto)
-                    .fullScreenCover(isPresented: $designingCover, onDismiss: finishDesign) {
-                        PlaylistCoverDesigner(title: draft.title, platform: platform) { cover in
-                            try persist(cover: cover)
-                            draft.cover = cover
-                            savedDesign = true
-                        }
-                    }
-                    .alert("Bạn có chắc muốn bỏ thay đổi?", isPresented: $confirmingDiscard) {
-                        Button("Bỏ thay đổi", role: .destructive) { dismiss() }
-                        Button("Tiếp tục chỉnh sửa", role: .cancel) {}
-                    } message: {
-                        Text("Ảnh bìa đã lưu của danh sách phát sẽ được giữ lại.")
-                    }
             } else {
                 metadataEditor
                     .playlistSheetBackground()
@@ -218,26 +212,37 @@ struct PlaylistForm: View {
                     .presentationDragIndicator(.visible)
             }
         }
+        .appDialog("Bạn có chắc muốn bỏ thay đổi?",
+                   message: "Các chỉnh sửa chưa lưu của danh sách phát sẽ bị bỏ.",
+                   isPresented: $confirmingDiscard, confirmTitle: "Bỏ thay đổi",
+                   cancelTitle: "Tiếp tục chỉnh sửa", role: .destructive) {
+            dismiss()
+        }
+        .interactiveDismissDisabled(hasUnsavedChanges || confirmingDiscard)
         .libraryError($error)
         .task(id: photo) {
-            loadingPhoto = photo != nil
-            guard let photo else { return }
+            guard let selected = photo else { return }
             do {
-                guard let data = try await photo.loadTransferable(type: Data.self),
-                      let cover = await Task.detached(priority: .userInitiated, operation: {
-                          PlaylistCoverImage.thumbnailData(from: data)
-                      }).value else {
-                    throw CocoaError(.fileReadCorruptFile)
-                }
-                guard !Task.isCancelled else { return }
-                draft.cover = cover
-                loadingPhoto = false
+                let image = try await selected.loadTransferable(type: PlaylistCoverImage.self)
+                guard !Task.isCancelled, photo == selected else { return }
+                guard let image else { throw CocoaError(.fileReadCorruptFile) }
+                draft.cover = image.data
+                photo = nil
             } catch {
-                guard !Task.isCancelled else { return }
-                loadingPhoto = false
-                self.error = "Không thể đọc ảnh đã chọn."
+                guard !Task.isCancelled, photo == selected else { return }
+                photo = nil
+                self.error = "Không thể đọc ảnh đã chọn. Hãy thử chọn lại ảnh."
             }
         }
+    }
+
+    private func cancelEditing() {
+        guard hasUnsavedChanges else {
+            dismiss()
+            return
+        }
+        metadataFocus = nil
+        confirmingDiscard = true
     }
 
     private var metadataEditor: some View {
@@ -263,7 +268,9 @@ struct PlaylistForm: View {
                 }
                 Section("Thông tin playlist") {
                     TextField("Tên playlist", text: $draft.title)
+                        .focused($metadataFocus, equals: .title)
                     TextField("Mô tả", text: $draft.description, axis: .vertical)
+                        .focused($metadataFocus, equals: .description)
                         .lineLimit(3...6)
                 }
             }
@@ -271,7 +278,7 @@ struct PlaylistForm: View {
             .navigationTitle("Tên và mô tả")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("Hủy") { dismiss() } }
+                ToolbarItem(placement: .cancellationAction) { Button("Hủy", action: cancelEditing) }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Lưu") { save() }
                         .disabled(loadingPhoto || draft.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
@@ -286,13 +293,7 @@ struct PlaylistForm: View {
             ScrollView {
                 VStack(spacing: 18) {
                     HStack {
-                        PlaylistIconButton(icon: "xmark", title: "Hủy") {
-                            if draft.cover != initialCover || loadingPhoto {
-                                confirmingDiscard = true
-                            } else {
-                                dismiss()
-                            }
-                        }
+                        PlaylistIconButton(icon: "xmark", title: "Hủy", action: cancelEditing)
                         Spacer(minLength: 8)
                         Text("Ảnh bìa").font(.headline).accessibilityAddTraits(.isHeader)
                         Spacer(minLength: 8)
@@ -308,19 +309,6 @@ struct PlaylistForm: View {
                     Spacer(minLength: 12)
                     PlaylistCover(playlist: draft, size: previewSize, platform: platform)
                     Spacer(minLength: 12)
-
-                    Button {
-                        designingCover = true
-                    } label: {
-                        Label("Tạo ảnh bìa", systemImage: "sparkles")
-                            .font(.headline)
-                            .padding(.horizontal, 21)
-                            .frame(minHeight: 48)
-                            .foregroundStyle(Color(hex: 0x12141B))
-                            .background(.white, in: Capsule())
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(loadingPhoto)
 
                     PhotosPicker(selection: $photo, matching: .images) {
                         Label("Chọn ảnh từ thư viện", systemImage: "photo")
@@ -350,40 +338,60 @@ struct PlaylistForm: View {
         .background(Color(hex: 0x1B1D23).ignoresSafeArea())
     }
 
-    private func finishDesign() {
-        if savedDesign { dismiss() }
-    }
-
     private func save() {
+        guard !loadingPhoto else { return }
         do {
-            try persist(cover: draft.cover)
+            try persist()
             dismiss()
         } catch {
             self.error = error.localizedDescription
         }
     }
 
-    private func persist(cover: Data?) throws {
+    private func persist() throws {
         guard var playlist = library.playlists.first(where: { $0.id == draft.id }) else {
             throw CocoaError(.fileNoSuchFile, userInfo: [NSLocalizedDescriptionKey: "Không tìm thấy playlist trong thư viện."])
         }
-        if !coverOnly {
+        if !coverOnly, draft.title != original.title {
             playlist.title = draft.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        if !coverOnly, draft.description != original.description {
             playlist.description = draft.description.trimmingCharacters(in: .whitespacesAndNewlines)
         }
-        playlist.cover = cover
+        if coverChanged { playlist.cover = draft.cover }
         try library.savePlaylist(playlist)
     }
 }
 
-enum PlaylistCoverImage {
-    nonisolated static func thumbnailData(from data: Data) -> Data? {
-        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+private struct PlaylistCoverImage: Transferable {
+    let data: Data
+
+    static var transferRepresentation: some TransferRepresentation {
+        FileRepresentation(importedContentType: .image) { file in
+            try PlaylistCoverImage(source: CGImageSourceCreateWithURL(file.file as CFURL, nil))
+        }
+        DataRepresentation(importedContentType: .image) { data in
+            try PlaylistCoverImage(source: CGImageSourceCreateWithData(data as CFData, nil))
+        }
+    }
+
+    private init(source: CGImageSource?) throws {
+        guard let source,
               let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [
                 kCGImageSourceCreateThumbnailFromImageAlways: true,
                 kCGImageSourceCreateThumbnailWithTransform: true,
                 kCGImageSourceThumbnailMaxPixelSize: 512
-              ] as CFDictionary) else { return nil }
-        return UIImage(cgImage: image).jpegData(compressionQuality: 0.82)
+              ] as CFDictionary),
+              let buffer = CFDataCreateMutable(nil, 0),
+              let output = CGImageDestinationCreateWithData(buffer, UTType.jpeg.identifier as CFString, 1, nil) else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
+        CGImageDestinationAddImage(output, image, [
+            kCGImageDestinationLossyCompressionQuality: 0.82
+        ] as CFDictionary)
+        guard CGImageDestinationFinalize(output), let bytes = CFDataGetBytePtr(buffer) else {
+            throw CocoaError(.fileWriteUnknown)
+        }
+        data = Data(bytes: bytes, count: CFDataGetLength(buffer))
     }
 }

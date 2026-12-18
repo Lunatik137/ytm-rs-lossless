@@ -117,23 +117,19 @@ struct MySpotiSettingsView: View {
             }
             .interactiveDismissDisabled()
         }
-        .alert("MySpoti", isPresented: Binding(
+        .appDialog("MySpoti", message: errorMessage, isPresented: Binding(
             get: { errorMessage != nil },
             set: { if !$0 { errorMessage = nil } }
-        )) {
-            Button("Đóng", role: .cancel) {}
-        } message: {
-            Text(errorMessage ?? "")
-        }
-        .confirmationDialog("Cài extension từ kho này?", isPresented: Binding(
-            get: { pendingInstall != nil },
-            set: { if !$0 { pendingInstall = nil } }
-        ), titleVisibility: .visible, presenting: pendingInstall) { entry in
-            Button("Cài \(entry.name)") {
-                run("install", ["id": .text(entry.id), "repo": .text(entry.repoUrl)])
-            }
-        } message: { entry in
-            Text("Extension sẽ nhận thông tin bài hát khi tìm nguồn phát. Chỉ cài từ kho bạn tin tưởng.\n\(entry.repoUrl)")
+        ))
+        .appDialog("Cài extension từ kho này?",
+                   message: pendingInstall.map {
+                       "Extension sẽ nhận thông tin bài hát khi tìm nguồn phát. Chỉ cài từ kho bạn tin tưởng.\n\($0.repoUrl)"
+                   },
+                   isPresented: Binding(get: { pendingInstall != nil },
+                                        set: { if !$0 { pendingInstall = nil } }),
+                   confirmTitle: pendingInstall.map { "Cài \($0.name)" } ?? "Cài extension", cancelTitle: "Hủy") {
+            guard let pendingInstall else { return }
+            run("install", ["id": .text(pendingInstall.id), "repo": .text(pendingInstall.repoUrl)])
         }
     }
 

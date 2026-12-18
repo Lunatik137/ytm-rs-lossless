@@ -1,7 +1,5 @@
 import SwiftUI
 import UIKit
-import CoreTransferable
-import UniformTypeIdentifiers
 
 struct NowPlayingView: View {
     @ObservedObject var store: PlayerStore
@@ -18,7 +16,10 @@ struct NowPlayingView: View {
     @State private var pageMotion = PlayerPageMotion()
     @State private var isPaging = false
     @State private var resumePageUpdatesTask: Task<Void, Never>?
-    @State private var queueDropTarget: Int?
+    @State private var queueLift: QueueLift?
+    private let queueRowHeight: CGFloat = 64
+    private let queueRowSpacing: CGFloat = 4
+    private var queueRowStride: CGFloat { queueRowHeight + queueRowSpacing }
 
     var body: some View {
         let track = store.currentTrack
@@ -37,10 +38,14 @@ struct NowPlayingView: View {
             GeometryReader { bounds in
                 withPageSwipe(width: bounds.size.width) {
                     VStack(spacing: 0) {
-                        headerBar(track: track, accent: accent)
+                        headerBar
                             .contentShape(Rectangle())
                             .simultaneousGesture(surfaceSwipe())
 
+                        if let error = store.playbackError {
+                            ErrorBannerView(message: error, onRetry: store.togglePlayPause)
+                                .padding(.horizontal, 16)
+                        }
                         playerPages(track: track, palette: activePalette)
                     }
                 }
@@ -91,9 +96,7 @@ struct NowPlayingView: View {
                 .presentationDragIndicator(.visible)
         }
         .sheet(item: $store.detailTrack) { dTrack in
-            TrackDetailSheet(store: store, track: dTrack)
-                .presentationDetents([.medium, .large])
-                .presentationDragIndicator(.visible)
+            TrackActionsSheet(store: store, track: dTrack)
         }
     }
 
@@ -108,7 +111,7 @@ struct NowPlayingView: View {
                             playerPage(tabs[index], track: track, palette: palette, width: bounds.size.width)
                                 .frame(width: bounds.size.width, height: bounds.size.height)
                                 .opacity(index == selected ? 1 : 0)
-                                .allowsHitTesting(index == selected)
+                                .allowsHitTesting(index == selected && !isPaging)
                                 .accessibilityHidden(index != selected)
                         }
                     }
@@ -117,7 +120,7 @@ struct NowPlayingView: View {
                         ForEach(tabs.indices, id: \.self) { index in
                             playerPage(tabs[index], track: track, palette: palette, width: bounds.size.width)
                                 .frame(width: bounds.size.width, height: bounds.size.height)
-                                .allowsHitTesting(index == selected)
+                                .allowsHitTesting(index == selected && !isPaging)
                                 .accessibilityHidden(index != selected)
                         }
                     }
@@ -261,60 +264,43 @@ struct NowPlayingView: View {
         surfaceSwipeMode = nil
     }
 
-    private func headerBar(track: TrackItem?, accent: Color) -> some View {
-        HStack(spacing: 8) {
+    private var headerBar: some View {
+        Button {
+            store.probeCurrentTrackSources(force: false)
+            store.sourceSheetOpen = true
+        } label: {
+            HStack(spacing: 8) {
+                Text(pillLabel)
+                    .font(.system(size: 12, weight: .semibold))
+                    .lineLimit(1)
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 10, weight: .bold))
+                    .foregroundStyle(.white.opacity(0.85))
+                    .accessibilityHidden(true)
+            }
+            .foregroundStyle(.white)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+            .background(Capsule().fill(Color.white.opacity(0.14)))
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityHint("Chọn nguồn phát")
+        .padding(.horizontal, 48)
+        .frame(maxWidth: .infinity)
+        .overlay(alignment: .leading) {
             Button {
                 store.nowPlayingOpen = false
             } label: {
                 Image(systemName: "chevron.down")
                     .font(.system(size: 18, weight: .semibold))
-                    .foregroundColor(.white)
-                    .frame(width: 36, height: 36)
+                    .foregroundStyle(.white)
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
             }
-
-            Spacer()
-
-            Button {
-                store.probeCurrentTrackSources(force: false)
-                store.sourceSheetOpen = true
-            } label: {
-                HStack(spacing: 6) {
-                    Text(pillLabel)
-                        .font(.system(size: 12, weight: .semibold))
-                        .lineLimit(1)
-                        .foregroundColor(.white)
-                    Image(systemName: "chevron.down")
-                        .font(.system(size: 10, weight: .bold))
-                        .foregroundColor(.white.opacity(0.85))
-                }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 6)
-                .background(Capsule().fill(Color.white.opacity(0.14)))
-            }
-
-            Spacer()
-
-            if let t = track {
-                HStack(spacing: 4) {
-                    Button {
-                        store.probeCurrentTrackSources(force: false)
-                        store.detailTrack = t
-                    } label: {
-                        Image(systemName: "info.circle")
-                            .font(.system(size: 19))
-                            .foregroundColor(.white.opacity(0.9))
-                            .frame(width: 34, height: 34)
-                    }
-                    CircularDownloadButton(
-                        isDownloaded: store.downloadedTracks.contains { $0.id == t.id },
-                        progress: store.downloadProgress[t.id],
-                        accent: accent,
-                        size: 36
-                    ) {
-                        store.downloadTrack(t)
-                    }
-                }
-            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Thu gọn trình phát")
         }
         .padding(.horizontal, 14)
         .padding(.top, 10)
@@ -564,6 +550,10 @@ struct NowPlayingView: View {
             settlePageSwipe()
             return
         }
+        if tab == .LYRICS {
+            store.preservePlaybackDuringLyricsTransition()
+            if !reduceMotion { isPaging = true }
+        }
         withAnimation(reduceMotion ? .easeOut(duration: 0.15) : .spring(response: 0.35, dampingFraction: 0.98)) {
             innerTab = tab
             pageMotion.reset()
@@ -621,23 +611,34 @@ struct NowPlayingView: View {
             .padding(.vertical, 10)
 
             HStack {
-                Menu {
-                    Button("Tương tự") { store.remixQueue(.similar) }
-                    Button("AI Mix") { store.remixQueue(.ai) }
-                    Button("Nghệ sĩ") { store.remixQueue(.artist) }
-                    Button("Album") { store.remixQueue(.album) }
-                    Menu("Tâm trạng") {
-                        ForEach(QueueMix.moods, id: \.self) { mood in
-                            Button(mood) { store.remixQueue(.mood(mood)) }
-                        }
-                    }
-                    Menu("Thể loại") {
-                        ForEach(QueueMix.genres, id: \.self) { genre in
-                            Button(genre) { store.remixQueue(.genre(genre)) }
-                        }
-                    }
-                } label: {
+                AppOptionsButton {
                     Label(store.queueMix.title, systemImage: "line.3.horizontal.decrease")
+                } content: { close in
+                    Text("Phối danh sách chờ").font(.headline).accessibilityAddTraits(.isHeader)
+                    ForEach([QueueMix.similar, .ai, .artist, .album], id: \.self) { mix in
+                        PlaylistActionRow(title: mix.title, icon: store.queueMix == mix ? "checkmark" : "shuffle") {
+                            store.remixQueue(mix)
+                            close()
+                        }
+                    }
+                    DisclosureGroup("Tâm trạng") {
+                        ForEach(QueueMix.moods, id: \.self) { mood in
+                            PlaylistActionRow(title: mood, icon: "music.note") {
+                                store.remixQueue(.mood(mood))
+                                close()
+                            }
+                        }
+                    }
+                    .padding(.vertical, 8)
+                    DisclosureGroup("Thể loại") {
+                        ForEach(QueueMix.genres, id: \.self) { genre in
+                            PlaylistActionRow(title: genre, icon: "music.note") {
+                                store.remixQueue(.genre(genre))
+                                close()
+                            }
+                        }
+                    }
+                    .padding(.vertical, 8)
                 }
                 Spacer()
                 if store.loadingQueueMix {
@@ -660,49 +661,87 @@ struct NowPlayingView: View {
             }
 
             ScrollView {
-                LazyVStack(spacing: 4) {
-                    ForEach(Array(store.queue.enumerated()), id: \.offset) { idx, t in
-                        TrackRowView(
-                            track: t,
-                            highlight: idx == store.queueIndex,
-                            accent: accent,
-                            isDownloaded: store.downloadedTracks.contains { $0.id == t.id },
-                            downloadProgress: store.downloadProgress[t.id],
-                            onDownload: { store.downloadTrack(t) },
-                            queueDrag: QueueTrackDrag(index: idx, revision: store.queueVersion),
-                            onInfo: {
-                                store.probeCurrentTrackSources(force: false)
-                                store.detailTrack = t
-                            }
-                        ) {
-                            store.playQueue(store.queue, startIndex: idx)
-                        }
-                        .background {
-                            if queueDropTarget == idx {
-                                RoundedRectangle(cornerRadius: 10)
-                                    .fill(accent.opacity(0.18))
-                                    .padding(.horizontal, 10)
-                            }
-                        }
-                        .dropDestination(for: QueueTrackDrag.self) { items, _ in
-                            guard let source = items.first, source.revision == store.queueVersion else { return false }
-                            store.moveQueueTrack(from: source.index, to: idx, revision: source.revision)
-                            return true
-                        } isTargeted: { targeted in
-                            if targeted { queueDropTarget = idx }
-                            else if queueDropTarget == idx { queueDropTarget = nil }
-                        }
-                        .accessibilityAction(named: Text("Đưa lên một vị trí")) {
-                            store.moveQueueTrack(from: idx, to: idx - 1, revision: store.queueVersion)
-                        }
-                        .accessibilityAction(named: Text("Đưa xuống một vị trí")) {
-                            store.moveQueueTrack(from: idx, to: idx + 1, revision: store.queueVersion)
-                        }
+                LazyVStack(spacing: queueRowSpacing) {
+                    ForEach(Array(store.queue.enumerated()), id: \.offset) { index, track in
+                        queueRow(track, index: index, accent: accent)
                     }
                 }
                 .padding(.vertical, 8)
             }
+            .scrollDisabled(queueLift != nil)
+            .onDisappear { queueLift = nil }
         }
+    }
+
+    private func queueRow(_ track: TrackItem, index: Int, accent: Color) -> some View {
+        let revision = store.queueVersion
+        let lift = queueLift.flatMap { $0.revision == revision ? $0 : nil }
+        let isLifted = lift?.source == index
+        let shift = lift?.shift(for: index, stride: queueRowStride) ?? 0
+
+        return TrackRowView(
+            track: track,
+            highlight: index == store.queueIndex,
+            accent: accent,
+            isDownloaded: store.downloadedTracks.contains { $0.id == track.id },
+            downloadProgress: store.downloadProgress[track.id],
+            onDownload: { store.downloadTrack(track) },
+            queueReorder: QueueRowReorder(
+                update: { updateQueueLift(index: index, revision: revision, translation: $0) },
+                finish: { finishQueueLift(index: index, translation: $0) },
+                cancel: { cancelQueueLift(index: index) }
+            ),
+            onInfo: { store.detailTrack = track }
+        ) {
+            store.playQueue(store.queue, startIndex: index)
+        }
+        .frame(height: queueRowHeight)
+        .background {
+            if isLifted {
+                RoundedRectangle(cornerRadius: 13)
+                    .fill(Color(hex: 0x252934))
+                    .padding(.horizontal, 8)
+                    .shadow(color: .black.opacity(0.42), radius: 10, y: 5)
+            }
+        }
+        .scaleEffect(isLifted && !reduceMotion ? 1.015 : 1)
+        .offset(y: shift)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: lift?.destination)
+        .offset(y: isLifted ? (lift?.translation ?? 0) : 0)
+        .zIndex(isLifted ? 1 : 0)
+        .accessibilityAction(named: Text("Đưa lên một vị trí")) {
+            store.moveQueueTrack(from: index, to: index - 1, revision: revision)
+        }
+        .accessibilityAction(named: Text("Đưa xuống một vị trí")) {
+            store.moveQueueTrack(from: index, to: index + 1, revision: revision)
+        }
+    }
+
+    private func updateQueueLift(index: Int, revision: UInt64, translation: CGFloat) {
+        guard store.queue.indices.contains(index), store.queueVersion == revision else { return }
+        if let queueLift, queueLift.source != index || queueLift.revision != revision { return }
+        queueLift = QueueLift(source: index, revision: revision, translation: translation,
+                              stride: queueRowStride, count: store.queue.count)
+    }
+
+    private func finishQueueLift(index: Int, translation: CGFloat) {
+        guard let lift = queueLift, lift.source == index else { return }
+        guard store.queueVersion == lift.revision else {
+            queueLift = nil
+            return
+        }
+        let final = QueueLift(source: index, revision: lift.revision, translation: translation,
+                              stride: queueRowStride, count: store.queue.count)
+        var transaction = Transaction(animation: nil)
+        transaction.disablesAnimations = true
+        withTransaction(transaction) {
+            queueLift = nil
+            store.moveQueueTrack(from: index, to: final.destination, revision: lift.revision)
+        }
+    }
+
+    private func cancelQueueLift(index: Int) {
+        if queueLift?.source == index { queueLift = nil }
     }
 
     private func bottomTabs(palette: ArtworkPalette) -> some View {
@@ -778,12 +817,23 @@ struct NowPlayingView: View {
     }
 }
 
-struct QueueTrackDrag: Codable, Transferable {
-    let index: Int
+private struct QueueLift {
+    let source: Int
     let revision: UInt64
+    let translation: CGFloat
+    let destination: Int
 
-    static var transferRepresentation: some TransferRepresentation {
-        CodableRepresentation(contentType: UTType(exportedAs: "com.ytmrs.lossless.queue-track", conformingTo: .data))
+    init(source: Int, revision: UInt64, translation: CGFloat, stride: CGFloat, count: Int) {
+        self.source = source
+        self.revision = revision
+        self.translation = min(max(translation, -CGFloat(source) * stride), CGFloat(count - 1 - source) * stride)
+        destination = source + Int((self.translation / stride).rounded())
+    }
+
+    func shift(for index: Int, stride: CGFloat) -> CGFloat {
+        if source < index && index <= destination { return -stride }
+        if destination <= index && index < source { return stride }
+        return 0
     }
 }
 
@@ -1001,14 +1051,102 @@ struct SourceSwitcherSheet: View {
     }
 }
 
+struct TrackActionsSheet: View {
+    private enum Destination: String, Identifiable {
+        case playlist, details
+        var id: Self { self }
+    }
+
+    @ObservedObject var store: PlayerStore
+    let track: TrackItem
+    @Environment(\.dismiss) private var dismiss
+    @State private var destination: Destination?
+
+    private var shareURL: URL? {
+        if track.isSpotify,
+           track.spotifyTrackId.range(of: #"^[A-Za-z0-9]{22}$"#, options: .regularExpression) != nil {
+            return URL(string: "https://open.spotify.com/track/\(track.spotifyTrackId)")
+        }
+        return track.youtubeVideoID.flatMap { URL(string: "https://music.youtube.com/watch?v=\($0)") }
+    }
+
+    var body: some View {
+        PlaylistActionSheet {
+            HStack(spacing: 12) {
+                AsyncArtworkView(urlString: track.artworkURL, cornerRadius: 9, fallbackURLString: track.youtubeThumbnailURL)
+                    .frame(width: 54, height: 54)
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(track.title).font(.headline).accessibilityAddTraits(.isHeader)
+                    Text([track.artist, track.album ?? ""].filter { !$0.isEmpty }.joined(separator: " · "))
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .padding(.bottom, 6)
+            Divider()
+            if let shareURL {
+                ShareLink(item: shareURL) {
+                    Label("Chia sẻ bài hát", systemImage: "square.and.arrow.up")
+                        .font(.headline)
+                        .frame(maxWidth: .infinity, minHeight: 48, alignment: .leading)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+            PlaylistActionRow(title: "Thêm vào danh sách phát", icon: "plus.circle") {
+                destination = .playlist
+            }
+            let liked = store.isLiked(track)
+            PlaylistActionRow(title: liked ? "Bỏ khỏi bài hát đã thích" : "Thêm vào bài hát đã thích",
+                              icon: liked ? "heart.fill" : "heart") {
+                store.toggleLocalLike(track)
+            }
+            if store.currentTrack != nil {
+                PlaylistActionRow(title: "Thêm vào danh sách chờ", icon: "text.append") {
+                    store.appendToQueue(track)
+                    dismiss()
+                }
+            } else {
+                PlaylistActionRow(title: "Phát bài hát", icon: "play.fill") {
+                    store.playTrack(track)
+                    dismiss()
+                }
+            }
+            if !track.artist.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                PlaylistActionRow(title: "Xem nghệ sĩ", icon: "person.crop.circle") {
+                    dismiss()
+                    Task { await store.openTrackArtist(track) }
+                }
+            }
+            PlaylistActionRow(title: "Chi tiết bài hát", icon: "waveform") {
+                if store.currentTrack?.libraryKey == track.libraryKey {
+                    store.probeCurrentTrackSources(force: false)
+                }
+                destination = .details
+            }
+        }
+        .sheet(item: $destination) { item in
+            switch item {
+            case .playlist:
+                PlaylistEditorSheet(store: store, library: store.personalLibrary, track: track)
+            case .details:
+                TrackDetailSheet(store: store, track: track)
+                    .presentationDetents([.medium, .large])
+                    .presentationDragIndicator(.visible)
+            }
+        }
+    }
+}
+
 struct TrackDetailSheet: View {
     @ObservedObject var store: PlayerStore
     let track: TrackItem
     @Environment(\.dismiss) private var dismiss
-    @State private var editingPlaylist = false
 
     var body: some View {
-        let active = store.activeAudio
+        let isCurrent = store.currentTrack?.libraryKey == track.libraryKey
+        let active = isCurrent ? store.activeAudio : nil
         NavigationStack {
             List {
                 Section {
@@ -1032,15 +1170,6 @@ struct TrackDetailSheet: View {
                 }
                 .listRowBackground(Color.white.opacity(0.05))
 
-                Section {
-                    Button {
-                        editingPlaylist = true
-                    } label: {
-                        Label("Lưu vào playlist", systemImage: "text.badge.plus")
-                    }
-                }
-                .listRowBackground(Color.white.opacity(0.05))
-
                 Section("Thông tin luồng phát") {
                     detailRow("Trạng thái", active != nil ? active!.qualityBadge() : "Chưa phát")
                     detailRow("Nguồn", active?.sourceLabel ?? track.sourceTag)
@@ -1055,11 +1184,11 @@ struct TrackDetailSheet: View {
                     }
                     detailRow("Mã định danh", track.id)
                     if let isrc = track.isrc { detailRow("ISRC", isrc) }
-                    if store.resolveMs > 0 { detailRow("Thời gian dò", "\(store.resolveMs) ms") }
+                    if isCurrent, store.resolveMs > 0 { detailRow("Thời gian dò", "\(store.resolveMs) ms") }
                 }
                 .listRowBackground(Color.white.opacity(0.05))
 
-                if !store.resolveTrace.isEmpty {
+                if isCurrent, !store.resolveTrace.isEmpty {
                     Section("Nhật ký dò nguồn") {
                         ForEach(store.resolveTrace) { entry in
                             HStack {
@@ -1090,9 +1219,6 @@ struct TrackDetailSheet: View {
             }
         }
         .preferredColorScheme(.dark)
-        .sheet(isPresented: $editingPlaylist) {
-            PlaylistEditorSheet(store: store, library: store.personalLibrary, track: track)
-        }
     }
 
     private func detailRow(_ k: String, _ v: String) -> some View {

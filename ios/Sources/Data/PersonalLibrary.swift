@@ -90,14 +90,13 @@ enum LibraryEntry: Identifiable {
 }
 
 enum LibrarySortOrder: String, CaseIterable {
-    case recent, recentlyAdded, alphabetical, creator
+    case recent, recentlyAdded, alphabetical
 
     var title: String {
         switch self {
         case .recent: return "Gần đây"
         case .recentlyAdded: return "Mới thêm gần đây"
         case .alphabetical: return "Thứ tự chữ cái"
-        case .creator: return "Người tạo"
         }
     }
 }
@@ -174,11 +173,6 @@ final class PersonalLibrary: ObservableObject {
             case .recentlyAdded:
                 return (lhsActivity?.addedAt ?? .distantPast) > (rhsActivity?.addedAt ?? .distantPast)
             case .alphabetical:
-                return lhs.title.localizedStandardCompare(rhs.title) == .orderedAscending
-            case .creator:
-                if lhs.creator.isEmpty != rhs.creator.isEmpty { return !lhs.creator.isEmpty }
-                let comparison = lhs.creator.localizedStandardCompare(rhs.creator)
-                if comparison != .orderedSame { return comparison == .orderedAscending }
                 return lhs.title.localizedStandardCompare(rhs.title) == .orderedAscending
             }
         }

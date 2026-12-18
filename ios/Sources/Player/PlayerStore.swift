@@ -143,6 +143,10 @@ final class PlayerStore: ObservableObject {
     private var queueMixTask: Task<Void, Never>?
     private var queueMixRequest = UUID()
     private var activePlaySeq: UInt64 = 0
+    private var playbackRecovery = PlaybackRecovery()
+    private var recoveryPositionMs: Int64?
+    private var resolvingRecovery = false
+    @Published private(set) var playbackError: String?
     private var activePrepareToken: MixPrepareToken? = nil
     private var activePlan: AutoMixPlan? = nil
     private var preparedNextIdx: Int = -1
@@ -371,7 +375,13 @@ final class PlayerStore: ObservableObject {
             let effectiveDur = playerDurMs > 0 ? playerDurMs : (self.durationMs > 0 ? self.durationMs : fallbackDur)
             let followsPlayer = self.activeSeek == nil && self.pendingResumeMs == nil
             let position = effectiveDur > 0 ? min(max(posMs, 0), effectiveDur) : max(posMs, 0)
-            self.playbackClock.update(positionMs: followsPlayer ? position : nil, durationMs: effectiveDur)
+            if playing, let resumeAt = self.recoveryPositionMs, position - resumeAt >= 30_000 {
+                self.playbackRecovery = PlaybackRecovery()
+                self.recoveryPositionMs = nil
+            }
+            let restoringPosition = !playing && self.recoveryPositionMs.map { position < $0 } == true
+            self.playbackClock.update(positionMs: followsPlayer && !restoringPosition ? position : nil,
+                                       durationMs: effectiveDur)
             if followsPlayer { self.savePlaybackSession(force: false) }
 
             if let a = self.abLoopStartMs, let b = self.abLoopEndMs, b > a + 500, posMs >= b, playing {
@@ -406,16 +416,9 @@ final class PlayerStore: ObservableObject {
         playerEngine.onEnded = { [weak self] in
             self?.handleTrackEnded()
         }
-        playerEngine.onError = { [weak self] msg in
+        playerEngine.onError = { [weak self] message in
             guard let self else { return }
-            if self.activeAudio?.sourceId == .MYSPOTI, self.activeSourceOverride == .AUTO, !self.isResolving {
-                self.playCurrent(seekToMsOnReady: self.positionMs, includeExtensions: false)
-                return
-            }
-            self.cancelMixState()
-            self.isBuffering = false
-            self.isResolving = false
-            self.error = "Lỗi phát nhạc: \(msg)"
+            self.recoverPlayback(after: self.activeAudio?.sourceId, message: message)
         }
         playerEngine.onRemoteNext = { [weak self] in self?.nextTrack() }
         playerEngine.onRemotePrevious = { [weak self] in self?.prevTrack() }
@@ -565,6 +568,9 @@ final class PlayerStore: ObservableObject {
         tailScanKey = nil
         tailBeat = nil
 
+        playbackRecovery = PlaybackRecovery()
+        recoveryPositionMs = nil
+        playbackError = nil
         queueIndex = preparedNextIdx
         queueVersion &+= 1
         isPlaying = true
@@ -1055,6 +1061,27 @@ final class PlayerStore: ObservableObject {
         }
     }
 
+    func openTrackArtist(_ track: TrackItem) async {
+        let name = track.artist.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty else { return }
+        let mode: PlatformMode = track.isSpotify ? .SPOTIFY : .YOUTUBE
+        nowPlayingOpen = false
+        if platform != mode { switchPlatform(to: mode) }
+        selectTab(.SEARCH)
+        let initialQuery = searchQuery
+        let initialSearchActive = searchActive
+        let page = try? await searchLibraryArtists(name, on: mode)
+        guard !Task.isCancelled, tab == .SEARCH, platform == mode, collectionDetail == nil,
+              searchQuery == initialQuery, searchActive == initialSearchActive else { return }
+        if let artist = page?.artists.first(where: {
+            $0.title.compare(name, options: [.caseInsensitive, .diacriticInsensitive]) == .orderedSame
+        }) {
+            openCard(artist)
+        } else {
+            submitSearch(name)
+        }
+    }
+
     func openPersonalPlaylist(_ id: UUID) {
         closeCollection()
         personalPlaylistID = id
@@ -1216,6 +1243,50 @@ final class PlayerStore: ObservableObject {
         playCurrent()
     }
 
+    func appendToQueue(_ track: TrackItem) {
+        guard currentTrack != nil else { return }
+        cancelQueueMix()
+        cancelMixState()
+        queue.append(track)
+        queueVersion &+= 1
+        savePlaybackSession()
+    }
+
+    func isLiked(_ track: TrackItem) -> Bool {
+        let tracks = track.isSpotify ? spotifyLibrary.likedTracks : ytmLibrary.liked
+        return tracks.contains { $0.libraryKey == track.libraryKey }
+    }
+
+    func toggleLocalLike(_ track: TrackItem) {
+        guard !track.id.isEmpty else { return }
+        let current = track.isSpotify ? spotifyLibrary.likedTracks : ytmLibrary.liked
+        let matching = current.filter { $0.libraryKey == track.libraryKey }
+        var updated = current.filter { $0.libraryKey != track.libraryKey }
+        var local = (track.isSpotify ? localLikedSp : localLikedYt).filter { $0.libraryKey != track.libraryKey }
+        if matching.isEmpty {
+            localUnlikedIds.remove(track.id)
+            local.insert(track, at: 0)
+            updated.insert(track, at: 0)
+        } else {
+            localUnlikedIds.formUnion(matching.map(\.id))
+            localUnlikedIds.insert(track.id)
+        }
+        defaults.set(localUnlikedIds.sorted().joined(separator: "\n"), forKey: "local_unliked_ids")
+
+        if track.isSpotify {
+            localLikedSp = local
+            spotifyLibrary.likedTracks = updated
+            spotifyLibrary.likedTotal = max(updated.count, spotifyLibrary.likedTotal + (matching.isEmpty ? 1 : -1))
+            defaults.set(try? JSONEncoder().encode(local), forKey: "local_liked_sp")
+            defaults.set(try? JSONEncoder().encode(spotifyLibrary), forKey: "cache_sp_lib")
+        } else {
+            localLikedYt = local
+            ytmLibrary.liked = updated
+            defaults.set(try? JSONEncoder().encode(local), forKey: "local_liked_yt")
+            defaults.set(try? JSONEncoder().encode(ytmLibrary), forKey: "cache_ytm_lib")
+        }
+    }
+
     func moveQueueTrack(from source: Int, to destination: Int, revision: UInt64) {
         guard revision == queueVersion, source != destination,
               queue.indices.contains(source), queue.indices.contains(destination) else { return }
@@ -1328,9 +1399,38 @@ final class PlayerStore: ObservableObject {
         }
     }
 
-    private func playCurrent(sourceOverride: AudioSourceId = .AUTO, seekToMsOnReady: Int64 = 0,
-                             includeExtensions: Bool = true) {
+    private func recoverPlayback(after failedSource: AudioSourceId?, message: String) {
         guard let track = currentTrack else { return }
+        let resumeAt = max(positionMs, recoveryPositionMs ?? 0)
+        let youtubeOnly = track.requiresExactYouTubeVideo || settings.qualityMode == .YTM_ONLY
+        if let failedSource,
+           let retry = playbackRecovery.next(after: failedSource, pinnedSource: activeSourceOverride,
+                                             youtubeOnly: youtubeOnly) {
+            recoveryPositionMs = resumeAt
+            playCurrent(sourceOverride: activeSourceOverride, seekToMsOnReady: resumeAt, retry: retry)
+            return
+        }
+
+        resolvingRecovery = false
+        isResolving = false
+        isBuffering = false
+        isPlaying = false
+        pendingResumeMs = resumeAt
+        playerEngine.stopImmediately()
+        activeAudio = nil
+        playbackError = "Không thể tiếp tục phát: \(message)"
+        savePlaybackSession()
+    }
+
+    private func playCurrent(sourceOverride: AudioSourceId = .AUTO, seekToMsOnReady: Int64 = 0,
+                             retry: PlaybackRecovery.Attempt? = nil) {
+        guard let track = currentTrack else { return }
+        if retry == nil {
+            playbackRecovery = PlaybackRecovery()
+            recoveryPositionMs = nil
+        }
+        resolvingRecovery = retry != nil
+        playbackError = nil
         pendingResumeMs = nil
         activeSeek = nil
         activePlaySeq &+= 1
@@ -1344,6 +1444,7 @@ final class PlayerStore: ObservableObject {
         tailBeat = nil
 
         playerEngine.stopImmediately()
+        activeAudio = nil
 
         let fallbackDur = Int64(track.effectiveDurationSec) * 1000
         let keepLyrics = seekToMsOnReady > 0 && !lyrics.lines.isEmpty
@@ -1356,7 +1457,7 @@ final class PlayerStore: ObservableObject {
         sourceLabel = sourceOverride != .AUTO ? sourceOverride.label : ""
         activeSourceOverride = sourceOverride
         probingSources = false
-        if seekToMsOnReady == 0 {
+        if seekToMsOnReady == 0 && retry == nil {
             availableSources = []
             resolveTrace = []
             abLoopStartMs = nil
@@ -1381,8 +1482,16 @@ final class PlayerStore: ObservableObject {
             }
 
             do {
-                let res = try await resolver.resolve(track: track, settings: settings, preferredSource: sourceOverride,
-                                                     includeExtensions: includeExtensions)
+                let res: ResolveResult
+                if let retry, !retry.excludedSources.isEmpty {
+                    let alternatives = await resolver.probeAllSources(track: track, settings: settings,
+                                                                     excluding: retry.excludedSources)
+                    guard !alternatives.candidates.isEmpty else { throw URLError(.resourceUnavailable) }
+                    res = alternatives
+                } else {
+                    res = try await resolver.resolve(track: track, settings: settings,
+                                                     preferredSource: retry?.preferredSource ?? sourceOverride)
+                }
                 guard !Task.isCancelled && activePlaySeq == mySeq && currentTrack?.id == track.id else { return }
                 let stream = res.selected
                 let dur = stream.durationMs > 0 ? stream.durationMs : fallbackDur
@@ -1392,6 +1501,7 @@ final class PlayerStore: ObservableObject {
                     if seen.insert(cand.sourceId).inserted { merged.append(cand) }
                 }
                 isResolving = false
+                resolvingRecovery = false
                 playbackClock.update(durationMs: dur)
                 activeAudio = stream
                 availableSources = merged
@@ -1411,15 +1521,13 @@ final class PlayerStore: ObservableObject {
                         track: track
                     )
                 } else {
-                    error = "URL luồng âm thanh không hợp lệ"
+                    recoverPlayback(after: stream.sourceId, message: "URL luồng âm thanh không hợp lệ.")
                 }
             } catch {
                 if error is CancellationError || Task.isCancelled { return }
                 if activePlaySeq == mySeq {
-                    isResolving = false
-                    isBuffering = false
                     qualityBadge = ""
-                    self.error = "Không phát được: \(error.localizedDescription)"
+                    recoverPlayback(after: retry?.preferredSource, message: error.localizedDescription)
                 }
             }
         }
@@ -1446,6 +1554,10 @@ final class PlayerStore: ObservableObject {
 
     func stopPlayback() {
         activePlaySeq &+= 1
+        resolvingRecovery = false
+        playbackError = nil
+        playbackRecovery = PlaybackRecovery()
+        recoveryPositionMs = nil
         playTask?.cancel()
         probeTask?.cancel()
         paletteTask?.cancel()
@@ -1484,16 +1596,34 @@ final class PlayerStore: ObservableObject {
         defaults.removeObject(forKey: Self.playbackSessionKey)
     }
 
+    func preservePlaybackDuringLyricsTransition() {
+        guard !isResolving, pendingResumeMs == nil, activeSeek == nil else { return }
+        playerEngine.preservePlaybackDuringLyricsTransition()
+    }
+
     func togglePlayPause() {
-        if isResolving { return }
-        if !playerEngine.hasCurrentItem {
-            playCurrent(seekToMsOnReady: pendingResumeMs ?? 0)
+        if isResolving {
+            guard resolvingRecovery else { return }
+            activePlaySeq &+= 1
+            playTask?.cancel()
+            resolvingRecovery = false
+            isResolving = false
+            isBuffering = false
+            pendingResumeMs = positionMs
+            savePlaybackSession()
             return
         }
-        if playerEngine.isPlaying {
+        if !playerEngine.hasCurrentItem {
+            playCurrent(sourceOverride: activeSourceOverride, seekToMsOnReady: pendingResumeMs ?? 0)
+            return
+        }
+        if playerEngine.playbackRequested {
             playerEngine.pause()
+            isPlaying = false
+            isBuffering = false
             savePlaybackSession()
         } else {
+            playbackError = nil
             playerEngine.play()
         }
     }
@@ -1506,6 +1636,8 @@ final class PlayerStore: ObservableObject {
 
     func seekToMs(_ targetMs: Int64) {
         cancelMixState()
+        playbackRecovery = PlaybackRecovery()
+        recoveryPositionMs = nil
         let clamped = durationMs > 0 ? min(max(targetMs, 0), durationMs) : max(targetMs, 0)
         playbackClock.update(positionMs: clamped)
         if pendingResumeMs != nil {

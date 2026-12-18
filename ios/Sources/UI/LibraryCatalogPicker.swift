@@ -34,7 +34,9 @@ struct LibraryCatalogPicker: View {
     private var ready: Bool { completedRequest == request }
     private var suggestedArtists: [CardItem] {
         let shelves = mode == .SPOTIFY ? store.spotifyHome.shelves : store.ytmHome.shelves
-        return shelves.flatMap(\.cards).filter { $0.kind == "artist" }
+        let saved = library.visibleArtists(including: store.syncedArtists)
+            .filter { $0.platform == mode }.map(\.card)
+        return saved + shelves.flatMap(\.cards).filter { $0.kind == "artist" }
     }
 
     init(store: PlayerStore, library: PersonalLibrary, mode: PlatformMode, playlistID: UUID?) {
@@ -52,6 +54,7 @@ struct LibraryCatalogPicker: View {
                 trackPicker(playlistID)
             } else {
                 artistPicker
+                    .task { await store.refreshLibraryArtists() }
                     .task(id: suggestionMode) {
                         if let suggestionMode { await fillArtistSuggestions(for: suggestionMode) }
                     }
@@ -143,17 +146,22 @@ struct LibraryCatalogPicker: View {
 
                 Spacer()
 
-                Menu {
-                    Picker("Nguồn tìm kiếm", selection: $mode) {
-                        Text("Spotify").tag(PlatformMode.SPOTIFY)
-                        Text("YouTube Music").tag(PlatformMode.YOUTUBE)
-                    }
-                } label: {
+                AppOptionsButton {
                     Label(mode == .SPOTIFY ? "Spotify" : "YouTube Music", systemImage: "chevron.down")
                         .font(.subheadline.weight(.semibold))
                         .padding(.horizontal, 14)
                         .frame(minHeight: 44)
                         .background(.white.opacity(0.10), in: Capsule())
+                } content: { close in
+                    Text("Nguồn nghệ sĩ").font(.headline).accessibilityAddTraits(.isHeader)
+                    PlaylistActionRow(title: "Spotify", icon: mode == .SPOTIFY ? "checkmark" : "music.note") {
+                        mode = .SPOTIFY
+                        close()
+                    }
+                    PlaylistActionRow(title: "YouTube Music", icon: mode == .YOUTUBE ? "checkmark" : "play.circle") {
+                        mode = .YOUTUBE
+                        close()
+                    }
                 }
                 .accessibilityHint("Đổi nguồn tìm kiếm")
             }
@@ -264,7 +272,7 @@ struct LibraryCatalogPicker: View {
                             count: dynamicTypeSize.isAccessibilitySize ? 2 : 3)
         let savedIDs = Set(library.visibleArtists(including: store.syncedArtists).map(\.id))
         let selectedIDs = Set(selected.map(\.id))
-        return VStack {
+        return LazyVStack {
             if artists.isEmpty {
                 message(term.isEmpty ? "Nhập tên để tìm nghệ sĩ muốn lưu." : "Không tìm thấy nghệ sĩ.")
             } else {
@@ -286,6 +294,7 @@ struct LibraryCatalogPicker: View {
                     }
                 }
                 .disabled(loadingMoreArtists)
+                .task(id: nextArtistPage) { loadMoreArtists(after: nextArtistPage) }
             }
         }
     }
@@ -380,7 +389,8 @@ struct LibraryCatalogPicker: View {
                             "HIEUTHUHAI", "Sơn Tùng M-TP", "Mỹ Tâm", "Đen", "Hoàng Thùy Linh", "MIN"]
         var known = suggestedArtists + (artistSuggestions[source] ?? [])
         var seen = Set(known.map { $0.title.lowercased() })
-        let names = Array(recent.prefix(3)) + starterNames
+        let featured = source == .SPOTIFY ? store.spotifyHome.recommendedTracks : store.ytmHome.quickPicks
+        let names = starterNames + recent + featured.map(\.artist)
 
         for name in names where !name.isEmpty && seen.insert(name.lowercased()).inserted {
             guard !Task.isCancelled, source == mode, term.isEmpty else { return }
@@ -435,7 +445,7 @@ struct LibraryCatalogPicker: View {
     }
 
     private func loadMoreArtists(after token: String) {
-        guard !loadingMoreArtists else { return }
+        guard ready, !loadingMoreArtists, token == nextArtistPage else { return }
         let pending = request
         loadingMoreArtists = true
         artistPageTask = Task {

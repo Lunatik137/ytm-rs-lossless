@@ -136,6 +136,33 @@ struct PlaylistActionSheet<Content: View>: View {
     @ViewBuilder let content: () -> Content
 
     var body: some View {
+        glassPresentation
+            .preferredColorScheme(.dark)
+            .presentationDetents([.height(contentHeight)])
+            .presentationDragIndicator(.visible)
+    }
+
+    @ViewBuilder
+    private var glassPresentation: some View {
+        if #available(iOS 26, *) {
+            actionList
+                .presentationBackground {
+                    Color.clear.glassEffect(
+                        .regular.tint(Color(hex: 0x101318).opacity(0.18)),
+                        in: RoundedRectangle(cornerRadius: 30, style: .continuous)
+                    )
+                }
+                .presentationCornerRadius(30)
+        } else if #available(iOS 16.4, *) {
+            actionList
+                .presentationBackground(.regularMaterial)
+                .presentationCornerRadius(30)
+        } else {
+            actionList.background(.regularMaterial)
+        }
+    }
+
+    private var actionList: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 7, content: content)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -149,9 +176,5 @@ struct PlaylistActionSheet<Content: View>: View {
                     contentHeight = height
                 }
         }
-        .playlistSheetBackground()
-        .preferredColorScheme(.dark)
-        .presentationDetents([.height(contentHeight)])
-        .presentationDragIndicator(.visible)
     }
 }

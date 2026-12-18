@@ -53,4 +53,33 @@ final class SpotifyPodcastTests: XCTestCase {
         XCTAssertEqual(page.items.map(\.id), [showID])
         XCTAssertEqual(page.nextOffset, 2)
     }
+
+    func testFollowedShowsReadsWebPlayerWrappersAndAdvancesPastOtherItems() throws {
+        let show: [String: Any] = [
+            "_uri": "spotify:show:\(showID)", "data": ["__typename": "Podcast", "name": "Book club"]
+        ]
+        let audiobook = ["data": ["__typename": "Audiobook", "name": "An audiobook"]]
+        let library: [String: Any] = ["totalCount": 3, "items": [["item": show], ["item": audiobook]]]
+        let response = ["data": ["me": ["libraryV3": library]]]
+
+        let page = try SpotifyPodcastPayload.followedShows(response, offset: 0)
+
+        XCTAssertEqual(page.items.map(\.id), [showID])
+        XCTAssertEqual(page.nextOffset, 2)
+    }
+
+    func testWebPlayerEpisodesReadItemV2AndUseTheRequestedShow() throws {
+        let show = SpotifyPodcastShow(id: showID, title: "Book club", publisher: "Readers", artwork: nil)
+        let item: [String: Any] = [
+            "_uri": "spotify:episode:\(episodeID)", "data": ["__typename": "Episode", "name": "First episode"]
+        ]
+        let episodes: [String: Any] = ["items": [["itemV2": item]], "totalCount": 2]
+        let response = ["data": ["podcastUnionV2": ["episodesV2": episodes]]]
+
+        let page = try SpotifyPodcastPayload.showEpisodes(response, show: show, offset: 0, limit: 1)
+
+        XCTAssertEqual(page.items.map(\.id), [episodeID])
+        XCTAssertEqual(page.items.first?.show, show)
+        XCTAssertEqual(page.nextOffset, 1)
+    }
 }

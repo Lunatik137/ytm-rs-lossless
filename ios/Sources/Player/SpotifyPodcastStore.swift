@@ -64,13 +64,14 @@ final class SpotifyPodcastStore: ObservableObject {
             let shows = try await engine.followedPodcasts()
             guard session == sessionID, revision == followingRevision, !Task.isCancelled else { return }
             followed = shows
+            followingFailed = false
             let ids = Set(shows.map(\.id))
             latest = latest.filter { episode in episode.show.map { ids.contains($0.id) } ?? false }
 
-            let episodes = try await engine.latestPodcastEpisodes(for: shows)
-            guard session == sessionID, revision == followingRevision, !Task.isCancelled else { return }
-            latest = episodes
-            followingFailed = false
+            if let episodes = try? await engine.latestPodcastEpisodes(for: shows),
+               session == sessionID, revision == followingRevision, !Task.isCancelled {
+                latest = episodes
+            }
         } catch {
             guard session == sessionID, revision == followingRevision, !Task.isCancelled else { return }
             followingFailed = true
