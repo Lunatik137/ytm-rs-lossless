@@ -144,15 +144,16 @@ final class CoreLogicTests: XCTestCase {
         XCTAssertTrue(LyricsResponse().plainPreviewLines.isEmpty)
     }
 
-    func testNavigationGlassDefaultsOnAndRemembersExplicitOff() throws {
+    func testLiquidGlassDefaultsOnAndPreservesTheSavedPreference() throws {
         let decoder = JSONDecoder()
-        let legacy = try decoder.decode(AppSettings.self, from: Data("{}".utf8))
-        XCTAssertTrue(legacy.navigationLiquidGlass)
+        XCTAssertTrue(try decoder.decode(AppSettings.self, from: Data("{}".utf8)).liquidGlass)
+        let legacy = Data(#"{"navigationLiquidGlass":false}"#.utf8)
+        XCTAssertFalse(try decoder.decode(AppSettings.self, from: legacy).liquidGlass)
 
         var settings = AppSettings()
-        settings.navigationLiquidGlass = false
+        settings.liquidGlass = false
         let saved = try JSONEncoder().encode(settings)
-        XCTAssertFalse(try decoder.decode(AppSettings.self, from: saved).navigationLiquidGlass)
+        XCTAssertFalse(try decoder.decode(AppSettings.self, from: saved).liquidGlass)
     }
 
     func testMySpotiBridgeLoadsTheBundledStoreCatalog() async throws {
@@ -179,6 +180,15 @@ final class CoreLogicTests: XCTestCase {
                       TrackItem(id: "b1", artist: "B"), TrackItem(id: "b2", artist: "B")]
         XCTAssertEqual(QueueMix.ai.candidates(tracks, seed: seed, excluding: []).map(\.id),
                        ["a1", "b1", "a2", "b2"])
+    }
+
+    func testQueueMixRetainsAllEligibleTracksBeyondPreviousLimits() {
+        let seed = TrackItem(id: "seed", artist: "A")
+        let tracks = (0..<64).map { TrackItem(id: "track-\($0)", artist: $0.isMultiple(of: 2) ? "A" : "B") }
+        for mode in [QueueMix.similar, .ai] {
+            let upcoming = mode.candidates(tracks + [seed, tracks[0]], seed: seed, excluding: [])
+            XCTAssertEqual(upcoming.map(\.id), tracks.map(\.id))
+        }
     }
 
     func testSourcePriorityAppendsMissingBuiltInSourcesAndRemovesDuplicates() throws {

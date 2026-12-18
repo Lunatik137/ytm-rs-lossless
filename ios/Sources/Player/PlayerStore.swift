@@ -1,14 +1,23 @@
+import AVFoundation
 import Foundation
 import SwiftUI
 import UIKit
 
 @MainActor
 final class PlayerStore: ObservableObject {
-    let personalLibrary = PersonalLibrary()
+    let spotifyPersonalLibrary = PersonalLibrary(platform: .SPOTIFY)
+    let youtubePersonalLibrary = PersonalLibrary(platform: .YOUTUBE)
+    var personalLibrary: PersonalLibrary { library(on: platform) }
+
+    func library(on mode: PlatformMode) -> PersonalLibrary {
+        mode == .SPOTIFY ? spotifyPersonalLibrary : youtubePersonalLibrary
+    }
     @Published var platform: PlatformMode = .SPOTIFY
     @Published var tab: MainTab = .HOME
-    @Published var loadingHome: Bool = false
-    @Published var loadingLibrary: Bool = false
+    @Published private var homeRequests: [PlatformMode: UUID] = [:]
+    @Published private var libraryRequests: [PlatformMode: UUID] = [:]
+    var loadingHome: Bool { homeRequests[platform] != nil }
+    var loadingLibrary: Bool { libraryRequests[platform] != nil }
     @Published var loadingSearch: Bool = false
     @Published var loadingCollection: Bool = false
     @Published var error: String? = nil
@@ -33,9 +42,9 @@ final class PlayerStore: ObservableObject {
     @Published private(set) var providerArtists: [PlatformMode: [SavedArtist]] = [:]
     @Published private(set) var artistSyncFailures: Set<PlatformMode> = []
     var syncedArtists: [SavedArtist] {
-        PlatformMode.allCases.flatMap { providerArtists[$0] ?? [] }
+        providerArtists[platform] ?? []
     }
-    var syncingArtists: Bool { !artistSyncTasks.isEmpty }
+    var syncingArtists: Bool { artistSyncTasks[platform] != nil }
 
     @Published private(set) var searchActive = false
     @Published private(set) var loadingSuggestions = false
@@ -51,6 +60,11 @@ final class PlayerStore: ObservableObject {
     @Published var collectionDetail: CollectionDetail? = nil
     @Published private(set) var personalPlaylistID: UUID?
     @Published private(set) var podcastShow: SpotifyPodcastShow?
+    @Published private(set) var podcastEpisode: SpotifyPodcastEpisode?
+    @Published var podcastVideo: PodcastVideoSelection?
+    @Published var podcastShorts: PodcastShortsSelection?
+    @Published var podcastPlaybackEpisode: SpotifyPodcastEpisode?
+    @Published var playlistEditorTarget: PlaylistEditorTarget?
     @Published var downloadedTracks: [TrackItem] = []
     @Published var downloadProgress: [String: Float] = [:]
     @Published var cancelDownloadCandidate: TrackItem? = nil
@@ -340,10 +354,8 @@ final class PlayerStore: ObservableObject {
         guard currentTrack != nil else { return }
         let uptime = ProcessInfo.processInfo.systemUptime
         guard force || uptime - lastSessionSave >= 5 else { return }
-        let lower = max(queueIndex - 40, 0)
-        let upper = min(queueIndex + 120, queue.count)
         let snapshot = PlaybackSession(
-            queue: Array(queue[lower..<upper]), index: queueIndex - lower,
+            queue: queue, index: queueIndex,
             positionMs: positionMs, durationMs: durationMs
         )
         if let data = try? JSONEncoder().encode(snapshot) {
@@ -741,6 +753,7 @@ final class PlayerStore: ObservableObject {
         collectionDetail = nil
         personalPlaylistID = nil
         podcastShow = nil
+        podcastEpisode = nil
         error = nil
         if !(settings.dynamicColor && currentTrack != nil) {
             artworkPalette = ArtworkPalette.base(platform: to, preset: settings.themePreset)
@@ -758,6 +771,7 @@ final class PlayerStore: ObservableObject {
         collectionDetail = nil
         personalPlaylistID = nil
         podcastShow = nil
+        podcastEpisode = nil
         loadingCollection = false
         error = nil
         switch newTab {
@@ -791,13 +805,15 @@ final class PlayerStore: ObservableObject {
         ytmSignedIn = ytm.isSignedIn
         activeLogin = nil
         error = nil
-        loadHome(force: true)
-        loadLibrary(force: true)
+        loadHome(on: .YOUTUBE)
+        loadLibrary(on: .YOUTUBE)
         startArtistSync(on: .YOUTUBE)
     }
 
     func signOutGoogle() {
         resetArtistSync(on: .YOUTUBE)
+        homeRequests[.YOUTUBE] = nil
+        libraryRequests[.YOUTUBE] = nil
         ytm.cookie = nil
         defaults.removeObject(forKey: "ytm_cookie")
         ytmSignedIn = false
@@ -810,26 +826,28 @@ final class PlayerStore: ObservableObject {
     func onSpotifySignedIn(spDc: String) {
         resetArtistSync(on: .SPOTIFY)
         spotify.spDc = spDc
-        spotify.invalidateSession()
         defaults.set(spDc, forKey: "spotify_sp_dc")
         spotifySignedIn = true
         spotifyPodcasts.reset(signedIn: true)
         podcastShow = nil
+        podcastEpisode = nil
         activeLogin = nil
         error = nil
-        loadHome(force: true)
-        loadLibrary(force: true)
+        loadHome(on: .SPOTIFY)
+        loadLibrary(on: .SPOTIFY)
         startArtistSync(on: .SPOTIFY)
     }
 
     func signOutSpotify() {
         resetArtistSync(on: .SPOTIFY)
+        homeRequests[.SPOTIFY] = nil
+        libraryRequests[.SPOTIFY] = nil
         spotify.spDc = nil
-        spotify.invalidateSession()
         defaults.removeObject(forKey: "spotify_sp_dc")
         spotifySignedIn = false
         spotifyPodcasts.reset(signedIn: false)
         podcastShow = nil
+        podcastEpisode = nil
         let localOnly = localLikedSp.filter { !localUnlikedIds.contains($0.id) }
         spotifyLibrary = SpotifyLibraryResponse(likedTotal: localOnly.count, likedTracks: localOnly)
         if let d = try? JSONEncoder().encode(spotifyLibrary) { defaults.set(d, forKey: "cache_sp_lib") }
@@ -917,8 +935,8 @@ final class PlayerStore: ObservableObject {
     }
 
     @discardableResult
-    func loadHome(force: Bool = true, moodOverride: String? = nil) -> Task<Void, Never>? {
-        let mode = platform
+    func loadHome(force: Bool = true, moodOverride: String? = nil, on provider: PlatformMode? = nil) -> Task<Void, Never>? {
+        let mode = provider ?? platform
         let mood = moodOverride ?? {
             switch selectedYtmMood {
             case "Thư giãn": return "Relax"
@@ -929,31 +947,34 @@ final class PlayerStore: ObservableObject {
             default: return "All"
             }
         }()
-        if !force && loadingHome { return nil }
+        if !force && homeRequests[mode] != nil { return nil }
+        let request = UUID()
+        homeRequests[mode] = request
         return Task {
-            loadingHome = true
-            error = nil
+            defer { if homeRequests[mode] == request { homeRequests[mode] = nil } }
+            if platform == mode { error = nil }
             do {
                 if mode == .YOUTUBE {
                     let res = try await ytm.home(mood: mood)
+                    guard homeRequests[mode] == request, !Task.isCancelled else { return }
                     if let d = try? JSONEncoder().encode(res) { defaults.set(d, forKey: "cache_ytm_home") }
                     ytmHome = res
                 } else {
                     let res = try await spotify.home()
+                    guard homeRequests[mode] == request, !Task.isCancelled else { return }
                     if let d = try? JSONEncoder().encode(res) { defaults.set(d, forKey: "cache_sp_home") }
                     spotifyHome = res
                 }
-                loadingHome = false
             } catch {
-                loadingHome = false
-                self.error = error.localizedDescription
+                if homeRequests[mode] == request && platform == mode && !Task.isCancelled {
+                    self.error = error.localizedDescription
+                }
             }
         }
     }
 
     func refreshLibraryArtists() async {
-        let tasks = PlatformMode.allCases.compactMap { startArtistSync(on: $0) }
-        for task in tasks { await task.value }
+        await startArtistSync(on: platform)?.value
     }
 
     @discardableResult
@@ -990,19 +1011,23 @@ final class PlayerStore: ObservableObject {
     }
 
     @discardableResult
-    func loadLibrary(force: Bool = true) -> Task<Void, Never>? {
-        let mode = platform
-        if !force && loadingLibrary { return nil }
+    func loadLibrary(force: Bool = true, on provider: PlatformMode? = nil) -> Task<Void, Never>? {
+        let mode = provider ?? platform
+        if !force && libraryRequests[mode] != nil { return nil }
+        let request = UUID()
+        libraryRequests[mode] = request
         return Task {
-            loadingLibrary = true
+            defer { if libraryRequests[mode] == request { libraryRequests[mode] = nil } }
             if mode == .YOUTUBE {
                 let remoteLib = ytm.isSignedIn ? await ytm.library() : YtmLibraryResponse()
+                guard libraryRequests[mode] == request, !Task.isCancelled else { return }
                 let mergedLiked = Self.mergeLikedTracks(remote: remoteLib.liked, local: localLikedYt, unlikedIds: localUnlikedIds)
                 let merged = YtmLibraryResponse(liked: mergedLiked, playlists: remoteLib.playlists)
                 if let d = try? JSONEncoder().encode(merged) { defaults.set(d, forKey: "cache_ytm_lib") }
                 ytmLibrary = merged
             } else {
                 let remoteLib = spotify.isSignedIn ? await spotify.library() : SpotifyLibraryResponse()
+                guard libraryRequests[mode] == request, !Task.isCancelled else { return }
                 let mergedLiked = Self.mergeLikedTracks(remote: remoteLib.likedTracks, local: localLikedSp, unlikedIds: localUnlikedIds)
                 let merged = SpotifyLibraryResponse(
                     likedTotal: max(remoteLib.likedTotal, mergedLiked.count),
@@ -1012,7 +1037,6 @@ final class PlayerStore: ObservableObject {
                 if let d = try? JSONEncoder().encode(merged) { defaults.set(d, forKey: "cache_sp_lib") }
                 spotifyLibrary = merged
             }
-            loadingLibrary = false
         }
     }
 
@@ -1032,6 +1056,7 @@ final class PlayerStore: ObservableObject {
         collectionTask?.cancel()
         personalPlaylistID = nil
         podcastShow = nil
+        podcastEpisode = nil
         loadingCollection = true
         error = nil
         collectionDetail = CollectionDetail(
@@ -1092,11 +1117,43 @@ final class PlayerStore: ObservableObject {
         podcastShow = show
     }
 
+    func openPodcastEpisode(_ episode: SpotifyPodcastEpisode) {
+        podcastEpisode = episode
+    }
+
+    func playPodcast(_ episode: SpotifyPodcastEpisode) {
+        spotifyPodcasts.stopPreview()
+        if isPlaying { togglePlayPause() }
+        podcastPlaybackEpisode = episode
+    }
+
+    func openPodcastVideoPreview(_ episode: SpotifyPodcastEpisode) {
+        guard episode.videoPreview, episode.previewURL != nil else { return }
+        let time = spotifyPodcasts.previewID == episode.id
+            ? spotifyPodcasts.previewPlayer?.currentTime().seconds ?? 0 : 0
+        spotifyPodcasts.stopPreview()
+        if isPlaying { togglePlayPause() }
+        podcastVideo = PodcastVideoSelection(episode: episode, startAt: time)
+    }
+
+    func openPodcastShorts(_ episodes: [SpotifyPodcastEpisode], startingAt id: String) {
+        let videos = episodes.filter(\.hasVideo)
+        guard let index = videos.firstIndex(where: { $0.id == id }) else { return }
+        spotifyPodcasts.stopPreview()
+        if isPlaying { togglePlayPause() }
+        podcastShorts = PodcastShortsSelection(episodes: videos, startingIndex: index)
+    }
+
+    func closePodcastEpisode() {
+        podcastEpisode = nil
+    }
+
     func closeCollection() {
         collectionTask?.cancel()
         collectionDetail = nil
         personalPlaylistID = nil
         podcastShow = nil
+        podcastEpisode = nil
         loadingCollection = false
     }
 

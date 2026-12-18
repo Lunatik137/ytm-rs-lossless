@@ -5,16 +5,27 @@ import PhotosUI
 import ImageIO
 import UIKit
 
+enum PlaylistEditorTarget: Identifiable {
+    case track(TrackItem)
+    case episode(SpotifyPodcastEpisode)
+
+    var id: String {
+        switch self {
+        case .track(let track): return "track:" + track.libraryKey
+        case .episode(let episode): return "episode:" + episode.id
+        }
+    }
+}
+
 struct PlaylistSaveButton: View {
     let store: PlayerStore
     @ObservedObject var library: PersonalLibrary
     let track: TrackItem
     let accent: Color
-    @State private var chosenTrack: TrackItem?
 
     var body: some View {
         let saved = library.playlists.contains { $0.contains(track) }
-        Button { chosenTrack = track } label: {
+        Button { store.playlistEditorTarget = .track(track) } label: {
             Image(systemName: saved ? "checkmark.circle.fill" : "plus.circle")
                 .font(.system(size: 22))
                 .foregroundStyle(saved ? accent : AppColors.textSecondary)
@@ -24,27 +35,43 @@ struct PlaylistSaveButton: View {
         .buttonStyle(.plain)
         .accessibilityLabel("Lưu vào playlist")
         .accessibilityValue(saved ? "Đã lưu" : "")
-        .sheet(item: $chosenTrack) { chosen in
-            PlaylistEditorSheet(store: store, library: library, track: chosen)
-        }
     }
 }
 
 struct PlaylistEditorSheet: View {
     let store: PlayerStore
     @ObservedObject var library: PersonalLibrary
-    let track: TrackItem
+    private let track: TrackItem?
+    private let episode: SpotifyPodcastEpisode?
+    private let onClose: () -> Void
 
-    @Environment(\.dismiss) private var dismiss
+    init(store: PlayerStore, library: PersonalLibrary, track: TrackItem, onClose: @escaping () -> Void) {
+        self.store = store
+        self.library = library
+        self.track = track
+        self.episode = nil
+        self.onClose = onClose
+    }
+
+    init(store: PlayerStore, library: PersonalLibrary, episode: SpotifyPodcastEpisode, onClose: @escaping () -> Void) {
+        self.store = store
+        self.library = library
+        self.track = nil
+        self.episode = episode
+        self.onClose = onClose
+    }
+
     @State private var selected = Set<UUID>()
     @State private var remotePlaylists: [CardItem] = []
     @State private var addedRemote = Set<String>()
     @State private var creating = false
+    @State private var saveToYourEpisodes = false
     @State private var loading = false
     @State private var saving = false
     @State private var error: String?
+    @State private var selectionEdited = false
 
-    private var mode: PlatformMode { track.isSpotify ? .SPOTIFY : .YOUTUBE }
+    private var mode: PlatformMode { track?.isSpotify == false ? .YOUTUBE : .SPOTIFY }
 
     var body: some View {
         let visiblePlaylists = remotePlaylists.filter { !library.isHidden(.providerPlaylist($0, on: mode)) }
@@ -52,7 +79,8 @@ struct PlaylistEditorSheet: View {
             List {
                 Section {
                     Button { creating = true } label: {
-                        Label("Tạo playlist mới", systemImage: "plus.rectangle")
+                        Label("Danh sách phát mới", systemImage: "plus.rectangle")
+                            .font(.headline)
                     }
                     ForEach(library.playlists) { playlist in
                         Button {
@@ -62,17 +90,26 @@ struct PlaylistEditorSheet: View {
                                 PlaylistCover(playlist: playlist, size: 44, platform: mode)
                                 VStack(alignment: .leading) {
                                     Text(playlist.title).foregroundStyle(.primary)
-                                    Text("\(playlist.tracks.count) bài hát").font(.caption).foregroundStyle(.secondary)
+                                    Text(playlist.itemSummary).font(.caption).foregroundStyle(.secondary)
                                 }
                                 Spacer()
-                                Image(systemName: selected.contains(playlist.id) ? "checkmark.circle.fill" : "circle")
+                                Image(systemName: selected.contains(playlist.id) ? "checkmark.circle.fill" : "plus.circle")
                                     .accessibilityHidden(true)
                             }
                         }
                         .accessibilityAddTraits(selected.contains(playlist.id) ? .isSelected : [])
                     }
+                    if episode != nil && store.spotifyPodcasts.signedIn {
+                        Button {
+                            selectionEdited = true
+                            saveToYourEpisodes.toggle()
+                        } label: {
+                            Label("Tập của bạn", systemImage: saveToYourEpisodes ? "checkmark.circle.fill" : "bookmark")
+                        }
+                        .accessibilityAddTraits(saveToYourEpisodes ? .isSelected : [])
+                    }
                 } header: {
-                    Text(track.title).textCase(nil)
+                    Text(track?.title ?? episode?.title ?? "").textCase(nil)
                 }
                 if loading || !visiblePlaylists.isEmpty {
                     Section(mode == .SPOTIFY ? "Playlist Spotify" : "Playlist YouTube Music") {
@@ -94,17 +131,13 @@ struct PlaylistEditorSheet: View {
             .navigationTitle("Lưu vào playlist")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("Hủy") { dismiss() }.disabled(saving) }
+                ToolbarItem(placement: .cancellationAction) { Button("Hủy", action: onClose).disabled(saving) }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Xong") { save() }.disabled(saving)
                 }
             }
         }
         .tint(store.accentColor)
-        .playlistSheetBackground()
-        .presentationDetents([.medium, .large])
-        .presentationDragIndicator(.visible)
-        .interactiveDismissDisabled(saving)
         .sheet(isPresented: $creating) {
             PlaylistCreationSheet(suggestedTitle: PlaylistCreationSheet.nextTitle(from: library.playlists.map(\.title))) { title in
                 let playlist = PersonalPlaylist(title: title)
@@ -114,6 +147,15 @@ struct PlaylistEditorSheet: View {
         }
         .libraryError($error)
         .task {
+            if let episode {
+                selected = Set(library.playlists.filter { $0.contains(episode) }.map(\.id))
+                saveToYourEpisodes = store.spotifyPodcasts.savedEpisodeIDs.contains(episode.id)
+                await store.spotifyPodcasts.refreshSavedEpisodes([episode])
+                if !selectionEdited {
+                    saveToYourEpisodes = store.spotifyPodcasts.savedEpisodeIDs.contains(episode.id)
+                }
+            }
+            guard let track else { return }
             selected = Set(library.playlists.filter { $0.contains(track) }.map(\.id))
             let signedIn = track.isSpotify ? store.spotifySignedIn : store.ytmSignedIn
             guard signedIn else { return }
@@ -128,15 +170,28 @@ struct PlaylistEditorSheet: View {
     }
 
     private func save() {
-        do {
-            try library.setMembership(for: track, selected: selected)
-            dismiss()
-        } catch {
-            self.error = error.localizedDescription
+        saving = true
+        Task {
+            defer { saving = false }
+            do {
+                if let episode {
+                    if selectionEdited && store.spotifyPodcasts.signedIn &&
+                        saveToYourEpisodes != store.spotifyPodcasts.savedEpisodeIDs.contains(episode.id) {
+                        try await store.spotifyPodcasts.toggleSavedEpisode(episode)
+                    }
+                    try library.setMembership(for: episode, selected: selected)
+                } else if let track {
+                    try library.setMembership(for: track, selected: selected)
+                }
+                onClose()
+            } catch {
+                self.error = error.localizedDescription
+            }
         }
     }
 
     private func addRemote(_ playlist: CardItem) {
+        guard let track else { return }
         saving = true
         Task {
             defer { saving = false }
@@ -147,6 +202,58 @@ struct PlaylistEditorSheet: View {
                 self.error = error.localizedDescription
             }
         }
+    }
+}
+
+struct PlaylistTray<Content: View>: View {
+    let close: () -> Void
+    @ViewBuilder let content: () -> Content
+    @State private var expanded = false
+    @GestureState private var drag: CGFloat = 0
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        GeometryReader { geometry in
+            let height = geometry.size.height
+            let compact = min(height * 0.74, max(275, height * 0.42))
+            let full = height * 0.92
+            let resting = expanded ? full : compact
+            ZStack(alignment: .bottom) {
+                Button { if !expanded { close() } } label: { Color.black.opacity(0.48).ignoresSafeArea() }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Đóng danh sách phát")
+                    .accessibilityHidden(expanded)
+                VStack(spacing: 0) {
+                    Button(action: toggleSize) {
+                        Capsule().fill(.secondary).frame(width: 36, height: 5)
+                            .frame(maxWidth: .infinity, minHeight: 32)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(expanded ? "Thu gọn danh sách phát" : "Mở rộng danh sách phát")
+                    .gesture(DragGesture(minimumDistance: 8).updating($drag) { value, state, _ in
+                        state = value.translation.height
+                    }.onEnded { value in
+                        if value.predictedEndTranslation.height < -55 && !expanded {
+                            toggleSize()
+                        } else if value.predictedEndTranslation.height > 55 {
+                            if expanded { toggleSize() } else { close() }
+                        }
+                    })
+                    content()
+                }
+                .frame(height: max(1, min(full, resting - drag)))
+                .playerGlass(cornerRadius: 28, solid: Color(hex: 0x1B1D23))
+                .clipShape(RoundedRectangle(cornerRadius: 28))
+                .padding(.horizontal, 8)
+                .accessibilityAddTraits(.isModal)
+                .accessibilityAction(.escape) { close() }
+            }
+        }
+    }
+
+    private func toggleSize() {
+        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.22)) { expanded.toggle() }
     }
 }
 
@@ -207,7 +314,7 @@ struct PlaylistForm: View {
                 coverEditor
             } else {
                 metadataEditor
-                    .playlistSheetBackground()
+                    .appSheetBackground()
                     .presentationDetents([.height(420), .large])
                     .presentationDragIndicator(.visible)
             }

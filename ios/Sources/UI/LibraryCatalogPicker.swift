@@ -15,7 +15,7 @@ struct LibraryCatalogPicker: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @FocusState private var artistSearchFocused: Bool
-    @State private var mode: PlatformMode
+    let mode: PlatformMode
     @State private var query = ""
     @State private var retry = 0
     @State private var results = SearchResponse()
@@ -57,7 +57,7 @@ struct LibraryCatalogPicker: View {
         self.store = store
         self.library = library
         self.playlistID = playlistID
-        _mode = State(initialValue: mode)
+        self.mode = mode
     }
 
     var body: some View {
@@ -83,13 +83,6 @@ struct LibraryCatalogPicker: View {
     private func trackPicker(_ playlistID: UUID) -> some View {
         NavigationStack {
             VStack(spacing: 12) {
-                Picker("Nguồn tìm kiếm", selection: $mode) {
-                    Text("Spotify").tag(PlatformMode.SPOTIFY)
-                    Text("YouTube Music").tag(PlatformMode.YOUTUBE)
-                }
-                .pickerStyle(.segmented)
-                .padding(.horizontal, 16)
-
                 TextField("Tìm bài hát", text: $query)
                     .submitLabel(.search)
                     .padding(12)
@@ -160,24 +153,9 @@ struct LibraryCatalogPicker: View {
 
                 Spacer()
 
-                AppOptionsButton {
-                    Label(mode == .SPOTIFY ? "Spotify" : "YouTube Music", systemImage: "chevron.down")
-                        .font(.subheadline.weight(.semibold))
-                        .padding(.horizontal, 14)
-                        .frame(minHeight: 44)
-                        .background(.white.opacity(0.10), in: Capsule())
-                } content: { close in
-                    Text("Nguồn nghệ sĩ").font(.headline).accessibilityAddTraits(.isHeader)
-                    PlaylistActionRow(title: "Spotify", icon: mode == .SPOTIFY ? "checkmark" : "music.note") {
-                        mode = .SPOTIFY
-                        close()
-                    }
-                    PlaylistActionRow(title: "YouTube Music", icon: mode == .YOUTUBE ? "checkmark" : "play.circle") {
-                        mode = .YOUTUBE
-                        close()
-                    }
-                }
-                .accessibilityHint("Đổi nguồn tìm kiếm")
+                Text(mode == .SPOTIFY ? "Spotify" : "YouTube Music")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.secondary)
             }
             .buttonStyle(.plain)
 

@@ -89,7 +89,7 @@ struct SpotifyPodcastPicker: View {
                 .disabled(podcasts.saving)
                 .frame(maxWidth: .infinity)
                 .padding(10)
-                .background(.ultraThinMaterial)
+                .playerGlass(cornerRadius: 18)
             }
         }
         .interactiveDismissDisabled(podcasts.saving)

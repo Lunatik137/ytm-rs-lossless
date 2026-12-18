@@ -88,6 +88,7 @@ struct TopPlatformHeader: View {
 
 struct HomeScreen: View {
     @ObservedObject var store: PlayerStore
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         VStack(spacing: 5) {
@@ -106,28 +107,51 @@ struct HomeScreen: View {
     private var spotifyFilters: some View {
         let current = store.selectedSpotifyFilter
         let podcastSelected = current == "Podcast" || current == "Đang theo dõi"
-        let filters = ["Tất cả", "Nhạc", "Playlist", "Podcast"] + (podcastSelected ? ["Đang theo dõi"] : [])
         return ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) {
-                ForEach(filters, id: \.self) { filter in
-                    let selected = current == filter
-                    Button { store.selectSpotifyFilter(filter) } label: {
-                        Text(filter)
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(selected ? AppColors.spotifyGreen : Color.primary)
-                            .padding(.horizontal, 12)
-                            .frame(minHeight: 44)
-                            .contentShape(Rectangle())
-                            .playerGlass(cornerRadius: 16, tint: selected ? AppColors.spotifyGreen.opacity(0.18) : nil,
-                                         interactive: true)
+            ScrollViewReader { proxy in
+                HStack(spacing: 8) {
+                    ForEach(["Tất cả", "Nhạc", "Playlist"], id: \.self) { filter in
+                        spotifyFilter(filter, selected: current == filter)
+                            .playerGlass(cornerRadius: 16, interactive: true)
                     }
-                    .buttonStyle(.plain)
-                    .accessibilityAddTraits(selected ? .isSelected : [])
+                    HStack(spacing: 2) {
+                        spotifyFilter("Podcast", selected: current == "Podcast")
+                        if podcastSelected {
+                            spotifyFilter("Đang theo dõi", selected: current == "Đang theo dõi")
+                                .transition(.opacity)
+                        }
+                    }
+                    .playerGlass(cornerRadius: 18)
+                    .id("podcastFilters")
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 4)
+                .task(id: podcastSelected) {
+                    guard podcastSelected else { return }
+                    await Task.yield()
+                    if !Task.isCancelled {
+                        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) {
+                            proxy.scrollTo("podcastFilters", anchor: .trailing)
+                        }
+                    }
                 }
             }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 4)
         }
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: podcastSelected)
+    }
+
+    private func spotifyFilter(_ filter: String, selected: Bool) -> some View {
+        Button { store.selectSpotifyFilter(filter) } label: {
+            Text(filter)
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(selected ? Color.black : Color.primary)
+                .padding(.horizontal, 12)
+                .frame(minHeight: 44)
+                .background(selected ? AppColors.spotifyGreen : .clear, in: RoundedRectangle(cornerRadius: 16))
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
     private func homeContent(width: CGFloat) -> some View {
@@ -788,7 +812,14 @@ struct CollectionDetailView: View {
                 .frame(width: size, height: size)
         } controls: {
             HStack {
-                if detail.playlistShareURL != nil {
+                if let link = detail.playlistShareURL, detail.platform == .SPOTIFY {
+                    SpotifyShareMenu(url: link) {
+                        Image(systemName: "square.and.arrow.up")
+                            .frame(width: 44, height: 44)
+                            .playerGlass(cornerRadius: 15, interactive: true)
+                    }
+                    .disabled(store.loadingCollection)
+                } else if detail.playlistShareURL != nil {
                     PlaylistIconButton(icon: "square.and.arrow.up", title: "Chia sẻ playlist") { sharing = true }
                         .disabled(store.loadingCollection)
                 }

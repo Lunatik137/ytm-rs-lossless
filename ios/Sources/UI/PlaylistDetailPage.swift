@@ -20,7 +20,7 @@ struct PlaylistArtworkSource: Equatable {
 
 extension PersonalPlaylist {
     var artworkSource: PlaylistArtworkSource {
-        PlaylistArtworkSource(cover: cover, url: tracks.first?.artworkURL,
+        PlaylistArtworkSource(cover: cover, url: tracks.first?.artworkURL ?? episodes.first?.artwork,
                               fallbackURL: tracks.first?.youtubeThumbnailURL)
     }
 }
@@ -33,6 +33,7 @@ struct PlaylistDetailPage<Artwork: View, Controls: View, Content: View>: View {
     let description: String
     let tracks: [TrackItem]
     var loading = false
+    var episodesCount = 0
     let source: PlaylistArtworkSource
     let onBack: () -> Void
     @ViewBuilder let artwork: (CGFloat) -> Artwork
@@ -147,11 +148,12 @@ struct PlaylistDetailPage<Artwork: View, Controls: View, Content: View>: View {
     private var trackSummary: String {
         if loading && tracks.isEmpty { return "Đang tải bài hát…" }
         let seconds = tracks.reduce(0) { $0 + max(0, $1.effectiveDurationSec) }
-        if tracks.isEmpty { return "0 bài hát · 0 phút" }
-        if seconds == 0 { return "\(tracks.count) bài hát" }
+        if tracks.isEmpty { return episodesCount > 0 ? "\(episodesCount) tập" : "0 bài hát · 0 phút" }
+        let items = episodesCount > 0 ? "\(tracks.count) bài hát · \(episodesCount) tập" : "\(tracks.count) bài hát"
+        if seconds == 0 { return items }
         let minutes = seconds / 60
         let duration = minutes == 0 ? "< 1 phút" : "\(minutes) phút"
-        return "\(tracks.count) bài hát · \(duration)"
+        return "\(items) · \(duration)"
     }
 }
 

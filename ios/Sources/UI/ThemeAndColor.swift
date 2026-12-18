@@ -1,27 +1,71 @@
 import SwiftUI
 
-extension View {
-    @ViewBuilder
-    func playlistSheetBackground() -> some View {
-        if #available(iOS 26, *) {
-            self
-        } else if #available(iOS 16.4, *) {
-            self.presentationBackground(.regularMaterial)
-        } else {
-            self.background(.regularMaterial)
-        }
+private struct AppLiquidGlassKey: EnvironmentKey {
+    static let defaultValue = true
+}
+
+extension EnvironmentValues {
+    var appLiquidGlass: Bool {
+        get { self[AppLiquidGlassKey.self] }
+        set { self[AppLiquidGlassKey.self] = newValue }
     }
+}
+
+private struct AppGlassSurface: ViewModifier {
+    @Environment(\.appLiquidGlass) private var enabled
+    let cornerRadius: CGFloat
+    let tint: Color?
+    let interactive: Bool
+    let solid: Color?
 
     @ViewBuilder
-    func playerGlass(cornerRadius: CGFloat, tint: Color? = nil, interactive: Bool = false) -> some View {
+    func body(content: Content) -> some View {
         let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-        if #available(iOS 26, *) {
-            let glass = tint.map { Glass.regular.tint($0) } ?? .regular
-            self.glassEffect(interactive ? glass.interactive() : glass, in: shape)
+        if enabled {
+            if #available(iOS 26, *) {
+                let glass = tint.map { Glass.regular.tint($0) } ?? .regular
+                content.glassEffect(interactive ? glass.interactive() : glass, in: shape)
+            } else {
+                content.background(.regularMaterial, in: shape)
+                    .background(tint ?? .clear, in: shape)
+            }
         } else {
-            self.background(.regularMaterial, in: shape)
-                .background(tint ?? .clear, in: shape)
+            content.background {
+                shape.fill(solid ?? AppColors.opaqueSurface)
+                if solid == nil, let tint { shape.fill(tint) }
+            }
         }
+    }
+}
+
+private struct AppSheetSurface: ViewModifier {
+    @Environment(\.appLiquidGlass) private var enabled
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if #available(iOS 26, *), enabled {
+            content
+        } else if #available(iOS 16.4, *) {
+            if enabled {
+                content.presentationBackground(.regularMaterial)
+            } else {
+                content.presentationBackground(AppColors.opaqueSurface)
+            }
+        } else if enabled {
+            content.background(.regularMaterial)
+        } else {
+            content.background(AppColors.opaqueSurface)
+        }
+    }
+}
+
+extension View {
+    func appSheetBackground() -> some View {
+        modifier(AppSheetSurface())
+    }
+
+    func playerGlass(cornerRadius: CGFloat, tint: Color? = nil, interactive: Bool = false, solid: Color? = nil) -> some View {
+        modifier(AppGlassSurface(cornerRadius: cornerRadius, tint: tint, interactive: interactive, solid: solid))
     }
 
     func navigationDock(base: Color, glassEnabled: Bool) -> some View {
@@ -85,6 +129,7 @@ enum AppColors {
     static let textSecondary = Color(hex: 0xA8AEBC)
     static let textMuted = Color(hex: 0x6F7685)
     static let cardGlass = Color.white.opacity(0.06)
+    static let opaqueSurface = Color(hex: 0x20242E)
     static let borderSubtle = Color.white.opacity(0.09)
 
     static func providerAccent(_ platform: PlatformMode) -> Color {

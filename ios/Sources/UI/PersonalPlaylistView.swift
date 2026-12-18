@@ -21,7 +21,8 @@ struct PersonalPlaylistView: View {
     var body: some View {
         if let playlist = library.playlists.first(where: { $0.id == playlistID }) {
             PlaylistDetailPage(title: playlist.title, subtitle: "Danh sách phát cá nhân", description: playlist.description,
-                               tracks: playlist.tracks, source: playlist.artworkSource, onBack: store.closeCollection) { size in
+                               tracks: playlist.tracks, episodesCount: playlist.episodes.count,
+                               source: playlist.artworkSource, onBack: store.closeCollection) { size in
                 Button { editingCover = true } label: {
                     PlaylistCover(playlist: playlist, size: size, platform: store.platform)
                         .overlay(alignment: .bottomTrailing) {
@@ -40,7 +41,29 @@ struct PersonalPlaylistView: View {
             } content: {
                 if !playlist.tracks.isEmpty {
                     LazyVStack(spacing: 4) {
-                        LibraryTrackRows(store: store, tracks: playlist.tracks) { details = $0 }
+                        LibraryTrackRows(store: store, tracks: playlist.tracks, onInfo: { details = $0 },
+                                         onPlay: { try? library.recordPlaylistPlayback(playlist.id) })
+                    }
+                }
+                if !playlist.episodes.isEmpty {
+                    SectionHeaderView(title: "Tập podcast")
+                    ForEach(playlist.episodes) { episode in
+                        Button {
+                            store.openPodcastEpisode(episode)
+                        } label: {
+                            HStack(spacing: 12) {
+                                AsyncArtworkView(urlString: episode.artwork, cornerRadius: 8, fallbackIcon: "mic")
+                                    .frame(width: 48, height: 48)
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text(episode.title).lineLimit(2)
+                                    if let show = episode.show { Text(show.title).font(.caption).foregroundStyle(.secondary) }
+                                }
+                                Spacer()
+                                Image(systemName: "chevron.right").foregroundStyle(.secondary)
+                            }
+                            .padding(.horizontal, 16)
+                        }
+                        .buttonStyle(.plain)
                     }
                 }
 
@@ -105,7 +128,10 @@ struct PersonalPlaylistView: View {
             }
             .buttonStyle(.plain)
             if !playlist.tracks.isEmpty {
-                PlaylistIconButton(icon: "play.fill", title: "Phát playlist") { store.playQueue(playlist.tracks) }
+                PlaylistIconButton(icon: "play.fill", title: "Phát playlist") {
+                    try? library.recordPlaylistPlayback(playlist.id)
+                    store.playQueue(playlist.tracks)
+                }
             }
         }
     }
@@ -193,7 +219,7 @@ struct PersonalPlaylistView: View {
                 PlaylistCover(playlist: playlist, size: 54, platform: store.platform)
                 VStack(alignment: .leading, spacing: 3) {
                     Text(playlist.title).font(.headline).lineLimit(2)
-                    Text("\(playlist.tracks.count) bài hát").font(.subheadline).foregroundStyle(.secondary)
+                    Text(playlist.itemSummary).font(.subheadline).foregroundStyle(.secondary)
                 }
             }
             .accessibilityElement(children: .combine)

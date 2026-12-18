@@ -42,7 +42,7 @@ enum QueueMix: Hashable {
             }
             return seen.insert(track.id).inserted
         }
-        guard self == .ai else { return Array(eligible.prefix(30)) }
+        guard self == .ai else { return eligible }
 
         let byArtist = Dictionary(grouping: eligible) { Self.key($0.artist) }
         var artistOrder: [String] = []
@@ -56,7 +56,6 @@ enum QueueMix: Hashable {
             for name in artistOrder {
                 if let matches = byArtist[name], round < matches.count {
                     diversified.append(matches[round])
-                    if diversified.count == 30 { return diversified }
                 }
             }
         }

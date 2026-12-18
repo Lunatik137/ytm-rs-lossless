@@ -5,6 +5,63 @@ final class SpotifyPodcastTests: XCTestCase {
     private let showID = "1234567890123456789012"
     private let episodeID = "abcdefghijklmnopqrstuv"
 
+    func testDiscoveryAlternatesPlayableVideoAndAudioWithoutDuplicates() {
+        func episode(_ id: String, video: Bool = false) -> SpotifyPodcastEpisode {
+            SpotifyPodcastEpisode(id: id, title: id, description: "", artwork: nil, durationMs: 0,
+                                  releaseDate: "", explicit: false, show: nil, videoPreview: video)
+        }
+        let audio = episode("audio")
+        let feed = SpotifyPodcastFeed(episodes: [audio, episode("second-audio"), audio,
+                                                 episode("video", video: true), episode("extra-audio")])
+
+        XCTAssertEqual(SpotifyPodcastFeed.interleave(feed.episodes).map(\.id),
+                       ["video", "audio", "second-audio", "extra-audio"])
+    }
+
+    func testDiscoveryKeepsProviderSectionTitleAndInsertsShortsBetweenEpisodes() {
+        let clip = URL(string: "https://media.example.org/preview.mp4")!
+        func episode(_ id: String, video: Bool = false) -> SpotifyPodcastEpisode {
+            SpotifyPodcastEpisode(id: id, title: id, description: "", artwork: nil, durationMs: 0,
+                                  releaseDate: "", explicit: false, show: nil, previewURL: video ? clip : nil,
+                                  videoPreview: video)
+        }
+        let section = SpotifyPodcastSection(id: "home-0", title: "Because you listened to Example",
+                                            episodeIDs: ["audio", "video", "extra"])
+        let feed = SpotifyPodcastFeed(episodes: [episode("audio"), episode("video", video: true), episode("extra")],
+                                      fromHome: true, sections: [section])
+
+        XCTAssertEqual(feed.discoveryRows.map(\.id), ["section-home-0", "episode-video", "episode-audio", "shorts", "episode-extra"])
+        XCTAssertEqual(feed.videos.map(\.id), ["video"])
+        if case .header(let header) = feed.discoveryRows.first {
+            XCTAssertEqual(header.title, section.title)
+        } else {
+            XCTFail("Expected the provider section")
+        }
+    }
+
+    func testShortsAdvanceAtTheEndOfAFullEpisodeButNotAtTheEndOfATrailer() {
+        func progress(_ position: Int, _ duration: Int, paused: Bool = false) -> PodcastPlaybackProgress {
+            .init(positionMs: position, durationMs: duration, paused: paused, buffering: false)
+        }
+        XCTAssertFalse(progress(30_000, 30_000).finishedEpisode(expectedDurationMs: 300_000, previous: nil))
+        XCTAssertFalse(progress(299_400, 300_000, paused: true).finishedEpisode(expectedDurationMs: 300_000, previous: nil))
+        XCTAssertTrue(progress(300_000, 300_000).finishedEpisode(expectedDurationMs: 300_000, previous: nil))
+        XCTAssertTrue(progress(0, 300_000, paused: true).finishedEpisode(expectedDurationMs: 300_000,
+                                                                         previous: progress(299_500, 300_000)))
+    }
+
+    func testAutoplayChoosesTheMostlyVisibleCardClosestToTheCenter() {
+        let frames: [String: CGRect] = [
+            "above": CGRect(x: 0, y: -160, width: 300, height: 200),
+            "center": CGRect(x: 0, y: 120, width: 300, height: 250),
+            "bottom": CGRect(x: 0, y: 385, width: 300, height: 150)
+        ]
+
+        XCTAssertEqual(PodcastFeedFocus.episode(in: frames, viewportHeight: 500), "center")
+        XCTAssertNil(PodcastFeedFocus.episode(in: ["above": frames["above"]!], viewportHeight: 500))
+        XCTAssertNil(PodcastFeedFocus.episode(in: frames, viewportHeight: 0))
+    }
+
     func testPublicShowReadsServerStateAndDeduplicatesEpisodeLinks() throws {
         let entity = ["uri": "spotify:show:\(showID)", "name": "Book club", "publisher": ["name": "Readers"]] as [String: Any]
         let root = ["entities": ["items": ["spotify:show:\(showID)": entity]]]
@@ -33,6 +90,29 @@ final class SpotifyPodcastTests: XCTestCase {
         XCTAssertEqual(episode.previewURL?.path, "/clip.mp4")
         XCTAssertTrue(episode.videoPreview)
         XCTAssertTrue(episode.explicit)
+
+        var videoWithoutPreview = row
+        videoWithoutPreview.removeValue(forKey: "preview")
+        videoWithoutPreview["mediaTypes"] = ["AUDIO", "VIDEO"]
+        let fullEpisode = try XCTUnwrap(SpotifyPodcastPayload.episode(videoWithoutPreview))
+        XCTAssertTrue(fullEpisode.hasVideo)
+        XCTAssertNil(fullEpisode.previewURL)
+    }
+
+    func testPagesReadsEntityWrappedEpisodesAndAdvances() throws {
+        let show = SpotifyPodcastShow(id: showID, title: "Book club", publisher: "Readers", artwork: nil)
+        let episode: [String: Any] = [
+            "uri": "spotify:episode:\(episodeID)", "name": "Episode", "__typename": "Episode"
+        ]
+        let pages: [String: Any] = [
+            "items": [["uid": "slot", "entity": ["data": episode]]],
+            "totalCount": 277,
+            "pagingInfo": ["nextOffset": 12]
+        ]
+        let response = ["data": ["podcastUnionV2": ["pages": pages]]]
+        let page = try SpotifyPodcastPayload.showEpisodes(response, show: show, offset: 0, limit: 12)
+        XCTAssertEqual(page.items.map(\.id), [episodeID])
+        XCTAssertEqual(page.nextOffset, 12)
     }
 
     func testHomeReadsEpisodeAndItsShowWithoutDuplicatingEither() throws {
@@ -47,7 +127,8 @@ final class SpotifyPodcastTests: XCTestCase {
         ]
         let items = [["content": ["data": episode]], ["content": ["data": show]], ["content": ["data": episode]]]
         let root: [String: Any] = ["data": ["home": ["sectionContainer": ["sections": [
-            "items": [["sectionItems": ["items": items]]]
+            "items": [["data": ["title": ["transformedLabel": "Popular with listeners of Book club"]],
+                       "sectionItems": ["items": items]]]
         ]]]]]
 
         let feed = try SpotifyPodcastPayload.home(root)
@@ -59,6 +140,8 @@ final class SpotifyPodcastTests: XCTestCase {
         XCTAssertEqual(feed.episodes.first?.artwork, "https://i.scdn.co/image/cover")
         XCTAssertEqual(feed.episodes.first?.durationMs, 372_000)
         XCTAssertEqual(feed.episodes.first?.releaseDate, "2026-12-18")
+        XCTAssertEqual(feed.sections.first?.title, "Popular with listeners of Book club")
+        XCTAssertEqual(feed.sections.first?.episodeIDs, [episodeID])
     }
 
     func testSavedShowsPaginationSkipsUnavailableItemsAndRejectsARepeatedOffset() throws {

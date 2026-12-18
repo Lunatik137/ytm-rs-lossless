@@ -87,11 +87,13 @@ struct NowPlayingView: View {
         }
         .sheet(isPresented: $store.sourceSheetOpen) {
             SourceSwitcherSheet(store: store)
+                .appSheetBackground()
                 .presentationDetents([.medium, .large])
                 .presentationDragIndicator(.visible)
         }
         .sheet(isPresented: $showSleepSheet) {
             sleepTimerSheet(accent: accent)
+                .appSheetBackground()
                 .presentationDetents([.height(340)])
                 .presentationDragIndicator(.visible)
         }
@@ -302,6 +304,15 @@ struct NowPlayingView: View {
             .buttonStyle(.plain)
             .accessibilityLabel("Thu gọn trình phát")
         }
+        .overlay(alignment: .trailing) {
+            if let track = store.currentTrack {
+                Button { store.detailTrack = track } label: {
+                    VerticalMoreIcon().frame(width: 44, height: 44).contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Tùy chọn bài hát")
+            }
+        }
         .padding(.horizontal, 14)
         .padding(.top, 10)
         .padding(.bottom, 6)
@@ -365,7 +376,7 @@ struct NowPlayingView: View {
                                 .lineLimit(1)
                         }
                         Spacer()
-                        PlaylistSaveButton(store: store, library: store.personalLibrary, track: t, accent: accent)
+                        PlaylistSaveButton(store: store, library: store.library(on: t.libraryPlatform), track: t, accent: accent)
                     }
                     .padding(.horizontal, 24)
                 }
@@ -569,10 +580,11 @@ struct NowPlayingView: View {
 
     private func upNextBody(accent: Color) -> some View {
         let autoMixEnabled = store.settings.transitionMode == .AUTOMIX
+        let queue = store.queue
 
         return VStack(spacing: 0) {
             HStack(spacing: 12) {
-                Text("Tiếp theo (\(store.queue.count))")
+                Text("Tiếp theo (\(queue.count))")
                     .font(.system(size: 17, weight: .bold))
                     .foregroundColor(.white)
                 Spacer()
@@ -662,8 +674,8 @@ struct NowPlayingView: View {
 
             ScrollView {
                 LazyVStack(spacing: queueRowSpacing) {
-                    ForEach(Array(store.queue.enumerated()), id: \.offset) { index, track in
-                        queueRow(track, index: index, accent: accent)
+                    ForEach(queue.indices, id: \.self) { index in
+                        queueRow(queue[index], index: index, accent: accent)
                     }
                 }
                 .padding(.vertical, 8)
@@ -745,7 +757,7 @@ struct NowPlayingView: View {
     }
 
     private func bottomTabs(palette: ArtworkPalette) -> some View {
-        let glassEnabled = store.settings.navigationLiquidGlass
+        let glassEnabled = store.settings.liquidGlass
 
         return HStack(spacing: 0) {
             ForEach(NowPlayingInnerTab.allCases, id: \.self) { t in
@@ -937,7 +949,7 @@ private struct MixingLiquidBadge: View {
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 4)
-        .background(.ultraThinMaterial, in: Capsule())
+        .playerGlass(cornerRadius: 16)
         .overlay(
             Capsule()
                 .strokeBorder(
@@ -1052,15 +1064,10 @@ struct SourceSwitcherSheet: View {
 }
 
 struct TrackActionsSheet: View {
-    private enum Destination: String, Identifiable {
-        case playlist, details
-        var id: Self { self }
-    }
-
     @ObservedObject var store: PlayerStore
     let track: TrackItem
     @Environment(\.dismiss) private var dismiss
-    @State private var destination: Destination?
+    @State private var showingDetails = false
 
     private var shareURL: URL? {
         if track.isSpotify,
@@ -1087,20 +1094,30 @@ struct TrackActionsSheet: View {
             Divider()
             if let shareURL {
                 ShareLink(item: shareURL) {
-                    Label("Chia sẻ bài hát", systemImage: "square.and.arrow.up")
-                        .font(.headline)
-                        .frame(maxWidth: .infinity, minHeight: 48, alignment: .leading)
-                        .contentShape(Rectangle())
+                    PlaylistActionLabel(title: "Chia sẻ bài hát", icon: "square.and.arrow.up", animated: true)
                 }
                 .buttonStyle(.plain)
+                if track.isSpotify {
+                    Link(destination: shareURL) {
+                        PlaylistActionLabel(title: "Mở Spotify để chia sẻ", icon: "arrow.up.right")
+                    }
+                    .buttonStyle(.plain)
+                }
             }
             PlaylistActionRow(title: "Thêm vào danh sách phát", icon: "plus.circle") {
-                destination = .playlist
+                store.playlistEditorTarget = .track(track)
+                dismiss()
             }
-            let liked = store.isLiked(track)
-            PlaylistActionRow(title: liked ? "Bỏ khỏi bài hát đã thích" : "Thêm vào bài hát đã thích",
-                              icon: liked ? "heart.fill" : "heart") {
-                store.toggleLocalLike(track)
+            ForEach(store.library(on: track.libraryPlatform).frequentPlaylists()) { playlist in
+                PlaylistActionRow(title: playlist.title, subtitle: playlist.contains(track) ? "Đã thêm" : "Thêm nhanh",
+                                  icon: playlist.contains(track) ? "checkmark.circle" : "music.note.list") {
+                    do {
+                        if !playlist.contains(track) { try store.library(on: track.libraryPlatform).toggleTrack(track, in: playlist.id) }
+                        dismiss()
+                    } catch {
+                        store.statusMessage = "Không thể thêm vào danh sách phát."
+                    }
+                }
             }
             if store.currentTrack != nil {
                 PlaylistActionRow(title: "Thêm vào danh sách chờ", icon: "text.append") {
@@ -1123,18 +1140,14 @@ struct TrackActionsSheet: View {
                 if store.currentTrack?.libraryKey == track.libraryKey {
                     store.probeCurrentTrackSources(force: false)
                 }
-                destination = .details
+                showingDetails = true
             }
         }
-        .sheet(item: $destination) { item in
-            switch item {
-            case .playlist:
-                PlaylistEditorSheet(store: store, library: store.personalLibrary, track: track)
-            case .details:
-                TrackDetailSheet(store: store, track: track)
-                    .presentationDetents([.medium, .large])
-                    .presentationDragIndicator(.visible)
-            }
+        .sheet(isPresented: $showingDetails) {
+            TrackDetailSheet(store: store, track: track)
+                .appSheetBackground()
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
         }
     }
 }

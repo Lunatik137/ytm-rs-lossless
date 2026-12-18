@@ -63,7 +63,7 @@ private struct AppDialog<Actions: View>: View {
         .multilineTextAlignment(.center)
         .padding(22)
         .frame(maxWidth: .infinity)
-        .background(Color(hex: 0x242730), in: RoundedRectangle(cornerRadius: 24))
+        .playerGlass(cornerRadius: 24, tint: Color(hex: 0x242730).opacity(0.45))
         .shadow(color: .black.opacity(0.38), radius: 24, y: 10)
         .preferredColorScheme(.dark)
     }

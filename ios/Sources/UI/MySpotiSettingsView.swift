@@ -116,6 +116,7 @@ struct MySpotiSettingsView: View {
                 challenge = nil
             }
             .interactiveDismissDisabled()
+            .appSheetBackground()
         }
         .appDialog("MySpoti", message: errorMessage, isPresented: Binding(
             get: { errorMessage != nil },
