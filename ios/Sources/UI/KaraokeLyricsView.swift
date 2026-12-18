@@ -70,6 +70,7 @@ struct KaraokeLyricsView: View {
     var followsPlayback = true
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var userScrolledAway: Bool = false
+    @State private var adjustingOffset = false
     @State private var romanizedLines: [String: String] = [:]
 
     var body: some View {
@@ -127,9 +128,15 @@ struct KaraokeLyricsView: View {
                             }
                         )
                         .onChange(of: activeIdx) { newIdx in
-                            guard followsPlayback, !userScrolledAway, newIdx >= 0 || compact else { return }
+                            guard followsPlayback, !userScrolledAway, !adjustingOffset, newIdx >= 0 || compact else { return }
                             withAnimation(reduceMotion ? nil : .spring(response: 0.52, dampingFraction: 0.88)) {
                                 proxy.scrollTo(max(newIdx, 0), anchor: scrollAnchor)
+                            }
+                        }
+                        .onChange(of: adjustingOffset) { adjusting in
+                            guard !adjusting, followsPlayback, !userScrolledAway, activeIdx >= 0 else { return }
+                            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.22)) {
+                                proxy.scrollTo(activeIdx, anchor: scrollAnchor)
                             }
                         }
                         .onAppear {
@@ -182,6 +189,12 @@ struct KaraokeLyricsView: View {
                     .padding(.horizontal, 16)
                     .padding(.vertical, 8)
             }
+        }
+        .task(id: settings.lyricsOffsetMs) {
+            guard adjustingOffset else { return }
+            do { try await Task.sleep(nanoseconds: 250_000_000) }
+            catch { return }
+            adjustingOffset = false
         }
         .task(id: settings.lyricsRomanized ? lyrics.lines.map(\.text) : []) {
             var lines: [String: String] = [:]
@@ -336,11 +349,25 @@ struct KaraokeLyricsView: View {
             .scaleEffect(isActive ? 1.0 : 0.91, anchor: settings.lyricsCentered ? .center : .leading)
             .opacity(lineOpacity)
             .blur(radius: blurRadius)
-            .animation(reduceMotion ? nil : .interpolatingSpring(stiffness: 190, damping: 24), value: activeIdx)
+            .animation(reduceMotion || adjustingOffset ? nil : .interpolatingSpring(stiffness: 190, damping: 24), value: activeIdx)
         }
     }
 
     private var lyricsControlStrip: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 10) {
+                lyricsOptions.fixedSize(horizontal: true, vertical: false)
+                Spacer(minLength: 0)
+                lyricsOffsetControl
+            }
+            VStack(alignment: .trailing, spacing: 8) {
+                lyricsOptions.frame(maxWidth: .infinity, alignment: .leading)
+                lyricsOffsetControl
+            }
+        }
+    }
+
+    private var lyricsOptions: some View {
         let s = store.settings
         return HStack(spacing: 8) {
             Button {
@@ -348,6 +375,7 @@ struct KaraokeLyricsView: View {
             } label: {
                 Image(systemName: "character.book.closed")
                     .foregroundStyle(s.lyricsRomanized ? store.accentColor : Color.white)
+                    .frame(minWidth: 28, minHeight: 44)
             }
             .accessibilityLabel("Phiên âm lời bài hát")
             .accessibilityAddTraits(s.lyricsRomanized ? .isSelected : [])
@@ -388,33 +416,51 @@ struct KaraokeLyricsView: View {
                     .background(Capsule().fill(s.lyricsBlurDistant ? store.accentColor.opacity(0.32) : Color.white.opacity(0.08)))
             }
 
-            Spacer()
-
-            HStack(spacing: 4) {
-                Button {
-                    store.updateSettings { $0.lyricsOffsetMs -= 200 }
-                } label: {
-                    Text("-")
-                        .font(.system(size: 14, weight: .bold))
-                        .foregroundColor(.white)
-                        .frame(width: 26, height: 26)
-                }
-                Text(String(format: "%.1fs", Double(s.lyricsOffsetMs) / 1000.0))
-                    .font(.system(size: 11.5, weight: .semibold).monospacedDigit())
-                    .foregroundColor(.white)
-                Button {
-                    store.updateSettings { $0.lyricsOffsetMs += 200 }
-                } label: {
-                    Text("+")
-                        .font(.system(size: 14, weight: .bold))
-                        .foregroundColor(.white)
-                        .frame(width: 26, height: 26)
-                }
-            }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 2)
-            .background(Capsule().fill(Color.white.opacity(0.08)))
         }
+        .buttonStyle(.plain)
+    }
+
+    private var lyricsOffsetControl: some View {
+        let offset = store.settings.lyricsOffsetMs
+        let value = String(format: "%.2fs", Double(offset) / 1000)
+        return HStack(spacing: 2) {
+            offsetButton("minus", label: "Giảm độ lệch lời bài hát", step: -200)
+                .disabled(offset <= -2_000)
+            ZStack {
+                Text("-2.00s").hidden().accessibilityHidden(true)
+                Text(value)
+                    .lineLimit(1)
+                    .accessibilityLabel("Độ lệch lời bài hát")
+                    .accessibilityValue(value)
+            }
+            .font(.system(.subheadline, design: .monospaced, weight: .semibold))
+            .fixedSize(horizontal: true, vertical: false)
+            .transaction { $0.animation = nil }
+            offsetButton("plus", label: "Tăng độ lệch lời bài hát", step: 200)
+                .disabled(offset >= 2_000)
+        }
+        .padding(2)
+        .foregroundStyle(.white)
+        .background(.white.opacity(0.09), in: RoundedRectangle(cornerRadius: 10))
+        .fixedSize(horizontal: true, vertical: false)
+    }
+
+    private func offsetButton(_ symbol: String, label: String, step: Int) -> some View {
+        Button {
+            var transaction = Transaction(animation: nil)
+            transaction.disablesAnimations = true
+            withTransaction(transaction) {
+                adjustingOffset = true
+                store.updateSettings { $0.lyricsOffsetMs += step }
+            }
+        } label: {
+            Image(systemName: symbol)
+                .font(.system(size: 17, weight: .semibold))
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(label)
     }
 
     private func lyricsSourceTitle(_ lyr: LyricsResponse) -> String {

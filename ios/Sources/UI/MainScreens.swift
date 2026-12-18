@@ -94,8 +94,7 @@ struct HomeScreen: View {
             if store.platform == .SPOTIFY { spotifyFilters }
             switch store.platform == .SPOTIFY ? store.selectedSpotifyFilter : "" {
             case "Podcast", "Đang theo dõi":
-                SpotifyPodcastScreen(store: store, podcasts: store.spotifyPodcasts,
-                                     followingOnly: store.selectedSpotifyFilter == "Đang theo dõi")
+                SpotifyPodcastScreen(store: store, podcasts: store.spotifyPodcasts)
             default:
                 GeometryReader { bounds in
                     homeContent(width: bounds.size.width)
@@ -288,7 +287,6 @@ struct HomeScreen: View {
             downloadProgress: store.downloadProgress[t.id],
             onDownload: { store.downloadTrack(t) },
             onInfo: {
-                store.probeCurrentTrackSources(force: false)
                 store.detailTrack = t
             }
         ) {
@@ -363,14 +361,11 @@ struct SearchScreen: View {
                 showsAllHistory = false
             }
         }
-        .confirmationDialog("Xóa toàn bộ lịch sử tìm kiếm?", isPresented: $confirmsClearHistory, titleVisibility: .visible) {
-            Button("Xóa toàn bộ lịch sử tìm kiếm", role: .destructive) {
-                store.clearSearchHistory()
-                showsAllHistory = false
-            }
-            Button("Hủy", role: .cancel) {}
-        } message: {
-            Text("Áp dụng cho cả YouTube Music và Spotify.")
+        .appDialog("Xóa toàn bộ lịch sử tìm kiếm?", message: "Áp dụng cho cả YouTube Music và Spotify.",
+                   isPresented: $confirmsClearHistory, confirmTitle: "Xóa lịch sử", cancelTitle: "Hủy",
+                   role: .destructive) {
+            store.clearSearchHistory()
+            showsAllHistory = false
         }
     }
 
@@ -544,7 +539,6 @@ struct SearchScreen: View {
                 },
                 onInfo: {
                     dismissKeyboard()
-                    store.probeCurrentTrackSources(force: false)
                     store.detailTrack = t
                 }
             ) {
@@ -891,7 +885,6 @@ struct CollectionDetailView: View {
                                 downloadProgress: store.downloadProgress[t.id],
                                 onDownload: { store.downloadTrack(t) },
                                 onInfo: {
-                                    store.probeCurrentTrackSources(force: false)
                                     store.detailTrack = t
                                 }
                             ) {
@@ -943,6 +936,12 @@ struct ErrorBannerView: View {
     }
 }
 
+struct QueueRowReorder {
+    let update: (CGFloat) -> Void
+    let finish: (CGFloat) -> Void
+    let cancel: () -> Void
+}
+
 struct TrackRowView: View {
     let track: TrackItem
     let highlight: Bool
@@ -951,11 +950,68 @@ struct TrackRowView: View {
     let downloadProgress: Float?
     let onDownload: () -> Void
     var onDeleteDownload: (() -> Void)? = nil
-    var queueDrag: QueueTrackDrag? = nil
+    var queueReorder: QueueRowReorder? = nil
     let onInfo: () -> Void
     let onTap: () -> Void
 
+    @GestureState private var reorderActive = false
+
     var body: some View {
+        HStack(spacing: 12) {
+            playbackArea
+
+            HStack(spacing: 4) {
+                CircularDownloadButton(
+                    isDownloaded: isDownloaded,
+                    progress: downloadProgress,
+                    accent: accent,
+                    size: 34,
+                    action: onDownload
+                )
+                if let queueReorder {
+                    Image(systemName: "line.3.horizontal")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(AppColors.textSecondary)
+                        .frame(width: 36, height: 44)
+                        .contentShape(Rectangle())
+                        .accessibilityLabel("Kéo để đổi vị trí")
+                        .gesture(queueGesture(queueReorder))
+                }
+                Button(action: onInfo) {
+                    VerticalMoreIcon()
+                        .font(.system(size: 17))
+                        .foregroundColor(AppColors.textSecondary)
+                        .frame(width: 44, height: 44)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Tùy chọn bài hát")
+                if let onDel = onDeleteDownload {
+                    Button(action: onDel) {
+                        Image(systemName: "trash")
+                            .font(.system(size: 15))
+                            .foregroundColor(.red.opacity(0.85))
+                            .frame(width: 30, height: 34)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 7)
+        .onChange(of: reorderActive) { active in
+            if !active { queueReorder?.cancel() }
+        }
+    }
+
+    private var playbackArea: some View {
+        playbackGestures(trackLabel)
+            .accessibilityElement(children: .combine)
+            .accessibilityAddTraits(.isButton)
+            .accessibilityAction { onTap() }
+            .accessibilityAction(named: Text("Tùy chọn bài hát")) { onInfo() }
+    }
+
+    private var trackLabel: some View {
         HStack(spacing: 12) {
             AsyncArtworkView(urlString: track.artworkURL, cornerRadius: 8, fallbackURLString: track.youtubeThumbnailURL)
                 .frame(width: 50, height: 50)
@@ -982,46 +1038,54 @@ struct TrackRowView: View {
             }
 
             Spacer(minLength: 4)
+        }
+        .frame(minHeight: 50)
+        .contentShape(Rectangle())
+    }
 
-            HStack(spacing: 4) {
-                CircularDownloadButton(
-                    isDownloaded: isDownloaded,
-                    progress: downloadProgress,
-                    accent: accent,
-                    size: 34,
-                    action: onDownload
-                )
-                if let queueDrag {
-                    Image(systemName: "line.3.horizontal")
-                        .font(.system(size: 16, weight: .semibold))
-                        .foregroundStyle(AppColors.textSecondary)
-                        .frame(width: 36, height: 44)
-                        .contentShape(Rectangle())
-                        .accessibilityLabel("Kéo để đổi vị trí")
-                        .draggable(queueDrag)
-                }
-                Button(action: onInfo) {
-                    Image(systemName: "info.circle")
-                        .font(.system(size: 17))
-                        .foregroundColor(AppColors.textSecondary)
-                        .frame(width: 32, height: 34)
-                }
-                .buttonStyle(.plain)
-                if let onDel = onDeleteDownload {
-                    Button(action: onDel) {
-                        Image(systemName: "trash")
-                            .font(.system(size: 15))
-                            .foregroundColor(.red.opacity(0.85))
-                            .frame(width: 30, height: 34)
+    @ViewBuilder
+    private func playbackGestures<Content: View>(_ content: Content) -> some View {
+        if let queueReorder {
+            content.gesture(queueGesture(queueReorder).exclusively(before: TapGesture()).onEnded { gesture in
+                if case .second = gesture { onTap() }
+            })
+        } else {
+            content.gesture(
+                LongPressGesture(minimumDuration: 0.5, maximumDistance: 10)
+                    .exclusively(before: TapGesture())
+                    .onEnded { gesture in
+                        switch gesture {
+                        case .first: onInfo()
+                        case .second: onTap()
+                        }
                     }
-                    .buttonStyle(.plain)
+            )
+        }
+    }
+
+    private func queueGesture(_ reorder: QueueRowReorder) -> some Gesture {
+        LongPressGesture(minimumDuration: 0.45, maximumDistance: 10)
+            .sequenced(before: DragGesture(minimumDistance: 0, coordinateSpace: .global))
+            .updating($reorderActive) { value, active, _ in
+                switch value {
+                case .first(true), .second(true, _): active = true
+                default: break
                 }
             }
-        }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 7)
-        .contentShape(Rectangle())
-        .onTapGesture(perform: onTap)
+            .onChanged { value in
+                switch value {
+                case .first(true): reorder.update(0)
+                case .second(true, let drag): reorder.update(drag?.translation.height ?? 0)
+                default: break
+                }
+            }
+            .onEnded { value in
+                if case .second(true, let drag) = value {
+                    reorder.finish(drag?.translation.height ?? 0)
+                } else {
+                    reorder.cancel()
+                }
+            }
     }
 }
 

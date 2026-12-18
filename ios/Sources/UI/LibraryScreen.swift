@@ -54,7 +54,7 @@ struct LibraryScreen: View {
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     private let onSearchSelection: ((SearchDestination) -> Void)?
-    @AppStorage("library_sort_order") private var sortOrder: LibrarySortOrder = .recent
+    @AppStorage("library_sort_order") private var savedSortOrder = LibrarySortOrder.recent.rawValue
     @AppStorage("library_grid_layout") private var gridLayout = false
     @State private var filter: Filter?
     @State private var showingDownloads = false
@@ -69,6 +69,7 @@ struct LibraryScreen: View {
     @State private var error: String?
     @State private var playlistToDelete: PersonalPlaylist?
 
+    private var sortOrder: LibrarySortOrder { LibrarySortOrder(rawValue: savedSortOrder) ?? .recent }
     private var term: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
     private var isSearchPage: Bool { onSearchSelection != nil }
     private var signedIn: Bool { store.platform == .SPOTIFY ? store.spotifySignedIn : store.ytmSignedIn }
@@ -98,7 +99,7 @@ struct LibraryScreen: View {
             }
 
             if showingPodcasts {
-                SpotifyPodcastScreen(store: store, podcasts: store.spotifyPodcasts, followingOnly: true, inLibrary: true)
+                SpotifyPodcastScreen(store: store, podcasts: store.spotifyPodcasts, inLibrary: true)
             } else if isSearchPage && term.isEmpty {
                 empty(showingDownloads ? "Tìm bài hát đã tải" : "Tìm playlist, nghệ sĩ hoặc bài hát đã lưu")
                     .multilineTextAlignment(.center)
@@ -172,15 +173,12 @@ struct LibraryScreen: View {
                 self.error = error.localizedDescription
             }
         }
-        .confirmationDialog("Xóa playlist?", isPresented: Binding(
-            get: { playlistToDelete != nil },
-            set: { if !$0 { playlistToDelete = nil } }
-        ), titleVisibility: .visible, presenting: playlistToDelete) { playlist in
-            Button("Xóa playlist", role: .destructive) {
-                updateLibrary { try library.removePlaylist(playlist.id) }
-            }
-        } message: { playlist in
-            Text("Xóa “\(playlist.title)” khỏi thư viện Spotube?")
+        .appDialog("Xóa playlist?", message: playlistToDelete.map { "Xóa “\($0.title)” khỏi thư viện Spotube?" },
+                   isPresented: Binding(get: { playlistToDelete != nil },
+                                        set: { if !$0 { playlistToDelete = nil } }),
+                   confirmTitle: "Xóa playlist", cancelTitle: "Hủy", role: .destructive) {
+            guard let playlistToDelete else { return }
+            updateLibrary { try library.removePlaylist(playlistToDelete.id) }
         }
         .libraryError($error)
     }
@@ -216,13 +214,13 @@ struct LibraryScreen: View {
         return ScrollView {
             VStack(alignment: .leading, spacing: 0) {
                 libraryLoadWarning
-                if filter != .playlists { artistSyncStatus }
-                LazyVGrid(columns: [column], alignment: .leading, spacing: 16) {
-                    ForEach(entries, content: entryTile)
+                librarySections(entries) { section in
+                    LazyVGrid(columns: [column], alignment: .leading, spacing: 16) {
+                        ForEach(section, content: entryTile)
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 6)
                 }
-                .padding(.horizontal, 16)
-                .padding(.bottom, 6)
-                libraryFooter(entries)
             }
         }
     }
@@ -380,7 +378,7 @@ struct LibraryScreen: View {
             ForEach(LibrarySortOrder.allCases, id: \.self) { option in
                 let selected = sortOrder == option
                 Button {
-                    sortOrder = option
+                    savedSortOrder = option.rawValue
                     panel = nil
                 } label: {
                     HStack {
@@ -478,8 +476,9 @@ struct LibraryScreen: View {
         let entries = visibleEntries
         let tracks = term.isEmpty ? [] : matchingTracks(in: store.downloadedTracks + library.playlists.flatMap(\.tracks))
 
-        if !isSearchPage && filter != .playlists { artistSyncStatus }
-        ForEach(entries, content: entryRow)
+        librarySections(entries) { section in
+            ForEach(section, content: entryRow)
+        }
 
         if !tracks.isEmpty {
             SectionHeaderView(title: "Bài hát").libraryListRow()
@@ -487,13 +486,41 @@ struct LibraryScreen: View {
                 .libraryListRow()
         }
 
-        if isSearchPage {
-            if entries.isEmpty && tracks.isEmpty {
-                empty("Không tìm thấy nội dung phù hợp.").libraryListRow()
-            }
-        } else {
-            libraryFooter(entries)
+        if isSearchPage && entries.isEmpty && tracks.isEmpty {
+            empty("Không tìm thấy nội dung phù hợp.").libraryListRow()
         }
+    }
+
+    @ViewBuilder
+    private func librarySections<Rows: View>(_ entries: [Entry], @ViewBuilder rows: ([Entry]) -> Rows) -> some View {
+        let artists = entries.filter(\.isArtist)
+        let playlists = entries.filter { !$0.isArtist }
+
+        if filter != .playlists && (!isSearchPage || !artists.isEmpty) {
+            librarySectionTitle(Filter.artists.title)
+            if !isSearchPage { artistSyncStatus }
+            if !artists.isEmpty { rows(artists) }
+            if !isSearchPage { addArtistRow }
+        }
+
+        if filter != .artists && (!isSearchPage || !playlists.isEmpty) {
+            librarySectionTitle(Filter.playlists.title)
+            if !playlists.isEmpty {
+                rows(playlists)
+            } else if !isSearchPage {
+                Button { panel = .create } label: {
+                    Label("Tạo playlist đầu tiên", systemImage: "plus").padding(16)
+                }
+                .buttonStyle(.plain)
+                .libraryListRow()
+            }
+        }
+    }
+
+    private func librarySectionTitle(_ title: String) -> some View {
+        SectionHeaderView(title: title)
+            .accessibilityAddTraits(.isHeader)
+            .libraryListRow()
     }
 
     @ViewBuilder
@@ -517,36 +544,26 @@ struct LibraryScreen: View {
         }
     }
 
-    @ViewBuilder
-    private func libraryFooter(_ entries: [Entry]) -> some View {
-        if filter != .playlists {
-            Button { choosingArtists = true } label: {
-                HStack(spacing: 14) {
-                    Image(systemName: "person.badge.plus")
-                        .frame(width: 56, height: 56)
-                        .background(.white.opacity(0.08), in: Circle())
-                        .accessibilityHidden(true)
-                    Text("Thêm nghệ sĩ").font(.headline)
-                    Spacer()
-                    Image(systemName: "chevron.right")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                        .accessibilityHidden(true)
-                }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 5)
-                .contentShape(Rectangle())
+    private var addArtistRow: some View {
+        Button { choosingArtists = true } label: {
+            HStack(spacing: 14) {
+                Image(systemName: "person.badge.plus")
+                    .frame(width: 56, height: 56)
+                    .background(.white.opacity(0.08), in: Circle())
+                    .accessibilityHidden(true)
+                Text("Thêm nghệ sĩ").font(.headline)
+                Spacer()
+                Image(systemName: "chevron.right")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .accessibilityHidden(true)
             }
-            .buttonStyle(.plain)
-            .libraryListRow()
+            .padding(.horizontal, 16)
+            .padding(.vertical, 5)
+            .contentShape(Rectangle())
         }
-        if filter != .artists && !entries.contains(where: { !$0.isArtist }) {
-            Button { panel = .create } label: {
-                Label("Tạo playlist đầu tiên", systemImage: "plus").padding(16)
-            }
-            .buttonStyle(.plain)
-            .libraryListRow()
-        }
+        .buttonStyle(.plain)
+        .libraryListRow()
     }
 
     private func entryRow(_ entry: Entry) -> some View {
@@ -817,7 +834,6 @@ struct LibraryTrackRows: View {
                 onDownload: { store.downloadTrack(track) },
                 onDeleteDownload: downloaded && track.localPath != nil ? { store.deleteDownload(track.id) } : nil,
                 onInfo: {
-                    store.probeCurrentTrackSources(force: false)
                     if let onInfo {
                         onInfo(track)
                     } else {
@@ -839,14 +855,10 @@ extension View {
     }
 
     func libraryError(_ message: Binding<String?>) -> some View {
-        alert("Thư viện", isPresented: Binding(
+        appDialog("Thư viện", message: message.wrappedValue, isPresented: Binding(
             get: { message.wrappedValue != nil },
             set: { if !$0 { message.wrappedValue = nil } }
-        )) {
-            Button("Đóng", role: .cancel) { message.wrappedValue = nil }
-        } message: {
-            Text(message.wrappedValue ?? "")
-        }
+        ))
     }
 }
 

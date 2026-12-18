@@ -25,6 +25,8 @@ extension PersonalPlaylist {
     }
 }
 
+let playlistDetailSurface = Color(hex: 0x101115)
+
 struct PlaylistDetailPage<Artwork: View, Controls: View, Content: View>: View {
     let title: String
     let subtitle: String
@@ -72,24 +74,36 @@ struct PlaylistDetailPage<Artwork: View, Controls: View, Content: View>: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background {
-            let base = Color(hex: 0x101115)
-            ZStack(alignment: .top) {
-                base
-                LinearGradient(
-                    stops: [
-                        .init(color: artworkPalette?.primary ?? Color(hex: 0x42454D), location: 0),
-                        .init(color: artworkPalette?.secondary ?? Color(hex: 0x292C33), location: 0.45),
-                        .init(color: base, location: 1)
-                    ],
-                    startPoint: .topLeading,
-                    endPoint: .bottomTrailing
-                )
-                .overlay {
-                    LinearGradient(colors: [.black.opacity(0.38), .clear], startPoint: .top, endPoint: .bottom)
+            GeometryReader { bounds in
+                ZStack(alignment: .top) {
+                    playlistDetailSurface
+                    LinearGradient(
+                        colors: [
+                            artworkPalette?.primary ?? Color(hex: 0x42454D),
+                            artworkPalette?.secondary ?? Color(hex: 0x292C33)
+                        ],
+                        startPoint: .leading,
+                        endPoint: .trailing
+                    )
+                    .opacity(0.65)
+                    .mask {
+                        LinearGradient(
+                            stops: [
+                                .init(color: .clear, location: 0),
+                                .init(color: .black, location: 0.16),
+                                .init(color: .black.opacity(0.65), location: 0.48),
+                                .init(color: .black.opacity(0.16), location: 0.82),
+                                .init(color: .clear, location: 1)
+                            ],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                    }
+                    .frame(height: min(440, bounds.size.height * 0.9))
                 }
-                .frame(height: 375)
             }
-            .ignoresSafeArea()
+            .accessibilityHidden(true)
+            .allowsHitTesting(false)
         }
         .task(id: request) {
             let palette = await request.source.palette()

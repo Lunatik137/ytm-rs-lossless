@@ -60,7 +60,7 @@ struct PersonalPlaylistView: View {
                 suggestions(for: playlist)
             }
             .tint(store.accentColor)
-            .sheet(item: $details) { TrackDetailSheet(store: store, track: $0) }
+            .sheet(item: $details) { TrackActionsSheet(store: store, track: $0) }
             .sheet(item: $panel, onDismiss: advancePanel) { destination in
                 switch destination {
                 case .actions:

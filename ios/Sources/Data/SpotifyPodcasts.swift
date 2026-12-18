@@ -54,8 +54,9 @@ enum SpotifyPodcastPayload {
         let publisher = JsonSafe.string(JsonSafe.dict(data["publisher"])?["name"])
             ?? (data["publisher"] as? String) ?? ""
         return SpotifyPodcastShow(id: id, title: title, publisher: publisher, artwork: artwork(data),
-                                  description: JsonSafe.string(data["description"]) ?? "",
-                                  totalEpisodes: JsonSafe.int(data["total_episodes"]))
+                                  description: JsonSafe.string(data["description"]) ?? JsonSafe.string(data["htmlDescriptionPlain"]) ?? "",
+                                  totalEpisodes: JsonSafe.int(data["total_episodes"])
+                                      ?? JsonSafe.int(JsonSafe.dict(data["episodesV2"])?["totalCount"]))
     }
 
     static func episode(_ raw: [String: Any], uri: String? = nil, show fallback: SpotifyPodcastShow? = nil) -> SpotifyPodcastEpisode? {
@@ -114,6 +115,24 @@ enum SpotifyPodcastPayload {
         return SpotifyPodcastPage(items: items.compactMap { JsonSafe.dict($0) }.compactMap(parse), nextOffset: nextOffset)
     }
 
+    static func followedShows(_ response: [String: Any], offset: Int) throws -> SpotifyPodcastPage<SpotifyPodcastShow> {
+        guard response["errors"] == nil,
+              let me = JsonSafe.dict(JsonSafe.dict(response["data"])?["me"]) else {
+            throw URLError(.badServerResponse)
+        }
+        return try desktopPage(JsonSafe.dict(me["libraryV3"]), offset: offset, limit: 50) { item in
+            show(JsonSafe.dict(item["podcast"]) ?? JsonSafe.dict(item["show"]) ?? item)
+        }
+    }
+
+    static func showEpisodes(_ response: [String: Any], show: SpotifyPodcastShow, offset: Int,
+                             limit: Int) throws -> SpotifyPodcastPage<SpotifyPodcastEpisode> {
+        let podcast = JsonSafe.dict(JsonSafe.dict(response["data"])?["podcastUnionV2"])
+        return try desktopPage(JsonSafe.dict(podcast?["episodesV2"]), offset: offset, limit: limit) { item in
+            episode(JsonSafe.dict(item["episode"]) ?? item, show: show)
+        }
+    }
+
     static func desktopPage<Item>(_ data: [String: Any]?, offset: Int, limit: Int,
                                   parse: ([String: Any]) -> Item?) throws -> SpotifyPodcastPage<Item> {
         guard let data, let rows = JsonSafe.array(data["items"] ?? data["itemsV2"]) else {
@@ -125,7 +144,7 @@ enum SpotifyPodcastPayload {
         let next = advertised.flatMap { $0 > offset ? $0 : nil }
             ?? (!rows.isEmpty && (total.map { consumed < $0 } ?? (rows.count >= limit)) ? consumed : nil)
         let items = rows.compactMap { JsonSafe.dict($0) }.compactMap { row in
-            parse(JsonSafe.dict(row["item"]) ?? row)
+            parse(JsonSafe.dict(row["itemV2"] ?? row["item"]) ?? row)
         }
         return SpotifyPodcastPage(items: items, nextOffset: next)
     }

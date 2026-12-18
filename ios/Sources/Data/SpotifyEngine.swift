@@ -22,6 +22,8 @@ final class SpotifyEngine {
         "fetchPlaylist",
         "getAlbum",
         "queryArtistOverview",
+        "queryShowMetadataV2",
+        "queryPodcastEpisodes",
         "fetchLibraryTracks",
         "libraryV3",
         "profileAttributes",
@@ -34,6 +36,8 @@ final class SpotifyEngine {
         "searchDesktop": "dd4baf2c2759133c5422531bda654eadd8363589991778e0496abb8b9d9a40bc",
         "home": "b15801631eddd11480e2ffff75f2e7e68678c3f2fa4e9893829ee6b7dff1ff0b",
         "getAlbum": "0b6ce3511e1b02e4a40fa95440f992acbe85080eb308af9194322d708fc1914f",
+        "queryShowMetadataV2": "7bf63b90dd8f0390e0973bf9ad40ee340732153ee45d942d251183aaa35d4714",
+        "queryPodcastEpisodes": "3539d746cf882f3909660de40b4ef472b3f5893a0761d617c282541de5d412c5",
         "queryArtistOverview": "eafb1620d783ece118e72fbfede2b0064483e029d3c1aafafa1c2de0e25a89e7",
         "addToLibrary": "896ebcb47815681340860d121cb5d494e157e2a78d3950385cd54e0393c67148",
         "removeFromLibrary": "896ebcb47815681340860d121cb5d494e157e2a78d3950385cd54e0393c67148"
@@ -830,15 +834,15 @@ final class SpotifyEngine {
             let shows = try SpotifyPodcastPayload.page(JsonSafe.dict(response["shows"]), offset: 0) {
                 SpotifyPodcastPayload.show($0)
             }
-            let episodes = try SpotifyPodcastPayload.page(JsonSafe.dict(response["episodes"]), offset: 0) {
+            let episodes = try? SpotifyPodcastPayload.page(JsonSafe.dict(response["episodes"]), offset: 0) {
                 SpotifyPodcastPayload.episode($0)
             }
-            return SpotifyPodcastFeed(shows: shows.items, episodes: episodes.items)
+            return SpotifyPodcastFeed(shows: shows.items, episodes: episodes?.items ?? [])
         } catch {
             try Task.checkCancellation()
             let response = try await desktopSearch("podcast", offset: 0, limit: 10, topResults: 0)
             let search = JsonSafe.dict(JsonSafe.dict(response["data"])?["searchV2"])
-            let shows = try? SpotifyPodcastPayload.desktopPage(JsonSafe.dict(search?["podcasts"] ?? search?["shows"]),
+            let shows = try? SpotifyPodcastPayload.desktopPage(JsonSafe.dict(search?["podcasts"] ?? search?["podcastsV2"] ?? search?["shows"]),
                                                                offset: 0, limit: 10) { SpotifyPodcastPayload.show($0) }
             let episodes = try? SpotifyPodcastPayload.desktopPage(JsonSafe.dict(search?["episodes"]),
                                                                   offset: 0, limit: 10) { SpotifyPodcastPayload.episode($0) }
@@ -857,7 +861,7 @@ final class SpotifyEngine {
             try Task.checkCancellation()
             let response = try await desktopSearch(query, offset: offset, limit: 10, topResults: 0)
             let search = JsonSafe.dict(JsonSafe.dict(response["data"])?["searchV2"])
-            return try SpotifyPodcastPayload.desktopPage(JsonSafe.dict(search?["podcasts"] ?? search?["shows"]),
+            return try SpotifyPodcastPayload.desktopPage(JsonSafe.dict(search?["podcasts"] ?? search?["podcastsV2"] ?? search?["shows"]),
                                                          offset: offset, limit: 10) { SpotifyPodcastPayload.show($0) }
         }
     }
@@ -867,9 +871,23 @@ final class SpotifyEngine {
         let url = try podcastEndpoint("/v1/shows/\(id)", query: [
             .init(name: "market", value: Locale.current.region?.identifier ?? "VN")
         ])
-        let response = try await webApiGet(url.absoluteString)
-        guard let details = SpotifyPodcastPayload.show(response) else { throw URLError(.badServerResponse) }
-        return details
+        do {
+            let response = try await webApiGet(url.absoluteString)
+            guard let details = SpotifyPodcastPayload.show(response) else { throw URLError(.badServerResponse) }
+            return details
+        } catch {
+            try Task.checkCancellation()
+            let response = try await pathfinder("queryShowMetadataV2", variables: [
+                "uri": "spotify:show:\(id)",
+                "includeContentCapabilityTrait": false,
+                "includeEpisodeContentRatingsV2": false
+            ])
+            guard let data = JsonSafe.dict(JsonSafe.dict(response["data"])?["podcastUnionV2"]),
+                  let details = SpotifyPodcastPayload.show(data, uri: "spotify:show:\(id)") else {
+                throw URLError(.badServerResponse)
+            }
+            return details
+        }
     }
 
     private func podcastSearch(_ query: String, types: String, offset: Int) async throws -> [String: Any] {
@@ -882,18 +900,39 @@ final class SpotifyEngine {
     }
 
     func followedPodcasts() async throws -> [SpotifyPodcastShow] {
-        guard isSignedIn else { throw URLError(.userAuthenticationRequired) }
+        guard let account = spDc, isSignedIn else { throw URLError(.userAuthenticationRequired) }
+        do {
+            return try await loadFollowedPodcasts { offset in
+                let url = try self.podcastEndpoint("/v1/me/shows", query: [
+                    .init(name: "limit", value: "50"), .init(name: "offset", value: String(offset))
+                ])
+                let data = try await self.webApiRequest(url, forAccount: account)
+                guard let response = JsonSafe.parseObject(data) else { throw URLError(.badServerResponse) }
+                return try SpotifyPodcastPayload.page(response, offset: offset) { row in
+                    JsonSafe.dict(row["show"]).flatMap { SpotifyPodcastPayload.show($0) }
+                }
+            }
+        } catch {
+            try Task.checkCancellation()
+            guard spDc == account else { throw URLError(.userAuthenticationRequired) }
+            return try await loadFollowedPodcasts { offset in
+                var variables = self.libraryVariables(filter: "Podcasts & Shows", offset: offset)
+                variables["features"] = ["LIKED_SONGS", "YOUR_EPISODES_V2"]
+                let response = try await self.pathfinder("libraryV3", variables: variables, forAccount: account)
+                return try SpotifyPodcastPayload.followedShows(response, offset: offset)
+            }
+        }
+    }
+
+    private func loadFollowedPodcasts(
+        _ fetchPage: (Int) async throws -> SpotifyPodcastPage<SpotifyPodcastShow>
+    ) async throws -> [SpotifyPodcastShow] {
         var shows: [SpotifyPodcastShow] = []
         var ids = Set<String>()
         var offset: Int? = 0
         while let current = offset {
             try Task.checkCancellation()
-            let response = try await webApiGet(podcastEndpoint("/v1/me/shows", query: [
-                .init(name: "limit", value: "50"), .init(name: "offset", value: String(current))
-            ]).absoluteString)
-            let page = try SpotifyPodcastPayload.page(response, offset: current) { row in
-                JsonSafe.dict(row["show"]).flatMap { SpotifyPodcastPayload.show($0) }
-            }
+            let page = try await fetchPage(current)
             shows.append(contentsOf: page.items.filter { ids.insert($0.id).inserted })
             offset = page.nextOffset
         }
@@ -937,9 +976,18 @@ final class SpotifyEngine {
             .init(name: "limit", value: String(limit)), .init(name: "offset", value: String(offset)),
             .init(name: "market", value: market)
         ])
-        let response = try await webApiGet(url.absoluteString)
-        return try SpotifyPodcastPayload.page(response, offset: offset) {
-            SpotifyPodcastPayload.episode($0, show: show)
+        do {
+            let response = try await webApiGet(url.absoluteString)
+            return try SpotifyPodcastPayload.page(response, offset: offset) {
+                SpotifyPodcastPayload.episode($0, show: show)
+            }
+        } catch {
+            try Task.checkCancellation()
+            let response = try await pathfinder("queryPodcastEpisodes", variables: [
+                "uri": "spotify:show:\(id)", "offset": offset, "limit": limit,
+                "includeEpisodeContentRatingsV2": false
+            ])
+            return try SpotifyPodcastPayload.showEpisodes(response, show: show, offset: offset, limit: limit)
         }
     }
 

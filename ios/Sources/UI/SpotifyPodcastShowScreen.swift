@@ -158,14 +158,19 @@ struct SpotifyPodcastShowScreen: View {
             .disabled(podcasts.saving)
 
             Spacer(minLength: 0)
-            Menu {
-                Link(destination: currentShow.url) { Label("Mở trên Spotify", systemImage: "arrow.up.right") }
-                ShareLink(item: currentShow.url)
-            } label: {
-                Image(systemName: "ellipsis")
+            AppOptionsButton {
+                VerticalMoreIcon()
                     .frame(width: 44, height: 44)
                     .contentShape(Rectangle())
                     .playerGlass(cornerRadius: 15, interactive: true)
+            } content: { _ in
+                Text(currentShow.title).font(.headline).accessibilityAddTraits(.isHeader)
+                Link(destination: currentShow.url) {
+                    Label("Mở trên Spotify", systemImage: "arrow.up.right").frame(minHeight: 48)
+                }
+                ShareLink(item: currentShow.url) {
+                    Label("Chia sẻ chương trình", systemImage: "square.and.arrow.up").frame(minHeight: 48)
+                }
             }
             .accessibilityLabel("Tùy chọn chương trình")
         }
@@ -188,13 +193,21 @@ struct SpotifyPodcastShowScreen: View {
 
     @ViewBuilder
     private var episodeList: some View {
-        Menu {
-            Button("Mới nhất") { ascending = false }
-            Button(nextOffset == nil ? "Cũ nhất" : "Cũ nhất trong các tập đã tải") { ascending = true }
-        } label: {
+        AppOptionsButton {
             Label(ascending ? "Cũ nhất" : "Mới nhất", systemImage: "slider.horizontal.3")
                 .font(.subheadline.weight(.semibold))
                 .frame(minHeight: 44)
+        } content: { close in
+            Text("Sắp xếp tập").font(.headline).accessibilityAddTraits(.isHeader)
+            PlaylistActionRow(title: "Mới nhất", icon: ascending ? "arrow.down" : "checkmark") {
+                ascending = false
+                close()
+            }
+            PlaylistActionRow(title: nextOffset == nil ? "Cũ nhất" : "Cũ nhất trong các tập đã tải",
+                              icon: ascending ? "checkmark" : "arrow.up") {
+                ascending = true
+                close()
+            }
         }
         if !loadingEpisodes && !episodeLoadFailed && filteredEpisodes.isEmpty {
             Text(episodes.isEmpty ? "Chương trình chưa có tập nào." : "Không tìm thấy trong các tập đã tải.")

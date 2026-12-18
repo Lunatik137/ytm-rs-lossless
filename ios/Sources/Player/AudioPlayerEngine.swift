@@ -24,6 +24,7 @@ final class AudioPlayerEngine {
     private var endObserver: NSObjectProtocol?
     private var failObserver: NSObjectProtocol?
     private var interruptionObserver: NSObjectProtocol?
+    private var routeObserver: NSObjectProtocol?
 
     private var standbyStatusObs: NSKeyValueObservation?
     private var standbyEndObs: NSObjectProtocol?
@@ -37,6 +38,11 @@ final class AudioPlayerEngine {
     private var promoted: Bool = false
 
     private var artworkTask: Task<Void, Never>?
+    private var lyricsTransitionRecovery: Task<Void, Never>?
+    private var bufferingWatchdog: Task<Void, Never>?
+    private weak var initialSeekItem: AVPlayerItem?
+    private(set) var playbackRequested = false
+    private var resumeAfterInterruption = false
 
     var onTick: ((_ positionMs: Int64, _ durationMs: Int64, _ isPlaying: Bool, _ isBuffering: Bool) -> Void)?
     var onEnded: (() -> Void)?
@@ -57,8 +63,11 @@ final class AudioPlayerEngine {
     private var lastNowPlayingTiming: NowPlayingTiming?
 
     init() {
+        deckA.automaticallyWaitsToMinimizeStalling = true
+        deckB.automaticallyWaitsToMinimizeStalling = true
         configureAudioSession()
         observeAudioInterruptions()
+        observeAudioRouteChanges()
         configureRemoteCommands()
         observeActivePlayerState()
     }
@@ -74,12 +83,18 @@ final class AudioPlayerEngine {
         if let f = failObserver { NotificationCenter.default.removeObserver(f) }
         if let e2 = standbyEndObs { NotificationCenter.default.removeObserver(e2) }
         if let f2 = standbyFailObs { NotificationCenter.default.removeObserver(f2) }
-        if let i = interruptionObserver { NotificationCenter.default.removeObserver(i) }
+        if let interruptionObserver { NotificationCenter.default.removeObserver(interruptionObserver) }
+        if let routeObserver { NotificationCenter.default.removeObserver(routeObserver) }
         artworkTask?.cancel()
+        lyricsTransitionRecovery?.cancel()
+        bufferingWatchdog?.cancel()
     }
 
     var isPlaying: Bool { activePlayer.timeControlStatus == .playing }
-    var hasCurrentItem: Bool { activePlayer.currentItem != nil }
+    var hasCurrentItem: Bool {
+        guard let item = activePlayer.currentItem else { return false }
+        return item.status != .failed
+    }
     var isMixingActive: Bool { mixingToken != nil }
 
     var currentPositionMs: Int64 {
@@ -89,11 +104,13 @@ final class AudioPlayerEngine {
     }
 
     func stopImmediately(clearNowPlaying: Bool = false) {
+        endPlaybackRequest()
+        resumeAfterInterruption = false
         cancelAutoMix()
+        clearActiveObservers()
         activePlayer.pause()
         activePlayer.replaceCurrentItem(with: nil)
         if clearNowPlaying {
-            clearActiveObservers()
             artworkTask?.cancel()
             lastNowPlayingTiming = nil
             MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
@@ -109,6 +126,9 @@ final class AudioPlayerEngine {
         headers: [String: String] = [:],
         track: TrackItem
     ) {
+        endPlaybackRequest()
+        resumeAfterInterruption = false
+        playbackRequested = true
         configureAudioSession()
         cancelAutoMix()
         desiredRate = min(max(speed, 0.75), 2.0)
@@ -130,16 +150,20 @@ final class AudioPlayerEngine {
         setStreamFormat(for: activePlayer, isHls: isHls)
         attachEqualizer(to: activePlayer)
         if seekToMs > 0 {
+            initialSeekItem = item
             let cm = CMTime(value: seekToMs, timescale: 1000)
             activePlayer.seek(to: cm, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] completed in
                 Task { @MainActor in
-                    guard completed, let self, self.activePlayer.currentItem === item else { return }
-                    self.activePlayer.playImmediately(atRate: self.desiredRate)
+                    guard let self, self.initialSeekItem === item,
+                          self.playbackRequested, self.activePlayer.currentItem === item else { return }
+                    self.initialSeekItem = nil
+                    if completed { self.activePlayer.rate = self.desiredRate }
                 }
             }
         } else {
-            activePlayer.playImmediately(atRate: desiredRate)
+            activePlayer.rate = desiredRate
         }
+        monitorBuffering()
         updateNowPlayingMetadata(track: track)
         syncNowPlayingTiming(force: true)
     }
@@ -249,8 +273,12 @@ final class AudioPlayerEngine {
     }
 
     func play() {
+        guard hasCurrentItem else { return }
+        resumeAfterInterruption = false
+        playbackRequested = true
         configureAudioSession()
-        activePlayer.playImmediately(atRate: desiredRate)
+        activePlayer.rate = desiredRate
+        monitorBuffering()
         if mixingToken != nil, let plan = activePlan {
             let p = currentMixProgress()
             let mult = AutoMixPlanner.automixTempoAt(p, initialRatio: plan.initialTempoRatio)
@@ -259,10 +287,88 @@ final class AudioPlayerEngine {
     }
 
     func pause() {
+        endPlaybackRequest()
+        resumeAfterInterruption = false
         activePlayer.pause()
         if mixingToken != nil {
             standbyPlayer.pause()
         }
+    }
+
+    private func endPlaybackRequest() {
+        playbackRequested = false
+        initialSeekItem = nil
+        bufferingWatchdog?.cancel()
+        bufferingWatchdog = nil
+        cancelLyricsTransitionRecovery()
+    }
+
+    private func reportPlaybackError(_ message: String) {
+        guard playbackRequested else { return }
+        endPlaybackRequest()
+        activePlayer.pause()
+        onError?(message)
+    }
+
+    private func monitorBuffering() {
+        bufferingWatchdog?.cancel()
+        let player = activePlayer
+        guard playbackRequested, let item = player.currentItem else { return }
+
+        bufferingWatchdog = Task { [weak self] in
+            var lastPosition = player.currentTime().seconds
+            var lastProgress = ProcessInfo.processInfo.systemUptime
+            var retried = false
+            while !Task.isCancelled {
+                do { try await Task.sleep(nanoseconds: 2_000_000_000) }
+                catch { return }
+                guard let self, self.playbackRequested, self.activePlayer === player,
+                      player.currentItem === item else { return }
+
+                let now = ProcessInfo.processInfo.systemUptime
+                let position = player.currentTime().seconds
+                if position.isFinite && (!lastPosition.isFinite || abs(position - lastPosition) >= 0.1) {
+                    lastProgress = now
+                    lastPosition = position
+                    retried = false
+                    continue
+                }
+                let stalledFor = now - lastProgress
+                if item.status == .failed || stalledFor >= 12 {
+                    self.reportPlaybackError(item.error?.localizedDescription ?? "Nguồn âm thanh ngừng gửi dữ liệu.")
+                    return
+                }
+                if stalledFor >= 4, !retried, self.initialSeekItem == nil,
+                   player.timeControlStatus == .paused, item.status == .readyToPlay {
+                    retried = true
+                    player.rate = self.desiredRate
+                }
+            }
+        }
+    }
+
+    func preservePlaybackDuringLyricsTransition() {
+        cancelLyricsTransitionRecovery()
+        let player = activePlayer
+        guard playbackRequested, player.timeControlStatus != .paused, let item = player.currentItem else { return }
+
+        // The transition can overlap a temporary pause. Only restore playback for the same item.
+        lyricsTransitionRecovery = Task { [weak self] in
+            do { try await Task.sleep(nanoseconds: 480_000_000) }
+            catch { return }
+            guard let self, !Task.isCancelled else { return }
+            self.lyricsTransitionRecovery = nil
+            guard self.playbackRequested, self.initialSeekItem == nil,
+                  self.activePlayer === player, player.currentItem === item, item.status == .readyToPlay, player.timeControlStatus == .paused else { return }
+            let end = item.duration.seconds
+            guard !end.isFinite || end <= 0 || end - player.currentTime().seconds > 0.15 else { return }
+            self.play()
+        }
+    }
+
+    private func cancelLyricsTransitionRecovery() {
+        lyricsTransitionRecovery?.cancel()
+        lyricsTransitionRecovery = nil
     }
 
     func setPlaybackSpeed(_ speed: Float) {
@@ -321,6 +427,8 @@ final class AudioPlayerEngine {
     }
 
     func seek(toMs targetMs: Int64, completion: (() -> Void)? = nil) {
+        initialSeekItem = nil
+        cancelLyricsTransitionRecovery()
         if mixingToken != nil || preparedToken != nil {
             cancelAutoMix()
             onMixInterrupted?()
@@ -329,6 +437,7 @@ final class AudioPlayerEngine {
         let cm = CMTime(value: clamped, timescale: 1000)
         let player = activePlayer
         let item = player.currentItem
+        if playbackRequested { monitorBuffering() }
         player.seek(to: cm, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] completed in
             Task { @MainActor in
                 if completed, let self, self.activePlayer === player, player.currentItem === item {
@@ -404,6 +513,7 @@ final class AudioPlayerEngine {
         preparedReady = false
         standbyNextTrack = nil
 
+        monitorBuffering()
         onMixCompleted?(token)
     }
 
@@ -432,8 +542,9 @@ final class AudioPlayerEngine {
             Task { @MainActor in
                 guard let self else { return }
                 if observed.status == .failed {
+                    guard self.activePlayer.currentItem === observed else { return }
                     let msg = observed.error?.localizedDescription ?? "Không phát được luồng âm thanh này"
-                    self.onError?(msg)
+                    self.reportPlaybackError(msg)
                 } else if observed.status == .readyToPlay {
                     self.updateNowPlayingMetadata(track: track)
                 }
@@ -447,9 +558,11 @@ final class AudioPlayerEngine {
         ) { [weak self] _ in
             Task { @MainActor in
                 guard let self, self.activePlayer.currentItem === item else { return }
+                self.cancelLyricsTransitionRecovery()
                 if let tok = self.mixingToken, !self.promoted {
                     self.completeAtomicSwap(token: tok)
                 } else {
+                    self.endPlaybackRequest()
                     self.onEnded?()
                 }
             }
@@ -462,12 +575,13 @@ final class AudioPlayerEngine {
         ) { [weak self] note in
             Task { @MainActor in
                 guard let self, self.activePlayer.currentItem === item else { return }
+                self.cancelLyricsTransitionRecovery()
                 if self.mixingToken != nil {
                     self.cancelAutoMix()
                     self.onMixInterrupted?()
                 }
                 let err = (note.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? NSError)?.localizedDescription
-                self.onError?(err ?? "Lỗi kết nối khi đang phát nhạc")
+                self.reportPlaybackError(err ?? "Lỗi kết nối khi đang phát nhạc")
             }
         }
     }
@@ -491,16 +605,34 @@ final class AudioPlayerEngine {
             Task { @MainActor in
                 guard let self else { return }
                 if typeVal == AVAudioSession.InterruptionType.began.rawValue {
+                    let wasPlaying = self.playbackRequested || self.resumeAfterInterruption
                     self.pause()
+                    self.resumeAfterInterruption = wasPlaying
                     if self.mixingToken != nil {
                         self.cancelAutoMix()
                         self.onMixInterrupted?()
                     }
-                } else if typeVal == AVAudioSession.InterruptionType.ended.rawValue,
-                          let optsVal, AVAudioSession.InterruptionOptions(rawValue: optsVal).contains(.shouldResume) {
-                    self.play()
+                } else if typeVal == AVAudioSession.InterruptionType.ended.rawValue {
+                    let shouldResume = optsVal.map {
+                        AVAudioSession.InterruptionOptions(rawValue: $0).contains(.shouldResume)
+                    } ?? false
+                    let wasPlaying = self.resumeAfterInterruption
+                    self.resumeAfterInterruption = false
+                    if wasPlaying && shouldResume { self.play() }
                 }
             }
+        }
+    }
+
+    private func observeAudioRouteChanges() {
+        routeObserver = NotificationCenter.default.addObserver(
+            forName: AVAudioSession.routeChangeNotification,
+            object: AVAudioSession.sharedInstance(),
+            queue: .main
+        ) { [weak self] note in
+            let reason = note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt
+            guard reason == AVAudioSession.RouteChangeReason.oldDeviceUnavailable.rawValue else { return }
+            Task { @MainActor in self?.pause() }
         }
     }
 
@@ -560,7 +692,7 @@ final class AudioPlayerEngine {
                 let durSec = owner.currentItem.map { CMTimeGetSeconds($0.duration) } ?? 0
                 let durMs = (durSec.isFinite && durSec > 0) ? Int64(durSec * 1000.0) : 0
                 let playing = owner.timeControlStatus == .playing
-                let buffering = owner.timeControlStatus == .waitingToPlayAtSpecifiedRate
+                let buffering = self.playbackRequested && !playing
                 self.onTick?(posMs, durMs, playing, buffering)
                 self.updateNowPlayingPlaybackProgress(posSec: posSec, durSec: durSec, rate: playing ? self.desiredRate : 0)
                 self.tickMixIfActive()
@@ -575,7 +707,7 @@ final class AudioPlayerEngine {
                 let durSec = p.currentItem.map { CMTimeGetSeconds($0.duration) } ?? 0
                 let durMs = (durSec.isFinite && durSec > 0) ? Int64(durSec * 1000.0) : 0
                 let playing = p.timeControlStatus == .playing
-                let buffering = p.timeControlStatus == .waitingToPlayAtSpecifiedRate
+                let buffering = self.playbackRequested && !playing
                 self.onTick?(posMs, durMs, playing, buffering)
                 self.updateNowPlayingPlaybackProgress(posSec: posSec, durSec: durSec, rate: playing ? self.desiredRate : 0)
             }

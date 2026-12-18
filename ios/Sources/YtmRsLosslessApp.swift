@@ -74,6 +74,14 @@ struct RootView: View {
                 if !Task.isCancelled && shouldUnmountPlayer { playerMounted = false }
             }
         }
+        .appDialog("Hủy tải xuống?", message: store.cancelDownloadCandidate.map {
+            "Dừng tải xuống bài “\($0.title)”? Phần đang tải dở sẽ bị xóa."
+        }, isPresented: Binding(
+            get: { store.cancelDownloadCandidate != nil },
+            set: { if !$0 { store.dismissCancelDownload() } }
+        ), confirmTitle: "Hủy tải", cancelTitle: "Tiếp tục tải", role: .destructive) {
+            store.confirmCancelDownload()
+        }
     }
 
     private var shouldUnmountPlayer: Bool {
@@ -125,7 +133,9 @@ struct RootView: View {
         }
         .background {
             Group {
-                if store.settings.themePreset == .AMOLED {
+                if store.personalPlaylistID != nil || store.collectionDetail?.kind == "playlist" {
+                    playlistDetailSurface.ignoresSafeArea()
+                } else if store.settings.themePreset == .AMOLED {
                     Color.black.ignoresSafeArea()
                 } else {
                     KawarpMeshBackground(
@@ -160,27 +170,7 @@ struct RootView: View {
             get: { store.nowPlayingOpen ? nil : store.detailTrack },
             set: { if $0 == nil { store.detailTrack = nil } }
         )) { dTrack in
-            TrackDetailSheet(store: store, track: dTrack)
-                .presentationDetents([.medium, .large])
-                .presentationDragIndicator(.visible)
-        }
-        .alert(
-            "Huỷ tải xuống?",
-            isPresented: Binding(
-                get: { store.cancelDownloadCandidate != nil },
-                set: { if !$0 { store.dismissCancelDownload() } }
-            )
-        ) {
-            Button("Tiếp tục tải", role: .cancel) {
-                store.dismissCancelDownload()
-            }
-            Button("Huỷ tải", role: .destructive) {
-                store.confirmCancelDownload()
-            }
-        } message: {
-            if let t = store.cancelDownloadCandidate {
-                Text("Dừng tải xuống bài \"\(t.title)\"? Phần dữ liệu đang tải dở sẽ bị xoá.")
-            }
+            TrackActionsSheet(store: store, track: dTrack)
         }
     }
 

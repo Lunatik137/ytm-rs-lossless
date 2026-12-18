@@ -92,7 +92,7 @@ final class PersonalLibraryTests: XCTestCase {
     }
 
     @MainActor
-    func testCreatorSortUsesProviderOwnerAndKeepsUnknownOwnersLast() {
+    func testAlphabeticalSortUsesTitlesAndRecentlyAddedUsesEntryOrder() {
         let file = temporaryFile()
         let library = PersonalLibrary(file: file)
         let first = LibraryEntry.providerPlaylist(CardItem(title: "Zebra", subtitle: "Alice", id: "a"), .SPOTIFY)
@@ -100,7 +100,6 @@ final class PersonalLibraryTests: XCTestCase {
         let last = LibraryEntry.providerPlaylist(CardItem(title: "Ant", id: "c"), .YOUTUBE)
         let entries = [last, second, first]
 
-        XCTAssertEqual(library.orderedEntries(entries, by: .creator).map(\.id), [first.id, second.id, last.id])
         XCTAssertEqual(library.orderedEntries(entries, by: .alphabetical).map(\.id), [last.id, second.id, first.id])
         XCTAssertEqual(library.orderedEntries(entries, by: .recentlyAdded).map(\.id), entries.map(\.id))
     }

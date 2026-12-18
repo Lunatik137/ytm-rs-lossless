@@ -185,11 +185,13 @@ final class LosslessResolver {
         }
     }
 
-    func probeAllSources(track: TrackItem, settings: AppSettings, includeExtensions: Bool = true) async -> ResolveResult {
+    func probeAllSources(track: TrackItem, settings: AppSettings, includeExtensions: Bool = true,
+                         excluding excludedSources: Set<AudioSourceId> = []) async -> ResolveResult {
         let t0 = Date()
         let extensions: [AudioSourceId] = includeExtensions ? [.MYSPOTI] : []
         let youtubeOnly = track.requiresExactYouTubeVideo || settings.qualityMode == .YTM_ONLY
-        let sources = youtubeOnly ? [.YOUTUBE] : extensions + settings.orderedSources + [.YOUTUBE]
+        let sources = (youtubeOnly ? [.YOUTUBE] : extensions + settings.orderedSources + [.YOUTUBE])
+            .filter { !excludedSources.contains($0) }
 
         let pairs = await withTaskGroup(of: (Int, (ResolvedAudio?, ResolveTraceEntry)).self) { group in
             for (idx, sid) in sources.enumerated() {
