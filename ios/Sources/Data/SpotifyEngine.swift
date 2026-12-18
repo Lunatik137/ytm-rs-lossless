@@ -19,6 +19,9 @@ final class SpotifyEngine {
     private static let requiredOps: Set<String> = [
         "home",
         "searchDesktop",
+        "searchPodcasts",
+        "searchArtists",
+        "searchSuggestions",
         "fetchPlaylist",
         "getAlbum",
         "queryArtistOverview",
@@ -34,6 +37,9 @@ final class SpotifyEngine {
 
     private static let fallbackHashes: [String: String] = [
         "searchDesktop": "dd4baf2c2759133c5422531bda654eadd8363589991778e0496abb8b9d9a40bc",
+        "searchPodcasts": "0195d9f61b43606d490bca64c3456e3593528cea6cc05c7e822c7c42beed0f4e",
+        "searchArtists": "7bf95d754fdbe32c8b161fbbe54d1ae50974900df4dce4c8f1afcbcad153224d",
+        "searchSuggestions": "384b40abf8539c17d0627bc004f87b92b98bead65ff7173f68895633c66b1c06",
         "home": "b15801631eddd11480e2ffff75f2e7e68678c3f2fa4e9893829ee6b7dff1ff0b",
         "getAlbum": "0b6ce3511e1b02e4a40fa95440f992acbe85080eb308af9194322d708fc1914f",
         "queryShowMetadataV2": "7bf63b90dd8f0390e0973bf9ad40ee340732153ee45d942d251183aaa35d4714",
@@ -696,18 +702,63 @@ final class SpotifyEngine {
         }
 
         let offset = continuation.flatMap { Int($0) } ?? 0
-        let limit = 20
         do {
-            let result = try await desktopSearch(query, offset: offset, limit: limit, topResults: offset == 0 ? 5 : 0)
-            guard let page = parseDesktopArtistPage(result, offset: offset, limit: limit) else {
-                throw URLError(.badServerResponse)
+            let page = try await searchWebPlayerArtists(query, offset: offset)
+            guard offset == 0 else { return page }
+            let matches = await matchingArtistSuggestions(for: query, after: page)
+            try Task.checkCancellation()
+            if page.artists.isEmpty, matches.isEmpty, page.continuation == nil,
+               let fallback = try? await searchWebArtists(query, offset: 0) {
+                return fallback
             }
-            return page
+            try Task.checkCancellation()
+            return ArtistSearchPage(artists: ArtistSearchPage.ranked(page.artists + matches, for: query),
+                                    continuation: page.continuation)
         } catch {
             try Task.checkCancellation()
             guard offset == 0 else { throw error }
             return try await searchWebArtists(query, offset: 0)
         }
+    }
+
+    private func searchWebPlayerArtists(_ query: String, offset: Int) async throws -> ArtistSearchPage {
+        let limit = 20
+        let response = try await pathfinder("searchArtists", variables: [
+            "searchTerm": query, "offset": offset, "limit": limit,
+            "includeArtistHasConcertsField": false
+        ])
+        guard let page = parseDesktopArtistPage(response, offset: offset, limit: limit) else {
+            throw URLError(.badServerResponse)
+        }
+        return page
+    }
+
+    private func matchingArtistSuggestions(for query: String, after page: ArtistSearchPage) async -> [CardItem] {
+        guard (2...5).contains(query.count), !page.artists.contains(where: {
+            $0.title.count > query.count && ArtistSearchPage.name($0.title, startsWith: query)
+        }) else { return [] }
+
+        let response = try? await pathfinder("searchSuggestions", variables: [
+            "query": query, "offset": 0, "limit": 30, "numberOfTopResults": 30,
+            "includeAuthors": false, "includeAlbumPreReleases": false, "includeEpisodeContentRatingsV2": false
+        ])
+        let search = JsonSafe.dict(JsonSafe.dict(response?["data"])?["searchV2"])
+        let rows = JsonSafe.dictArray(JsonSafe.dict(search?["topResultsV2"])?["itemsV2"])
+        let artists = rows.compactMap { parsePfArtistCard($0) }
+            .filter { ArtistSearchPage.name($0.title, startsWith: query) }
+        if artists.contains(where: { $0.title.count > query.count }) {
+            return artists
+        }
+
+        let completions = rows.compactMap { row -> String? in
+            let item = JsonSafe.dict(row["item"]) ?? row
+            guard JsonSafe.string(item["__typename"]) == "SearchAutoCompleteEntity" else { return nil }
+            return JsonSafe.string(JsonSafe.dict(item["data"])?["text"])
+        }
+        guard !Task.isCancelled, let completion = completions.first(where: {
+            $0.count > query.count && ArtistSearchPage.name($0, startsWith: query)
+        }), let completed = try? await searchWebPlayerArtists(completion, offset: 0) else { return artists }
+        return artists + completed.artists.filter { ArtistSearchPage.name($0.title, startsWith: query) }
     }
 
     private func desktopSearch(_ query: String, offset: Int, limit: Int, topResults: Int) async throws -> [String: Any] {
@@ -823,6 +874,8 @@ final class SpotifyEngine {
     }
 
     func podcastDiscovery() async throws -> SpotifyPodcastFeed {
+        if let feed = try? await SpotifyPublicPodcasts(session: http).discovery() { return feed }
+        try Task.checkCancellation()
         if let response = try? await homePayload(facet: "podcasts-chip"),
            let feed = try? SpotifyPodcastPayload.home(response),
            !feed.shows.isEmpty || !feed.episodes.isEmpty {
@@ -840,34 +893,48 @@ final class SpotifyEngine {
             return SpotifyPodcastFeed(shows: shows.items, episodes: episodes?.items ?? [])
         } catch {
             try Task.checkCancellation()
-            let response = try await desktopSearch("podcast", offset: 0, limit: 10, topResults: 0)
-            let search = JsonSafe.dict(JsonSafe.dict(response["data"])?["searchV2"])
-            let shows = try? SpotifyPodcastPayload.desktopPage(JsonSafe.dict(search?["podcasts"] ?? search?["podcastsV2"] ?? search?["shows"]),
-                                                               offset: 0, limit: 10) { SpotifyPodcastPayload.show($0) }
-            let episodes = try? SpotifyPodcastPayload.desktopPage(JsonSafe.dict(search?["episodes"]),
-                                                                  offset: 0, limit: 10) { SpotifyPodcastPayload.episode($0) }
-            guard shows != nil || episodes != nil else { throw URLError(.badServerResponse) }
-            return SpotifyPodcastFeed(shows: shows?.items ?? [], episodes: episodes?.items ?? [])
+            let shows = try await searchWebPlayerPodcasts("podcast", offset: 0)
+            return SpotifyPodcastFeed(shows: shows.items, episodes: [])
         }
     }
 
     func searchPodcastShows(_ query: String, offset: Int) async throws -> SpotifyPodcastPage<SpotifyPodcastShow> {
+        if offset == 0, let id = SpotifyPublicPodcasts.showID(from: query) {
+            let reference = SpotifyPodcastShow(id: id, title: "", publisher: "", artwork: nil)
+            return SpotifyPodcastPage(items: [try await podcastShow(reference)], nextOffset: nil)
+        }
         do {
-            let response = try await podcastSearch(query, types: "show", offset: offset)
-            return try SpotifyPodcastPayload.page(JsonSafe.dict(response["shows"]), offset: offset) {
-                SpotifyPodcastPayload.show($0)
-            }
+            let page = try await searchWebPlayerPodcasts(query, offset: offset)
+            if !page.items.isEmpty || page.nextOffset != nil || offset > 0 { return page }
+            return (try? await searchPublicWebAPIPodcasts(query, offset: offset)) ?? page
         } catch {
             try Task.checkCancellation()
-            let response = try await desktopSearch(query, offset: offset, limit: 10, topResults: 0)
-            let search = JsonSafe.dict(JsonSafe.dict(response["data"])?["searchV2"])
-            return try SpotifyPodcastPayload.desktopPage(JsonSafe.dict(search?["podcasts"] ?? search?["podcastsV2"] ?? search?["shows"]),
-                                                         offset: offset, limit: 10) { SpotifyPodcastPayload.show($0) }
+            return try await searchPublicWebAPIPodcasts(query, offset: offset)
         }
+    }
+
+    private func searchPublicWebAPIPodcasts(_ query: String, offset: Int) async throws -> SpotifyPodcastPage<SpotifyPodcastShow> {
+        let response = try await podcastSearch(query, types: "show", offset: offset)
+        return try SpotifyPodcastPayload.page(JsonSafe.dict(response["shows"]), offset: offset) {
+            SpotifyPodcastPayload.show($0)
+        }
+    }
+
+    private func searchWebPlayerPodcasts(_ query: String, offset: Int) async throws -> SpotifyPodcastPage<SpotifyPodcastShow> {
+        let limit = 10
+        let response = try await pathfinder("searchPodcasts", variables: [
+            "searchTerm": query,
+            "offset": offset,
+            "limit": limit,
+            "includeAudiobooks": false
+        ])
+        return try SpotifyPodcastPayload.searchShows(response, offset: offset, limit: limit)
     }
 
     func podcastShow(_ show: SpotifyPodcastShow) async throws -> SpotifyPodcastShow {
         guard let id = SpotifyPodcastPayload.id(show.id, type: "show") else { throw URLError(.badURL) }
+        if let page = try? await SpotifyPublicPodcasts(session: http).showPage(show) { return page.show }
+        try Task.checkCancellation()
         let url = try podcastEndpoint("/v1/shows/\(id)", query: [
             .init(name: "market", value: Locale.current.region?.identifier ?? "VN")
         ])
@@ -983,11 +1050,16 @@ final class SpotifyEngine {
             }
         } catch {
             try Task.checkCancellation()
-            let response = try await pathfinder("queryPodcastEpisodes", variables: [
-                "uri": "spotify:show:\(id)", "offset": offset, "limit": limit,
-                "includeEpisodeContentRatingsV2": false
-            ])
-            return try SpotifyPodcastPayload.showEpisodes(response, show: show, offset: offset, limit: limit)
+            do {
+                let response = try await pathfinder("queryPodcastEpisodes", variables: [
+                    "uri": "spotify:show:\(id)", "offset": offset, "limit": limit,
+                    "includeEpisodeContentRatingsV2": true
+                ])
+                return try SpotifyPodcastPayload.showEpisodes(response, show: show, offset: offset, limit: limit)
+            } catch {
+                try Task.checkCancellation()
+                return try await SpotifyPublicPodcasts(session: http).episodes(for: show, limit: limit, offset: offset)
+            }
         }
     }
 

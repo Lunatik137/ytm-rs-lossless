@@ -179,6 +179,24 @@ struct SearchResponse: Codable, Hashable {
 struct ArtistSearchPage {
     let artists: [CardItem]
     let continuation: String?
+
+    static func name(_ name: String, startsWith query: String) -> Bool {
+        name.range(of: query, options: [.anchored, .caseInsensitive, .diacriticInsensitive, .widthInsensitive]) != nil
+    }
+
+    static func ranked(_ artists: [CardItem], for query: String) -> [CardItem] {
+        var seen = Set<String>()
+        let unique = artists.filter { !$0.id.isEmpty && seen.insert($0.id).inserted }
+        guard !query.isEmpty else { return unique }
+        let (prefix, other) = unique.reduce(into: ([CardItem](), [CardItem]())) { groups, artist in
+            if name(artist.title, startsWith: query) {
+                groups.0.append(artist)
+            } else {
+                groups.1.append(artist)
+            }
+        }
+        return prefix + other
+    }
 }
 
 struct YtmHomeResponse: Codable, Hashable {

@@ -106,11 +106,11 @@ struct HomeScreen: View {
     private var spotifyFilters: some View {
         let current = store.selectedSpotifyFilter
         let podcastSelected = current == "Podcast" || current == "Đang theo dõi"
-        let filters = ["Tất cả", "Nhạc", "Playlist", "Podcast"]
+        let filters = ["Tất cả", "Nhạc", "Playlist", "Podcast"] + (podcastSelected ? ["Đang theo dõi"] : [])
         return ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
                 ForEach(filters, id: \.self) { filter in
-                    let selected = filter == "Podcast" ? podcastSelected : current == filter
+                    let selected = current == filter
                     Button { store.selectSpotifyFilter(filter) } label: {
                         Text(filter)
                             .font(.subheadline.weight(.semibold))

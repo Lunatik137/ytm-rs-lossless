@@ -1,10 +1,12 @@
 import SwiftUI
+import AVKit
 import WebKit
 
 struct SpotifyPodcastScreen: View {
     private struct RefreshRequest: Equatable {
         let active: Bool
         let session: UUID
+        let following: Bool
     }
 
     @ObservedObject var store: PlayerStore
@@ -13,15 +15,19 @@ struct SpotifyPodcastScreen: View {
     @Environment(\.scenePhase) private var scenePhase
     @State private var pickingShows = false
     @State private var episodeToPlay: SpotifyPodcastEpisode?
+    @State private var previewEpisode: SpotifyPodcastEpisode?
     @State private var pickedShow: SpotifyPodcastShow?
+    @State private var error: String?
+
+    private var following: Bool { inLibrary || store.selectedSpotifyFilter == "Đang theo dõi" }
 
     var body: some View {
         let request = RefreshRequest(active: store.tab == (inLibrary ? .LIBRARY : .HOME) && scenePhase == .active,
-                                     session: podcasts.sessionID)
+                                     session: podcasts.sessionID, following: following)
         return VStack(spacing: 8) {
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 16) {
-                    followingContent
+                LazyVStack(alignment: .leading, spacing: 22) {
+                    if following { followingContent } else { discoveryContent }
                 }
                 .padding(.horizontal, 16)
                 .padding(.vertical, 8)
@@ -31,7 +37,9 @@ struct SpotifyPodcastScreen: View {
             .refreshable { await refresh() }
         }
         .task(id: request) {
-            if request.active { await refresh() }
+            if request.active {
+                if request.following ? podcasts.followed == nil : podcasts.feed == nil { await refresh() }
+            }
         }
         .fullScreenCover(isPresented: $pickingShows, onDismiss: {
             if let show = pickedShow {
@@ -42,12 +50,64 @@ struct SpotifyPodcastScreen: View {
             SpotifyPodcastPicker(podcasts: podcasts) { pickedShow = $0 }
         }
         .sheet(item: $episodeToPlay) { SpotifyPodcastPlayer(episode: $0) }
+        .sheet(item: $previewEpisode) { SpotifyPodcastPreview(episode: $0) }
+        .libraryError($error)
         .onChange(of: podcasts.sessionID) { _ in
             pickedShow = nil
             pickingShows = false
             episodeToPlay = nil
+            previewEpisode = nil
         }
         .tint(AppColors.spotifyGreen)
+    }
+
+    @ViewBuilder
+    private var discoveryContent: some View {
+        if let feed = podcasts.feed {
+            let videos = feed.episodes.filter { $0.videoArtwork != nil }
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Podcast").font(.system(.largeTitle, design: .rounded, weight: .heavy))
+                    .accessibilityAddTraits(.isHeader)
+                addPodcastRow
+            }
+            if !videos.isEmpty {
+                sectionTitle("Video nổi bật")
+                ScrollView(.horizontal, showsIndicators: false) {
+                    LazyHStack(alignment: .top, spacing: 12) {
+                        ForEach(videos) { episode in
+                            Button { openEpisode(episode, preview: episode.videoPreview) } label: {
+                                VStack(alignment: .leading, spacing: 8) {
+                                    AsyncArtworkView(urlString: episode.videoArtwork, cornerRadius: 15, fallbackIcon: "video")
+                                        .frame(width: 270, height: 152)
+                                        .overlay(alignment: .bottomLeading) {
+                                            Image(systemName: "play.fill")
+                                                .padding(12)
+                                                .background(.black.opacity(0.7), in: Circle())
+                                                .padding(8)
+                                        }
+                                    Text(episode.title).font(.subheadline.weight(.semibold)).lineLimit(2)
+                                }
+                                .frame(width: 270, alignment: .leading)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+            }
+            if !feed.episodes.isEmpty {
+                sectionTitle("Tập nghe thử")
+                ForEach(feed.episodes) { episode in episodeCard(episode) }
+            }
+            if !feed.shows.isEmpty {
+                sectionTitle("Khám phá chương trình")
+                showShelf(feed.shows)
+            }
+        } else if podcasts.feedFailed {
+            failure("Không thể tải nội dung podcast từ Spotify.")
+            addPodcastRow
+        } else {
+            ProgressView("Đang tải podcast…").frame(maxWidth: .infinity).padding(24)
+        }
     }
 
     @ViewBuilder
@@ -81,8 +141,24 @@ struct SpotifyPodcastScreen: View {
     }
 
     private func episodeCard(_ episode: SpotifyPodcastEpisode) -> some View {
-        SpotifyPodcastEpisodeCard(episode: episode, onPreview: { episodeToPlay = episode },
-                                  onShow: episode.show.map { show in { store.openPodcastShow(show) } })
+        SpotifyPodcastEpisodeCard(episode: episode, onPreview: { openEpisode(episode) },
+                                  onShow: episode.show.map { show in { store.openPodcastShow(show) } },
+                                  onSave: podcasts.signedIn ? { saveEpisode(episode) } : nil,
+                                  saved: podcasts.savedEpisodeIDs.contains(episode.id),
+                                  saving: podcasts.writingEpisodeIDs.contains(episode.id),
+                                  onClip: episode.previewURL == nil ? nil : { openEpisode(episode, preview: true) })
+    }
+
+    private func openEpisode(_ episode: SpotifyPodcastEpisode, preview: Bool = false) {
+        if store.isPlaying { store.togglePlayPause() }
+        if preview { previewEpisode = episode } else { episodeToPlay = episode }
+    }
+
+    private func saveEpisode(_ episode: SpotifyPodcastEpisode) {
+        Task {
+            do { try await podcasts.toggleSavedEpisode(episode) }
+            catch { self.error = "Không thể cập nhật tập đã lưu trên Spotify." }
+        }
     }
 
     private func showShelf(_ shows: [SpotifyPodcastShow]) -> some View {
@@ -129,7 +205,13 @@ struct SpotifyPodcastScreen: View {
     }
 
     private func refresh() async {
-        await podcasts.refreshFollowing()
+        if following {
+            await podcasts.refreshFollowing()
+            await podcasts.refreshSavedEpisodes(podcasts.latest)
+        } else {
+            await podcasts.refreshFeed()
+            await podcasts.refreshSavedEpisodes(podcasts.feed?.episodes ?? [])
+        }
     }
 }
 
@@ -172,6 +254,8 @@ struct SpotifyPodcastEpisodeCard: View {
     var onSave: (() -> Void)?
     var saved = false
     var saving = false
+    var onClip: (() -> Void)?
+    @State private var palette: ArtworkPalette?
 
     private var metadata: String {
         let totalMinutes = episode.durationMs / 60_000
@@ -182,10 +266,10 @@ struct SpotifyPodcastEpisodeCard: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: 13) {
             HStack(alignment: .top, spacing: 12) {
-                AsyncArtworkView(urlString: episode.artwork, cornerRadius: 10, fallbackIcon: "mic")
-                    .frame(width: 72, height: 72)
+                AsyncArtworkView(urlString: episode.artwork, cornerRadius: 13, fallbackIcon: "mic")
+                    .frame(width: 78, height: 78)
                 VStack(alignment: .leading, spacing: 5) {
                     Text(episode.explicit ? "E · \(episode.title)" : episode.title)
                         .font(.headline).lineLimit(3)
@@ -194,20 +278,23 @@ struct SpotifyPodcastEpisodeCard: View {
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
+                options
             }
             if !episode.description.isEmpty {
                 Text(episode.description).font(.subheadline).foregroundStyle(.secondary).lineLimit(2)
             }
-            HStack(spacing: 10) {
-                Button(action: onPreview) {
-                    Label("Nghe trên trình phát", systemImage: "play.fill")
-                        .font(.subheadline.weight(.semibold))
-                        .padding(.horizontal, 10)
-                        .frame(minHeight: 44)
-                        .playerGlass(cornerRadius: 15, interactive: true)
+            HStack(spacing: 6) {
+                if let onClip {
+                    Button(action: onClip) {
+                        Label("Nghe thử", systemImage: episode.videoPreview ? "video" : "waveform")
+                            .font(.subheadline.weight(.semibold))
+                            .padding(.horizontal, 10)
+                            .frame(minHeight: 44)
+                            .playerGlass(cornerRadius: 13, interactive: true)
+                    }
+                    .buttonStyle(.plain)
                 }
-                .buttonStyle(.plain)
-                Spacer(minLength: 2)
+                Spacer(minLength: 0)
                 if let onSave {
                     Button(action: onSave) {
                         Image(systemName: saved ? "checkmark.circle.fill" : "plus.circle")
@@ -220,29 +307,90 @@ struct SpotifyPodcastEpisodeCard: View {
                     .disabled(saving)
                     .accessibilityLabel(saved ? "Bỏ lưu tập" : "Lưu tập")
                 }
-                AppOptionsButton {
-                    VerticalMoreIcon().frame(width: 44, height: 44).contentShape(Rectangle())
-                } content: { close in
-                    Text(episode.title).font(.headline).accessibilityAddTraits(.isHeader)
-                    if let onShow {
-                        PlaylistActionRow(title: "Xem chương trình", icon: "mic") {
-                            close()
-                            onShow()
-                        }
-                    }
-                    Link(destination: episode.url) {
-                        Label("Mở trên Spotify", systemImage: "arrow.up.right").frame(minHeight: 48)
-                    }
-                    ShareLink(item: episode.url) {
-                        Label("Chia sẻ tập", systemImage: "square.and.arrow.up").frame(minHeight: 48)
-                    }
+                Button(action: onPreview) {
+                    Image(systemName: "play.fill")
+                        .font(.subheadline.weight(.bold))
+                        .foregroundStyle(.black)
+                        .frame(width: 44, height: 44)
+                        .background(AppColors.spotifyGreen, in: RoundedRectangle(cornerRadius: 15))
                 }
-                .accessibilityLabel("Tùy chọn tập")
+                .buttonStyle(.plain)
+                .accessibilityLabel("Phát tập")
             }
         }
         .padding(14)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color(hex: 0x202832), in: RoundedRectangle(cornerRadius: 18))
+        .background {
+            RoundedRectangle(cornerRadius: 19)
+                .fill(LinearGradient(colors: [palette?.primary ?? Color(hex: 0x283343), Color(hex: 0x161B24)],
+                                     startPoint: .topLeading, endPoint: .bottomTrailing))
+        }
+        .task(id: episode.artwork) {
+            let candidates = ArtworkURL.candidates(primary: episode.artwork, fallback: nil)
+            let image = await ArtworkLoader.shared.image(from: candidates, maximumPixels: 128)
+            guard !Task.isCancelled else { return }
+            palette = image.flatMap { ArtworkPalette.extract(from: $0) }
+        }
+    }
+
+    private var options: some View {
+        AppOptionsButton {
+            VerticalMoreIcon().frame(width: 44, height: 44).contentShape(Rectangle())
+        } content: { close in
+            Text(episode.title).font(.headline).accessibilityAddTraits(.isHeader)
+            if let onShow {
+                PlaylistActionRow(title: "Xem chương trình", icon: "mic") {
+                    close()
+                    onShow()
+                }
+            }
+            Link(destination: episode.url) {
+                Label("Mở trên Spotify", systemImage: "arrow.up.right").frame(minHeight: 48)
+            }
+            ShareLink(item: episode.url) {
+                Label("Chia sẻ tập", systemImage: "square.and.arrow.up").frame(minHeight: 48)
+            }
+        }
+        .accessibilityLabel("Tùy chọn tập")
+    }
+}
+
+private struct SpotifyPodcastPreview: View {
+    let episode: SpotifyPodcastEpisode
+    @State private var player: AVPlayer?
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            VStack(alignment: .leading, spacing: 12) {
+                Text(episode.title).font(.headline)
+                if !episode.videoPreview {
+                    AsyncArtworkView(urlString: episode.artwork, cornerRadius: 15, fallbackIcon: "waveform")
+                        .frame(height: 120)
+                }
+                if let player {
+                    VideoPlayer(player: player)
+                        .frame(height: episode.videoPreview ? 200 : 65)
+                }
+                Link("Mở tập trên Spotify", destination: episode.url)
+                    .frame(minHeight: 44)
+            }
+            .padding(16)
+            .navigationTitle("Bản xem trước")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Đóng") { dismiss() } } }
+        }
+        .presentationDetents([.medium, .large])
+        .onAppear {
+            guard let url = episode.previewURL else { return }
+            let player = AVPlayer(url: url)
+            self.player = player
+            player.play()
+        }
+        .onDisappear {
+            player?.pause()
+            player = nil
+        }
     }
 }
 

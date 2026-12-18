@@ -79,7 +79,17 @@ final class SpotifyPodcastStore: ObservableObject {
     }
 
     func search(_ query: String, offset: Int) async throws -> SpotifyPodcastPage<SpotifyPodcastShow> {
-        try await engine.searchPodcastShows(query, offset: offset)
+        let matches = offset == 0 ? (feed?.shows ?? []).filter { SpotifyPublicPodcasts.matches($0, query: query) } : []
+        do {
+            let page = try await engine.searchPodcastShows(query, offset: offset)
+            var ids = Set<String>()
+            return SpotifyPodcastPage(items: (page.items + matches).filter { ids.insert($0.id).inserted },
+                                      nextOffset: page.nextOffset)
+        } catch {
+            try Task.checkCancellation()
+            guard !matches.isEmpty else { throw error }
+            return SpotifyPodcastPage(items: matches, nextOffset: nil)
+        }
     }
 
     func episodes(for show: SpotifyPodcastShow, offset: Int) async throws -> SpotifyPodcastPage<SpotifyPodcastEpisode> {

@@ -1,0 +1,199 @@
+import Foundation
+
+struct SpotifyPublicPodcasts {
+    let session: URLSession
+
+    func discovery() async throws -> SpotifyPodcastFeed {
+        async let shows = chart("top-podcasts")
+        async let episodes = chartEpisodes()
+        async let vietnamese = vietnameseDiscovery()
+        let local = await vietnamese
+        let allEpisodes = local.episodes + (await episodes)
+        let allShows = local.shows + (await shows).compactMap(Self.chartShow) + allEpisodes.compactMap(\.show)
+        try Task.checkCancellation()
+        var showIDs = Set<String>()
+        var episodeIDs = Set<String>()
+        let feed = SpotifyPodcastFeed(shows: allShows.filter { showIDs.insert($0.id).inserted },
+                                      episodes: allEpisodes.filter { episodeIDs.insert($0.id).inserted })
+        guard !feed.shows.isEmpty || !feed.episodes.isEmpty else { throw URLError(.resourceUnavailable) }
+        return feed
+    }
+
+    private func vietnameseDiscovery() async -> SpotifyPodcastFeed {
+        let vietnameseShows = [
+            SpotifyPodcastShow(id: "39GCuBVNprJymsZifdwmjg", title: "Have A Sip", publisher: "Vietcetera", artwork: nil),
+            SpotifyPodcastShow(id: "3vhBp6pPJEYgGfOXGU8ogu", title: "Tri Kỷ Cảm Xúc", publisher: "Tri Kỷ Cảm Xúc", artwork: nil),
+            SpotifyPodcastShow(id: "6vcyNclFEFyS2pVSKFEWJo", title: "Vì sao thế nhỉ!", publisher: "Vì sao thế nhỉ!", artwork: nil),
+            SpotifyPodcastShow(id: "5J2nTzOEHjr5lQd48cEr34", title: "Hêu Podcast", publisher: "Hêu Podcast", artwork: nil)
+        ]
+        let local = await withTaskGroup(of: (Int, SpotifyPodcastShow, SpotifyPodcastEpisode?).self) { group in
+            for (index, show) in vietnameseShows.enumerated() {
+                group.addTask {
+                    guard let page = try? await showPage(show) else { return (index, show, nil) }
+                    let latest: SpotifyPodcastEpisode?
+                    if let id = page.episodeIDs.first {
+                        latest = try? await episode(id, show: page.show)
+                    } else {
+                        latest = nil
+                    }
+                    return (index, page.show, latest)
+                }
+            }
+            var items: [(Int, SpotifyPodcastShow, SpotifyPodcastEpisode?)] = []
+            for await item in group { items.append(item) }
+            return items.sorted { $0.0 < $1.0 }
+        }
+        return SpotifyPodcastFeed(shows: local.filter { $0.1.artwork != nil || $0.2 != nil }.map { $0.1 },
+                                  episodes: local.compactMap { $0.2 })
+    }
+
+    func showPage(_ show: SpotifyPodcastShow) async throws -> (show: SpotifyPodcastShow, episodeIDs: [String]) {
+        let html = try await html(at: show.url)
+        let entity = Self.entity(in: html, uri: "spotify:show:\(show.id)")
+        guard let details = entity.flatMap({ SpotifyPodcastPayload.show($0) }) ?? Self.showMetadata(in: html, id: show.id) else {
+            throw URLError(.cannotParseResponse)
+        }
+        return (details, Self.episodeIDs(in: html))
+    }
+
+    func episodes(for show: SpotifyPodcastShow, limit: Int, offset: Int) async throws -> SpotifyPodcastPage<SpotifyPodcastEpisode> {
+        let page = try await showPage(show)
+        if !page.episodeIDs.isEmpty, offset >= page.episodeIDs.count { throw URLError(.resourceUnavailable) }
+        let ids = Array(page.episodeIDs.dropFirst(offset).prefix(limit))
+        let result = await loadEpisodes(ids, show: page.show)
+        try Task.checkCancellation()
+        if !ids.isEmpty, result.isEmpty { throw URLError(.cannotLoadFromNetwork) }
+        let end = offset + ids.count
+        return SpotifyPodcastPage(items: result, nextOffset: end < page.episodeIDs.count ? end : nil)
+    }
+
+    static func showID(from query: String) -> String? {
+        if query.hasPrefix("spotify:show:") { return SpotifyPodcastPayload.id(query, type: "show") }
+        guard let url = URL(string: query), url.scheme == "https", url.host == "open.spotify.com",
+              let showIndex = url.pathComponents.firstIndex(of: "show"),
+              url.pathComponents.indices.contains(showIndex + 1) else { return nil }
+        return SpotifyPodcastPayload.id(url.pathComponents[showIndex + 1], type: "show")
+    }
+
+    static func matches(_ show: SpotifyPodcastShow, query: String) -> Bool {
+        [show.title, show.publisher].contains { $0.range(of: query, options: [.caseInsensitive, .diacriticInsensitive]) != nil }
+    }
+
+    static func entity(in html: String, uri: String) -> [String: Any]? {
+        guard let encoded = capture(#"<script id="initialState"[^>]*>\s*([A-Za-z0-9+/=]+)\s*</script>"#, in: html).first,
+              let data = Data(base64Encoded: encoded), let root = JsonSafe.parseObject(data) else { return nil }
+        let entities = JsonSafe.dict(root["entities"])
+        return JsonSafe.dict(JsonSafe.dict(entities?["items"])?[uri])
+    }
+
+    private static func showMetadata(in html: String, id: String) -> SpotifyPodcastShow? {
+        let scripts = capture(#"(?s)<script type="application/ld\+json">\s*(.*?)\s*</script>"#, in: html)
+        for script in scripts {
+            guard let row = JsonSafe.parseObject(Data(script.utf8)), JsonSafe.string(row["@type"]) == "PodcastSeries",
+                  let url = JsonSafe.string(row["url"]), showID(from: url) == id,
+                  let title = JsonSafe.string(row["name"]), !title.isEmpty else { continue }
+            return SpotifyPodcastShow(id: id, title: title, publisher: JsonSafe.string(row["publisher"]) ?? "",
+                                      artwork: ArtworkURL.remote(JsonSafe.string(row["image"]))?.absoluteString,
+                                      description: JsonSafe.string(row["description"]) ?? "")
+        }
+        return nil
+    }
+
+    static func episodeIDs(in html: String) -> [String] {
+        var seen = Set<String>()
+        return capture(#"href="(?:https://open\.spotify\.com)?/(?:intl-[a-z-]+/)?episode/([A-Za-z0-9]{22})(?:[?][^"]*)?""#, in: html)
+            .filter { seen.insert($0).inserted }
+    }
+
+    private static func capture(_ pattern: String, in input: String) -> [String] {
+        guard let regex = try? NSRegularExpression(pattern: pattern) else { return [] }
+        return regex.matches(in: input, range: NSRange(input.startIndex..., in: input)).compactMap { match in
+            Range(match.range(at: 1), in: input).map { String(input[$0]) }
+        }
+    }
+
+    private func chart(_ name: String) async -> [[String: Any]] {
+        let region = Locale.current.region?.identifier.lowercased() ?? "vn"
+        for market in region == "us" ? ["us"] : [region, "us"] {
+            let url = URL(string: "https://podcastcharts.byspotify.com/api/charts/\(name)?region=\(market)")!
+            guard !Task.isCancelled else { return [] }
+            if let data = try? await fetch(url),
+               let rows = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]],
+               !rows.isEmpty { return rows }
+        }
+        return []
+    }
+
+    private static func chartShow(_ row: [String: Any]) -> SpotifyPodcastShow? {
+        guard let id = SpotifyPodcastPayload.id(JsonSafe.string(row["showUri"]), type: "show"),
+              let title = JsonSafe.string(row["showName"]) else { return nil }
+        return SpotifyPodcastShow(id: id, title: title, publisher: JsonSafe.string(row["showPublisher"]) ?? "",
+                                  artwork: ArtworkURL.remote(JsonSafe.string(row["showImageUrl"]))?.absoluteString,
+                                  description: JsonSafe.string(row["showDescription"]) ?? "")
+    }
+
+    private static func chartEpisode(_ row: [String: Any]) -> SpotifyPodcastEpisode? {
+        guard let id = SpotifyPodcastPayload.id(JsonSafe.string(row["episodeUri"]), type: "episode"),
+              let title = JsonSafe.string(row["episodeName"]) else { return nil }
+        let show = chartShow(row)
+        return SpotifyPodcastEpisode(id: id, title: title, description: JsonSafe.string(row["episodeDescription"]) ?? "",
+                                     artwork: ArtworkURL.remote(JsonSafe.string(row["episodeImageUrl"]))?.absoluteString ?? show?.artwork,
+                                     durationMs: 0, releaseDate: "", explicit: false, show: show)
+    }
+
+    private func chartEpisodes() async -> [SpotifyPodcastEpisode] {
+        let rows = await chart("top-episodes")
+        let featured = await enrich(Array(rows.prefix(6)))
+        return featured + rows.dropFirst(6).prefix(10).compactMap(Self.chartEpisode)
+    }
+
+    private func enrich(_ rows: [[String: Any]]) async -> [SpotifyPodcastEpisode] {
+        await withTaskGroup(of: (Int, SpotifyPodcastEpisode).self) { group in
+            let candidates = rows.compactMap(Self.chartEpisode)
+            for (index, candidate) in candidates.enumerated() {
+                group.addTask { (index, (try? await episode(candidate.id, show: candidate.show)) ?? candidate) }
+            }
+            var episodes: [(Int, SpotifyPodcastEpisode)] = []
+            for await item in group { episodes.append(item) }
+            return episodes.sorted { $0.0 < $1.0 }.map { $0.1 }
+        }
+    }
+
+    private func loadEpisodes(_ ids: [String], show: SpotifyPodcastShow) async -> [SpotifyPodcastEpisode] {
+        await withTaskGroup(of: (Int, SpotifyPodcastEpisode?).self) { group in
+            for (index, id) in ids.enumerated() {
+                group.addTask { (index, try? await episode(id, show: show)) }
+            }
+            var episodes: [(Int, SpotifyPodcastEpisode?)] = []
+            for await item in group { episodes.append(item) }
+            return episodes.sorted { $0.0 < $1.0 }.compactMap { $0.1 }
+        }
+    }
+
+    private func episode(_ id: String, show: SpotifyPodcastShow?) async throws -> SpotifyPodcastEpisode {
+        let url = URL(string: "https://open.spotify.com/episode/\(id)")!
+        let html = try await html(at: url)
+        guard let entity = Self.entity(in: html, uri: "spotify:episode:\(id)"),
+              let episode = SpotifyPodcastPayload.episode(entity, show: show) else {
+            throw URLError(.cannotParseResponse)
+        }
+        return episode
+    }
+
+    private func html(at url: URL) async throws -> String {
+        let data = try await fetch(url)
+        guard let html = String(data: data, encoding: .utf8) else { throw URLError(.cannotDecodeContentData) }
+        return html
+    }
+
+    private func fetch(_ url: URL) async throws -> Data {
+        var request = URLRequest(url: url, timeoutInterval: 8)
+        request.httpShouldHandleCookies = false
+        request.setValue("Mozilla/5.0", forHTTPHeaderField: "User-Agent")
+        let (data, response) = try await session.data(for: request)
+        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+            throw URLError(.badServerResponse)
+        }
+        return data
+    }
+}
