@@ -90,8 +90,44 @@ struct HomeScreen: View {
     @ObservedObject var store: PlayerStore
 
     var body: some View {
-        GeometryReader { bounds in
-            homeContent(width: bounds.size.width)
+        VStack(spacing: 5) {
+            if store.platform == .SPOTIFY { spotifyFilters }
+            switch store.platform == .SPOTIFY ? store.selectedSpotifyFilter : "" {
+            case "Podcast", "Đang theo dõi":
+                SpotifyPodcastScreen(store: store, podcasts: store.spotifyPodcasts,
+                                     followingOnly: store.selectedSpotifyFilter == "Đang theo dõi")
+            default:
+                GeometryReader { bounds in
+                    homeContent(width: bounds.size.width)
+                }
+            }
+        }
+    }
+
+    private var spotifyFilters: some View {
+        let current = store.selectedSpotifyFilter
+        let podcastSelected = current == "Podcast" || current == "Đang theo dõi"
+        let filters = ["Tất cả", "Nhạc", "Playlist", "Podcast"]
+        return ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(filters, id: \.self) { filter in
+                    let selected = filter == "Podcast" ? podcastSelected : current == filter
+                    Button { store.selectSpotifyFilter(filter) } label: {
+                        Text(filter)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(selected ? AppColors.spotifyGreen : Color.primary)
+                            .padding(.horizontal, 12)
+                            .frame(minHeight: 44)
+                            .contentShape(Rectangle())
+                            .playerGlass(cornerRadius: 16, tint: selected ? AppColors.spotifyGreen.opacity(0.18) : nil,
+                                         interactive: true)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityAddTraits(selected ? .isSelected : [])
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 4)
         }
     }
 
@@ -142,24 +178,6 @@ struct HomeScreen: View {
                     }
                 } else {
                     let spHome = store.spotifyHome
-                    let filters = ["Tất cả", "Nhạc", "Playlist"]
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 8) {
-                            ForEach(filters, id: \.self) { f in
-                                let sel = store.selectedSpotifyFilter == f
-                                Button { store.selectSpotifyFilter(f) } label: {
-                                    Text(f)
-                                        .font(.system(size: 13, weight: sel ? .bold : .medium))
-                                        .foregroundColor(sel ? .black : AppColors.textSecondary)
-                                        .padding(.horizontal, 14)
-                                        .padding(.vertical, 7)
-                                        .background(Capsule().fill(sel ? AppColors.spotifyGreen : Color.white.opacity(0.08)))
-                                }
-                            }
-                        }
-                        .padding(.horizontal, 16)
-                    }
-
                     if store.loadingHome && spHome.shelves.isEmpty && spHome.recommendedTracks.isEmpty {
                         loadingSpinner(accent: AppColors.spotifyGreen)
                     }
@@ -752,8 +770,66 @@ struct CollectionDetailView: View {
     @State private var sharing = false
 
     var body: some View {
+        Group {
+            if detail.kind == "playlist" {
+                playlistDetail
+            } else {
+                standardDetail
+            }
+        }
+        .sheet(isPresented: $sharing) {
+            if let link = detail.playlistShareURL {
+                PlaylistShareSheet(content: PlaylistShareContent(detail: detail, link: link))
+            }
+        }
+    }
+
+    private var playlistDetail: some View {
+        let service = detail.platform == .SPOTIFY ? "Spotify" : "YouTube Music"
+        let subtitle = detail.subtitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        return PlaylistDetailPage(title: detail.title, subtitle: subtitle.isEmpty ? service : subtitle,
+                                  description: "", tracks: detail.tracks, loading: store.loadingCollection,
+                                  source: PlaylistArtworkSource(url: detail.thumb), onBack: store.closeCollection) { size in
+            AsyncArtworkView(urlString: detail.thumb, cornerRadius: 16, fallbackTint: AppColors.providerAccent(detail.platform))
+                .frame(width: size, height: size)
+        } controls: {
+            HStack {
+                if detail.playlistShareURL != nil {
+                    PlaylistIconButton(icon: "square.and.arrow.up", title: "Chia sẻ playlist") { sharing = true }
+                        .disabled(store.loadingCollection)
+                }
+                Spacer()
+                if !detail.tracks.isEmpty {
+                    PlaylistIconButton(icon: "play.fill", title: "Phát playlist") { store.playQueue(detail.tracks) }
+                }
+            }
+        } content: {
+            if store.loadingCollection && detail.tracks.isEmpty {
+                ProgressView().frame(maxWidth: .infinity)
+            } else if detail.tracks.isEmpty {
+                if let error = store.error {
+                    ErrorBannerView(message: error) {
+                        store.openCard(CardItem(title: detail.title, subtitle: detail.subtitle,
+                                                thumb: detail.thumb, kind: detail.kind, id: detail.id))
+                    }
+                    .padding(.horizontal, 18)
+                } else {
+                    Text("Danh sách phát chưa có bài hát.")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 18)
+                }
+            } else {
+                LazyVStack(spacing: 4) {
+                    LibraryTrackRows(store: store, tracks: detail.tracks)
+                }
+            }
+        }
+    }
+
+    private var standardDetail: some View {
         let accent = store.accentColor
-        VStack(spacing: 0) {
+        return VStack(spacing: 0) {
             HStack {
                 Button { store.closeCollection() } label: {
                     Image(systemName: "chevron.left")
@@ -766,14 +842,6 @@ struct CollectionDetailView: View {
                     .foregroundColor(.white)
                     .lineLimit(1)
                 Spacer()
-                if detail.playlistShareURL != nil {
-                    Button { sharing = true } label: {
-                        Image(systemName: "square.and.arrow.up")
-                            .frame(width: 44, height: 44)
-                            .accessibilityLabel("Chia sẻ playlist")
-                    }
-                    .disabled(store.loadingCollection)
-                }
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 6)
@@ -836,11 +904,6 @@ struct CollectionDetailView: View {
             }
         }
         .background(Color(hex: 0x090A0F))
-        .sheet(isPresented: $sharing) {
-            if let link = detail.playlistShareURL {
-                PlaylistShareSheet(content: PlaylistShareContent(detail: detail, link: link))
-            }
-        }
     }
 }
 

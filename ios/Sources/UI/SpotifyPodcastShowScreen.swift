@@ -1,0 +1,297 @@
+import SwiftUI
+
+struct SpotifyPodcastShowScreen: View {
+    private enum Section: String, CaseIterable, Identifiable {
+        case episodes = "Tập", about = "Giới thiệu", similar = "Tương tự"
+        var id: Self { self }
+    }
+
+    @ObservedObject var store: PlayerStore
+    let show: SpotifyPodcastShow
+    @ObservedObject var podcasts: SpotifyPodcastStore
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @FocusState private var searching: Bool
+    @State private var details: SpotifyPodcastShow?
+    @State private var palette: ArtworkPalette?
+    @State private var section: Section = .episodes
+    @State private var query = ""
+    @State private var episodes: [SpotifyPodcastEpisode] = []
+    @State private var nextOffset: Int? = 0
+    @State private var loadingEpisodes = false
+    @State private var episodeLoadFailed = false
+    @State private var ascending = false
+    @State private var related: [SpotifyPodcastShow]?
+    @State private var relatedFailed = false
+    @State private var relatedRetry = 0
+    @State private var selectedEpisode: SpotifyPodcastEpisode?
+    @State private var error: String?
+
+    private var currentShow: SpotifyPodcastShow { details ?? show }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack {
+                PlaylistIconButton(icon: "chevron.left", title: "Quay lại", action: store.closeCollection)
+                Spacer()
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 6)
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    searchBar
+                    showHeader
+                    showActions
+                    sectionBar
+                    switch section {
+                    case .episodes: episodeList
+                    case .about: aboutContent
+                    case .similar: relatedContent
+                    }
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 8)
+                .frame(maxWidth: 720)
+                .frame(maxWidth: .infinity)
+            }
+            .scrollDismissesKeyboard(.interactively)
+        }
+        .background(alignment: .top) {
+            let base = Color(hex: 0x12171E)
+            ZStack(alignment: .top) {
+                base
+                LinearGradient(colors: [palette?.primary ?? Color(hex: 0x353849), base],
+                               startPoint: .topLeading, endPoint: .bottomTrailing)
+                    .overlay {
+                        LinearGradient(colors: [.black.opacity(0.36), .clear], startPoint: .top, endPoint: .bottom)
+                    }
+                    .frame(height: 380)
+            }
+            .ignoresSafeArea()
+        }
+        .tint(AppColors.spotifyGreen)
+        .sheet(item: $selectedEpisode) { SpotifyPodcastPlayer(episode: $0) }
+        .libraryError($error)
+        .task(id: currentShow.artwork) {
+            let source = PlaylistArtworkSource(url: currentShow.artwork)
+            let result = await source.palette()
+            if !Task.isCancelled {
+                withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.23)) { palette = result }
+            }
+        }
+        .task(id: show.id) {
+            async let metadata = try? podcasts.showDetails(show)
+            await loadEpisodes()
+            details = await metadata
+        }
+        .task(id: podcasts.sessionID) {
+            if podcasts.followed == nil { await podcasts.refreshFollowing() }
+        }
+    }
+
+    private var searchBar: some View {
+        HStack(spacing: 9) {
+            Image(systemName: "magnifyingglass").accessibilityHidden(true)
+            TextField("Tìm tập trong chương trình", text: $query)
+                .focused($searching)
+                .submitLabel(.search)
+                .onSubmit { searching = false }
+                .onChange(of: query) { _ in section = .episodes }
+            if !query.isEmpty {
+                Button {
+                    query = ""
+                } label: {
+                    Image(systemName: "xmark.circle.fill").frame(width: 44, height: 44)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Xóa từ khóa")
+            }
+        }
+        .padding(.horizontal, 12)
+        .frame(minHeight: 46)
+        .playerGlass(cornerRadius: 15)
+    }
+
+    private var showHeader: some View {
+        let layout = dynamicTypeSize.isAccessibilitySize
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 10))
+            : AnyLayout(HStackLayout(alignment: .center, spacing: 15))
+        return layout {
+            AsyncArtworkView(urlString: currentShow.artwork, cornerRadius: 14, fallbackIcon: "mic")
+                .frame(width: 108, height: 108)
+            VStack(alignment: .leading, spacing: 5) {
+                Text(currentShow.title)
+                    .font(.system(.title, design: .rounded, weight: .bold))
+                    .accessibilityAddTraits(.isHeader)
+                if !currentShow.publisher.isEmpty {
+                    Text(currentShow.publisher).font(.subheadline).foregroundStyle(.secondary)
+                }
+                if let count = currentShow.totalEpisodes {
+                    Text("\(count) tập").font(.footnote).foregroundStyle(.secondary)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    private var showActions: some View {
+        HStack(spacing: 10) {
+            let followed = podcasts.isFollowing(show)
+            Button {
+                if podcasts.signedIn {
+                    Task {
+                        do { try await podcasts.setFollowing([currentShow], following: !followed) }
+                        catch { self.error = "Không thể cập nhật theo dõi trên Spotify." }
+                    }
+                } else {
+                    store.openLogin(.SPOTIFY)
+                }
+            } label: {
+                Label(followed ? "Đang theo dõi" : "Theo dõi", systemImage: followed ? "checkmark" : "plus")
+                    .font(.subheadline.weight(.semibold))
+                    .padding(.horizontal, 13)
+                    .frame(minHeight: 44)
+                    .playerGlass(cornerRadius: 16, tint: followed ? AppColors.spotifyGreen.opacity(0.19) : nil, interactive: true)
+            }
+            .buttonStyle(.plain)
+            .disabled(podcasts.saving)
+
+            Spacer(minLength: 0)
+            Menu {
+                Link(destination: currentShow.url) { Label("Mở trên Spotify", systemImage: "arrow.up.right") }
+                ShareLink(item: currentShow.url)
+            } label: {
+                Image(systemName: "ellipsis")
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
+                    .playerGlass(cornerRadius: 15, interactive: true)
+            }
+            .accessibilityLabel("Tùy chọn chương trình")
+        }
+    }
+
+    private var sectionBar: some View {
+        Picker("Mục chương trình", selection: $section) {
+            ForEach(Section.allCases) { item in Text(item.rawValue).tag(item) }
+        }
+        .pickerStyle(.segmented)
+    }
+
+    private var filteredEpisodes: [SpotifyPodcastEpisode] {
+        let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let matches = episodes.filter {
+            term.isEmpty || $0.title.localizedStandardContains(term) || $0.description.localizedStandardContains(term)
+        }
+        return ascending ? Array(matches.reversed()) : matches
+    }
+
+    @ViewBuilder
+    private var episodeList: some View {
+        Menu {
+            Button("Mới nhất") { ascending = false }
+            Button(nextOffset == nil ? "Cũ nhất" : "Cũ nhất trong các tập đã tải") { ascending = true }
+        } label: {
+            Label(ascending ? "Cũ nhất" : "Mới nhất", systemImage: "slider.horizontal.3")
+                .font(.subheadline.weight(.semibold))
+                .frame(minHeight: 44)
+        }
+        if !loadingEpisodes && !episodeLoadFailed && filteredEpisodes.isEmpty {
+            Text(episodes.isEmpty ? "Chương trình chưa có tập nào." : "Không tìm thấy trong các tập đã tải.")
+                .foregroundStyle(.secondary)
+        }
+        LazyVStack(spacing: 12) {
+            ForEach(filteredEpisodes) { episode in
+                SpotifyPodcastEpisodeCard(episode: episode, onPreview: { selectedEpisode = episode },
+                                          onSave: podcasts.signedIn ? { saveEpisode(episode) } : nil,
+                                          saved: podcasts.savedEpisodeIDs.contains(episode.id),
+                                          saving: podcasts.writingEpisodeIDs.contains(episode.id))
+            }
+        }
+        if loadingEpisodes {
+            ProgressView().frame(maxWidth: .infinity).padding(10)
+        } else if episodeLoadFailed {
+            ErrorBannerView(message: "Không thể tải tập podcast từ Spotify.") { Task { await loadEpisodes() } }
+        } else if nextOffset != nil {
+            Button("Tải thêm tập") { Task { await loadEpisodes() } }
+                .buttonStyle(.bordered)
+                .frame(maxWidth: .infinity)
+        }
+    }
+
+    private var aboutContent: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            if !currentShow.description.isEmpty {
+                Text(currentShow.description).textSelection(.enabled)
+            } else {
+                Text("Spotify chưa cung cấp mô tả cho chương trình này.").foregroundStyle(.secondary)
+            }
+            Link(destination: currentShow.url) {
+                Label("Xem trên Spotify", systemImage: "arrow.up.right")
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(15)
+        .background(Color(hex: 0x202832), in: RoundedRectangle(cornerRadius: 16))
+    }
+
+    private var relatedContent: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            if relatedFailed {
+                ErrorBannerView(message: "Không thể tìm thêm chương trình.") { relatedRetry += 1 }
+            } else if let related {
+                if related.isEmpty {
+                    Text("Chưa tìm thấy chương trình tương tự.").foregroundStyle(.secondary)
+                } else {
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 100), spacing: 12)], spacing: 15) {
+                        ForEach(related) { item in
+                            Button { store.openPodcastShow(item) } label: {
+                                SpotifyPodcastShowTile(show: item, checked: podcasts.isFollowing(item))
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+            } else {
+                ProgressView().frame(maxWidth: .infinity)
+            }
+        }
+        .task(id: relatedRetry) {
+            guard related == nil else { return }
+            relatedFailed = false
+            do {
+                let query = currentShow.publisher.isEmpty ? currentShow.title : currentShow.publisher
+                let page = try await podcasts.search(query, offset: 0)
+                guard !Task.isCancelled else { return }
+                var ids = Set([show.id])
+                related = page.items.filter { ids.insert($0.id).inserted }
+            } catch {
+                if !Task.isCancelled { relatedFailed = true }
+            }
+        }
+    }
+
+    private func loadEpisodes() async {
+        guard let offset = nextOffset, !loadingEpisodes else { return }
+        loadingEpisodes = true
+        episodeLoadFailed = false
+        defer { loadingEpisodes = false }
+        do {
+            let page = try await podcasts.episodes(for: currentShow, offset: offset)
+            guard !Task.isCancelled else { return }
+            var seen = Set(episodes.map(\.id))
+            episodes.append(contentsOf: page.items.filter { seen.insert($0.id).inserted })
+            nextOffset = page.nextOffset
+            await podcasts.refreshSavedEpisodes(page.items)
+        } catch {
+            if !Task.isCancelled { episodeLoadFailed = true }
+        }
+    }
+
+    private func saveEpisode(_ episode: SpotifyPodcastEpisode) {
+        Task {
+            do { try await podcasts.toggleSavedEpisode(episode) }
+            catch { self.error = "Không thể cập nhật tập đã lưu trên Spotify." }
+        }
+    }
+}

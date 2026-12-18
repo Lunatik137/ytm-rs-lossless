@@ -86,6 +86,10 @@ enum AppColors {
     static let textMuted = Color(hex: 0x6F7685)
     static let cardGlass = Color.white.opacity(0.06)
     static let borderSubtle = Color.white.opacity(0.09)
+
+    static func providerAccent(_ platform: PlatformMode) -> Color {
+        platform == .SPOTIFY ? spotifyGreen : ytmAccent
+    }
 }
 
 struct ArtworkPalette: Hashable {
@@ -170,6 +174,8 @@ struct ArtworkPalette: Hashable {
         let avgR = rSum / count
         let avgG = gSum / count
         let avgB = bSum / count
+        if bestSat < 0 { (bestR, bestG, bestB) = (avgR, avgG, avgB) }
+        if secSat < 0 { (secR, secG, secB) = (avgR, avgG, avgB) }
         let primary = Color(red: min(bestR * 0.65 + avgR * 0.2, 0.72), green: min(bestG * 0.65 + avgG * 0.2, 0.72), blue: min(bestB * 0.65 + avgB * 0.2, 0.72))
         let secondary = Color(red: min(secR * 0.55 + 0.06, 0.55), green: min(secG * 0.55 + 0.06, 0.55), blue: min(secB * 0.55 + 0.08, 0.62))
         let accent = Color(red: min(max(bestR, 0.28), 1.0), green: min(max(bestG, 0.24), 1.0), blue: min(max(bestB, 0.28), 1.0))
@@ -345,6 +351,7 @@ struct AsyncArtworkView: View {
     var cornerRadius: CGFloat = 10
     var fallbackIcon: String = "music.note"
     var fallbackURLString: String? = nil
+    var fallbackTint: Color? = nil
     @Environment(\.displayScale) private var displayScale
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.artworkRefreshGeneration) private var refreshGeneration
@@ -361,7 +368,7 @@ struct AsyncArtworkView: View {
                 if let loaded, loaded.urls == urls {
                     Image(uiImage: loaded.image).resizable().scaledToFill()
                 } else {
-                    placeholder
+                    placeholder(size: min(bounds.size.width, bounds.size.height))
                 }
             }
             .frame(width: bounds.size.width, height: bounds.size.height)
@@ -377,11 +384,17 @@ struct AsyncArtworkView: View {
         .accessibilityHidden(true)
     }
 
-    private var placeholder: some View {
+    private func placeholder(size: CGFloat) -> some View {
         ZStack {
             Color.white.opacity(0.08)
-            Image(systemName: fallbackIcon)
-                .foregroundColor(AppColors.textSecondary)
+            if let fallbackTint {
+                Image(systemName: fallbackIcon)
+                    .font(.system(size: max(1, size * 0.36), weight: .medium))
+                    .foregroundStyle(fallbackTint)
+            } else {
+                Image(systemName: fallbackIcon)
+                    .foregroundColor(AppColors.textSecondary)
+            }
         }
     }
 

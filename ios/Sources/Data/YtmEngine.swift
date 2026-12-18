@@ -270,6 +270,52 @@ final class YtmEngine {
         return text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : text
     }
 
+    func subscribedArtists() async throws -> [CardItem] {
+        guard isSignedIn else { throw URLError(.userAuthenticationRequired) }
+        try Task.checkCancellation()
+        let libraryBody = ["browseId": "FEmusic_library_corpus_artists"]
+        let response = try await callWebRemix("browse", body: libraryBody)
+        var page = try parseSubscribedArtistsPage(response)
+        var cursors = Set<String>()
+        var ids = Set<String>()
+        var artists: [CardItem] = []
+        while true {
+            try Task.checkCancellation()
+            artists.append(contentsOf: page.artists.filter { ids.insert($0.id).inserted })
+            guard let cursor = page.continuation else { return artists }
+            guard cursors.insert(cursor).inserted else { throw URLError(.badServerResponse) }
+            do {
+                let response = try await callWebRemix("browse", body: ["continuation": cursor])
+                page = try parseSubscribedArtistsPage(response, isContinuation: true)
+            } catch {
+                try Task.checkCancellation()
+                let response = try await callWebRemix("browse", body: libraryBody, continuation: cursor)
+                page = try parseSubscribedArtistsPage(response, isContinuation: true)
+            }
+        }
+    }
+
+    func parseSubscribedArtistsPage(_ response: [String: Any], isContinuation: Bool = false) throws -> ArtistSearchPage {
+        if !isContinuation, let contents = JsonSafe.dict(response["contents"]), !contents.isEmpty {
+            return parseArtistPage(contents, includeSubscribedChannels: true)
+        }
+        if isContinuation {
+            if let shelf = JsonSafe.dict(JsonSafe.dict(response["continuationContents"])?["musicShelfContinuation"]) {
+                return parseArtistPage(shelf, includeSubscribedChannels: true)
+            }
+            let actions = JsonSafe.dictArray(response["onResponseReceivedActions"])
+                + JsonSafe.dictArray(response["onResponseReceivedEndpoints"])
+            let appended = actions.compactMap { action in
+                let append = JsonSafe.dict(action["appendContinuationItemsAction"])
+                return JsonSafe.array(append?["continuationItems"])
+            }
+            if !appended.isEmpty {
+                return parseArtistPage(["items": appended.flatMap { $0 }], includeSubscribedChannels: true)
+            }
+        }
+        throw URLError(.badServerResponse)
+    }
+
     func library() async -> YtmLibraryResponse {
         guard isSignedIn else { return YtmLibraryResponse() }
         var liked: [TrackItem] = []
@@ -584,13 +630,18 @@ final class YtmEngine {
     // MARK: - JSON Recursive Parsers
 
     func parseArtistSearchPage(_ root: [String: Any]) -> ArtistSearchPage {
+        parseArtistPage(root, includeSubscribedChannels: false)
+    }
+
+    private func parseArtistPage(_ root: [String: Any], includeSubscribedChannels: Bool) -> ArtistSearchPage {
         var cards: [CardItem] = []
         var continuation: String?
 
         func visit(_ value: Any) {
             if let object = JsonSafe.dict(value) {
                 for key in ["musicResponsiveListItemRenderer", "musicTwoRowItemRenderer", "musicCardShelfRenderer"] {
-                    if let row = JsonSafe.dict(object[key]), let artist = parseArtistSearchCard(row) {
+                    if let row = JsonSafe.dict(object[key]),
+                       let artist = parseArtistCard(row, includeSubscribedChannels: includeSubscribedChannels) {
                         cards.append(artist)
                     }
                 }
@@ -599,7 +650,13 @@ final class YtmEngine {
                     let item = JsonSafe.dict(object["continuationItemRenderer"])
                     let endpoint = JsonSafe.dict(item?["continuationEndpoint"])
                     let command = JsonSafe.dict(endpoint?["continuationCommand"])
-                    continuation = JsonSafe.string(legacy?["continuation"]) ?? JsonSafe.string(command?["token"])
+                    let executor = JsonSafe.dict(endpoint?["commandExecutorCommand"])
+                    let browseCommand = JsonSafe.dictArray(executor?["commands"])
+                        .compactMap { JsonSafe.dict($0["continuationCommand"]) }
+                        .first { JsonSafe.string($0["request"]) == "CONTINUATION_REQUEST_TYPE_BROWSE" }
+                    continuation = JsonSafe.string(legacy?["continuation"])
+                        ?? JsonSafe.string(command?["token"])
+                        ?? JsonSafe.string(browseCommand?["token"])
                 }
                 for child in object.values { visit(child) }
             } else if let children = JsonSafe.array(value) {
@@ -612,7 +669,7 @@ final class YtmEngine {
         return ArtistSearchPage(artists: cards.filter { seen.insert($0.id).inserted }, continuation: continuation)
     }
 
-    private func parseArtistSearchCard(_ row: [String: Any]) -> CardItem? {
+    private func parseArtistCard(_ row: [String: Any], includeSubscribedChannels: Bool) -> CardItem? {
         let flex = JsonSafe.dictArray(row["flexColumns"])
         let titleColumn = JsonSafe.dict(flex.first?["musicResponsiveListItemFlexColumnRenderer"])
         let subtitleColumn = flex.dropFirst().first.flatMap { JsonSafe.dict($0["musicResponsiveListItemFlexColumnRenderer"]) }
@@ -628,7 +685,8 @@ final class YtmEngine {
             let configs = JsonSafe.dict(browse?["browseEndpointContextSupportedConfigs"])
             let music = JsonSafe.dict(configs?["browseEndpointContextMusicConfig"])
             let type = JsonSafe.string(music?["pageType"]).orEmpty
-            guard type.contains("ARTIST") || (type.isEmpty && id.hasPrefix("UC")) else { continue }
+            let subscribedChannel = includeSubscribedChannels && type == "MUSIC_PAGE_TYPE_USER_CHANNEL"
+            guard type.contains("ARTIST") || ((type.isEmpty || subscribedChannel) && id.hasPrefix("UC")) else { continue }
             return CardItem(title: title, subtitle: runsText(row["subtitle"] ?? subtitleColumn?["text"]),
                             thumb: lastThumb(row["thumbnail"] ?? row["thumbnailRenderer"]),
                             kind: "artist", id: id, round: true)

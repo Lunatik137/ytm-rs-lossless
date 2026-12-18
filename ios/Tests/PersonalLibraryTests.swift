@@ -50,6 +50,62 @@ final class PersonalLibraryTests: XCTestCase {
     }
 
     @MainActor
+    func testSyncedArtistsUseCurrentMetadataAndCanBeHiddenAndRestored() throws {
+        let file = temporaryFile()
+        defer { try? FileManager.default.removeItem(at: file.deletingLastPathComponent()) }
+        let library = PersonalLibrary(file: file)
+        let saved = SavedArtist(platform: .SPOTIFY, card: CardItem(title: "Old name", kind: "artist", id: "same"))
+        let spotify = SavedArtist(platform: .SPOTIFY, card: CardItem(title: "New name", kind: "artist", id: "same"))
+        let youtube = SavedArtist(platform: .YOUTUBE, card: CardItem(title: "Another artist", kind: "artist", id: "same"))
+        try library.addArtists([saved])
+
+        XCTAssertEqual(library.visibleArtists(including: [spotify, youtube]), [spotify, youtube])
+        try library.removeArtist(spotify, hideFromProvider: true)
+        let reopened = PersonalLibrary(file: file)
+        XCTAssertEqual(reopened.visibleArtists(including: [spotify, youtube]), [youtube])
+
+        try reopened.addArtists([spotify])
+        XCTAssertEqual(reopened.visibleArtists(including: [spotify, youtube]), [spotify, youtube])
+    }
+
+    @MainActor
+    func testRecentSortUsesOpeningHistoryWhileRecentlyAddedUsesCreationDate() throws {
+        let file = temporaryFile()
+        defer { try? FileManager.default.removeItem(at: file.deletingLastPathComponent()) }
+        let library = PersonalLibrary(file: file)
+        let old = PersonalPlaylist(title: "Old")
+        let newer = PersonalPlaylist(title: "Newer")
+        let pinned = SavedArtist(platform: .SPOTIFY, card: CardItem(title: "Pinned", kind: "artist", id: "artist"))
+        let oldEntry = LibraryEntry.playlist(old)
+        let newerEntry = LibraryEntry.playlist(newer)
+        let pinnedEntry = LibraryEntry.artist(pinned)
+        try library.savePlaylist(old, addedAt: Date(timeIntervalSince1970: 100))
+        try library.savePlaylist(newer, addedAt: Date(timeIntervalSince1970: 200))
+        try library.savePlaylist(old, addedAt: Date(timeIntervalSince1970: 300))
+        try library.recordOpening(oldEntry.id, at: Date(timeIntervalSince1970: 400))
+        try library.togglePin(pinnedEntry.id)
+
+        let reopened = PersonalLibrary(file: file)
+        let entries = [newerEntry, oldEntry, pinnedEntry]
+        XCTAssertEqual(reopened.orderedEntries(entries, by: .recent).map(\.id), [pinnedEntry.id, oldEntry.id, newerEntry.id])
+        XCTAssertEqual(reopened.orderedEntries(entries, by: .recentlyAdded).map(\.id), [pinnedEntry.id, newerEntry.id, oldEntry.id])
+    }
+
+    @MainActor
+    func testCreatorSortUsesProviderOwnerAndKeepsUnknownOwnersLast() {
+        let file = temporaryFile()
+        let library = PersonalLibrary(file: file)
+        let first = LibraryEntry.providerPlaylist(CardItem(title: "Zebra", subtitle: "Alice", id: "a"), .SPOTIFY)
+        let second = LibraryEntry.providerPlaylist(CardItem(title: "Bird", subtitle: "Zoe", id: "b"), .SPOTIFY)
+        let last = LibraryEntry.providerPlaylist(CardItem(title: "Ant", id: "c"), .YOUTUBE)
+        let entries = [last, second, first]
+
+        XCTAssertEqual(library.orderedEntries(entries, by: .creator).map(\.id), [first.id, second.id, last.id])
+        XCTAssertEqual(library.orderedEntries(entries, by: .alphabetical).map(\.id), [last.id, second.id, first.id])
+        XCTAssertEqual(library.orderedEntries(entries, by: .recentlyAdded).map(\.id), entries.map(\.id))
+    }
+
+    @MainActor
     func testSelectingPlaylistsDoesNotDuplicateProviderAliasesAndPersistsAcrossLaunches() throws {
         let file = temporaryFile()
         defer { try? FileManager.default.removeItem(at: file.deletingLastPathComponent()) }
@@ -80,11 +136,14 @@ final class PersonalLibraryTests: XCTestCase {
         try library.toggleTrack(track, in: draft.id)
         draft.title = "After"
         draft.description = "Description"
+        draft.cover = Data([1, 2, 3])
         try library.savePlaylist(draft)
 
-        XCTAssertEqual(library.playlists.first?.title, "After")
-        XCTAssertEqual(library.playlists.first?.description, "Description")
-        XCTAssertEqual(library.playlists.first?.tracks, [track])
+        let saved = PersonalLibrary(file: file).playlists.first
+        XCTAssertEqual(saved?.title, "After")
+        XCTAssertEqual(saved?.description, "Description")
+        XCTAssertEqual(saved?.cover, draft.cover)
+        XCTAssertEqual(saved?.tracks, [track])
     }
 
     @MainActor

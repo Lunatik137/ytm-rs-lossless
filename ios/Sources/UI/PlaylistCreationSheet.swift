@@ -108,12 +108,12 @@ struct PlaylistActionRow: View {
 
     var body: some View {
         Button(action: action) {
-            HStack(spacing: 14) {
+            HStack(spacing: 16) {
                 Image(systemName: icon)
-                    .font(.system(size: 18, weight: .medium))
-                    .foregroundStyle(Color(hex: 0xAEE7DC))
-                    .frame(width: 44, height: 44)
-                    .background(Color(hex: 0xAEE7DC).opacity(0.10), in: RoundedRectangle(cornerRadius: 13))
+                    .font(.title3.weight(.medium))
+                    .symbolRenderingMode(.monochrome)
+                    .foregroundStyle(.secondary)
+                    .frame(width: 30)
                     .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 4) {
                     Text(title).font(.headline)
@@ -122,12 +122,9 @@ struct PlaylistActionRow: View {
                     }
                 }
                 Spacer(minLength: 8)
-                Image(systemName: "chevron.right")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.secondary)
-                    .accessibilityHidden(true)
             }
-            .padding(.vertical, 6)
+            .padding(.vertical, 10)
+            .frame(minHeight: 48)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -135,17 +132,26 @@ struct PlaylistActionRow: View {
 }
 
 struct PlaylistActionSheet<Content: View>: View {
+    @State private var contentHeight: CGFloat = 240
     @ViewBuilder let content: () -> Content
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 7, content: content)
+                .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.horizontal, 20)
-                .padding(.vertical, 24)
+                .padding(.top, 20)
+                .padding(.bottom, 14)
+                .fixedSize(horizontal: false, vertical: true)
+                .onGeometryChange(for: CGFloat.self) { geometry in
+                    geometry.size.height.rounded(.up)
+                } action: { height in
+                    contentHeight = height
+                }
         }
         .playlistSheetBackground()
         .preferredColorScheme(.dark)
-        .presentationDetents([.medium, .large])
+        .presentationDetents([.height(contentHeight)])
         .presentationDragIndicator(.visible)
     }
 }

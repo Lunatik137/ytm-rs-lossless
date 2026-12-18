@@ -40,6 +40,25 @@ final class ArtistSearchTests: XCTestCase {
         XCTAssertNil(lastPage.continuation)
     }
 
+    func testSpotifyFollowedArtistsUsesTheNextCursorAndStopsAtNullNext() throws {
+        let engine = SpotifyEngine(session: .shared)
+        let items = [["id": "first", "name": "First"], ["id": "second", "name": "Second"]]
+        let first = try engine.parseFollowedArtistsPage(["artists": [
+            "items": items,
+            "next": "https://api.spotify.com/v1/me/following?type=artist&after=more",
+            "cursors": ["after": "second"]
+        ]])
+        let last = try engine.parseFollowedArtistsPage(["artists": [
+            "items": items,
+            "next": NSNull(),
+            "cursors": ["after": "second"]
+        ]])
+
+        XCTAssertEqual(first.artists.map(\.id), ["first", "second"])
+        XCTAssertEqual(first.continuation, "more")
+        XCTAssertNil(last.continuation)
+    }
+
     func testYouTubeArtistSearchKeepsTopResultAndAllUniqueArtists() {
         let engine = YtmEngine(session: .shared)
         let top: [String: Any] = ["musicCardShelfRenderer": [
@@ -86,6 +105,39 @@ final class ArtistSearchTests: XCTestCase {
 
         XCTAssertEqual(page.artists.map(\.id), ["UC_musician"])
         XCTAssertEqual(page.continuation, "following-page")
+    }
+
+    func testYouTubeSubscriptionsKeepsChannelsAndReadsWrappedBrowseContinuations() throws {
+        let engine = YtmEngine(session: .shared)
+        let channel: [String: Any] = ["musicResponsiveListItemRenderer": [
+            "flexColumns": [["musicResponsiveListItemFlexColumnRenderer": [
+                "text": ["runs": [["text": "Subscribed channel"]]]
+            ]]],
+            "navigationEndpoint": endpoint("UC_channel", type: "MUSIC_PAGE_TYPE_USER_CHANNEL")
+        ]]
+        let continuation: [String: Any] = ["continuationItemRenderer": [
+            "continuationEndpoint": ["commandExecutorCommand": ["commands": [
+                ["continuationCommand": ["request": "CONTINUATION_REQUEST_TYPE_BROWSE", "token": "more"]]
+            ]]]
+        ]]
+        let first = try engine.parseSubscribedArtistsPage(["contents": ["musicShelfRenderer": [
+            "contents": [channel, continuation]
+        ]]])
+        let last = try engine.parseSubscribedArtistsPage(["onResponseReceivedActions": [
+            ["appendContinuationItemsAction": ["continuationItems": [channel]]]
+        ]], isContinuation: true)
+        let legacy = try engine.parseSubscribedArtistsPage(["continuationContents": ["musicShelfContinuation": [
+            "contents": [channel],
+            "continuations": [["nextContinuationData": ["continuation": "legacy-next"]]]
+        ]]], isContinuation: true)
+
+        XCTAssertEqual(first.artists.map(\.id), ["UC_channel"])
+        XCTAssertEqual(first.continuation, "more")
+        XCTAssertEqual(last.artists.map(\.id), ["UC_channel"])
+        XCTAssertNil(last.continuation)
+        XCTAssertEqual(legacy.artists.map(\.id), ["UC_channel"])
+        XCTAssertEqual(legacy.continuation, "legacy-next")
+        XCTAssertThrowsError(try engine.parseSubscribedArtistsPage(["contents": [:]], isContinuation: true))
     }
 
     private func endpoint(_ id: String, type: String = "MUSIC_PAGE_TYPE_ARTIST") -> [String: Any] {
