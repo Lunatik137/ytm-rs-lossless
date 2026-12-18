@@ -222,13 +222,42 @@ final class YtmEngine {
     }
 
     func searchArtists(_ query: String, continuation: String? = nil) async throws -> ArtistSearchPage {
-        let body = ["query": query, "params": "EgWKAQIgAWoMEA4QChADEAQQCRAF"]
+        let filter = "EgWKAQIgAWoMEA4QChADEAQQCRAF"
         if let continuation {
-            let root = try await callWebRemix("search", body: body, continuation: continuation)
+            let root = try await callWebRemix("search", body: ["query": query, "params": filter], continuation: continuation)
             return parseArtistSearchPage(root)
         }
 
-        let filtered = try? await callWebRemix("search", body: body)
+        let page = try await firstArtistPage(query, filter: filter)
+        let hasLongerMatch = page.artists.contains {
+            $0.title.count > query.count && ArtistSearchPage.name($0.title, startsWith: query)
+        }
+        if query.count < 2 || hasLongerMatch {
+            return page
+        }
+        let hasExactMatch = page.artists.contains { $0.title.compare(query, options: [.caseInsensitive, .diacriticInsensitive]) == .orderedSame }
+        if hasExactMatch && query.count > 5 {
+            return page
+        }
+
+        guard let suggestions = try? await suggestions(query) else {
+            try Task.checkCancellation()
+            return page
+        }
+        var matches = suggestions.hits.filter {
+            $0.kind == "artist" && ArtistSearchPage.name($0.title, startsWith: query)
+        }
+        if matches.isEmpty, let completion = suggestions.suggestions.first(where: {
+            $0.text.count > query.count && ArtistSearchPage.name($0.text, startsWith: query)
+        }), let completedPage = try? await firstArtistPage(completion.text, filter: filter) {
+            matches = completedPage.artists.filter { ArtistSearchPage.name($0.title, startsWith: query) }
+        }
+        try Task.checkCancellation()
+        return ArtistSearchPage(artists: ArtistSearchPage.ranked(page.artists + matches, for: query), continuation: page.continuation)
+    }
+
+    private func firstArtistPage(_ query: String, filter: String) async throws -> ArtistSearchPage {
+        let filtered = try? await callWebRemix("search", body: ["query": query, "params": filter])
         try Task.checkCancellation()
         if let filtered {
             let page = parseArtistSearchPage(filtered)

@@ -2,6 +2,23 @@ import XCTest
 @testable import YtmRsLossless
 
 final class ArtistSearchTests: XCTestCase {
+    func testArtistRankingKeepsTheExactArtistAndTheLongerPrefixMatch() {
+        let unrelated = CardItem(title: "Other", kind: "artist", id: "other")
+        let exact = CardItem(title: "Yoa", kind: "artist", id: "yoa")
+        let completion = CardItem(title: "YOASOBI", kind: "artist", id: "yoasobi")
+
+        let ranked = ArtistSearchPage.ranked([unrelated, exact, completion, completion], for: "yoa")
+
+        XCTAssertEqual(ranked.map(\.id), ["yoa", "yoasobi", "other"])
+        XCTAssertTrue(ArtistSearchPage.name("Mỹ Tâm", startsWith: "my t"))
+    }
+
+    func testArtistRankingDoesNotTruncateMultiplePages() {
+        let artists = (0..<72).map { CardItem(title: "Artist \($0)", kind: "artist", id: String($0)) }
+
+        XCTAssertEqual(ArtistSearchPage.ranked(artists + artists, for: "").map(\.id), artists.map(\.id))
+    }
+
     func testSpotifyParsesWrappedArtistsAndKeepsPagingAfterAnInvalidRow() throws {
         let engine = SpotifyEngine(session: .shared)
         let first: [String: Any] = ["item": [

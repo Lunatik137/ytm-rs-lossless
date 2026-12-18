@@ -5,6 +5,36 @@ final class SpotifyPodcastTests: XCTestCase {
     private let showID = "1234567890123456789012"
     private let episodeID = "abcdefghijklmnopqrstuv"
 
+    func testPublicShowReadsServerStateAndDeduplicatesEpisodeLinks() throws {
+        let entity = ["uri": "spotify:show:\(showID)", "name": "Book club", "publisher": ["name": "Readers"]] as [String: Any]
+        let root = ["entities": ["items": ["spotify:show:\(showID)": entity]]]
+        let encoded = try JSONSerialization.data(withJSONObject: root).base64EncodedString()
+        let html = """
+        <script id="initialState" type="text/plain">\(encoded)</script>
+        <a href="/episode/\(episodeID)">First</a>
+        <a href="https://open.spotify.com/intl-vi/episode/\(episodeID)?si=share">Duplicate</a>
+        """
+        let raw = try XCTUnwrap(SpotifyPublicPodcasts.entity(in: html, uri: "spotify:show:\(showID)"))
+        XCTAssertEqual(SpotifyPodcastPayload.show(raw)?.publisher, "Readers")
+        XCTAssertEqual(SpotifyPublicPodcasts.episodeIDs(in: html), [episodeID])
+        XCTAssertEqual(SpotifyPublicPodcasts.showID(from: "https://open.spotify.com/intl-vi/show/\(showID)?si=share"), showID)
+        XCTAssertNil(SpotifyPublicPodcasts.showID(from: "https://example.com/show/\(showID)"))
+    }
+
+    func testPublicEpisodeReadsCreatorAndActualVideoPreview() throws {
+        let row: [String: Any] = [
+            "type": "PODCAST_EPISODE", "__typename": "Episode", "uri": "spotify:episode:\(episodeID)", "name": "A new episode",
+            "showOrAudiobook": ["data": ["uri": "spotify:show:\(showID)", "name": "Book club", "publisher": ["name": "Readers"]]],
+            "preview": ["video": ["url": "https://smart-preview-clips.spotifycdn.com/clip.mp4"]],
+            "contentRatingsV2": ["labels": ["EXPLICIT"]]
+        ]
+        let episode = try XCTUnwrap(SpotifyPodcastPayload.episode(row))
+        XCTAssertEqual(episode.show?.publisher, "Readers")
+        XCTAssertEqual(episode.previewURL?.path, "/clip.mp4")
+        XCTAssertTrue(episode.videoPreview)
+        XCTAssertTrue(episode.explicit)
+    }
+
     func testHomeReadsEpisodeAndItsShowWithoutDuplicatingEither() throws {
         let show: [String: Any] = [
             "__typename": "Podcast", "uri": "spotify:show:\(showID)", "name": "Book club",
@@ -52,6 +82,39 @@ final class SpotifyPodcastTests: XCTestCase {
 
         XCTAssertEqual(page.items.map(\.id), [showID])
         XCTAssertEqual(page.nextOffset, 2)
+    }
+
+    func testPodcastSearchReadsTheWebPlayerShowAndAdvertisedOffset() throws {
+        let show: [String: Any] = [
+            "__typename": "Podcast", "uri": "spotify:show:\(showID)", "name": "Học Giả",
+            "publisher": ["name": "Học Giả"],
+            "coverArt": ["sources": [["url": "https://i.scdn.co/image/cover"]]]
+        ]
+        let podcasts: [String: Any] = [
+            "items": [["__typename": "PodcastResponseWrapper", "data": show]],
+            "totalCount": 27,
+            "pagingInfo": ["nextOffset": 20]
+        ]
+        let response = ["data": ["searchV2": ["podcasts": podcasts]]]
+
+        let page = try SpotifyPodcastPayload.searchShows(response, offset: 10, limit: 10)
+
+        XCTAssertEqual(page.items.map(\.id), [showID])
+        XCTAssertEqual(page.items.first?.title, "Học Giả")
+        XCTAssertEqual(page.items.first?.publisher, "Học Giả")
+        XCTAssertEqual(page.items.first?.artwork, "https://i.scdn.co/image/cover")
+        XCTAssertEqual(page.nextOffset, 20)
+    }
+
+    func testPodcastSearchDistinguishesNoMatchesFromAMissingResultsPage() throws {
+        let podcasts: [String: Any] = ["items": [Any](), "totalCount": 0]
+        let response = ["data": ["searchV2": ["podcasts": podcasts]]]
+
+        let page = try SpotifyPodcastPayload.searchShows(response, offset: 0, limit: 10)
+
+        XCTAssertTrue(page.items.isEmpty)
+        XCTAssertNil(page.nextOffset)
+        XCTAssertThrowsError(try SpotifyPodcastPayload.searchShows(["data": ["searchV2": [:]]], offset: 0, limit: 10))
     }
 
     func testFollowedShowsReadsWebPlayerWrappersAndAdvancesPastOtherItems() throws {

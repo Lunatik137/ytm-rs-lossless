@@ -20,6 +20,9 @@ struct SpotifyPodcastEpisode: Identifiable, Hashable {
     let releaseDate: String
     let explicit: Bool
     let show: SpotifyPodcastShow?
+    var previewURL: URL?
+    var videoArtwork: String?
+    var videoPreview = false
 
     var url: URL { URL(string: "https://open.spotify.com/episode/\(id)")! }
     var embedURL: URL { URL(string: "https://open.spotify.com/embed/episode/\(id)")! }
@@ -62,21 +65,31 @@ enum SpotifyPodcastPayload {
     static func episode(_ raw: [String: Any], uri: String? = nil, show fallback: SpotifyPodcastShow? = nil) -> SpotifyPodcastEpisode? {
         let data = JsonSafe.dict(raw["data"]) ?? raw
         let type = JsonSafe.string(data["type"]) ?? JsonSafe.string(data["__typename"])
-        if let type, type.lowercased() != "episode" { return nil }
+        if let type, !["episode", "podcast_episode"].contains(type.lowercased()) { return nil }
         guard let id = id(uri ?? JsonSafe.string(raw["_uri"]) ?? JsonSafe.string(data["uri"]) ?? JsonSafe.string(data["id"]),
                           type: "episode"),
               let title = JsonSafe.string(data["name"]), !title.isEmpty else { return nil }
-        let series = JsonSafe.dict(data["show"]) ?? JsonSafe.dict(data["podcastV2"])
+        let series = JsonSafe.dict(data["showOrAudiobook"]) ?? JsonSafe.dict(data["show"]) ?? JsonSafe.dict(data["podcastV2"])
         let parent = series.flatMap { show($0) } ?? fallback
         let date = JsonSafe.string(data["release_date"])
             ?? JsonSafe.string(JsonSafe.dict(data["releaseDate"])?["isoString"]) ?? ""
         let duration = JsonSafe.int(data["duration_ms"])
             ?? JsonSafe.int(JsonSafe.dict(data["duration"])?["totalMilliseconds"]) ?? 0
+        let ratings = JsonSafe.array(JsonSafe.dict(data["contentRatingsV2"])?["labels"]) ?? []
         let explicit = JsonSafe.bool(data["explicit"])
-            ?? (JsonSafe.string(JsonSafe.dict(data["contentRating"])?["label"]) == "EXPLICIT")
+            ?? (JsonSafe.string(JsonSafe.dict(data["contentRating"])?["label"]) == "EXPLICIT"
+                || ratings.contains { JsonSafe.string($0) == "EXPLICIT" })
+        let preview = JsonSafe.dict(data["preview"])
+        let video = ArtworkURL.remote(JsonSafe.string(JsonSafe.dict(preview?["video"])?["url"]))
+        let audio = ArtworkURL.remote(JsonSafe.string(JsonSafe.dict(preview?["audio"])?["url"])
+                                     ?? JsonSafe.string(data["audio_preview_url"]))
+        let thumbnail = JsonSafe.dict(JsonSafe.dict(data["videoPreviewThumbnail"])?["imagePreview"])
+        let videoArtwork = JsonSafe.dictArray(JsonSafe.dict(thumbnail?["data"])?["sources"]).last
+            .flatMap { ArtworkURL.remote(JsonSafe.string($0["url"]))?.absoluteString }
         return SpotifyPodcastEpisode(id: id, title: title, description: JsonSafe.string(data["description"]) ?? "",
                                      artwork: artwork(data) ?? parent?.artwork, durationMs: duration,
-                                     releaseDate: String(date.prefix(10)), explicit: explicit, show: parent)
+                                     releaseDate: String(date.prefix(10)), explicit: explicit, show: parent,
+                                     previewURL: video ?? audio, videoArtwork: videoArtwork, videoPreview: video != nil)
     }
 
     static func home(_ response: [String: Any]) throws -> SpotifyPodcastFeed {
@@ -113,6 +126,11 @@ enum SpotifyPodcastPayload {
             guard let nextOffset, nextOffset > offset else { throw URLError(.badServerResponse) }
         }
         return SpotifyPodcastPage(items: items.compactMap { JsonSafe.dict($0) }.compactMap(parse), nextOffset: nextOffset)
+    }
+
+    static func searchShows(_ response: [String: Any], offset: Int, limit: Int) throws -> SpotifyPodcastPage<SpotifyPodcastShow> {
+        let search = JsonSafe.dict(JsonSafe.dict(response["data"])?["searchV2"])
+        return try desktopPage(JsonSafe.dict(search?["podcasts"]), offset: offset, limit: limit) { show($0) }
     }
 
     static func followedShows(_ response: [String: Any], offset: Int) throws -> SpotifyPodcastPage<SpotifyPodcastShow> {
@@ -152,6 +170,8 @@ enum SpotifyPodcastPayload {
     private static func artwork(_ data: [String: Any]) -> String? {
         let sources = JsonSafe.dictArray(data["images"])
             + JsonSafe.dictArray(JsonSafe.dict(data["coverArt"])?["sources"])
-        return sources.compactMap { ArtworkURL.remote(JsonSafe.string($0["url"]))?.absoluteString }.first
+        return sources.sorted {
+            (JsonSafe.int($0["width"]) ?? 0) > (JsonSafe.int($1["width"]) ?? 0)
+        }.lazy.compactMap { ArtworkURL.remote(JsonSafe.string($0["url"]))?.absoluteString }.first
     }
 }

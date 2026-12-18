@@ -7,7 +7,7 @@ struct LibraryCatalogPicker: View {
         let retry: Int
     }
 
-    let store: PlayerStore
+    @ObservedObject var store: PlayerStore
     @ObservedObject var library: PersonalLibrary
     let playlistID: UUID?
 
@@ -24,6 +24,7 @@ struct LibraryCatalogPicker: View {
     @State private var selected: [SavedArtist] = []
     @State private var artistSuggestions: [PlatformMode: [CardItem]] = [:]
     @State private var nextArtistPage: String?
+    @State private var discoveryIndex = 0
     @State private var loadedArtistPages = Set<String>()
     @State private var loadingMoreArtists = false
     @State private var artistPageTask: Task<Void, Never>?
@@ -32,6 +33,19 @@ struct LibraryCatalogPicker: View {
     private var term: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
     private var request: Request { Request(term: term, mode: mode, retry: retry) }
     private var ready: Bool { completedRequest == request }
+    private var discoveryQueries: [String] {
+        switch mode {
+        case .SPOTIFY:
+            return ["genre:v-pop", "genre:pop", "genre:k-pop", "genre:j-pop"]
+        case .YOUTUBE:
+            return ["nhạc việt", "Vietnamese pop", "K-pop", "J-pop"]
+        }
+    }
+    private var hasMoreArtists: Bool {
+        term.isEmpty ? discoveryIndex < discoveryQueries.count : nextArtistPage != nil
+    }
+    private var knownArtists: [CardItem] { suggestedArtists + (artistSuggestions[mode] ?? []) }
+
     private var suggestedArtists: [CardItem] {
         let shelves = mode == .SPOTIFY ? store.spotifyHome.shelves : store.ytmHome.shelves
         let saved = library.visibleArtists(including: store.syncedArtists)
@@ -178,6 +192,7 @@ struct LibraryCatalogPicker: View {
                     .accessibilityHidden(true)
                 TextField("Tìm nghệ sĩ", text: $query, prompt: Text("Tìm nghệ sĩ").foregroundColor(Color(hex: 0x4D5769)))
                     .focused($artistSearchFocused)
+                    .autocorrectionDisabled()
                     .submitLabel(.search)
                     .onSubmit { artistSearchFocused = false }
                 if !query.isEmpty {
@@ -264,17 +279,21 @@ struct LibraryCatalogPicker: View {
     }
 
     private var artistResults: some View {
-        let cards = term.isEmpty ? suggestedArtists + (artistSuggestions[mode] ?? []) : results.artists
-        var ids = Set<String>()
-        let artists = cards.filter { !$0.id.isEmpty && ids.insert($0.id).inserted }
-            .map { SavedArtist(platform: mode, card: $0) }
+        let local = term.isEmpty ? knownArtists : knownArtists.filter {
+            ArtistSearchPage.name($0.title, startsWith: term)
+        }
+        let remote = ready ? results.artists : []
+        let cards = term.isEmpty ? local + remote : remote + local
+        let artists = ArtistSearchPage.ranked(cards, for: term).map { SavedArtist(platform: mode, card: $0) }
         let columns = Array(repeating: GridItem(.flexible(), spacing: 16, alignment: .top),
                             count: dynamicTypeSize.isAccessibilitySize ? 2 : 3)
         let savedIDs = Set(library.visibleArtists(including: store.syncedArtists).map(\.id))
         let selectedIDs = Set(selected.map(\.id))
         return LazyVStack {
             if artists.isEmpty {
-                message(term.isEmpty ? "Nhập tên để tìm nghệ sĩ muốn lưu." : "Không tìm thấy nghệ sĩ.")
+                if !hasMoreArtists {
+                    message(term.isEmpty ? "Nhập tên để tìm nghệ sĩ muốn lưu." : "Không tìm thấy nghệ sĩ.")
+                }
             } else {
                 LazyVGrid(columns: columns, spacing: 25) {
                     ForEach(artists) { artist in
@@ -283,9 +302,11 @@ struct LibraryCatalogPicker: View {
                 }
                 .padding(.horizontal, 18)
             }
-            if !term.isEmpty, let nextArtistPage {
+            if ready && hasMoreArtists {
+                let page = nextArtistPage
+                let index = discoveryIndex
                 Button {
-                    loadMoreArtists(after: nextArtistPage)
+                    loadMoreArtists(after: page, discoveryIndex: index)
                 } label: {
                     if loadingMoreArtists {
                         ProgressView().padding(8)
@@ -294,7 +315,7 @@ struct LibraryCatalogPicker: View {
                     }
                 }
                 .disabled(loadingMoreArtists)
-                .task(id: nextArtistPage) { loadMoreArtists(after: nextArtistPage) }
+                .task(id: "\(index):\(page ?? "")") { loadMoreArtists(after: page, discoveryIndex: index) }
             }
         }
     }
@@ -406,9 +427,10 @@ struct LibraryCatalogPicker: View {
     }
 
     private func search(_ pending: Request) async {
-        guard pending == request else { return }
+        guard !Task.isCancelled, pending == request else { return }
         artistPageTask?.cancel()
         nextArtistPage = nil
+        discoveryIndex = 0
         loadedArtistPages.removeAll()
         loadingMoreArtists = false
         if pending.term.isEmpty {
@@ -439,23 +461,31 @@ struct LibraryCatalogPicker: View {
             }
         } catch {
             guard !Task.isCancelled, pending == request else { return }
-            searchFailed = true
+            let matches = playlistID == nil ? knownArtists.filter { ArtistSearchPage.name($0.title, startsWith: pending.term) } : []
+            results = SearchResponse(query: pending.term, artists: matches)
+            searchFailed = matches.isEmpty
             completedRequest = pending
         }
     }
 
-    private func loadMoreArtists(after token: String) {
-        guard ready, !loadingMoreArtists, token == nextArtistPage else { return }
+    private func loadMoreArtists(after token: String?, discoveryIndex index: Int) {
+        guard ready, hasMoreArtists, !loadingMoreArtists, token == nextArtistPage, index == discoveryIndex else { return }
         let pending = request
+        let isDiscovering = pending.term.isEmpty
+        let query = isDiscovering ? discoveryQueries[index] : pending.term
         loadingMoreArtists = true
         artistPageTask = Task {
             do {
-                let page = try await store.searchLibraryArtists(pending.term, on: pending.mode, continuation: token)
+                let page = try await store.searchLibraryArtists(query, on: pending.mode, continuation: token)
                 guard !Task.isCancelled, pending == request, completedRequest == pending else { return }
                 var ids = Set(results.artists.map(\.id))
                 results.artists.append(contentsOf: page.artists.filter { ids.insert($0.id).inserted })
-                loadedArtistPages.insert(token)
+                if let token { loadedArtistPages.insert(token) }
                 nextArtistPage = page.continuation.flatMap { loadedArtistPages.contains($0) ? nil : $0 }
+                if isDiscovering && nextArtistPage == nil {
+                    discoveryIndex += 1
+                    loadedArtistPages.removeAll()
+                }
                 loadingMoreArtists = false
             } catch {
                 guard !Task.isCancelled, pending == request, completedRequest == pending else { return }

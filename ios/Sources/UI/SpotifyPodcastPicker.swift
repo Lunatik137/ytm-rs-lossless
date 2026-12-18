@@ -4,6 +4,8 @@ struct SpotifyPodcastPicker: View {
     private struct Search: Equatable {
         let term: String
         let retry: Int
+
+        var canSearch: Bool { term.count >= 2 }
     }
 
     @ObservedObject var podcasts: SpotifyPodcastStore
@@ -24,43 +26,70 @@ struct SpotifyPodcastPicker: View {
 
     var body: some View {
         let search = request
-        return NavigationStack {
-            VStack(spacing: 8) {
-                HStack(spacing: 10) {
-                    Image(systemName: "magnifyingglass").accessibilityHidden(true)
-                    TextField("Tên podcast hoặc nhà phát hành", text: $query)
-                        .autocorrectionDisabled()
-                        .submitLabel(.search)
-                }
-                .padding(.horizontal, 13)
-                .frame(minHeight: 44)
-                .playerGlass(cornerRadius: 15)
-                .padding(.horizontal, 16)
-
-                ScrollView {
-                    pickerContent(search)
-                        .padding(16)
-                        .frame(maxWidth: 720)
-                        .frame(maxWidth: .infinity)
-                }
-                .scrollDismissesKeyboard(.interactively)
+        return VStack(alignment: .leading, spacing: 12) {
+            Button { dismiss() } label: {
+                Image(systemName: "xmark")
+                    .font(.body.weight(.semibold))
+                    .frame(width: 48, height: 44)
+                    .playerGlass(cornerRadius: 14, interactive: true)
             }
-            .padding(.top, 7)
-            .background(Color(hex: 0x131820).ignoresSafeArea())
-            .navigationTitle("Chọn podcast")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("Đóng") { dismiss() }.disabled(podcasts.saving)
-                }
-                if podcasts.signedIn {
-                    ToolbarItem(placement: .confirmationAction) {
-                        Button(selected.isEmpty ? "Theo dõi" : "Theo dõi (\(selected.count))") {
-                            Task { await followSelection() }
-                        }
-                        .disabled(selected.isEmpty || podcasts.saving)
+            .buttonStyle(.plain)
+            .accessibilityLabel("Đóng")
+            .disabled(podcasts.saving)
+            .padding(.horizontal, 18)
+
+            Text("Chọn podcast")
+                .font(.system(.largeTitle, design: .rounded, weight: .heavy))
+                .accessibilityAddTraits(.isHeader)
+                .padding(.horizontal, 18)
+
+            HStack(spacing: 10) {
+                Image(systemName: "magnifyingglass").accessibilityHidden(true)
+                TextField("Tên, nhà phát hành hoặc link Spotify", text: $query)
+                    .autocorrectionDisabled()
+                    .submitLabel(.search)
+                    .onSubmit { retry += 1 }
+                if !query.isEmpty {
+                    Button { query = "" } label: {
+                        Image(systemName: "xmark.circle.fill").frame(width: 40, height: 44)
                     }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Xóa tìm kiếm")
                 }
+            }
+            .padding(.horizontal, 14)
+            .frame(minHeight: 48)
+            .playerGlass(cornerRadius: 16)
+            .padding(.horizontal, 18)
+
+            ScrollView {
+                pickerContent(search)
+                    .padding(18)
+                    .frame(maxWidth: 720)
+                    .frame(maxWidth: .infinity)
+            }
+            .scrollDismissesKeyboard(.interactively)
+        }
+        .padding(.top, 8)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Color(hex: 0x131820).ignoresSafeArea())
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            if !selected.isEmpty {
+                Button {
+                    Task { await followSelection() }
+                } label: {
+                    Text("Theo dõi (\(selected.count))")
+                        .fontWeight(.bold)
+                        .padding(.horizontal, 24)
+                        .frame(minHeight: 46)
+                        .foregroundStyle(.black)
+                        .background(AppColors.spotifyGreen, in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .disabled(podcasts.saving)
+                .frame(maxWidth: .infinity)
+                .padding(10)
+                .background(.ultraThinMaterial)
             }
         }
         .interactiveDismissDisabled(podcasts.saving)
@@ -68,22 +97,30 @@ struct SpotifyPodcastPicker: View {
         .libraryError($error)
         .task(id: search) { await performSearch(search) }
         .task {
-            if podcasts.followed == nil { await podcasts.refreshFollowing() }
             if podcasts.feed == nil { await podcasts.refreshFeed() }
+            if podcasts.followed == nil { await podcasts.refreshFollowing() }
         }
     }
 
     @ViewBuilder
     private func pickerContent(_ search: Search) -> some View {
         let suggestions = podcasts.feed?.shows ?? []
-        let shows = search.term.isEmpty ? suggestions : results
-        if !search.term.isEmpty && completion != search {
+        let shows = search.canSearch ? results : suggestions
+        if search.canSearch && completion != search {
             ProgressView("Đang tìm podcast…").frame(maxWidth: .infinity)
-        } else if !search.term.isEmpty && searchFailed {
-            ErrorBannerView(message: "Không tìm được podcast từ Spotify.") { retry += 1 }
+        } else if search.canSearch && searchFailed {
+            ErrorBannerView(message: "Không thể tải kết quả tìm kiếm. Bạn có thể dán liên kết chương trình Spotify.") { retry += 1 }
+        } else if !search.term.isEmpty && !search.canSearch {
+            Text("Nhập ít nhất 2 ký tự để tìm podcast.")
+                .foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity)
         } else if shows.isEmpty {
             if search.term.isEmpty && podcasts.loadingFeed {
                 ProgressView().frame(maxWidth: .infinity)
+            } else if search.term.isEmpty && podcasts.feedFailed {
+                ErrorBannerView(message: "Không thể tải chương trình từ Spotify.") {
+                    Task { await podcasts.refreshFeed() }
+                }
             } else {
                 Text(search.term.isEmpty ? "Nhập tên để tìm chương trình." : "Không tìm thấy chương trình.")
                     .foregroundStyle(.secondary)
@@ -108,7 +145,7 @@ struct SpotifyPodcastPicker: View {
                     }
                 }
             }
-            if !search.term.isEmpty, let nextOffset {
+            if search.canSearch, let nextOffset {
                 Button {
                     Task { await loadNext(search, offset: nextOffset) }
                 } label: {
@@ -137,11 +174,13 @@ struct SpotifyPodcastPicker: View {
     }
 
     private func performSearch(_ search: Search) async {
+        guard !Task.isCancelled, search == request else { return }
+        completion = nil
         nextOffset = nil
         pageDownloading = false
         searchFailed = false
         results = []
-        guard !search.term.isEmpty else { return }
+        guard search.canSearch else { return }
         do {
             try await Task.sleep(nanoseconds: 280_000_000)
             let page = try await podcasts.search(search.term, offset: 0)
@@ -158,7 +197,7 @@ struct SpotifyPodcastPicker: View {
     }
 
     private func loadNext(_ search: Search, offset: Int) async {
-        guard !pageDownloading else { return }
+        guard search == request, completion == search, nextOffset == offset, !pageDownloading else { return }
         pageDownloading = true
         defer { if search == request { pageDownloading = false } }
         do {
