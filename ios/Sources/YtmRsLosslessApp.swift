@@ -96,12 +96,13 @@ struct RootView: View {
         VStack(spacing: 0) {
             VStack(spacing: 0) {
                 VStack(spacing: 0) {
-                    if store.tab != .SEARCH || !store.searchActive {
+                    if !showsArtworkDetail && (store.tab != .SEARCH || !store.searchActive) {
                         TopPlatformHeader(store: store)
                             .transition(.opacity)
                     }
                 }
                 .animation(pageAnimation, value: store.searchActive)
+                .animation(pageAnimation, value: showsArtworkDetail)
                 screenContent
             }
             .opacity(hasAppeared || reduceMotion ? 1 : 0)
@@ -187,8 +188,13 @@ struct RootView: View {
         reduceMotion ? nil : .easeInOut(duration: 0.28)
     }
 
+    private var showsArtworkDetail: Bool {
+        store.personalPlaylistID != nil || store.collectionDetail?.kind == "playlist" || store.podcastShow != nil
+    }
+
     private var screenContent: some View {
-        ZStack {
+        let showsDetail = store.collectionDetail != nil || store.personalPlaylistID != nil || store.podcastShow != nil
+        return ZStack {
             ZStack {
                 ForEach(MainTab.allCases, id: \.self) { tab in
                     let selected = tab == store.tab
@@ -207,10 +213,20 @@ struct RootView: View {
             .onChange(of: store.tab) { _ = visitedTabs.insert($0) }
             .id(store.platform)
             .transition(.opacity)
-            .allowsHitTesting(store.collectionDetail == nil)
-            .accessibilityHidden(store.collectionDetail != nil)
+            .allowsHitTesting(!showsDetail)
+            .accessibilityHidden(showsDetail)
 
-            if let detail = store.collectionDetail {
+            if let show = store.podcastShow {
+                SpotifyPodcastShowScreen(store: store, show: show, podcasts: store.spotifyPodcasts)
+                    .id(show.id)
+                    .transition(reduceMotion ? .identity : .move(edge: .trailing))
+                    .zIndex(1)
+            } else if let id = store.personalPlaylistID {
+                PersonalPlaylistView(store: store, library: store.personalLibrary, playlistID: id)
+                    .id(id)
+                    .transition(reduceMotion ? .identity : .move(edge: .trailing))
+                    .zIndex(1)
+            } else if let detail = store.collectionDetail {
                 CollectionDetailView(store: store, detail: detail)
                     .transition(reduceMotion ? .identity : .move(edge: .trailing))
                     .zIndex(1)
@@ -220,7 +236,7 @@ struct RootView: View {
         .contentShape(Rectangle())
         .clipped()
         .animation(pageAnimation, value: store.platform)
-        .animation(pageAnimation, value: store.collectionDetail != nil)
+        .animation(pageAnimation, value: showsDetail)
     }
 
     @ViewBuilder

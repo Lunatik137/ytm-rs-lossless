@@ -262,7 +262,7 @@ struct LibraryCatalogPicker: View {
             .map { SavedArtist(platform: mode, card: $0) }
         let columns = Array(repeating: GridItem(.flexible(), spacing: 16, alignment: .top),
                             count: dynamicTypeSize.isAccessibilitySize ? 2 : 3)
-        let savedIDs = Set(library.artists.map(\.id))
+        let savedIDs = Set(library.visibleArtists(including: store.syncedArtists).map(\.id))
         let selectedIDs = Set(selected.map(\.id))
         return VStack {
             if artists.isEmpty {

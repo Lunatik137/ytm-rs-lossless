@@ -257,7 +257,7 @@ final class LyricsEngine {
     private func requestJsonObject(_ urlStr: String) async -> [String: Any]? {
         guard let url = URL(string: urlStr) else { return nil }
         var req = URLRequest(url: url)
-        req.setValue("ytm-rs-lossless-ios/0.4.5", forHTTPHeaderField: "User-Agent")
+        req.setValue("ytm-rs-lossless-ios/0.4.6", forHTTPHeaderField: "User-Agent")
         guard let (data, resp) = try? await http.data(for: req),
               let code = (resp as? HTTPURLResponse)?.statusCode, (200...299).contains(code) else { return nil }
         return JsonSafe.parseObject(data)
@@ -266,7 +266,7 @@ final class LyricsEngine {
     private func requestJsonArray(_ urlStr: String) async -> [Any]? {
         guard let url = URL(string: urlStr) else { return nil }
         var req = URLRequest(url: url)
-        req.setValue("ytm-rs-lossless-ios/0.4.5", forHTTPHeaderField: "User-Agent")
+        req.setValue("ytm-rs-lossless-ios/0.4.6", forHTTPHeaderField: "User-Agent")
         guard let (data, resp) = try? await http.data(for: req),
               let code = (resp as? HTTPURLResponse)?.statusCode, (200...299).contains(code) else { return nil }
         return JsonSafe.parseArray(data)

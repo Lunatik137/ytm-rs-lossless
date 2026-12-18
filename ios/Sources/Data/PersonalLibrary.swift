@@ -54,6 +54,54 @@ enum LibraryEntryID: Codable, Hashable {
     }
 }
 
+enum LibraryEntry: Identifiable {
+    case playlist(PersonalPlaylist)
+    case providerPlaylist(CardItem, PlatformMode)
+    case artist(SavedArtist)
+
+    var id: LibraryEntryID {
+        switch self {
+        case .playlist(let playlist): return .playlist(playlist.id)
+        case .providerPlaylist(let card, let platform): return .providerPlaylist(card, on: platform)
+        case .artist(let artist): return .artist(artist.id)
+        }
+    }
+
+    var title: String {
+        switch self {
+        case .playlist(let playlist): return playlist.title
+        case .providerPlaylist(let card, _): return card.title
+        case .artist(let artist): return artist.card.title
+        }
+    }
+
+    var isArtist: Bool {
+        if case .artist = self { return true }
+        return false
+    }
+
+    var creator: String {
+        switch self {
+        case .playlist: return "Bạn"
+        case .providerPlaylist(let card, _): return card.subtitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        case .artist(let artist): return artist.card.title
+        }
+    }
+}
+
+enum LibrarySortOrder: String, CaseIterable {
+    case recent, recentlyAdded, alphabetical, creator
+
+    var title: String {
+        switch self {
+        case .recent: return "Gần đây"
+        case .recentlyAdded: return "Mới thêm gần đây"
+        case .alphabetical: return "Thứ tự chữ cái"
+        case .creator: return "Người tạo"
+        }
+    }
+}
+
 extension UTType {
     static let spotubePlaylist = UTType(exportedAs: "com.ytmrs.lossless.playlist")
 }
@@ -80,11 +128,20 @@ struct PlaylistTransfer: Transferable {
 
 @MainActor
 final class PersonalLibrary: ObservableObject {
+    private struct EntryActivity: Codable {
+        var addedAt: Date?
+        var openedAt: Date?
+
+        var recentAt: Date { max(addedAt ?? .distantPast, openedAt ?? .distantPast) }
+    }
+
     private struct Contents: Codable {
         var playlists: [PersonalPlaylist] = []
         var artists: [SavedArtist] = []
         var pins: Set<LibraryEntryID>?
         var hiddenPlaylists: Set<LibraryEntryID>?
+        var hiddenArtists: Set<String>?
+        var activity: [LibraryEntryID: EntryActivity]?
     }
 
     @Published private var contents = Contents()
@@ -94,8 +151,45 @@ final class PersonalLibrary: ObservableObject {
     var playlists: [PersonalPlaylist] { contents.playlists }
     var artists: [SavedArtist] { contents.artists }
 
+    func visibleArtists(including providerArtists: [SavedArtist]) -> [SavedArtist] {
+        var seen = contents.hiddenArtists ?? []
+        return (providerArtists + artists).filter { seen.insert($0.id).inserted }
+    }
+
     func isPinned(_ item: LibraryEntryID) -> Bool {
         contents.pins?.contains(item) == true
+    }
+
+    func orderedEntries(_ entries: [LibraryEntry], by order: LibrarySortOrder) -> [LibraryEntry] {
+        entries.sorted { lhs, rhs in
+            let lhsPinned = isPinned(lhs.id)
+            let rhsPinned = isPinned(rhs.id)
+            if lhsPinned != rhsPinned { return lhsPinned }
+
+            let lhsActivity = contents.activity?[lhs.id]
+            let rhsActivity = contents.activity?[rhs.id]
+            switch order {
+            case .recent:
+                return (lhsActivity?.recentAt ?? .distantPast) > (rhsActivity?.recentAt ?? .distantPast)
+            case .recentlyAdded:
+                return (lhsActivity?.addedAt ?? .distantPast) > (rhsActivity?.addedAt ?? .distantPast)
+            case .alphabetical:
+                return lhs.title.localizedStandardCompare(rhs.title) == .orderedAscending
+            case .creator:
+                if lhs.creator.isEmpty != rhs.creator.isEmpty { return !lhs.creator.isEmpty }
+                let comparison = lhs.creator.localizedStandardCompare(rhs.creator)
+                if comparison != .orderedSame { return comparison == .orderedAscending }
+                return lhs.title.localizedStandardCompare(rhs.title) == .orderedAscending
+            }
+        }
+    }
+
+    func recordOpening(_ id: LibraryEntryID, at date: Date = .now) throws {
+        var updated = contents
+        var activity = updated.activity ?? [:]
+        activity[id, default: EntryActivity()].openedAt = date
+        updated.activity = activity
+        try save(updated)
     }
 
     func isHidden(_ playlist: LibraryEntryID) -> Bool {
@@ -117,7 +211,7 @@ final class PersonalLibrary: ObservableObject {
         }
     }
 
-    func savePlaylist(_ draft: PersonalPlaylist) throws {
+    func savePlaylist(_ draft: PersonalPlaylist, addedAt date: Date = .now) throws {
         var updated = contents
         if let index = updated.playlists.firstIndex(where: { $0.id == draft.id }) {
             updated.playlists[index].title = draft.title
@@ -125,6 +219,9 @@ final class PersonalLibrary: ObservableObject {
             updated.playlists[index].cover = draft.cover
         } else {
             updated.playlists.insert(draft, at: 0)
+            var activity = updated.activity ?? [:]
+            activity[.playlist(draft.id), default: EntryActivity()].addedAt = date
+            updated.activity = activity
         }
         try save(updated)
     }
@@ -141,6 +238,7 @@ final class PersonalLibrary: ObservableObject {
         var updated = contents
         updated.playlists.removeAll { $0.id == playlistID }
         updated.pins?.remove(.playlist(playlistID))
+        updated.activity?.removeValue(forKey: .playlist(playlistID))
         try save(updated)
     }
 
@@ -188,17 +286,30 @@ final class PersonalLibrary: ObservableObject {
         try setMembership(for: track, selected: selected)
     }
 
-    func addArtists(_ artists: [SavedArtist]) throws {
+    func addArtists(_ artists: [SavedArtist], addedAt date: Date = .now) throws {
         var updated = contents
         var ids = Set(updated.artists.map(\.id))
-        updated.artists.insert(contentsOf: artists.filter { ids.insert($0.id).inserted }, at: 0)
+        let additions = artists.filter { ids.insert($0.id).inserted }
+        updated.artists.insert(contentsOf: additions, at: 0)
+        var activity = updated.activity ?? [:]
+        for artist in additions {
+            activity[.artist(artist.id), default: EntryActivity()].addedAt = date
+        }
+        updated.activity = activity
+        updated.hiddenArtists?.subtract(artists.map(\.id))
         try save(updated)
     }
 
-    func removeArtist(_ artist: SavedArtist) throws {
+    func removeArtist(_ artist: SavedArtist, hideFromProvider: Bool = false) throws {
         var updated = contents
         updated.artists.removeAll { $0.id == artist.id }
         updated.pins?.remove(.artist(artist.id))
+        updated.activity?.removeValue(forKey: .artist(artist.id))
+        if hideFromProvider {
+            var hidden = updated.hiddenArtists ?? []
+            hidden.insert(artist.id)
+            updated.hiddenArtists = hidden
+        }
         try save(updated)
     }
 

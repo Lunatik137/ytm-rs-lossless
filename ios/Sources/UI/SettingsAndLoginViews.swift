@@ -18,7 +18,7 @@ private let SETTINGS_CATEGORIES: [SettingsCategory] = [
     SettingsCategory(id: "appearance", group: "Giao diện", title: "Hiển thị & Biểu tượng", subtitle: "Badge chất lượng, giữ sáng màn hình, icon Warp", keywords: "appearance keep screen icon warp badge", systemIcon: "slider.horizontal.3"),
     SettingsCategory(id: "accounts", group: "Tài khoản & Nguồn", title: "Tài khoản & Nguồn nhạc", subtitle: "Google YT Music, Spotify, Qobuz 24-bit, Monochrome, NetEase", keywords: "account login google spotify qobuz monochrome netease jiosaavn", systemIcon: "person.crop.circle.fill"),
     SettingsCategory(id: "myspoti", group: "Tài khoản & Nguồn", title: "Kho MySpoti", subtitle: "Thêm kho và quản lý extension nguồn phát", keywords: "myspoti extension plugin repo", systemIcon: "puzzlepiece.extension"),
-    SettingsCategory(id: "app", group: "Ứng dụng", title: "Tải xuống, Bộ nhớ & Thông tin", subtitle: "Nhạc offline, xoá cache, lịch sử, phiên bản 0.4.5", keywords: "downloads storage cache history clear about version", systemIcon: "internaldrive.fill")
+    SettingsCategory(id: "app", group: "Ứng dụng", title: "Tải xuống, Bộ nhớ & Thông tin", subtitle: "Nhạc offline, xoá cache, lịch sử, phiên bản 0.4.6", keywords: "downloads storage cache history clear about version", systemIcon: "internaldrive.fill")
 ]
 
 struct SettingsScreen: View {
@@ -469,7 +469,7 @@ private struct SettingsDetailView: View {
                         }
 
                         VStack(alignment: .leading, spacing: 4) {
-                            Text("Spotube iOS v0.4.5").fontWeight(.bold).foregroundColor(.white)
+                            Text("Spotube iOS v0.4.6").fontWeight(.bold).foregroundColor(.white)
                             Text("Bản độc lập trên iOS · Không cần kết nối PC.").font(.system(size: 12.5)).foregroundColor(AppColors.textSecondary)
                             Text("InnerTube + Spotify Pathfinder + Qobuz/Monochrome/NetEase/JioSaavn FLAC + Unison/NetEase/LRCLIB Karaoke")
                                 .font(.system(size: 11.5)).foregroundColor(AppColors.textSecondary)
