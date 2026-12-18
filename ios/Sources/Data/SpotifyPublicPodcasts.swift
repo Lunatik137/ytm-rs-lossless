@@ -14,7 +14,9 @@ struct SpotifyPublicPodcasts {
         var showIDs = Set<String>()
         var episodeIDs = Set<String>()
         let feed = SpotifyPodcastFeed(shows: allShows.filter { showIDs.insert($0.id).inserted },
-                                      episodes: allEpisodes.filter { episodeIDs.insert($0.id).inserted })
+                                      episodes: allEpisodes.filter { episodeIDs.insert($0.id).inserted },
+                                      recentEpisodes: local.episodes.filter { !$0.releaseDate.isEmpty }
+                                          .sorted { $0.releaseDate > $1.releaseDate })
         guard !feed.shows.isEmpty || !feed.episodes.isEmpty else { throw URLError(.resourceUnavailable) }
         return feed
     }
@@ -30,9 +32,11 @@ struct SpotifyPublicPodcasts {
             for (index, show) in vietnameseShows.enumerated() {
                 group.addTask {
                     guard let page = try? await showPage(show) else { return (index, show, nil) }
+                    let newest = page.episodes.filter { !$0.releaseDate.isEmpty }
+                        .max { $0.releaseDate < $1.releaseDate }
                     let latest: SpotifyPodcastEpisode?
-                    if let id = page.episodeIDs.first {
-                        latest = try? await episode(id, show: page.show)
+                    if let id = newest?.id ?? page.episodeIDs.first {
+                        latest = (try? await episode(id, show: page.show)) ?? newest
                     } else {
                         latest = nil
                     }
@@ -47,20 +51,32 @@ struct SpotifyPublicPodcasts {
                                   episodes: local.compactMap { $0.2 })
     }
 
-    func showPage(_ show: SpotifyPodcastShow) async throws -> (show: SpotifyPodcastShow, episodeIDs: [String]) {
+    func showPage(_ show: SpotifyPodcastShow) async throws -> (show: SpotifyPodcastShow, episodeIDs: [String], episodes: [SpotifyPodcastEpisode]) {
         let html = try await html(at: show.url)
         let entity = Self.entity(in: html, uri: "spotify:show:\(show.id)")
         guard let details = entity.flatMap({ SpotifyPodcastPayload.show($0) }) ?? Self.showMetadata(in: html, id: show.id) else {
             throw URLError(.cannotParseResponse)
         }
-        return (details, Self.episodeIDs(in: html))
+        let rows = JsonSafe.dictArray(JsonSafe.dict(entity?["pages"])?["items"])
+        let episodes = rows.compactMap { row in
+            SpotifyPodcastPayload.episode(JsonSafe.dict(row["entity"]) ?? row, show: details)
+        }
+        var ids = Set<String>()
+        return (details, (episodes.map(\.id) + Self.episodeIDs(in: html)).filter { ids.insert($0).inserted }, episodes)
     }
 
     func episodes(for show: SpotifyPodcastShow, limit: Int, offset: Int) async throws -> SpotifyPodcastPage<SpotifyPodcastEpisode> {
         let page = try await showPage(show)
-        if !page.episodeIDs.isEmpty, offset >= page.episodeIDs.count { throw URLError(.resourceUnavailable) }
+        if page.episodeIDs.isEmpty {
+            guard page.show.totalEpisodes == 0 else { throw URLError(.cannotParseResponse) }
+            return SpotifyPodcastPage(items: [], nextOffset: nil)
+        }
+        guard offset < page.episodeIDs.count else { throw URLError(.resourceUnavailable) }
         let ids = Array(page.episodeIDs.dropFirst(offset).prefix(limit))
-        let result = await loadEpisodes(ids, show: page.show)
+        let rows = page.episodes
+        let missing = ids.filter { id in !rows.contains { $0.id == id } }
+        let recovered = await loadEpisodes(missing, show: page.show)
+        let result = ids.compactMap { id in (rows + recovered).first { $0.id == id } }
         try Task.checkCancellation()
         if !ids.isEmpty, result.isEmpty { throw URLError(.cannotLoadFromNetwork) }
         let end = offset + ids.count
@@ -143,8 +159,7 @@ struct SpotifyPublicPodcasts {
 
     private func chartEpisodes() async -> [SpotifyPodcastEpisode] {
         let rows = await chart("top-episodes")
-        let featured = await enrich(Array(rows.prefix(6)))
-        return featured + rows.dropFirst(6).prefix(10).compactMap(Self.chartEpisode)
+        return await enrich(Array(rows.prefix(16)))
     }
 
     private func enrich(_ rows: [[String: Any]]) async -> [SpotifyPodcastEpisode] {
@@ -170,7 +185,8 @@ struct SpotifyPublicPodcasts {
         }
     }
 
-    private func episode(_ id: String, show: SpotifyPodcastShow?) async throws -> SpotifyPodcastEpisode {
+    func episode(_ id: String, show: SpotifyPodcastShow?) async throws -> SpotifyPodcastEpisode {
+        guard SpotifyPodcastPayload.id(id, type: "episode") == id else { throw URLError(.badURL) }
         let url = URL(string: "https://open.spotify.com/episode/\(id)")!
         let html = try await html(at: url)
         guard let entity = Self.entity(in: html, uri: "spotify:episode:\(id)"),

@@ -3,6 +3,75 @@ import XCTest
 
 final class PersonalLibraryTests: XCTestCase {
     @MainActor
+    func testLegacyLibrarySplitsMixedPlaylistsAndProviderMetadataOnlyOnce() throws {
+        let legacyFile = temporaryFile()
+        let directory = legacyFile.deletingLastPathComponent()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let spotifyFile = directory.appendingPathComponent("Spotify.json")
+        let youtubeFile = directory.appendingPathComponent("YouTube.json")
+        let legacy = PersonalLibrary(file: legacyFile)
+        let spotifyTrack = TrackItem(id: "sp:abcdefghijklmnopqrstuv", spotify: true)
+        let youtubeTrack = TrackItem(id: "yt:NKrBzHU_6Fk")
+        let episode = SpotifyPodcastEpisode(id: "abcdefghijklmnopqrstuv", title: "Episode", description: "",
+                                            artwork: nil, durationMs: 132_000, releaseDate: "", explicit: false, show: nil)
+        let mixed = PersonalPlaylist(title: "Mixed", tracks: [spotifyTrack, youtubeTrack], podcastEpisodes: [episode])
+        let empty = PersonalPlaylist(title: "Empty")
+        let spotifyArtist = SavedArtist(platform: .SPOTIFY, card: CardItem(title: "Artist", kind: "artist", id: "same"))
+        let youtubeArtist = SavedArtist(platform: .YOUTUBE, card: CardItem(title: "Artist", kind: "artist", id: "same"))
+        try legacy.savePlaylist(mixed)
+        try legacy.savePlaylist(empty)
+        try legacy.addArtists([spotifyArtist, youtubeArtist])
+        try legacy.togglePin(.playlist(mixed.id))
+        try legacy.recordPlaylistPlayback(mixed.id)
+        try legacy.hideProviderPlaylist(CardItem(id: "spotify:playlist:test"), on: .SPOTIFY)
+
+        let spotify = PersonalLibrary(file: spotifyFile, platform: .SPOTIFY, legacyFile: legacyFile)
+        let youtube = PersonalLibrary(file: youtubeFile, platform: .YOUTUBE, legacyFile: legacyFile)
+        XCTAssertEqual(spotify.playlists.map(\.id), [empty.id, mixed.id])
+        XCTAssertEqual(spotify.playlists.last?.tracks, [spotifyTrack])
+        XCTAssertEqual(spotify.playlists.last?.episodes, [episode])
+        XCTAssertEqual(youtube.playlists.map(\.id), [mixed.id])
+        XCTAssertEqual(youtube.playlists.first?.tracks, [youtubeTrack])
+        XCTAssertEqual(youtube.playlists.first?.episodes, [])
+        XCTAssertEqual(spotify.artists, [spotifyArtist])
+        XCTAssertEqual(youtube.artists, [youtubeArtist])
+        XCTAssertTrue(spotify.isPinned(.playlist(mixed.id)))
+        XCTAssertTrue(youtube.isPinned(.playlist(mixed.id)))
+        XCTAssertTrue(spotify.hasHiddenPlaylists(on: .SPOTIFY))
+        XCTAssertFalse(youtube.hasHiddenPlaylists(on: .SPOTIFY))
+        XCTAssertEqual(youtube.frequentPlaylists().map(\.id), [mixed.id])
+        XCTAssertThrowsError(try youtube.toggleTrack(spotifyTrack, in: mixed.id))
+
+        try spotify.removePlaylist(mixed.id)
+        let reopened = PersonalLibrary(file: spotifyFile, platform: .SPOTIFY, legacyFile: legacyFile)
+        XCTAssertEqual(reopened.playlists.map(\.id), [empty.id])
+        XCTAssertEqual(youtube.playlists.map(\.id), [mixed.id])
+        XCTAssertEqual(legacy.playlists.last?.tracks, [spotifyTrack, youtubeTrack])
+    }
+
+    @MainActor
+    func testPodcastMembershipAndFrequentlyPlayedPlaylistsSurviveReload() throws {
+        let file = temporaryFile()
+        defer { try? FileManager.default.removeItem(at: file.deletingLastPathComponent()) }
+        let library = PersonalLibrary(file: file)
+        let frequent = PersonalPlaylist(title: "Frequent")
+        let occasional = PersonalPlaylist(title: "Occasional")
+        let unused = PersonalPlaylist(title: "Unused")
+        for playlist in [frequent, occasional, unused] { try library.savePlaylist(playlist) }
+        let episode = SpotifyPodcastEpisode(id: "abcdefghijklmnopqrstuv", title: "An episode", description: "",
+                                            artwork: nil, durationMs: 500_000, releaseDate: "", explicit: false, show: nil)
+        try library.setMembership(for: episode, selected: [frequent.id])
+        try library.setMembership(for: episode, selected: [frequent.id])
+        try library.recordPlaylistPlayback(frequent.id)
+        try library.recordPlaylistPlayback(frequent.id)
+        try library.recordPlaylistPlayback(occasional.id)
+
+        let reopened = PersonalLibrary(file: file)
+        XCTAssertEqual(reopened.frequentPlaylists().map(\.id), [frequent.id, occasional.id])
+        XCTAssertEqual(reopened.playlists.first { $0.id == frequent.id }?.episodes, [episode])
+    }
+
+    @MainActor
     func testOlderLibraryCanSavePinsAndRemovingAnItemClearsItsPin() throws {
         let file = temporaryFile()
         defer { try? FileManager.default.removeItem(at: file.deletingLastPathComponent()) }

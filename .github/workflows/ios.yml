@@ -92,10 +92,12 @@ jobs:
             clean build
 
       - name: Package Unsigned IPA
+        id: package
         working-directory: ios
         run: |
           VER="$(sed -nE 's/.*MARKETING_VERSION:[[:space:]]*"([^"]+)".*/\1/p' project.yml | head -n1)"
           test -n "$VER"
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
           mkdir -p build/ipa/Payload ../dist
           cp -R build/Build/Products/Release-iphoneos/YtmRsLossless.app build/ipa/Payload/
           (cd build/ipa && zip -qry "../../../dist/Spotube-${VER}-ios-unsigned.ipa" Payload)
@@ -103,5 +105,5 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: Spotube-ios-ipa
+          name: Spotube-${{ steps.package.outputs.version }}-ios-ipa
           path: dist/Spotube-*-ios-unsigned.ipa

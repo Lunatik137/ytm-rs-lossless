@@ -410,7 +410,7 @@ final class YtmEngine {
         let response = try await callWebRemix("next", body: ["videoId": id, "playlistId": "RDAMVM" + id])
         var tracks: [TrackItem] = []
         collectAllTracks(response, into: &tracks)
-        return deduplicateTracks(tracks, limit: 40)
+        return deduplicateTracks(tracks)
     }
 
     func setLiked(videoId: String, like: Bool) async -> Bool {
@@ -1048,12 +1048,12 @@ final class YtmEngine {
         return parseDurationFromSub(runsText(text))
     }
 
-    private func deduplicateTracks(_ list: [TrackItem], limit: Int) -> [TrackItem] {
+    private func deduplicateTracks(_ list: [TrackItem], limit: Int? = nil) -> [TrackItem] {
         var seen = Set<String>()
         var out: [TrackItem] = []
         for t in list where seen.insert(t.id).inserted {
             out.append(t)
-            if out.count >= limit { break }
+            if let limit, out.count >= limit { break }
         }
         return out
     }

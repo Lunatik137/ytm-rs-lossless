@@ -3,6 +3,32 @@ import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
 
+struct SpotifyShareActions: View {
+    let url: URL
+
+    var body: some View {
+        ShareLink(item: url) {
+            Label("Chia sẻ liên kết Spotify", systemImage: "link")
+        }
+        Link(destination: url) {
+            Label("Mở Spotify để chia sẻ", systemImage: "arrow.up.right")
+        }
+    }
+}
+
+struct SpotifyShareMenu<Label: View>: View {
+    let url: URL
+    @ViewBuilder let label: () -> Label
+
+    var body: some View {
+        Menu {
+            SpotifyShareActions(url: url)
+        } label: {
+            label()
+        }
+        .accessibilityLabel("Chia sẻ trên Spotify")
+    }
+}
 struct PlaylistShareContent {
     let title: String
     let subtitle: String
@@ -14,7 +40,7 @@ struct PlaylistShareContent {
 
     init(playlist: PersonalPlaylist) {
         title = playlist.title
-        subtitle = "\(playlist.tracks.count) bài hát"
+        subtitle = playlist.itemSummary
         tracks = Array(playlist.tracks.prefix(4))
         coverData = playlist.cover
         coverURL = playlist.tracks.first?.artworkURL
@@ -83,7 +109,7 @@ struct PlaylistShareSheet: View {
                 }
             }
         }
-        .playlistSheetBackground()
+        .appSheetBackground()
         .preferredColorScheme(.dark)
         .presentationDetents([.height(620), .large])
         .presentationDragIndicator(.visible)

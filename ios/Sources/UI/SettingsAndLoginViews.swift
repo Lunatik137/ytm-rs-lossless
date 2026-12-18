@@ -111,7 +111,7 @@ struct SettingsScreen: View {
                                             .foregroundColor(AppColors.textSecondary)
                                     }
                                     .padding(14)
-                                    .background(RoundedRectangle(cornerRadius: 14).fill(Color.white.opacity(0.06)))
+                                    .playerGlass(cornerRadius: 14)
                                 }
                                 .buttonStyle(.plain)
                             }
@@ -220,7 +220,7 @@ private struct SettingsDetailView: View {
                             }
                         }
                         .padding(14)
-                        .background(RoundedRectangle(cornerRadius: 14).fill(Color.white.opacity(0.06)))
+                        .playerGlass(cornerRadius: 14)
 
                         VStack(alignment: .leading, spacing: 8) {
                             HStack {
@@ -237,7 +237,7 @@ private struct SettingsDetailView: View {
                             ).tint(accent)
                         }
                         .padding(14)
-                        .background(RoundedRectangle(cornerRadius: 14).fill(Color.white.opacity(0.06)))
+                        .playerGlass(cornerRadius: 14)
 
                         sectionLabel("Hẹn giờ tắt nhạc")
                         ScrollView(.horizontal, showsIndicators: false) {
@@ -318,7 +318,7 @@ private struct SettingsDetailView: View {
                             }
                         }
                         .padding(14)
-                        .background(RoundedRectangle(cornerRadius: 14).fill(Color.white.opacity(0.06)))
+                        .playerGlass(cornerRadius: 14)
 
                     case "lyrics":
                         VStack(alignment: .leading, spacing: 10) {
@@ -337,7 +337,7 @@ private struct SettingsDetailView: View {
                             Slider(value: Binding(get: { Double(s.lyricsOffsetMs) }, set: { v in store.updateSettings { $0.lyricsOffsetMs = (Int(v) / 100) * 100 } }), in: -2000...2000).tint(accent)
                         }
                         .padding(14)
-                        .background(RoundedRectangle(cornerRadius: 14).fill(Color.white.opacity(0.06)))
+                        .playerGlass(cornerRadius: 14)
 
                         toggleTile("Hiệu ứng phát sáng (Glow Karaoke)", "Toả sáng mượt trên dòng đang hát giống PC", isOn: s.lyricsGlow, accent: accent) { v in store.updateSettings { $0.lyricsGlow = v } }
                         toggleTile("Làm mờ chiều sâu dòng xa", "Lọc mờ quang học theo khoảng cách dòng", isOn: s.lyricsBlurDistant, accent: accent) { v in store.updateSettings { $0.lyricsBlurDistant = v } }
@@ -378,15 +378,13 @@ private struct SettingsDetailView: View {
                         }
 
                     case "appearance":
-                        if #available(iOS 26, *) {
-                            toggleTile(
-                                "Liquid Glass cho thanh điều hướng",
-                                "Áp dụng cho thanh điều hướng và trình phát thu gọn",
-                                isOn: s.navigationLiquidGlass,
-                                accent: accent
-                            ) { enabled in
-                                store.updateSettings { $0.navigationLiquidGlass = enabled }
-                            }
+                        toggleTile(
+                            "Liquid Glass",
+                            "Áp dụng cho các thành phần giao diện trong Spotube",
+                            isOn: s.liquidGlass,
+                            accent: accent
+                        ) { enabled in
+                            store.updateSettings { $0.liquidGlass = enabled }
                         }
                         toggleTile("Hiện badge chất lượng trên Mini-Player", "Hiển thị FLAC 24b / HQ 320k / AAC", isOn: s.showQualityBadge, accent: accent) { v in
                             store.updateSettings { $0.showQualityBadge = v }
@@ -445,7 +443,7 @@ private struct SettingsDetailView: View {
                                 Image(systemName: "chevron.right").foregroundColor(AppColors.textSecondary)
                             }
                             .padding(14)
-                            .background(RoundedRectangle(cornerRadius: 14).fill(Color.white.opacity(0.06)))
+                            .playerGlass(cornerRadius: 14)
                         }
                         .buttonStyle(.plain)
 
@@ -523,6 +521,7 @@ private struct SettingsDetailView: View {
                     }
                 }
             }
+            .appSheetBackground()
         }
     }
 
@@ -542,7 +541,7 @@ private struct SettingsDetailView: View {
         }
         .tint(accent)
         .padding(14)
-        .background(RoundedRectangle(cornerRadius: 14).fill(Color.white.opacity(0.06)))
+        .playerGlass(cornerRadius: 14)
     }
 
     private func choiceTile(title: String, subtitle: String, selected: Bool, accent: Color, onTap: @escaping () -> Void) -> some View {
@@ -584,7 +583,7 @@ private struct SettingsDetailView: View {
             .background(Capsule().fill(signedIn ? Color.white.opacity(0.16) : accent))
         }
         .padding(14)
-        .background(RoundedRectangle(cornerRadius: 14).fill(Color.white.opacity(0.06)))
+        .playerGlass(cornerRadius: 14)
     }
 }
 
@@ -592,89 +591,39 @@ struct LoginWebSheet: View {
     let platform: PlatformMode
     let onComplete: (String) -> Void
     @Environment(\.dismiss) private var dismiss
-
-    @State private var showManualBar: Bool = false
-    @State private var manualText: String = ""
-    @State private var pollTrigger: Int = 0
+    @State private var loading = true
+    @State private var failure: String?
+    @State private var retry = 0
 
     var body: some View {
-        let isSp = platform == .SPOTIFY
-        let accent = isSp ? AppColors.spotifyGreen : AppColors.ytmAccent
-        let startUrl = isSp
+        let isSpotify = platform == .SPOTIFY
+        let url = isSpotify
             ? URL(string: "https://accounts.spotify.com/login?continue=https%3A%2F%2Fopen.spotify.com%2F")!
             : URL(string: "https://accounts.google.com/ServiceLogin?service=youtube&continue=https%3A%2F%2Fmusic.youtube.com%2F")!
 
         VStack(spacing: 0) {
-            HStack(spacing: 8) {
-                Button { dismiss() } label: {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 17, weight: .semibold))
-                        .foregroundColor(.white)
-                        .frame(width: 34, height: 34)
-                }
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(isSp ? "Đăng nhập Spotify" : "Đăng nhập YouTube Music")
-                        .font(.system(size: 15.5, weight: .bold))
-                        .foregroundColor(.white)
-                        .lineLimit(1)
-                    Text("Cookie chỉ lưu cục bộ trên iPhone của bạn")
-                        .font(.system(size: 11.5))
-                        .foregroundColor(AppColors.textSecondary)
-                        .lineLimit(1)
-                }
+            HStack(spacing: 10) {
+                PlaylistIconButton(icon: "xmark", title: "Đóng") { dismiss() }
+                Text(isSpotify ? "Đăng nhập Spotify" : "Đăng nhập YouTube Music")
+                    .font(.headline).lineLimit(1)
                 Spacer()
-                Button("Cookie") { showManualBar.toggle() }
-                    .font(.system(size: 12.5, weight: .semibold))
-                    .foregroundColor(AppColors.textSecondary)
-                Button("Xong") { pollTrigger += 1 }
-                    .font(.system(size: 14, weight: .bold))
-                    .foregroundColor(accent)
+                if loading { ProgressView().accessibilityLabel("Đang tải trang đăng nhập") }
             }
             .padding(.horizontal, 12)
-            .padding(.vertical, 10)
-            .background(Color(hex: 0x13151B))
+            .padding(.vertical, 8)
 
-            if showManualBar {
-                HStack(spacing: 8) {
-                    TextField(
-                        "",
-                        text: $manualText,
-                        prompt: Text(isSp ? "Dán giá trị sp_dc..." : "Dán chuỗi cookie Google...").foregroundColor(AppColors.textMuted)
-                    )
-                    .font(.system(size: 13))
-                    .foregroundColor(.white)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 8)
-                    .background(RoundedRectangle(cornerRadius: 8).fill(Color(hex: 0x1E222D)))
-
-                    Button("Lưu") {
-                        let raw = manualText.trimmingCharacters(in: .whitespacesAndNewlines)
-                        let token = isSp
-                            ? raw.replacingOccurrences(of: "sp_dc=", with: "").components(separatedBy: ";").first?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                            : raw
-                        if !token.isEmpty {
-                            onComplete(token)
-                            dismiss()
-                        }
-                    }
-                    .font(.system(size: 13, weight: .bold))
-                    .foregroundColor(isSp ? .black : .white)
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 8)
-                    .background(RoundedRectangle(cornerRadius: 10).fill(accent))
+            if let failure {
+                ErrorBannerView(message: failure) {
+                    loading = true
+                    self.failure = nil
+                    retry += 1
                 }
                 .padding(.horizontal, 12)
-                .padding(.vertical, 8)
-                .background(Color(hex: 0x151820))
             }
 
-            LoginWKWebView(
-                url: startUrl,
-                platform: platform,
-                pollTrigger: pollTrigger
-            ) { token in
-                onComplete(token)
-                dismiss()
+            LoginWKWebView(url: url, platform: platform, retry: retry, onTokenFound: onComplete) {
+                loading = $0
+                failure = $1
             }
         }
         .background(Color(hex: 0x0A0B0E).ignoresSafeArea())
@@ -685,88 +634,138 @@ struct LoginWebSheet: View {
 private struct LoginWKWebView: UIViewRepresentable {
     let url: URL
     let platform: PlatformMode
-    let pollTrigger: Int
+    let retry: Int
     let onTokenFound: (String) -> Void
+    let onStatus: (Bool, String?) -> Void
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(platform: platform, onTokenFound: onTokenFound)
+        Coordinator(platform: platform, onTokenFound: onTokenFound, onStatus: onStatus)
     }
 
     func makeUIView(context: Context) -> WKWebView {
-        let cfg = WKWebViewConfiguration()
-        cfg.websiteDataStore = .default()
-        let wv = WKWebView(frame: .zero, configuration: cfg)
-        wv.customUserAgent =
-            "Mozilla/5.0 (iPhone; CPU iPhone OS 18_3 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.3 Mobile/15E148 Safari/604.1"
-        wv.navigationDelegate = context.coordinator
-        wv.isOpaque = false
-        wv.backgroundColor = UIColor(red: 0.04, green: 0.04, blue: 0.06, alpha: 1.0)
-        wv.load(URLRequest(url: url))
-        context.coordinator.startPolling(webView: wv)
-        return wv
+        let config = WKWebViewConfiguration()
+        let view = WKWebView(frame: .zero, configuration: config)
+        view.navigationDelegate = context.coordinator
+        view.uiDelegate = context.coordinator
+        view.isOpaque = false
+        context.coordinator.observe(view.configuration.websiteDataStore.httpCookieStore)
+        view.load(URLRequest(url: url, timeoutInterval: 15))
+        return view
     }
 
-    func updateUIView(_ uiView: WKWebView, context: Context) {
-        if context.coordinator.lastPollTrigger != pollTrigger {
-            context.coordinator.lastPollTrigger = pollTrigger
-            context.coordinator.checkCookies(on: uiView)
-        }
+    func updateUIView(_ view: WKWebView, context: Context) {
+        guard context.coordinator.lastRetry != retry else { return }
+        context.coordinator.lastRetry = retry
+        view.load(URLRequest(url: url, timeoutInterval: 15))
     }
 
-    static func dismantleUIView(_ uiView: WKWebView, coordinator: Coordinator) {
-        coordinator.stopPolling()
+    static func dismantleUIView(_ view: WKWebView, coordinator: Coordinator) {
+        coordinator.stop()
+        view.stopLoading()
     }
 
-    final class Coordinator: NSObject, WKNavigationDelegate {
+    @MainActor
+    final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKHTTPCookieStoreObserver {
         let platform: PlatformMode
         let onTokenFound: (String) -> Void
-        var lastPollTrigger: Int = 0
-        private var timer: Timer?
+        let onStatus: (Bool, String?) -> Void
+        var lastRetry = 0
+        private var store: WKHTTPCookieStore?
+        private var checking = false
+        private var checkAgain = false
         private var delivered = false
 
-        init(platform: PlatformMode, onTokenFound: @escaping (String) -> Void) {
+        init(platform: PlatformMode, onTokenFound: @escaping (String) -> Void,
+             onStatus: @escaping (Bool, String?) -> Void) {
             self.platform = platform
             self.onTokenFound = onTokenFound
+            self.onStatus = onStatus
         }
 
-        func startPolling(webView: WKWebView) {
-            timer?.invalidate()
-            timer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self, weak webView] _ in
-                guard let self, let wv = webView else { return }
-                self.checkCookies(on: wv)
-            }
+        func observe(_ store: WKHTTPCookieStore) {
+            self.store = store
+            store.add(self)
         }
 
-        func stopPolling() {
-            timer?.invalidate()
-            timer = nil
+        func stop() {
+            store?.remove(self)
+            store = nil
+        }
+
+        func cookiesDidChange(in cookieStore: WKHTTPCookieStore) { readSession() }
+
+        func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+            if !delivered { onStatus(true, nil) }
+        }
+
+        func webView(_ webView: WKWebView, didReceiveServerRedirectForProvisionalNavigation navigation: WKNavigation!) {
+            readSession()
+        }
+
+        func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+            readSession()
         }
 
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-            checkCookies(on: webView)
+            if !delivered { onStatus(false, nil) }
+            readSession()
         }
 
-        func checkCookies(on webView: WKWebView) {
-            guard !delivered else { return }
-            webView.configuration.websiteDataStore.httpCookieStore.getAllCookies { [weak self] cookies in
-                guard let self, !self.delivered else { return }
-                if self.platform == .SPOTIFY {
-                    if let spDc = cookies.first(where: { $0.name == "sp_dc" && $0.domain.contains("spotify") && $0.value.count > 10 })?.value {
-                        self.delivered = true
-                        self.stopPolling()
-                        DispatchQueue.main.async { self.onTokenFound(spDc) }
-                    }
-                } else {
-                    let ytCookies = cookies.filter { $0.domain.contains("youtube") || $0.domain.contains("google") }
-                    let hasAuth = ytCookies.contains { $0.name == "SAPISID" || $0.name == "__Secure-3PAPISID" }
-                    if hasAuth {
-                        let header = ytCookies.map { "\($0.name)=\($0.value)" }.joined(separator: "; ")
-                        self.delivered = true
-                        self.stopPolling()
-                        DispatchQueue.main.async { self.onTokenFound(header) }
-                    }
+        func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+            report(error)
+        }
+
+        func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+            report(error)
+        }
+
+        func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,
+                     for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
+            if navigationAction.targetFrame == nil, navigationAction.request.url?.scheme == "https" {
+                webView.load(navigationAction.request)
+            }
+            return nil
+        }
+
+        private func report(_ error: Error) {
+            let failure = error as NSError
+            guard !delivered, failure.domain != NSURLErrorDomain || failure.code != NSURLErrorCancelled else { return }
+            onStatus(false, "Không tải được trang đăng nhập. Vui lòng thử lại.")
+        }
+
+        private func readSession() {
+            guard !delivered, let store else { return }
+            if checking {
+                checkAgain = true
+                return
+            }
+            checking = true
+            store.getAllCookies { [weak self] cookies in
+                guard let self, self.store != nil, !self.delivered else { return }
+                self.checking = false
+                if let credential = self.credential(in: cookies) {
+                    self.delivered = true
+                    self.stop()
+                    self.onTokenFound(credential)
+                } else if self.checkAgain {
+                    self.checkAgain = false
+                    self.readSession()
                 }
             }
+        }
+
+        private func credential(in cookies: [HTTPCookie]) -> String? {
+            let available = cookies.filter { $0.expiresDate.map { $0 > .now } ?? true }
+            func belongs(_ cookie: HTTPCookie, to domain: String) -> Bool {
+                let host = cookie.domain.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
+                return host == domain || host.hasSuffix("." + domain)
+            }
+            if platform == .SPOTIFY {
+                return available.first { $0.name == "sp_dc" && belongs($0, to: "spotify.com") && !$0.value.isEmpty }?.value
+            }
+            let google = available.filter { belongs($0, to: "youtube.com") || belongs($0, to: "google.com") }
+            guard google.contains(where: { $0.name == "SAPISID" || $0.name == "__Secure-3PAPISID" }) else { return nil }
+            return google.map { "\($0.name)=\($0.value)" }.joined(separator: "; ")
         }
     }
 }

@@ -1,11 +1,25 @@
 import Combine
 import Foundation
+import AVFoundation
 
 @MainActor
 final class SpotifyPodcastStore: ObservableObject {
     private let engine: SpotifyEngine
     private var followingRevision = 0
     private var episodeRevision = 0
+    private var previewTask: Task<Void, Never>?
+    private var previewCompletion: AnyCancellable?
+    private var previewStatus: AnyCancellable?
+    private var previewItemStatus: AnyCancellable?
+    private var captionOutput: AVPlayerItemLegibleOutput?
+    private var captionReceiver: PodcastPreviewCaptionReceiver?
+    @Published private(set) var previewPlayer: AVPlayer?
+    @Published private(set) var previewID: String?
+    @Published private(set) var previewMuted = true
+    @Published private(set) var previewPlaying = false
+    @Published private(set) var previewCaption = ""
+    @Published private(set) var previewError: String?
+    @Published private(set) var previewFailedID: String?
     @Published private(set) var sessionID = UUID()
     @Published private(set) var signedIn = false
     @Published private(set) var feed: SpotifyPodcastFeed?
@@ -24,6 +38,7 @@ final class SpotifyPodcastStore: ObservableObject {
     }
 
     func reset(signedIn: Bool) {
+        stopPreview()
         self.signedIn = signedIn
         feed = nil
         followed = nil
@@ -36,6 +51,106 @@ final class SpotifyPodcastStore: ObservableObject {
         loadingFollowing = false
         saving = false
         sessionID = UUID()
+    }
+
+    func togglePreviewSound(_ episode: SpotifyPodcastEpisode, beforeSound: () -> Void) {
+        if previewID == episode.id {
+            if previewMuted { beforeSound() }
+            setPreviewMuted(!previewMuted)
+        } else {
+            beforeSound()
+            startPreview(episode, muted: false)
+        }
+    }
+
+    func startPreview(_ episode: SpotifyPodcastEpisode, muted: Bool = true) {
+        guard previewID != episode.id else { return }
+        stopPreview()
+        setPreviewMuted(muted)
+        previewFailedID = nil
+        previewError = nil
+        previewID = episode.id
+        previewTask = Task {
+            do {
+                let url: URL
+                if let existing = episode.previewURL {
+                    url = existing
+                } else if let fetched = try await engine.podcastPreview(episode).previewURL {
+                    url = fetched
+                } else {
+                    throw URLError(.resourceUnavailable)
+                }
+                guard !Task.isCancelled, previewID == episode.id else { return }
+                playPreview(url)
+            } catch {
+                guard !Task.isCancelled, previewID == episode.id else { return }
+                stopPreview()
+                previewFailedID = episode.id
+                previewError = "Tập này chưa có bản nghe thử khả dụng."
+            }
+        }
+    }
+
+    func mutePreview() { setPreviewMuted(true) }
+
+    private func setPreviewMuted(_ muted: Bool) {
+        guard previewMuted != muted else { return }
+        previewMuted = muted
+        previewPlayer?.isMuted = muted
+    }
+
+    func stopPreview() {
+        previewTask?.cancel()
+        previewTask = nil
+        previewCompletion = nil
+        previewStatus = nil
+        previewItemStatus = nil
+        captionOutput = nil
+        captionReceiver = nil
+        previewPlayer?.pause()
+        previewPlayer = nil
+        previewID = nil
+        previewMuted = true
+        previewPlaying = false
+        previewCaption = ""
+    }
+
+    private func playPreview(_ url: URL) {
+        let item = AVPlayerItem(url: url)
+        let player = AVPlayer(playerItem: item)
+        player.isMuted = previewMuted
+        previewPlayer = player
+        let receiver = PodcastPreviewCaptionReceiver { [weak self, weak item] text in
+            guard let item, self?.previewPlayer?.currentItem === item else { return }
+            self?.previewCaption = text
+        }
+        captionOutput = receiver.attach(to: item)
+        captionReceiver = receiver
+        previewStatus = player.publisher(for: \.timeControlStatus).receive(on: DispatchQueue.main).sink { [weak self, weak item] state in
+            guard let item, self?.previewPlayer?.currentItem === item else { return }
+            self?.previewPlaying = state == .playing
+        }
+        previewItemStatus = item.publisher(for: \.status).receive(on: DispatchQueue.main).sink { [weak self, weak item] status in
+            guard status == .failed, let self, let item, self.previewPlayer?.currentItem === item else { return }
+            let id = self.previewID
+            self.stopPreview()
+            self.previewFailedID = id
+            self.previewError = "Không phát được bản nghe thử."
+        }
+        let notifications = NotificationCenter.default
+        previewCompletion = notifications.publisher(for: .AVPlayerItemDidPlayToEndTime, object: item)
+            .merge(with: notifications.publisher(for: .AVPlayerItemFailedToPlayToEndTime, object: item))
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self, weak item] notification in
+                guard let self, let item, self.previewPlayer?.currentItem === item else { return }
+                let id = self.previewID
+                self.stopPreview()
+                if notification.name == .AVPlayerItemFailedToPlayToEndTime {
+                    self.previewFailedID = id
+                    self.previewError = "Không phát được bản nghe thử."
+                }
+            }
+        player.play()
     }
 
     func refreshFeed() async {
@@ -152,5 +267,34 @@ final class SpotifyPodcastStore: ObservableObject {
                 latest = latest.filter { episode in episode.show.map { !ids.contains($0.id) } ?? false }
             }
         }
+    }
+}
+
+final class PodcastPreviewCaptionReceiver: NSObject, AVPlayerItemLegibleOutputPushDelegate {
+    let update: (String) -> Void
+    init(update: @escaping (String) -> Void) { self.update = update }
+
+    @MainActor
+    func attach(to item: AVPlayerItem) -> AVPlayerItemLegibleOutput {
+        let output = AVPlayerItemLegibleOutput(mediaSubtypesForNativeRepresentation: [])
+        output.suppressesPlayerRendering = true
+        output.setDelegate(self, queue: .main)
+        item.add(output)
+        Task { [weak item, weak self] in
+            guard let asset = item?.asset,
+                  let group = try? await asset.loadMediaSelectionGroup(for: .legible),
+                  self != nil, let item,
+                  item.currentMediaSelection.selectedMediaOption(in: group) == nil else { return }
+            let localized = AVMediaSelectionGroup.mediaSelectionOptions(from: group.options, with: .current)
+            if let option = localized.first ?? group.defaultOption ?? group.options.first {
+                item.select(option, in: group)
+            }
+        }
+        return output
+    }
+
+    func legibleOutput(_ output: AVPlayerItemLegibleOutput, didOutputAttributedStrings strings: [NSAttributedString],
+                       nativeSampleBuffers: [Any], forItemTime itemTime: CMTime) {
+        update(strings.map(\.string).joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines))
     }
 }

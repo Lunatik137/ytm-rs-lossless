@@ -29,6 +29,7 @@ struct RootView: View {
     @State private var hasAppeared = false
     @State private var keyboardVisible = false
     @State private var visitedTabs: Set<MainTab> = [.HOME]
+    @State private var podcastEmbedAfterVideo: SpotifyPodcastEpisode?
 
     var body: some View {
         GeometryReader { bounds in
@@ -36,7 +37,7 @@ struct RootView: View {
             ZStack {
                 mainInterface(playerHeight: height)
                     .allowsHitTesting(!store.nowPlayingOpen)
-                    .accessibilityHidden(store.nowPlayingOpen)
+                    .accessibilityHidden(store.nowPlayingOpen || store.playlistEditorTarget != nil)
 
                 if playerMounted {
                     NowPlayingView(store: store, onDismissDrag: { distance in
@@ -50,17 +51,34 @@ struct RootView: View {
                     .offset(y: reduceMotion ? 0 : playerTravel * height)
                     .opacity(reduceMotion ? 1 - Double(playerTravel) : 1)
                     .allowsHitTesting(store.nowPlayingOpen && miniAxis == nil)
-                    .accessibilityHidden(!store.nowPlayingOpen)
+                    .accessibilityHidden(!store.nowPlayingOpen || store.playlistEditorTarget != nil)
                     .transition(.identity)
                     .onAppear {
                         if store.nowPlayingOpen { updatePlayerPresentation(open: true) }
                     }
+                }
+                if let target = store.playlistEditorTarget {
+                    let close = {
+                        if store.playlistEditorTarget?.id == target.id { store.playlistEditorTarget = nil }
+                    }
+                    PlaylistTray(close: close) {
+                        switch target {
+                        case .track(let track):
+                            PlaylistEditorSheet(store: store, library: store.library(on: track.libraryPlatform), track: track, onClose: close)
+                        case .episode(let episode):
+                            PlaylistEditorSheet(store: store, library: store.spotifyPersonalLibrary, episode: episode, onClose: close)
+                        }
+                    }
+                    .id(target.id)
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .coordinateSpace(name: "playerPresentation")
             .onAppear { updatePlayerPresentation(open: store.nowPlayingOpen) }
             .onChange(of: store.nowPlayingOpen) { updatePlayerPresentation(open: $0) }
+            .onChange(of: store.isPlaying) { if $0 { store.spotifyPodcasts.mutePreview() } }
+            .onChange(of: store.tab) { _ in store.spotifyPodcasts.stopPreview() }
+            .onChange(of: store.platform) { _ in store.spotifyPodcasts.stopPreview() }
             .onChange(of: miniGestureActive) { active in
                 if !active {
                     Task { @MainActor in
@@ -82,6 +100,20 @@ struct RootView: View {
         ), confirmTitle: "Hủy tải", cancelTitle: "Tiếp tục tải", role: .destructive) {
             store.confirmCancelDownload()
         }
+        .fullScreenCover(item: $store.podcastVideo, onDismiss: {
+            store.podcastPlaybackEpisode = podcastEmbedAfterVideo
+            podcastEmbedAfterVideo = nil
+        }) { video in
+            SpotifyPodcastVideoPlayer(store: store, episode: video.episode, startAt: video.startAt) {
+                podcastEmbedAfterVideo = video.episode
+                store.podcastVideo = nil
+            }
+        }
+        .fullScreenCover(item: $store.podcastPlaybackEpisode) { SpotifyPodcastPlayer(store: store, episode: $0) }
+        .fullScreenCover(item: $store.podcastShorts) { selection in
+            SpotifyPodcastShorts(store: store, selection: selection)
+        }
+        .environment(\.appLiquidGlass, store.settings.liquidGlass)
     }
 
     private var shouldUnmountPlayer: Bool {
@@ -165,6 +197,7 @@ struct RootView: View {
                     store.onGoogleSignedIn(cookie: token)
                 }
             }
+            .appSheetBackground()
         }
         .sheet(item: Binding(
             get: { store.nowPlayingOpen ? nil : store.detailTrack },
@@ -179,11 +212,12 @@ struct RootView: View {
     }
 
     private var showsArtworkDetail: Bool {
-        store.personalPlaylistID != nil || store.collectionDetail?.kind == "playlist" || store.podcastShow != nil
+        store.personalPlaylistID != nil || store.collectionDetail?.kind == "playlist"
+            || store.podcastShow != nil || store.podcastEpisode != nil
     }
 
     private var screenContent: some View {
-        let showsDetail = store.collectionDetail != nil || store.personalPlaylistID != nil || store.podcastShow != nil
+        let showsDetail = store.collectionDetail != nil || showsArtworkDetail
         return ZStack {
             ZStack {
                 ForEach(MainTab.allCases, id: \.self) { tab in
@@ -209,11 +243,15 @@ struct RootView: View {
             if let show = store.podcastShow {
                 SpotifyPodcastShowScreen(store: store, show: show, podcasts: store.spotifyPodcasts)
                     .id(show.id)
+                    .allowsHitTesting(store.podcastEpisode == nil)
+                    .accessibilityHidden(store.podcastEpisode != nil)
                     .transition(reduceMotion ? .identity : .move(edge: .trailing))
                     .zIndex(1)
             } else if let id = store.personalPlaylistID {
                 PersonalPlaylistView(store: store, library: store.personalLibrary, playlistID: id)
                     .id(id)
+                    .allowsHitTesting(store.podcastEpisode == nil)
+                    .accessibilityHidden(store.podcastEpisode != nil)
                     .transition(reduceMotion ? .identity : .move(edge: .trailing))
                     .zIndex(1)
             } else if let detail = store.collectionDetail {
@@ -221,12 +259,19 @@ struct RootView: View {
                     .transition(reduceMotion ? .identity : .move(edge: .trailing))
                     .zIndex(1)
             }
+            if let episode = store.podcastEpisode {
+                SpotifyPodcastEpisodeScreen(store: store, podcasts: store.spotifyPodcasts, episode: episode)
+                    .id(episode.id)
+                    .transition(reduceMotion ? .identity : .move(edge: .trailing))
+                    .zIndex(2)
+            }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .contentShape(Rectangle())
         .clipped()
         .animation(pageAnimation, value: store.platform)
         .animation(pageAnimation, value: showsDetail)
+        .animation(pageAnimation, value: store.podcastEpisode?.id)
     }
 
     @ViewBuilder
@@ -238,6 +283,7 @@ struct RootView: View {
             SearchScreen(store: store)
         case .LIBRARY:
             LibraryScreen(store: store, library: store.personalLibrary)
+                .id(store.platform)
         case .SETTINGS:
             SettingsScreen(store: store)
         }
@@ -295,7 +341,7 @@ struct RootView: View {
                 .accessibilityLabel("\(track.title), \(track.artist)")
                 .accessibilityHint("Mở trình phát")
 
-                PlaylistSaveButton(store: store, library: store.personalLibrary, track: track, accent: accent)
+                PlaylistSaveButton(store: store, library: store.library(on: track.libraryPlatform), track: track, accent: accent)
 
                 Button { store.togglePlayPause() } label: {
                     ZStack {
@@ -329,7 +375,7 @@ struct RootView: View {
             .allowsHitTesting(false)
         }
         .clipShape(RoundedRectangle(cornerRadius: 14))
-        .modifier(MiniPlayerSurface(glassEnabled: store.settings.navigationLiquidGlass, palette: palette))
+        .modifier(MiniPlayerSurface(glassEnabled: store.settings.liquidGlass, palette: palette))
         .offset(x: reduceMotion ? 0 : miniTrackOffset, y: reduceMotion ? 0 : miniVerticalOffset)
         .animation(pageAnimation, value: palette)
         .contentShape(Rectangle())
@@ -391,7 +437,7 @@ struct RootView: View {
     }
 
     private func bottomNavBar(accent: Color) -> some View {
-        let glassEnabled = store.settings.navigationLiquidGlass
+        let glassEnabled = store.settings.liquidGlass
         return HStack(spacing: 0) {
             ForEach(MainTab.allCases, id: \.self) { t in
                 let selected = store.tab == t

@@ -9,6 +9,19 @@ struct PersonalPlaylist: Codable, Identifiable, Hashable {
     var description = ""
     var cover: Data? = nil
     var tracks: [TrackItem] = []
+    var podcastEpisodes: [SpotifyPodcastEpisode]?
+
+    var episodes: [SpotifyPodcastEpisode] { podcastEpisodes ?? [] }
+
+    var itemSummary: String {
+        let counts = [tracks.isEmpty ? nil : "\(tracks.count) bài hát",
+                      episodes.isEmpty ? nil : "\(episodes.count) tập"].compactMap { $0 }
+        return counts.isEmpty ? "Trống" : counts.joined(separator: " · ")
+    }
+
+    func contains(_ episode: SpotifyPodcastEpisode) -> Bool {
+        episodes.contains { $0.id == episode.id }
+    }
 
     func contains(_ track: TrackItem) -> Bool {
         tracks.contains { $0.libraryKey == track.libraryKey }
@@ -26,11 +39,23 @@ struct PersonalPlaylist: Codable, Identifiable, Hashable {
             portable.thumb = ArtworkURL.remote(track.thumb)?.absoluteString
             return portable
         }
+        var episodeIDs = Set<String>()
+        copy.podcastEpisodes = podcastEpisodes?.compactMap { episode in
+            guard SpotifyPodcastPayload.id(episode.id, type: "episode") == episode.id,
+                  episode.show.map({ SpotifyPodcastPayload.id($0.id, type: "show") == $0.id }) ?? true,
+                  episodeIDs.insert(episode.id).inserted else { return nil }
+            var portable = episode
+            portable.previewURL = nil
+            portable.videoPreview = false
+            return portable
+        }
         return copy
     }
 }
 
 extension TrackItem {
+    var libraryPlatform: PlatformMode { isSpotify ? .SPOTIFY : .YOUTUBE }
+
     var libraryKey: String {
         isSpotify ? "sp:\(spotifyTrackId)" : "yt:\(youtubeVideoID ?? id)"
     }
@@ -130,6 +155,7 @@ final class PersonalLibrary: ObservableObject {
     private struct EntryActivity: Codable {
         var addedAt: Date?
         var openedAt: Date?
+        var playCount: Int?
 
         var recentAt: Date { max(addedAt ?? .distantPast, openedAt ?? .distantPast) }
     }
@@ -141,10 +167,40 @@ final class PersonalLibrary: ObservableObject {
         var hiddenPlaylists: Set<LibraryEntryID>?
         var hiddenArtists: Set<String>?
         var activity: [LibraryEntryID: EntryActivity]?
+
+        func scoped(to platform: PlatformMode) -> Contents {
+            var result = self
+            result.playlists = playlists.compactMap { playlist in
+                let tracks = playlist.tracks.filter { $0.libraryPlatform == platform }
+                let episodes = platform == .SPOTIFY ? playlist.episodes : []
+                let isEmpty = playlist.tracks.isEmpty && playlist.episodes.isEmpty
+                guard !tracks.isEmpty || !episodes.isEmpty || (isEmpty && platform == .SPOTIFY) else { return nil }
+                var copy = playlist
+                copy.tracks = tracks
+                copy.podcastEpisodes = episodes.isEmpty ? nil : episodes
+                return copy
+            }
+            result.artists = artists.filter { $0.platform == platform }
+            let playlistIDs = Set(result.playlists.map(\.id))
+            let prefix = platform.rawValue + ":"
+            let belongs: (LibraryEntryID) -> Bool = { id in
+                switch id {
+                case .playlist(let id): return playlistIDs.contains(id)
+                case .artist(let id): return id.hasPrefix(prefix)
+                case .providerPlaylist(let provider, _): return provider == platform
+                }
+            }
+            result.pins = pins?.filter(belongs)
+            result.hiddenPlaylists = hiddenPlaylists?.filter(belongs)
+            result.hiddenArtists = hiddenArtists?.filter { $0.hasPrefix(prefix) }
+            result.activity = activity?.filter { belongs($0.key) }
+            return result
+        }
     }
 
     @Published private var contents = Contents()
     private let file: URL
+    private let platform: PlatformMode?
     private(set) var loadError: Error?
 
     var playlists: [PersonalPlaylist] { contents.playlists }
@@ -152,7 +208,9 @@ final class PersonalLibrary: ObservableObject {
 
     func visibleArtists(including providerArtists: [SavedArtist]) -> [SavedArtist] {
         var seen = contents.hiddenArtists ?? []
-        return (providerArtists + artists).filter { seen.insert($0.id).inserted }
+        return (providerArtists + artists).filter {
+            (platform == nil || $0.platform == platform) && seen.insert($0.id).inserted
+        }
     }
 
     func isPinned(_ item: LibraryEntryID) -> Bool {
@@ -186,6 +244,31 @@ final class PersonalLibrary: ObservableObject {
         try save(updated)
     }
 
+    func recordPlaylistPlayback(_ playlistID: UUID, at date: Date = .now) throws {
+        var updated = contents
+        var activity = updated.activity ?? [:]
+        let id = LibraryEntryID.playlist(playlistID)
+        var entry = activity[id] ?? EntryActivity()
+        entry.playCount = (entry.playCount ?? 0) + 1
+        entry.openedAt = date
+        activity[id] = entry
+        updated.activity = activity
+        try save(updated)
+    }
+
+    func frequentPlaylists() -> [PersonalPlaylist] {
+        let activity = contents.activity ?? [:]
+        let played = playlists.filter { (activity[.playlist($0.id)]?.playCount ?? 0) > 0 }
+        return Array((played.isEmpty ? playlists : played).sorted { lhs, rhs in
+            let left = activity[.playlist(lhs.id)]
+            let right = activity[.playlist(rhs.id)]
+            let leftCount = left?.playCount ?? 0
+            let rightCount = right?.playCount ?? 0
+            if leftCount != rightCount { return leftCount > rightCount }
+            return (left?.recentAt ?? .distantPast) > (right?.recentAt ?? .distantPast)
+        }.prefix(2))
+    }
+
     func isHidden(_ playlist: LibraryEntryID) -> Bool {
         contents.hiddenPlaylists?.contains(playlist) == true
     }
@@ -194,15 +277,32 @@ final class PersonalLibrary: ObservableObject {
         !hiddenPlaylists(on: platform).isEmpty
     }
 
-    init(file: URL = URL.applicationSupportDirectory.appendingPathComponent("Spotube/Library.json")) {
+    init(file: URL = URL.applicationSupportDirectory.appendingPathComponent("Spotube/Library.json"),
+         platform: PlatformMode? = nil, legacyFile: URL? = nil) {
         self.file = file
+        self.platform = platform
         do {
             contents = try JSONDecoder().decode(Contents.self, from: Data(contentsOf: file))
         } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
-            // Start with an empty library on first launch.
+            if let platform, let legacyFile {
+                do {
+                    let legacy = try JSONDecoder().decode(Contents.self, from: Data(contentsOf: legacyFile))
+                    try save(legacy.scoped(to: platform))
+                } catch let migrationError as CocoaError where migrationError.code == .fileReadNoSuchFile {
+                    // Neither library exists on first launch.
+                } catch {
+                    loadError = error
+                }
+            }
         } catch {
             loadError = error
         }
+    }
+
+    convenience init(platform: PlatformMode) {
+        let folder = URL.applicationSupportDirectory.appendingPathComponent("Spotube")
+        self.init(file: folder.appendingPathComponent("Library-\(platform.rawValue).json"),
+                  platform: platform, legacyFile: folder.appendingPathComponent("Library.json"))
     }
 
     func savePlaylist(_ draft: PersonalPlaylist, addedAt date: Date = .now) throws {
@@ -212,6 +312,10 @@ final class PersonalLibrary: ObservableObject {
             updated.playlists[index].description = draft.description
             updated.playlists[index].cover = draft.cover
         } else {
+            if let platform, draft.tracks.contains(where: { $0.libraryPlatform != platform }) ||
+                (platform == .YOUTUBE && !draft.episodes.isEmpty) {
+                throw CocoaError(.fileWriteUnknown)
+            }
             updated.playlists.insert(draft, at: 0)
             var activity = updated.activity ?? [:]
             activity[.playlist(draft.id), default: EntryActivity()].addedAt = date
@@ -260,6 +364,7 @@ final class PersonalLibrary: ObservableObject {
     }
 
     func setMembership(for track: TrackItem, selected: Set<UUID>) throws {
+        guard platform == nil || platform == track.libraryPlatform else { throw CocoaError(.fileWriteUnknown) }
         var updated = contents
         for index in updated.playlists.indices {
             if selected.contains(updated.playlists[index].id) {
@@ -280,10 +385,34 @@ final class PersonalLibrary: ObservableObject {
         try setMembership(for: track, selected: selected)
     }
 
+    func setMembership(for episode: SpotifyPodcastEpisode, selected: Set<UUID>) throws {
+        guard platform != .YOUTUBE else { throw CocoaError(.fileWriteUnknown) }
+        var updated = contents
+        for index in updated.playlists.indices {
+            var items = updated.playlists[index].episodes
+            if selected.contains(updated.playlists[index].id) {
+                if !items.contains(where: { $0.id == episode.id }) { items.append(episode) }
+            } else {
+                items.removeAll { $0.id == episode.id }
+            }
+            if items != updated.playlists[index].episodes {
+                updated.playlists[index].podcastEpisodes = items
+            }
+        }
+        guard updated.playlists != playlists else { return }
+        try save(updated)
+    }
+
+    func toggleEpisode(_ episode: SpotifyPodcastEpisode, in playlistID: UUID) throws {
+        var selected = Set(playlists.filter { $0.contains(episode) }.map(\.id))
+        if selected.remove(playlistID) == nil { selected.insert(playlistID) }
+        try setMembership(for: episode, selected: selected)
+    }
+
     func addArtists(_ artists: [SavedArtist], addedAt date: Date = .now) throws {
         var updated = contents
         var ids = Set(updated.artists.map(\.id))
-        let additions = artists.filter { ids.insert($0.id).inserted }
+        let additions = artists.filter { (platform == nil || platform == $0.platform) && ids.insert($0.id).inserted }
         updated.artists.insert(contentsOf: additions, at: 0)
         var activity = updated.activity ?? [:]
         for artist in additions {
@@ -319,6 +448,15 @@ final class PersonalLibrary: ObservableObject {
         var playlist = try JSONDecoder().decode(PersonalPlaylist.self, from: data).portableCopy
         playlist.title = playlist.title.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !playlist.title.isEmpty else { throw CocoaError(.fileReadCorruptFile) }
+        if let platform {
+            let hadItems = !playlist.tracks.isEmpty || !playlist.episodes.isEmpty
+            playlist.tracks = playlist.tracks.filter { $0.libraryPlatform == platform }
+            if platform == .YOUTUBE { playlist.podcastEpisodes = nil }
+            guard !hadItems || !playlist.tracks.isEmpty || !playlist.episodes.isEmpty else {
+                throw NSError(domain: NSCocoaErrorDomain, code: CocoaError.fileReadCorruptFile.rawValue,
+                              userInfo: [NSLocalizedDescriptionKey: "Playlist không có nội dung cho thư viện đang mở."])
+            }
+        }
         playlist.id = UUID()
         var seen = Set<String>()
         playlist.tracks = playlist.tracks.filter { seen.insert($0.libraryKey).inserted }

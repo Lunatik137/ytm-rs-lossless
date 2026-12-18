@@ -65,6 +65,8 @@ struct LibraryScreen: View {
     @State private var panel: Panel?
     @State private var afterPanelDismiss: (() -> Void)?
     @State private var choosingArtists = false
+    @State private var choosingPodcasts = false
+    @State private var pickedPodcast: SpotifyPodcastShow?
     @State private var importing = false
     @State private var error: String?
     @State private var playlistToDelete: PersonalPlaylist?
@@ -157,6 +159,14 @@ struct LibraryScreen: View {
         }
         .fullScreenCover(isPresented: $choosingArtists) {
             LibraryCatalogPicker(store: store, library: library, mode: store.platform, playlistID: nil)
+        }
+        .fullScreenCover(isPresented: $choosingPodcasts, onDismiss: {
+            if let show = pickedPodcast {
+                pickedPodcast = nil
+                store.openPodcastShow(show)
+            }
+        }) {
+            SpotifyPodcastPicker(podcasts: store.spotifyPodcasts) { pickedPodcast = $0 }
         }
         .fullScreenCover(isPresented: $searching, onDismiss: openSearchDestination) {
             LibraryScreen(store: store, library: library, downloadsOnly: downloadsOnly) { destination in
@@ -431,6 +441,11 @@ struct LibraryScreen: View {
             PlaylistActionRow(title: "Thêm nghệ sĩ", icon: "person.badge.plus") {
                 dismissActions { choosingArtists = true }
             }
+            if store.platform == .SPOTIFY {
+                PlaylistActionRow(title: "Thêm podcast", icon: "microphone") {
+                    dismissActions { choosingPodcasts = true }
+                }
+            }
             PlaylistActionRow(title: "Nhập playlist", icon: "square.and.arrow.down") {
                 dismissActions { importing = true }
             }
@@ -474,7 +489,7 @@ struct LibraryScreen: View {
     @ViewBuilder
     private var content: some View {
         let entries = visibleEntries
-        let tracks = term.isEmpty ? [] : matchingTracks(in: store.downloadedTracks + library.playlists.flatMap(\.tracks))
+        let tracks = term.isEmpty ? [] : matchingTracks(in: providerDownloads + library.playlists.flatMap(\.tracks))
 
         librarySections(entries) { section in
             ForEach(section, content: entryRow)
@@ -515,6 +530,14 @@ struct LibraryScreen: View {
                 .libraryListRow()
             }
         }
+
+        if !isSearchPage && filter == nil && store.platform == .SPOTIFY {
+            librarySectionTitle(Filter.podcasts.title)
+            AddPodcastRow { choosingPodcasts = true }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 6)
+                .libraryListRow()
+        }
     }
 
     private func librarySectionTitle(_ title: String) -> some View {
@@ -525,15 +548,14 @@ struct LibraryScreen: View {
 
     @ViewBuilder
     private var artistSyncStatus: some View {
-        let failedSources = PlatformMode.allCases.filter { store.artistSyncFailures.contains($0) }
         if store.syncingArtists {
             ProgressView("Đang đồng bộ nghệ sĩ…")
                 .padding(.horizontal, 16)
                 .padding(.vertical, 8)
                 .libraryListRow()
-        } else if !failedSources.isEmpty {
+        } else if store.artistSyncFailures.contains(store.platform) {
             VStack(alignment: .leading, spacing: 6) {
-                Text("Chưa đồng bộ được nghệ sĩ từ \(failedSources.map(providerName).joined(separator: ", ")).")
+                Text("Chưa đồng bộ được nghệ sĩ từ \(providerName(store.platform)).")
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
                 Button("Thử lại") { Task { await store.refreshLibraryArtists() } }
@@ -788,7 +810,7 @@ struct LibraryScreen: View {
 
     @ViewBuilder
     private var downloadsContent: some View {
-        let tracks = matchingTracks(in: store.downloadedTracks)
+        let tracks = matchingTracks(in: providerDownloads)
         if tracks.isEmpty {
             empty(term.isEmpty ? "Nhạc bạn tải xuống sẽ xuất hiện ở đây." : "Không tìm thấy bài đã tải.")
                 .libraryListRow()
@@ -796,6 +818,10 @@ struct LibraryScreen: View {
             LibraryTrackRows(store: store, tracks: tracks, onInfo: searchTrackInfo)
                 .libraryListRow()
         }
+    }
+
+    private var providerDownloads: [TrackItem] {
+        store.downloadedTracks.filter { $0.libraryPlatform == store.platform }
     }
 
     private func matchingTracks(in candidates: [TrackItem]) -> [TrackItem] {
@@ -820,6 +846,7 @@ struct LibraryTrackRows: View {
     @ObservedObject var store: PlayerStore
     let tracks: [TrackItem]
     var onInfo: ((TrackItem) -> Void)?
+    var onPlay: (() -> Void)?
 
     var body: some View {
         let downloadedKeys = Set(store.downloadedTracks.map(\.libraryKey))
@@ -841,6 +868,7 @@ struct LibraryTrackRows: View {
                     }
                 }
             ) {
+                onPlay?()
                 store.playQueue(tracks, startIndex: index)
             }
         }
