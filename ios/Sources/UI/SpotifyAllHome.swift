@@ -161,7 +161,7 @@ struct SpotifyAllHome: View {
         choices += playlists.prefix(2).map(Shortcut.playlist)
         choices += home.recommendedTracks.map(Shortcut.track)
         var seen = Set<String>()
-        return Array(choices.lazy.filter { seen.insert($0.id).inserted }.prefix(6))
+        return Array(choices.filter { seen.insert($0.id).inserted }.prefix(6))
     }
 
     private func shortcutGrid(_ choices: [Shortcut]) -> some View {

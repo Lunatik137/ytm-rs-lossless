@@ -63,7 +63,7 @@ struct PodcastPlaybackDetails: View {
         let queue = podcasts.playbackQueue.upcoming
         let recommendations = podcasts.feed?.recommendedShorts ?? []
         let related = Array(queue.prefix(3)) + recommendations + Array(queue.dropFirst(3))
-        return Array(related.lazy.filter { ids.insert($0.id).inserted }.prefix(8))
+        return Array(related.filter { ids.insert($0.id).inserted }.prefix(8))
     }
 
     private func aboutShow(_ show: SpotifyPodcastShow) -> some View {

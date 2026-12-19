@@ -43,6 +43,7 @@ jobs:
           xcodegen generate
 
       - name: Run Unit Tests on iOS Simulator
+        id: simulator-tests
         working-directory: ios
         run: |
           SIM_ID=$(python3 - <<'PY'
@@ -67,14 +68,24 @@ jobs:
               -project YtmRsLossless.xcodeproj \
               -scheme YtmRsLossless \
               -destination "platform=iOS Simulator,id=$SIM_ID" \
+              -resultBundlePath "$RUNNER_TEMP/ios-tests.xcresult" \
               CODE_SIGNING_ALLOWED=NO
           else
             xcodebuild test \
               -project YtmRsLossless.xcodeproj \
               -scheme YtmRsLossless \
               -destination "generic/platform=iOS Simulator" \
+              -resultBundlePath "$RUNNER_TEMP/ios-tests.xcresult" \
               CODE_SIGNING_ALLOWED=NO
           fi
+
+      - name: Retain failed simulator test results
+        if: failure() && steps.simulator-tests.conclusion == 'failure'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ios-simulator-test-results
+          path: ${{ runner.temp }}/ios-tests.xcresult
+          if-no-files-found: ignore
 
       - name: Build Unsigned Release iOS App (arm64)
         working-directory: ios
