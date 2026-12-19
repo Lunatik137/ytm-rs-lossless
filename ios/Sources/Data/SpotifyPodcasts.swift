@@ -10,6 +10,7 @@ struct SpotifyPodcastShow: Codable, Identifiable, Hashable {
     var rating: Double?
     var ratingCount: Int?
     var category: String?
+    var followerCount: Int?
 
     var url: URL { URL(string: "https://open.spotify.com/show/\(id)")! }
 }
@@ -29,11 +30,12 @@ struct SpotifyPodcastEpisode: Codable, Identifiable, Hashable {
     var videoAvailable: Bool?
 
     var hasVideo: Bool { videoPreview || videoAvailable == true }
+    var shortVideoURL: URL? { videoPreview ? previewURL : nil }
     var url: URL { URL(string: "https://open.spotify.com/episode/\(id)")! }
     var embedURL: URL { URL(string: "https://open.spotify.com/embed/episode/\(id)")! }
 }
 
-struct SpotifyPodcastFeed {
+struct SpotifyPodcastFeed: Codable {
     var shows: [SpotifyPodcastShow] = []
     var episodes: [SpotifyPodcastEpisode] = []
     var fromHome = false
@@ -41,6 +43,17 @@ struct SpotifyPodcastFeed {
     var sections: [SpotifyPodcastSection] = []
 
     var videos: [SpotifyPodcastEpisode] { episodes.filter(\.hasVideo) }
+
+    var recommendedShorts: [SpotifyPodcastEpisode] {
+        let videos = self.videos
+        var seen = Set<String>()
+        if fromHome {
+            let byID = Dictionary(videos.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+            let home = sections.flatMap(\.episodeIDs).compactMap { byID[$0] }.filter { seen.insert($0.id).inserted }
+            if !home.isEmpty { return home }
+        }
+        return videos.filter { seen.insert($0.id).inserted }
+    }
 
     var discoveryRows: [SpotifyPodcastFeedRow] {
         let lookup = Dictionary(episodes.map { ($0.id, $0) }, uniquingKeysWith: { existing, _ in existing })
@@ -91,13 +104,20 @@ enum SpotifyPodcastFeedRow: Identifiable {
     }
 }
 
-struct SpotifyPodcastSection: Identifiable, Equatable {
+struct SpotifyPodcastSection: Codable, Identifiable, Equatable {
     let id: String
     let title: String
     let episodeIDs: [String]
 }
 
 enum PodcastFeedFocus {
+    static func scrollAnchor(in frames: [String: CGRect], viewportHeight: CGFloat) -> String? {
+        frames.filter { _, frame in frame.maxY > 0 && frame.minY < viewportHeight }
+            .min { first, second in
+                first.value.minY == second.value.minY ? first.key < second.key : first.value.minY < second.value.minY
+            }?.key
+    }
+
     static func episode(in frames: [String: CGRect], viewportHeight: CGFloat) -> String? {
         let center = viewportHeight / 2
         return frames.filter { _, frame in
@@ -127,6 +147,32 @@ struct PodcastPlaybackProgress: Equatable {
     }
 }
 
+struct SpotifyPodcastListeningEntry: Codable, Identifiable {
+    let episode: SpotifyPodcastEpisode
+    let positionMs: Int
+    let durationMs: Int
+
+    var id: String { episode.id }
+    var fraction: Double { durationMs > 0 ? min(1, Double(positionMs) / Double(durationMs)) : 0 }
+    var resumePositionMs: Int { durationMs - positionMs > 1_500 ? positionMs : 0 }
+
+    static func updating(_ entries: [Self], episode: SpotifyPodcastEpisode, progress: PodcastPlaybackProgress) -> [Self]? {
+        guard !progress.buffering, progress.durationMs > 0, progress.positionMs > 0 else { return nil }
+        let position = min(progress.positionMs, progress.durationMs)
+        if let latest = entries.first, latest.id == episode.id,
+           (!progress.paused && position != progress.durationMs && abs(position - latest.positionMs) < 5_000
+            || position == latest.positionMs && latest.durationMs == progress.durationMs) { return nil }
+        guard !progress.paused || entries.first?.id == episode.id else { return nil }
+
+        var snapshot = episode
+        snapshot.videoAvailable = episode.hasVideo
+        snapshot.previewURL = nil
+        snapshot.videoPreview = false
+        let entry = Self(episode: snapshot, positionMs: position, durationMs: progress.durationMs)
+        return [entry] + entries.lazy.filter { $0.id != episode.id }.prefix(23)
+    }
+}
+
 struct SpotifyPodcastPage<Item> {
     let items: [Item]
     let nextOffset: Int?
@@ -151,6 +197,7 @@ enum SpotifyPodcastPayload {
             ?? (data["publisher"] as? String) ?? ""
         let rating = JsonSafe.dict(JsonSafe.dict(data["rating"])?["averageRating"])
         let topic = JsonSafe.dictArray(JsonSafe.dict(data["topics"])?["items"]).first
+        let followers = JsonSafe.int(data["followerCount"]) ?? JsonSafe.int(JsonSafe.dict(data["followers"])?["total"])
         return SpotifyPodcastShow(id: id, title: title, publisher: publisher, artwork: artwork(data),
                                   description: JsonSafe.string(data["description"]) ?? JsonSafe.string(data["htmlDescriptionPlain"]) ?? "",
                                   totalEpisodes: JsonSafe.int(data["total_episodes"])
@@ -158,7 +205,8 @@ enum SpotifyPodcastPayload {
                                       ?? JsonSafe.int(JsonSafe.dict(data["pages"])?["totalCount"]),
                                   rating: rating?["average"] as? Double,
                                   ratingCount: JsonSafe.int(rating?["totalRatings"]),
-                                  category: JsonSafe.string(topic?["title"]))
+                                  category: JsonSafe.string(topic?["title"]),
+                                  followerCount: followers.flatMap { $0 >= 0 ? $0 : nil })
     }
 
     static func episode(_ raw: [String: Any], uri: String? = nil, show fallback: SpotifyPodcastShow? = nil) -> SpotifyPodcastEpisode? {

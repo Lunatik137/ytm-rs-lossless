@@ -4,20 +4,36 @@ import AVFoundation
 
 @MainActor
 final class SpotifyPodcastStore: ObservableObject {
+    private struct FollowChange {
+        let show: SpotifyPodcastShow
+        let following: Bool
+        let expiresAt: Date
+    }
+
     private let engine: SpotifyEngine
+    private let discoveryCache: SpotifyPodcastCache
+    private let historyKey = "spotify_podcast_listening_history"
+    private let feedRefresh = PodcastRefresh()
+    private let followingRefresh = PodcastRefresh()
     private var followingRevision = 0
+    private var pendingFollowChanges: [String: FollowChange] = [:]
     private var episodeRevision = 0
     private var previewTask: Task<Void, Never>?
+    private var refreshedPreviewURLs: [String: URL] = [:]
     private var previewCompletion: AnyCancellable?
     private var previewStatus: AnyCancellable?
     private var previewItemStatus: AnyCancellable?
     private var captionOutput: AVPlayerItemLegibleOutput?
     private var captionReceiver: PodcastPreviewCaptionReceiver?
+    private var previewSpeechTask: Task<Void, Never>?
+    private var previewSpeechTitle: String?
+    private var previewSpeechCache: [URL: [PodcastPreviewCue]] = [:]
     @Published private(set) var previewPlayer: AVPlayer?
     @Published private(set) var previewID: String?
     @Published private(set) var previewMuted = true
     @Published private(set) var previewPlaying = false
     @Published private(set) var previewCaption = ""
+    @Published private(set) var previewSpeechCues: [PodcastPreviewCue] = []
     @Published private(set) var previewError: String?
     @Published private(set) var previewFailedID: String?
     @Published private(set) var sessionID = UUID()
@@ -25,6 +41,13 @@ final class SpotifyPodcastStore: ObservableObject {
     @Published private(set) var feed: SpotifyPodcastFeed?
     @Published private(set) var followed: [SpotifyPodcastShow]?
     @Published private(set) var latest: [SpotifyPodcastEpisode] = []
+    @Published private(set) var listeningHistory: [SpotifyPodcastListeningEntry] = []
+    @Published private(set) var playbackQueue = PodcastPlaybackQueue()
+    @Published private(set) var loadingPlaybackQueue = false
+    @Published private(set) var playbackQueueFailed = false
+    @Published private(set) var playbackQueueOffset: Int?
+    private var playbackQueueSeed: SpotifyPodcastEpisode?
+    private var playbackQueueSession = UUID()
     @Published private(set) var savedEpisodeIDs: Set<String> = []
     @Published private(set) var writingEpisodeIDs: Set<String> = []
     @Published private(set) var loadingFeed = false
@@ -33,15 +56,45 @@ final class SpotifyPodcastStore: ObservableObject {
     @Published private(set) var feedFailed = false
     @Published private(set) var followingFailed = false
 
-    init(engine: SpotifyEngine) {
+    enum ScrollLocation: Hashable {
+        case discovery, following, library
+    }
+
+    var scrollEpisodes: [ScrollLocation: String] = [:]
+
+    init(engine: SpotifyEngine,
+         discoveryCache: SpotifyPodcastCache = SpotifyPodcastCache(
+            file: URL.cachesDirectory.appendingPathComponent("Spotube/PodcastDiscovery.json")
+         )) {
         self.engine = engine
+        self.discoveryCache = discoveryCache
+        if let data = UserDefaults.standard.data(forKey: historyKey),
+           let entries = try? JSONDecoder().decode([SpotifyPodcastListeningEntry].self, from: data) {
+            listeningHistory = entries
+        }
+    }
+
+    func clearListeningHistory() {
+        listeningHistory = []
+        UserDefaults.standard.removeObject(forKey: historyKey)
+    }
+
+    func recordListening(_ episode: SpotifyPodcastEpisode, progress: PodcastPlaybackProgress) {
+        guard let entries = SpotifyPodcastListeningEntry.updating(listeningHistory, episode: episode, progress: progress) else { return }
+        listeningHistory = entries
+        if let data = try? JSONEncoder().encode(entries) { UserDefaults.standard.set(data, forKey: historyKey) }
     }
 
     func reset(signedIn: Bool) {
         stopPreview()
+        beginPlaybackQueue(nil)
         self.signedIn = signedIn
-        feed = nil
+        let cached = discoveryCache.read()
+        feedRefresh.invalidate(fetchedAt: signedIn ? nil : cached?.fetchedAt)
+        followingRefresh.invalidate()
+        feed = cached?.feed
         followed = nil
+        pendingFollowChanges.removeAll()
         latest = []
         savedEpisodeIDs = []
         writingEpisodeIDs = []
@@ -50,7 +103,49 @@ final class SpotifyPodcastStore: ObservableObject {
         loadingFeed = false
         loadingFollowing = false
         saving = false
+        scrollEpisodes.removeAll()
+        refreshedPreviewURLs.removeAll()
+        previewSpeechCache.removeAll()
         sessionID = UUID()
+    }
+
+    func beginPlaybackQueue(_ episode: SpotifyPodcastEpisode?) {
+        playbackQueueSession = UUID()
+        playbackQueueSeed = episode
+        playbackQueue = PodcastPlaybackQueue(current: episode)
+        playbackQueueOffset = episode?.show == nil ? nil : 0
+        loadingPlaybackQueue = false
+        playbackQueueFailed = false
+        if let episode, episode.show == nil {
+            playbackQueue.append(feed?.videos ?? [], videoSession: episode.hasVideo)
+        }
+    }
+
+    func loadPlaybackQueue() async {
+        guard !loadingPlaybackQueue, let seed = playbackQueueSeed, let show = seed.show,
+              let offset = playbackQueueOffset else { return }
+        let session = playbackQueueSession
+        loadingPlaybackQueue = true
+        playbackQueueFailed = false
+        defer {
+            if session == playbackQueueSession { loadingPlaybackQueue = false }
+        }
+        do {
+            let page = try await episodes(for: show, offset: offset)
+            guard session == playbackQueueSession, !Task.isCancelled else { return }
+            playbackQueue.append(page.items, videoSession: seed.hasVideo)
+            playbackQueueOffset = page.nextOffset.flatMap { $0 > offset ? $0 : nil }
+        } catch {
+            if session == playbackQueueSession, !Task.isCancelled { playbackQueueFailed = true }
+        }
+    }
+
+    func movePlaybackEpisode(from source: Int, to destination: Int) {
+        playbackQueue.move(from: source, to: destination)
+    }
+
+    func takePlaybackEpisode(_ id: String) -> SpotifyPodcastEpisode? {
+        playbackQueue.take(id: id)
     }
 
     func togglePreviewSound(_ episode: SpotifyPodcastEpisode, beforeSound: () -> Void) {
@@ -73,7 +168,8 @@ final class SpotifyPodcastStore: ObservableObject {
         previewTask = Task {
             do {
                 let url: URL
-                if let existing = episode.previewURL {
+                let existing = refreshedPreviewURLs[episode.id] ?? episode.previewURL
+                if let existing {
                     url = existing
                 } else if let fetched = try await engine.podcastPreview(episode).previewURL {
                     url = fetched
@@ -81,7 +177,8 @@ final class SpotifyPodcastStore: ObservableObject {
                     throw URLError(.resourceUnavailable)
                 }
                 guard !Task.isCancelled, previewID == episode.id else { return }
-                playPreview(url)
+                refreshedPreviewURLs[episode.id] = url
+                playPreview(url, episode: episode, canRefreshURL: existing != nil)
             } catch {
                 guard !Task.isCancelled, previewID == episode.id else { return }
                 stopPreview()
@@ -93,10 +190,19 @@ final class SpotifyPodcastStore: ObservableObject {
 
     func mutePreview() { setPreviewMuted(true) }
 
+    func shortVideoURL(for episode: SpotifyPodcastEpisode, refresh: Bool = false) async throws -> URL {
+        if !refresh, let url = episode.shortVideoURL { return url }
+        guard let url = try await engine.podcastPreview(episode).shortVideoURL else {
+            throw URLError(.resourceUnavailable)
+        }
+        return url
+    }
+
     private func setPreviewMuted(_ muted: Bool) {
         guard previewMuted != muted else { return }
         previewMuted = muted
         previewPlayer?.isMuted = muted
+        if !muted { preparePreviewSpeech() }
     }
 
     func stopPreview() {
@@ -107,6 +213,10 @@ final class SpotifyPodcastStore: ObservableObject {
         previewItemStatus = nil
         captionOutput = nil
         captionReceiver = nil
+        previewSpeechTask?.cancel()
+        previewSpeechTask = nil
+        previewSpeechTitle = nil
+        previewSpeechCues = []
         previewPlayer?.pause()
         previewPlayer = nil
         previewID = nil
@@ -115,11 +225,12 @@ final class SpotifyPodcastStore: ObservableObject {
         previewCaption = ""
     }
 
-    private func playPreview(_ url: URL) {
+    private func playPreview(_ url: URL, episode: SpotifyPodcastEpisode, canRefreshURL: Bool) {
         let item = AVPlayerItem(url: url)
         let player = AVPlayer(playerItem: item)
         player.isMuted = previewMuted
         previewPlayer = player
+        previewSpeechTitle = episode.title
         let receiver = PodcastPreviewCaptionReceiver { [weak self, weak item] text in
             guard let item, self?.previewPlayer?.currentItem === item else { return }
             self?.previewCaption = text
@@ -132,10 +243,7 @@ final class SpotifyPodcastStore: ObservableObject {
         }
         previewItemStatus = item.publisher(for: \.status).receive(on: DispatchQueue.main).sink { [weak self, weak item] status in
             guard status == .failed, let self, let item, self.previewPlayer?.currentItem === item else { return }
-            let id = self.previewID
-            self.stopPreview()
-            self.previewFailedID = id
-            self.previewError = "Không phát được bản nghe thử."
+            self.handlePreviewFailure(episode, url: url, canRefreshURL: canRefreshURL)
         }
         let notifications = NotificationCenter.default
         previewCompletion = notifications.publisher(for: .AVPlayerItemDidPlayToEndTime, object: item)
@@ -143,53 +251,129 @@ final class SpotifyPodcastStore: ObservableObject {
             .receive(on: DispatchQueue.main)
             .sink { [weak self, weak item] notification in
                 guard let self, let item, self.previewPlayer?.currentItem === item else { return }
-                let id = self.previewID
-                self.stopPreview()
                 if notification.name == .AVPlayerItemFailedToPlayToEndTime {
-                    self.previewFailedID = id
-                    self.previewError = "Không phát được bản nghe thử."
+                    self.handlePreviewFailure(episode, url: url, canRefreshURL: canRefreshURL)
+                } else {
+                    self.stopPreview()
                 }
             }
         player.play()
+        if !previewMuted { preparePreviewSpeech() }
     }
 
-    func refreshFeed() async {
-        guard !loadingFeed else { return }
+    private func preparePreviewSpeech() {
+        guard previewSpeechTask == nil, let title = previewSpeechTitle,
+              let item = previewPlayer?.currentItem, let asset = item.asset as? AVURLAsset else { return }
+        if let cached = previewSpeechCache[asset.url] {
+            previewSpeechCues = cached
+            return
+        }
+        previewSpeechTask = Task { [weak self, weak item] in
+            let cues = try? await PodcastPreviewTranscription.cues(for: asset, episodeTitle: title) { cues in
+                guard let item, self?.previewPlayer?.currentItem === item else { return }
+                self?.previewSpeechCues = cues
+            }
+            guard !Task.isCancelled, let self, let item, self.previewPlayer?.currentItem === item else { return }
+            guard let cues, !cues.isEmpty else { return }
+            if previewSpeechCache.count >= 8, let old = previewSpeechCache.keys.first {
+                previewSpeechCache.removeValue(forKey: old)
+            }
+            previewSpeechCache[asset.url] = cues
+            previewSpeechCues = cues
+        }
+    }
+
+    private func handlePreviewFailure(_ episode: SpotifyPodcastEpisode, url: URL, canRefreshURL: Bool) {
+        guard canRefreshURL else {
+            stopPreview()
+            previewFailedID = episode.id
+            previewError = "Không phát được bản nghe thử."
+            return
+        }
+        let muted = previewMuted
+        stopPreview()
+        previewID = episode.id
+        setPreviewMuted(muted)
+        previewTask = Task {
+            let refreshed = try? await engine.podcastPreview(episode).previewURL
+            guard !Task.isCancelled, previewID == episode.id else { return }
+            if let refreshed { refreshedPreviewURLs[episode.id] = refreshed }
+            guard let refreshed, refreshed != url else {
+                handlePreviewFailure(episode, url: url, canRefreshURL: false)
+                return
+            }
+            playPreview(refreshed, episode: episode, canRefreshURL: false)
+        }
+    }
+
+    func refreshFeed(force: Bool = true) async {
+        await feedRefresh.load(force: force) { [weak self] in
+            guard let self else { return false }
+            return await self.loadFeed()
+        }
+    }
+
+    private func loadFeed() async -> Bool {
         let session = sessionID
         loadingFeed = true
         defer { if session == sessionID { loadingFeed = false } }
         do {
             let result = try await engine.podcastDiscovery()
-            guard session == sessionID, !Task.isCancelled else { return }
-            feed = result
+            guard session == sessionID, !Task.isCancelled else { return false }
+            guard !result.feed.shows.isEmpty || !result.feed.episodes.isEmpty else { throw URLError(.resourceUnavailable) }
+            if let feed, !feed.episodes.isEmpty, result.feed.episodes.isEmpty {
+                throw URLError(.resourceUnavailable)
+            }
+            feed = result.feed
             feedFailed = false
+            if let publicFeed = result.publicFeed {
+                discoveryCache.write(.init(feed: publicFeed, fetchedAt: .now))
+            }
+            await refreshSavedEpisodes(result.feed.episodes)
+            return true
         } catch {
-            guard session == sessionID, !Task.isCancelled else { return }
-            feedFailed = true
+            if session == sessionID, !Task.isCancelled { feedFailed = true }
+            return false
         }
     }
 
-    func refreshFollowing() async {
-        guard signedIn, !loadingFollowing, !saving else { return }
+    func refreshFollowing(force: Bool = true) async {
+        guard signedIn, !saving else { return }
+        await followingRefresh.load(force: force) { [weak self] in
+            guard let self else { return false }
+            return await self.loadFollowing()
+        }
+    }
+
+    private func loadFollowing() async -> Bool {
+        guard signedIn, !saving else { return false }
         let session = sessionID
         let revision = followingRevision
         loadingFollowing = true
         defer { if session == sessionID && revision == followingRevision { loadingFollowing = false } }
         do {
-            let shows = try await engine.followedPodcasts()
-            guard session == sessionID, revision == followingRevision, !Task.isCancelled else { return }
+            let remoteShows = try await engine.followedPodcasts()
+            guard session == sessionID, revision == followingRevision, !Task.isCancelled else { return false }
+            let remoteIDs = Set(remoteShows.map(\.id))
+            let now = Date.now
+            pendingFollowChanges = pendingFollowChanges.filter { id, change in
+                change.expiresAt > now && remoteIDs.contains(id) != change.following
+            }
+            let shows = pendingFollowChanges.values.filter(\.following).map(\.show).sorted { $0.title < $1.title }
+                + remoteShows.filter { pendingFollowChanges[$0.id] == nil }
             followed = shows
             followingFailed = false
             let ids = Set(shows.map(\.id))
             latest = latest.filter { episode in episode.show.map { ids.contains($0.id) } ?? false }
 
-            if let episodes = try? await engine.latestPodcastEpisodes(for: shows),
-               session == sessionID, revision == followingRevision, !Task.isCancelled {
-                latest = episodes
-            }
+            let episodes = try await engine.latestPodcastEpisodes(for: shows)
+            guard session == sessionID, revision == followingRevision, !Task.isCancelled else { return false }
+            latest = episodes
+            await refreshSavedEpisodes(episodes)
+            return pendingFollowChanges.isEmpty
         } catch {
-            guard session == sessionID, revision == followingRevision, !Task.isCancelled else { return }
-            followingFailed = true
+            if session == sessionID, revision == followingRevision, !Task.isCancelled { followingFailed = true }
+            return false
         }
     }
 
@@ -247,6 +431,7 @@ final class SpotifyPodcastStore: ObservableObject {
         let session = sessionID
         // A library refresh may have started before the write was sent.
         followingRevision &+= 1
+        followingRefresh.invalidate()
         loadingFollowing = false
         saving = true
         defer {
@@ -260,6 +445,11 @@ final class SpotifyPodcastStore: ObservableObject {
             let batch = shows[index..<min(index + 40, shows.count)]
             try await engine.setPodcastLibrary(batch.map(\.id), type: "show", saved: following)
             guard session == sessionID else { throw CancellationError() }
+            // A successful write can appear in the library listing after a delay.
+            let expiresAt = Date.now.addingTimeInterval(60)
+            for show in batch {
+                pendingFollowChanges[show.id] = FollowChange(show: show, following: following, expiresAt: expiresAt)
+            }
             let ids = Set(batch.map(\.id))
             let otherShows = (followed ?? []).filter { !ids.contains($0.id) }
             followed = following ? Array(batch) + otherShows : otherShows

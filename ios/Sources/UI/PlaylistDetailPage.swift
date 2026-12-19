@@ -33,6 +33,7 @@ struct PlaylistDetailPage<Artwork: View, Controls: View, Content: View>: View {
     let description: String
     let tracks: [TrackItem]
     var loading = false
+    var tracksUnavailable = false
     var episodesCount = 0
     let source: PlaylistArtworkSource
     let onBack: () -> Void
@@ -147,6 +148,7 @@ struct PlaylistDetailPage<Artwork: View, Controls: View, Content: View>: View {
 
     private var trackSummary: String {
         if loading && tracks.isEmpty { return "Đang tải bài hát…" }
+        if tracksUnavailable && tracks.isEmpty { return "Chưa tải được bài hát" }
         let seconds = tracks.reduce(0) { $0 + max(0, $1.effectiveDurationSec) }
         if tracks.isEmpty { return episodesCount > 0 ? "\(episodesCount) tập" : "0 bài hát · 0 phút" }
         let items = episodesCount > 0 ? "\(tracks.count) bài hát · \(episodesCount) tập" : "\(tracks.count) bài hát"

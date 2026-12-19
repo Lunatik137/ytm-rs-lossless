@@ -78,10 +78,17 @@ struct PlaylistEditorSheet: View {
         return NavigationStack {
             List {
                 Section {
-                    Button { creating = true } label: {
+                    Button {
+                        if store.isLibrarySignedIn(on: mode) { creating = true }
+                        else {
+                            onClose()
+                            store.openLogin(mode)
+                        }
+                    } label: {
                         Label("Danh sách phát mới", systemImage: "plus.rectangle")
                             .font(.headline)
                     }
+                    .disabled(saving)
                     ForEach(library.playlists) { playlist in
                         Button {
                             if selected.remove(playlist.id) == nil { selected.insert(playlist.id) }
@@ -139,10 +146,10 @@ struct PlaylistEditorSheet: View {
         }
         .tint(store.accentColor)
         .sheet(isPresented: $creating) {
-            PlaylistCreationSheet(suggestedTitle: PlaylistCreationSheet.nextTitle(from: library.playlists.map(\.title))) { title in
-                let playlist = PersonalPlaylist(title: title)
-                try library.savePlaylist(playlist)
-                selected.insert(playlist.id)
+            PlaylistCreationSheet(suggestedTitle: PlaylistCreationSheet.nextTitle(from: remotePlaylists.map(\.title))) { title in
+                let playlist = try await store.createPlaylist(title: title, on: mode)
+                remotePlaylists.insert(playlist, at: 0)
+                await saveRemoteItem(to: playlist)
             }
         }
         .libraryError($error)
@@ -155,11 +162,9 @@ struct PlaylistEditorSheet: View {
                     saveToYourEpisodes = store.spotifyPodcasts.savedEpisodeIDs.contains(episode.id)
                 }
             }
-            guard let track else { return }
-            selected = Set(library.playlists.filter { $0.contains(track) }.map(\.id))
-            let signedIn = track.isSpotify ? store.spotifySignedIn : store.ytmSignedIn
-            guard signedIn else { return }
-            let cached = track.isSpotify ? store.spotifyLibrary.playlists : store.ytmLibrary.playlists
+            if let track { selected = Set(library.playlists.filter { $0.contains(track) }.map(\.id)) }
+            guard store.isLibrarySignedIn(on: mode) else { return }
+            let cached = mode == .SPOTIFY ? store.spotifyLibrary.playlists : store.ytmLibrary.playlists
             remotePlaylists = cached.filter(\.isRegularPlaylist)
             guard remotePlaylists.isEmpty else { return }
             loading = true
@@ -191,16 +196,23 @@ struct PlaylistEditorSheet: View {
     }
 
     private func addRemote(_ playlist: CardItem) {
-        guard let track else { return }
-        saving = true
         Task {
-            defer { saving = false }
-            do {
-                try await store.addToPlaylist(playlist, track: track)
-                addedRemote.insert(playlist.id)
-            } catch {
-                self.error = error.localizedDescription
-            }
+            await saveRemoteItem(to: playlist)
+        }
+    }
+
+    private func saveRemoteItem(to playlist: CardItem) async {
+        guard !saving else { return }
+        saving = true
+        defer { saving = false }
+        do {
+            if let track { try await store.addToPlaylist(playlist, track: track) }
+            if let episode { try await store.addToPlaylist(playlist, episode: episode) }
+            addedRemote.insert(playlist.id)
+        } catch is CancellationError {
+            return
+        } catch {
+            self.error = error.localizedDescription
         }
     }
 }

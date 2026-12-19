@@ -2,8 +2,113 @@ import XCTest
 @testable import YtmRsLossless
 
 final class SpotifyPodcastTests: XCTestCase {
+    func testClipStartsNearPlayheadAndHandlesCannotCross() throws {
+        var range = PodcastClipRange(position: 98, duration: 100)
+        XCTAssertEqual(range.start, 85)
+        XCTAssertEqual(range.end, 100)
+        range.trimStart(to: 108)
+        XCTAssertEqual(range.start, 99)
+        range.trimEnd(to: 50, duration: 100)
+        XCTAssertEqual(range.end, 100)
+        let clip = SavedPodcastClip(episodeID: "episode", isPreview: true, range: range)
+        XCTAssertEqual(try JSONDecoder().decode(SavedPodcastClip.self, from: JSONEncoder().encode(clip)), clip)
+    }
+
+    func testPodcastQueueUsesTheReorderedNextEpisodeAndDoesNotReinsertPlayedEpisodes() throws {
+        func episode(_ id: String, video: Bool?) -> SpotifyPodcastEpisode {
+            SpotifyPodcastEpisode(id: id, title: id, description: "", artwork: nil, durationMs: 100_000,
+                                  releaseDate: "", explicit: false, show: nil, videoAvailable: video)
+        }
+        let current = episode("current", video: true)
+        let first = episode("first", video: true)
+        let second = episode("second", video: nil)
+        let audio = episode("audio", video: false)
+        var queue = PodcastPlaybackQueue(current: current)
+        queue.append([current, first, first, second, audio], videoSession: true)
+        queue.move(from: 1, to: 0)
+        let next = try XCTUnwrap(queue.upcoming.first)
+        XCTAssertEqual(queue.take(id: next.id)?.id, second.id)
+        queue.append([second, first], videoSession: true)
+        XCTAssertEqual(queue.upcoming.map(\.id), [first.id])
+    }
     private let showID = "1234567890123456789012"
     private let episodeID = "abcdefghijklmnopqrstuv"
+
+    func testListeningHistoryKeepsRealProgressWithoutPersistingPreviewURLs() throws {
+        let url = URL(string: "https://media.example.org/preview.mp4")!
+        let episode = SpotifyPodcastEpisode(id: episodeID, title: "Episode", description: "", artwork: nil,
+                                          durationMs: 100_000, releaseDate: "", explicit: false, show: nil,
+                                          previewURL: url, videoPreview: true)
+        let paused = PodcastPlaybackProgress(positionMs: 12_000, durationMs: 100_000, paused: true, buffering: false)
+        XCTAssertNil(SpotifyPodcastListeningEntry.updating([], episode: episode, progress: paused))
+
+        let playing = PodcastPlaybackProgress(positionMs: 12_000, durationMs: 100_000, paused: false, buffering: false)
+        let history = try XCTUnwrap(SpotifyPodcastListeningEntry.updating([], episode: episode, progress: playing))
+        let entry = try XCTUnwrap(history.first)
+        XCTAssertEqual(entry.resumePositionMs, 12_000)
+        XCTAssertEqual(entry.fraction, 0.12, accuracy: 0.001)
+        XCTAssertTrue(entry.episode.hasVideo)
+        XCTAssertNil(entry.episode.previewURL)
+        XCTAssertNil(SpotifyPodcastListeningEntry.updating(history, episode: episode, progress: playing))
+
+        let completion = PodcastPlaybackProgress(positionMs: 100_000, durationMs: 100_000, paused: true, buffering: false)
+        XCTAssertEqual(SpotifyPodcastListeningEntry.updating(history, episode: episode, progress: completion)?.first?.resumePositionMs, 0)
+    }
+
+    func testShortsPreferSpotifyHomeVideoOrderOverPublicChartFallback() {
+        func episode(_ id: String, video: Bool = true) -> SpotifyPodcastEpisode {
+            SpotifyPodcastEpisode(id: id, title: id, description: "", artwork: nil, durationMs: 0,
+                                  releaseDate: "", explicit: false, show: nil, videoAvailable: video)
+        }
+
+        var feed = SpotifyPodcastFeed(
+            episodes: [episode("chart"), episode("home-a"), episode("home-b"), episode("audio", video: false)],
+            fromHome: true,
+            sections: [.init(id: "home-0", title: "Episodes you might like", episodeIDs: ["audio", "home-b", "home-a"]),
+                       .init(id: "home-1", title: "Similar to your interests", episodeIDs: ["home-b"])])
+
+        XCTAssertEqual(feed.recommendedShorts.map(\.id), ["home-b", "home-a"])
+        feed.sections = [.init(id: "home-0", title: "Episodes you might like", episodeIDs: ["audio"])]
+        XCTAssertEqual(feed.recommendedShorts.map(\.id), ["chart", "home-a", "home-b"])
+    }
+
+    func testPreviewSpeechShowsThePhraseAtThePlayheadAndClearsDuringSilence() {
+        let phrases = PodcastPreviewCue.phrases(from: [
+            .init(start: 0.3, end: 0.6, text: "Xin"),
+            .init(start: 0.6, end: 0.9, text: "chào"),
+            .init(start: 1.8, end: 2.2, text: "bạn")
+        ])
+        XCTAssertEqual(PodcastPreviewCue.text(at: 0.7, in: phrases), "Xin chào")
+        XCTAssertEqual(PodcastPreviewCue.text(at: 1.2, in: phrases), "")
+        XCTAssertEqual(PodcastPreviewCue.text(at: 1.9, in: phrases), "bạn")
+        XCTAssertEqual(PodcastPreviewCue.text(at: 2.2, in: phrases), "")
+    }
+
+    func testFollowerCountComesFromFollowerMetadataRatherThanRatings() {
+        let show: [String: Any] = ["id": showID, "name": "Podcast",
+                                   "rating": ["averageRating": ["totalRatings": 300]]]
+        XCTAssertNil(SpotifyPodcastPayload.show(show)?.followerCount)
+        var withFollowers = show
+        withFollowers["followers"] = ["total": 1200]
+        XCTAssertEqual(SpotifyPodcastPayload.show(withFollowers)?.followerCount, 1200)
+    }
+
+    func testShortsNeverUseAnAudioPreviewEvenWhenSpotifyListsTheEpisodeAsVideo() throws {
+        let audio = "https://media.example.org/preview.mp3"
+        let video = "https://media.example.org/preview.mp4"
+        let base: [String: Any] = ["id": episodeID, "name": "Episode", "mediaTypes": ["VIDEO"]]
+        var metadataOnly = base
+        metadataOnly["preview"] = ["audio": ["url": audio]]
+
+        let episode = try XCTUnwrap(SpotifyPodcastPayload.episode(metadataOnly))
+        XCTAssertTrue(episode.hasVideo)
+        XCTAssertEqual(episode.previewURL?.absoluteString, audio)
+        XCTAssertNil(episode.shortVideoURL)
+
+        var playable = base
+        playable["preview"] = ["audio": ["url": audio], "video": ["url": video]]
+        XCTAssertEqual(SpotifyPodcastPayload.episode(playable)?.shortVideoURL?.absoluteString, video)
+    }
 
     func testDiscoveryAlternatesPlayableVideoAndAudioWithoutDuplicates() {
         func episode(_ id: String, video: Bool = false) -> SpotifyPodcastEpisode {

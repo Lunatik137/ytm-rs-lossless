@@ -104,8 +104,8 @@ struct RootView: View {
             store.podcastPlaybackEpisode = podcastEmbedAfterVideo
             podcastEmbedAfterVideo = nil
         }) { video in
-            SpotifyPodcastVideoPlayer(store: store, episode: video.episode, startAt: video.startAt) {
-                podcastEmbedAfterVideo = video.episode
+            SpotifyPodcastVideoPlayer(store: store, episode: video.episode, startAt: video.startAt) { episode in
+                podcastEmbedAfterVideo = episode
                 store.podcastVideo = nil
             }
         }

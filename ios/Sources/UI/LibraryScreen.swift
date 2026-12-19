@@ -31,10 +31,10 @@ struct LibraryScreen: View {
     }
 
     private enum Panel: Identifiable {
-        case actions, sorting, entryActions(Entry), create, createOnProvider(PlatformMode)
+        case actions, sorting, entryActions(Entry), create(PlatformMode)
 
         enum ID: Hashable {
-            case actions, sorting, entryActions(LibraryEntryID), create, createOnProvider(PlatformMode)
+            case actions, sorting, entryActions(LibraryEntryID), create(PlatformMode)
         }
 
         var id: ID {
@@ -42,8 +42,7 @@ struct LibraryScreen: View {
             case .actions: return .actions
             case .sorting: return .sorting
             case .entryActions(let entry): return .entryActions(entry.id)
-            case .create: return .create
-            case .createOnProvider(let platform): return .createOnProvider(platform)
+            case .create(let platform): return .create(platform)
             }
         }
     }
@@ -70,11 +69,11 @@ struct LibraryScreen: View {
     @State private var importing = false
     @State private var error: String?
     @State private var playlistToDelete: PersonalPlaylist?
+    @State private var providerPlaylistToRemove: PlayerStore.PlaylistRemoval?
 
     private var sortOrder: LibrarySortOrder { LibrarySortOrder(rawValue: savedSortOrder) ?? .recent }
     private var term: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
     private var isSearchPage: Bool { onSearchSelection != nil }
-    private var signedIn: Bool { store.platform == .SPOTIFY ? store.spotifySignedIn : store.ytmSignedIn }
 
     init(store: PlayerStore, library: PersonalLibrary) {
         self.init(store: store, library: library, downloadsOnly: false, onSearchSelection: nil)
@@ -141,19 +140,14 @@ struct LibraryScreen: View {
                 sortActions
             case .entryActions(let entry):
                 entryActions(entry)
-            case .create:
-                PlaylistCreationSheet(suggestedTitle: PlaylistCreationSheet.nextTitle(from: library.playlists.map(\.title))) { name in
-                    let playlist = PersonalPlaylist(title: name)
-                    try library.savePlaylist(playlist)
-                    afterPanelDismiss = {
-                        showingDownloads = false
-                        store.openPersonalPlaylist(playlist.id)
-                    }
-                }
-            case .createOnProvider(let mode):
+            case .create(let mode):
                 let playlists = mode == .SPOTIFY ? store.spotifyLibrary.playlists : store.ytmLibrary.playlists
                 PlaylistCreationSheet(suggestedTitle: PlaylistCreationSheet.nextTitle(from: playlists.map(\.title))) { title in
-                    try await store.createPlaylist(title: title, on: mode, firstTrack: nil)
+                    let playlist = try await store.createPlaylist(title: title, on: mode)
+                    afterPanelDismiss = {
+                        showingDownloads = false
+                        openCollection(playlist, on: mode)
+                    }
                 }
             }
         }
@@ -189,6 +183,18 @@ struct LibraryScreen: View {
                    confirmTitle: "Xóa playlist", cancelTitle: "Hủy", role: .destructive) {
             guard let playlistToDelete else { return }
             updateLibrary { try library.removePlaylist(playlistToDelete.id) }
+        }
+        .appDialog("Bỏ playlist?", message: providerPlaylistToRemove?.confirmationMessage,
+                   isPresented: Binding(get: { providerPlaylistToRemove != nil },
+                                        set: { if !$0 { providerPlaylistToRemove = nil } }),
+                   confirmTitle: providerPlaylistToRemove?.deletesOwnedPlaylist == true ? "Xóa vĩnh viễn" : "Bỏ khỏi thư viện",
+                   cancelTitle: "Hủy", role: .destructive) {
+            guard let removal = providerPlaylistToRemove else { return }
+            Task {
+                do { try await store.removeProviderPlaylist(removal) }
+                catch is CancellationError { return }
+                catch { self.error = error.localizedDescription }
+            }
         }
         .libraryError($error)
     }
@@ -427,16 +433,9 @@ struct LibraryScreen: View {
                 .font(.system(.title2, design: .rounded, weight: .bold))
                 .accessibilityAddTraits(.isHeader)
                 .padding(.bottom, 5)
-            PlaylistActionRow(title: "Tạo danh sách phát", subtitle: "Lưu và sắp xếp các bài hát trong Spotube.",
-                              icon: "music.note.list") {
-                dismissActions { panel = .create }
-            }
-            if signedIn {
-                PlaylistActionRow(title: store.platform == .SPOTIFY ? "Tạo trên Spotify" : "Tạo trên YouTube Music",
-                                  icon: "cloud") {
-                    let mode = store.platform
-                    dismissActions { panel = .createOnProvider(mode) }
-                }
+            PlaylistActionRow(title: "Tạo danh sách phát", icon: "music.note.list") {
+                let mode = store.platform
+                dismissActions { beginPlaylistCreation(on: mode) }
             }
             PlaylistActionRow(title: "Thêm nghệ sĩ", icon: "person.badge.plus") {
                 dismissActions { choosingArtists = true }
@@ -523,7 +522,7 @@ struct LibraryScreen: View {
             if !playlists.isEmpty {
                 rows(playlists)
             } else if !isSearchPage {
-                Button { panel = .create } label: {
+                Button { beginPlaylistCreation(on: store.platform) } label: {
                     Label("Tạo playlist đầu tiên", systemImage: "plus").padding(16)
                 }
                 .buttonStyle(.plain)
@@ -538,6 +537,11 @@ struct LibraryScreen: View {
                 .padding(.vertical, 6)
                 .libraryListRow()
         }
+    }
+
+    private func beginPlaylistCreation(on mode: PlatformMode) {
+        if store.isLibrarySignedIn(on: mode) { panel = .create(mode) }
+        else { store.openLogin(mode) }
     }
 
     private func librarySectionTitle(_ title: String) -> some View {
@@ -781,22 +785,26 @@ struct LibraryScreen: View {
         case .playlist(let playlist):
             playlistToDelete = playlist
         case .providerPlaylist(let card, let platform):
-            updateLibrary { try library.hideProviderPlaylist(card, on: platform) }
+            Task {
+                do { providerPlaylistToRemove = try await store.preparePlaylistRemoval(card, on: platform) }
+                catch is CancellationError { return }
+                catch { self.error = error.localizedDescription }
+            }
         case .artist(let artist):
-            updateLibrary { try library.removeArtist(artist, hideFromProvider: isSynced(artist)) }
+            Task {
+                do { try await store.setLibraryArtist(artist, following: false) }
+                catch is CancellationError { return }
+                catch { self.error = error.localizedDescription }
+            }
         }
     }
 
     private func removalTitle(for entry: Entry) -> String {
         switch entry {
         case .playlist: return "Xóa playlist"
-        case .providerPlaylist: return "Ẩn khỏi thư viện"
-        case .artist(let artist): return isSynced(artist) ? "Ẩn khỏi thư viện" : "Bỏ nghệ sĩ"
+        case .providerPlaylist: return "Bỏ khỏi thư viện"
+        case .artist(let artist): return store.isLibrarySignedIn(on: artist.platform) ? "Bỏ theo dõi nghệ sĩ" : "Bỏ nghệ sĩ"
         }
-    }
-
-    private func isSynced(_ artist: SavedArtist) -> Bool {
-        store.providerArtists[artist.platform]?.contains { $0.id == artist.id } == true
     }
 
     private func updateLibrary(_ change: () throws -> Void) {
@@ -847,6 +855,7 @@ struct LibraryTrackRows: View {
     let tracks: [TrackItem]
     var onInfo: ((TrackItem) -> Void)?
     var onPlay: (() -> Void)?
+    var onRemoveFromPlaylist: ((TrackItem) -> Void)?
 
     var body: some View {
         let downloadedKeys = Set(store.downloadedTracks.map(\.libraryKey))
@@ -870,6 +879,13 @@ struct LibraryTrackRows: View {
             ) {
                 onPlay?()
                 store.playQueue(tracks, startIndex: index)
+            }
+            .contextMenu {
+                if let onRemoveFromPlaylist {
+                    Button(role: .destructive) { onRemoveFromPlaylist(track) } label: {
+                        Label("Bỏ bài hát khỏi playlist", systemImage: "trash")
+                    }
+                }
             }
         }
     }
