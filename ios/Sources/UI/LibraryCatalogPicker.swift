@@ -358,16 +358,14 @@ struct LibraryCatalogPicker: View {
     @ViewBuilder
     private func trackResults(_ destination: TrackDestination) -> some View {
         let source = term.isEmpty ? (mode == .SPOTIFY ? store.spotifyHome.recommendedTracks : store.ytmHome.quickPicks) : results.tracks + results.videos
-        let existing: Set<String>
-        let provider: Bool
-        switch destination {
-        case .local(let id):
-            existing = Set(library.playlists.first { $0.id == id }?.tracks.map(\.libraryKey) ?? [])
-            provider = false
-        case .provider(let playlist):
-            existing = Set(playlist.tracks.map(\.libraryKey)).union(addedTracks)
-            provider = true
-        }
+        let (existing, provider): (Set<String>, Bool) = {
+            switch destination {
+            case .local(let id):
+                return (Set(library.playlists.first { $0.id == id }?.tracks.map(\.libraryKey) ?? []), false)
+            case .provider(let playlist):
+                return (Set(playlist.tracks.map(\.libraryKey)).union(addedTracks), true)
+            }
+        }()
         var seen = Set<String>()
         let tracks = source.filter { !$0.id.isEmpty && seen.insert($0.libraryKey).inserted }
         if tracks.isEmpty {

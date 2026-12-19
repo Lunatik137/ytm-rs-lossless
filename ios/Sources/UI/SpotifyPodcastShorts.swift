@@ -129,7 +129,7 @@ struct SpotifyPodcastShorts: View {
         .buttonStyle(.plain)
         .tint(.white)
         .preferredColorScheme(.dark)
-        .background(.black.ignoresSafeArea())
+        .background(Color.black.ignoresSafeArea())
         .libraryError($followError)
         .accessibilityAction(named: Text("Video tiếp theo")) { move(by: 1) }
         .accessibilityAction(named: Text("Video trước")) { move(by: -1) }
