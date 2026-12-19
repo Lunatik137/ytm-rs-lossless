@@ -1,6 +1,10 @@
 import SwiftUI
 
 struct LibraryCatalogPicker: View {
+    private enum TrackDestination {
+        case local(UUID)
+        case provider(CollectionDetail)
+    }
     private struct Request: Equatable {
         let term: String
         let mode: PlatformMode
@@ -9,7 +13,7 @@ struct LibraryCatalogPicker: View {
 
     @ObservedObject var store: PlayerStore
     @ObservedObject var library: PersonalLibrary
-    let playlistID: UUID?
+    private let destination: TrackDestination?
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -22,6 +26,9 @@ struct LibraryCatalogPicker: View {
     @State private var completedRequest: Request?
     @State private var searchFailed = false
     @State private var selected: [SavedArtist] = []
+    @State private var savingArtists = false
+    @State private var addedTracks = Set<String>()
+    @State private var addingTrack = false
     @State private var artistSuggestions: [PlatformMode: [CardItem]] = [:]
     @State private var nextArtistPage: String?
     @State private var discoveryIndex = 0
@@ -56,16 +63,23 @@ struct LibraryCatalogPicker: View {
     init(store: PlayerStore, library: PersonalLibrary, mode: PlatformMode, playlistID: UUID?) {
         self.store = store
         self.library = library
-        self.playlistID = playlistID
+        destination = playlistID.map(TrackDestination.local)
         self.mode = mode
+    }
+
+    init(store: PlayerStore, playlist: CollectionDetail) {
+        self.store = store
+        library = store.library(on: playlist.platform)
+        mode = playlist.platform
+        destination = .provider(playlist)
     }
 
     var body: some View {
         let activeRequest = request
         let suggestionMode: PlatformMode? = term.isEmpty ? mode : nil
         return Group {
-            if let playlistID {
-                trackPicker(playlistID)
+            if let destination {
+                trackPicker(destination)
             } else {
                 artistPicker
                     .task { await store.refreshLibraryArtists() }
@@ -75,12 +89,13 @@ struct LibraryCatalogPicker: View {
             }
         }
         .tint(store.accentColor)
+        .interactiveDismissDisabled(savingArtists || addingTrack)
         .libraryError($error)
         .task(id: activeRequest) { await search(activeRequest) }
         .onDisappear { artistPageTask?.cancel() }
     }
 
-    private func trackPicker(_ playlistID: UUID) -> some View {
+    private func trackPicker(_ destination: TrackDestination) -> some View {
         NavigationStack {
             VStack(spacing: 12) {
                 TextField("Tìm bài hát", text: $query)
@@ -91,7 +106,7 @@ struct LibraryCatalogPicker: View {
 
                 ScrollView {
                     catalogResults {
-                        trackResults(playlistID)
+                        trackResults(destination)
                     }
                 }
                 .scrollDismissesKeyboard(.interactively)
@@ -101,7 +116,7 @@ struct LibraryCatalogPicker: View {
             .navigationTitle("Thêm bài hát")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("Đóng") { dismiss() } }
+                ToolbarItem(placement: .cancellationAction) { Button("Đóng") { dismiss() }.disabled(addingTrack) }
             }
         }
     }
@@ -198,11 +213,11 @@ struct LibraryCatalogPicker: View {
             if selected.isEmpty {
                 dismiss()
             } else {
-                saveArtists()
+                Task { await saveArtists() }
             }
         } label: {
             HStack(spacing: 8) {
-                Text("Xong")
+                Text(savingArtists ? "Đang lưu…" : "Xong")
                     .fontWeight(.bold)
                 if !selected.isEmpty {
                     Text("\(selected.count)")
@@ -218,6 +233,7 @@ struct LibraryCatalogPicker: View {
             .background(Color(hex: 0x91E2D4), in: RoundedRectangle(cornerRadius: 18))
         }
         .buttonStyle(.plain)
+        .disabled(savingArtists)
         .accessibilityHint(selected.isEmpty ? "Đóng màn hình" : "Lưu nghệ sĩ đã chọn")
         .frame(maxWidth: .infinity)
         .padding(.vertical, 12)
@@ -340,9 +356,18 @@ struct LibraryCatalogPicker: View {
     }
 
     @ViewBuilder
-    private func trackResults(_ playlistID: UUID) -> some View {
+    private func trackResults(_ destination: TrackDestination) -> some View {
         let source = term.isEmpty ? (mode == .SPOTIFY ? store.spotifyHome.recommendedTracks : store.ytmHome.quickPicks) : results.tracks + results.videos
-        let playlist = library.playlists.first { $0.id == playlistID }
+        let existing: Set<String>
+        let provider: Bool
+        switch destination {
+        case .local(let id):
+            existing = Set(library.playlists.first { $0.id == id }?.tracks.map(\.libraryKey) ?? [])
+            provider = false
+        case .provider(let playlist):
+            existing = Set(playlist.tracks.map(\.libraryKey)).union(addedTracks)
+            provider = true
+        }
         var seen = Set<String>()
         let tracks = source.filter { !$0.id.isEmpty && seen.insert($0.libraryKey).inserted }
         if tracks.isEmpty {
@@ -350,10 +375,15 @@ struct LibraryCatalogPicker: View {
         }
         LazyVStack(spacing: 4) {
             ForEach(tracks, id: \.libraryKey) { track in
-                let added = playlist?.contains(track) == true
+                let added = existing.contains(track.libraryKey)
                 Button {
-                    do { try library.toggleTrack(track, in: playlistID) }
-                    catch { self.error = error.localizedDescription }
+                    switch destination {
+                    case .local(let id):
+                        do { try library.toggleTrack(track, in: id) }
+                        catch { self.error = error.localizedDescription }
+                    case .provider(let playlist):
+                        Task { await addTrack(track, to: playlist) }
+                    }
                 } label: {
                     HStack(spacing: 12) {
                         AsyncArtworkView(urlString: track.artworkURL, cornerRadius: 8, fallbackURLString: track.youtubeThumbnailURL)
@@ -371,8 +401,23 @@ struct LibraryCatalogPicker: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .disabled(provider && (addingTrack || added))
                 .accessibilityValue(added ? "Đã thêm" : "Chưa thêm")
             }
+        }
+    }
+
+    private func addTrack(_ track: TrackItem, to playlist: CollectionDetail) async {
+        guard !addingTrack, track.libraryPlatform == playlist.platform else { return }
+        addingTrack = true
+        defer { addingTrack = false }
+        do {
+            try await store.addToPlaylist(playlist.playlistCard, track: track)
+            addedTracks.insert(track.libraryKey)
+        } catch is CancellationError {
+            return
+        } catch {
+            self.error = error.localizedDescription
         }
     }
 
@@ -423,7 +468,7 @@ struct LibraryCatalogPicker: View {
             try await Task.sleep(nanoseconds: 240_000_000)
             let response: SearchResponse
             let continuation: String?
-            if playlistID == nil {
+            if destination == nil {
                 let page = try await store.searchLibraryArtists(pending.term, on: pending.mode)
                 response = SearchResponse(query: pending.term, artists: page.artists)
                 continuation = page.continuation
@@ -439,7 +484,7 @@ struct LibraryCatalogPicker: View {
             }
         } catch {
             guard !Task.isCancelled, pending == request else { return }
-            let matches = playlistID == nil ? knownArtists.filter { ArtistSearchPage.name($0.title, startsWith: pending.term) } : []
+            let matches = destination == nil ? knownArtists.filter { ArtistSearchPage.name($0.title, startsWith: pending.term) } : []
             results = SearchResponse(query: pending.term, artists: matches)
             searchFailed = matches.isEmpty
             completedRequest = pending
@@ -474,6 +519,7 @@ struct LibraryCatalogPicker: View {
     }
 
     private func toggle(_ artist: SavedArtist) {
+        guard !savingArtists else { return }
         withAnimation(reduceMotion ? nil : .spring(response: 0.34, dampingFraction: 0.55)) {
             if let index = selected.firstIndex(where: { $0.id == artist.id }) {
                 selected.remove(at: index)
@@ -483,11 +529,18 @@ struct LibraryCatalogPicker: View {
         }
     }
 
-    private func saveArtists() {
+    private func saveArtists() async {
+        guard !savingArtists else { return }
+        savingArtists = true
+        defer { savingArtists = false }
         do {
-            try library.addArtists(selected)
+            try await store.addLibraryArtists(selected, on: mode)
             dismiss()
+        } catch is CancellationError {
+            return
         } catch {
+            let saved = Set((store.providerArtists[mode] ?? []).map(\.id))
+            selected.removeAll { saved.contains($0.id) }
             self.error = error.localizedDescription
         }
     }

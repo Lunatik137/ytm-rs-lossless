@@ -356,6 +356,14 @@ final class PersonalLibrary: ObservableObject {
         try save(updated)
     }
 
+    func clearRemovedProviderPlaylist(_ item: LibraryEntryID) throws {
+        var updated = contents
+        let wasHidden = updated.hiddenPlaylists?.remove(item) != nil
+        let wasPinned = updated.pins?.remove(item) != nil
+        let hadActivity = updated.activity?.removeValue(forKey: item) != nil
+        if wasHidden || wasPinned || hadActivity { try save(updated) }
+    }
+
     private func hiddenPlaylists(on platform: PlatformMode) -> Set<LibraryEntryID> {
         Set((contents.hiddenPlaylists ?? []).filter {
             if case .providerPlaylist(let source, _) = $0 { return source == platform }
@@ -432,7 +440,17 @@ final class PersonalLibrary: ObservableObject {
             var hidden = updated.hiddenArtists ?? []
             hidden.insert(artist.id)
             updated.hiddenArtists = hidden
+        } else {
+            updated.hiddenArtists?.remove(artist.id)
         }
+        try save(updated)
+    }
+
+    func revealProviderArtist(_ artist: SavedArtist) throws {
+        var updated = contents
+        let wasHidden = updated.hiddenArtists?.remove(artist.id) != nil
+        guard wasHidden || updated.artists.contains(where: { $0.id == artist.id }) else { return }
+        updated.artists.removeAll { $0.id == artist.id }
         try save(updated)
     }
 

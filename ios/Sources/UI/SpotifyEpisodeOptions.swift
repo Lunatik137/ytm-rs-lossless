@@ -7,6 +7,8 @@ struct SpotifyEpisodeOptions: View {
     var onDetails: (() -> Void)?
     var onSave: (() -> Void)?
     var onPreview: (() -> Void)?
+    var onFullEpisode: (() -> Void)?
+    var horizontalIcon = false
 
     @State private var showing = false
     @State private var openPickerAfterDismissal = false
@@ -15,7 +17,11 @@ struct SpotifyEpisodeOptions: View {
 
     var body: some View {
         Button { showing = true } label: {
-            VerticalMoreIcon().frame(width: 44, height: 44).contentShape(Rectangle())
+            Group {
+                if horizontalIcon { Image(systemName: "ellipsis") }
+                else { VerticalMoreIcon() }
+            }
+            .frame(width: 44, height: 44).contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .accessibilityLabel("Tùy chọn tập")
@@ -26,7 +32,7 @@ struct SpotifyEpisodeOptions: View {
             }
             if openPreviewAfterDismissal {
                 openPreviewAfterDismissal = false
-                onPreview?()
+                (onFullEpisode ?? onPreview)?()
             }
         }) {
             PlaylistActionSheet {
@@ -42,15 +48,12 @@ struct SpotifyEpisodeOptions: View {
                 }
                 Divider()
                 ShareLink(item: episode.url) {
-                    PlaylistActionLabel(title: "Chia sẻ tập", icon: "square.and.arrow.up", animated: true)
+                    PlaylistActionLabel(title: "Chia sẻ liên kết", icon: "square.and.arrow.up", animated: true)
                 }
                 .buttonStyle(.plain)
-                Link(destination: episode.url) {
-                    PlaylistActionLabel(title: "Mở Spotify để chia sẻ", icon: "arrow.up.right")
-                }
-                .buttonStyle(.plain)
-                if onPreview != nil {
-                    PlaylistActionRow(title: "Xem trước toàn màn hình", icon: "play.rectangle") {
+                if onPreview != nil || onFullEpisode != nil {
+                    PlaylistActionRow(title: onFullEpisode == nil ? "Xem trước toàn màn hình" : "Phát tập đầy đủ",
+                                      icon: "play.rectangle") {
                         openPreviewAfterDismissal = true
                         showing = false
                     }
@@ -133,6 +136,26 @@ struct PodcastPreviewControl: View {
                 Text(message).font(.caption).foregroundStyle(.secondary)
             }
         }
+    }
+}
+
+struct PodcastSpokenPreview: View {
+    @ObservedObject var podcasts: SpotifyPodcastStore
+
+    var body: some View {
+        TimelineView(.periodic(from: .now, by: 0.16)) { _ in
+            let time = podcastSeconds(podcasts.previewPlayer?.currentTime())
+            let text = podcasts.previewCaption.isEmpty
+                ? PodcastPreviewCue.text(at: time, in: podcasts.previewSpeechCues) : podcasts.previewCaption
+            if !text.isEmpty {
+                MiniPlayerTitle(title: text, manualDrag: nil, active: podcasts.previewPlaying)
+                    .id(text)
+                    .frame(height: 36)
+                    .padding(.horizontal, 8)
+                    .background(.black.opacity(0.48), in: RoundedRectangle(cornerRadius: 8))
+            }
+        }
+        .frame(height: 36)
     }
 }
 

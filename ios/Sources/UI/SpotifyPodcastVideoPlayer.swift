@@ -121,75 +121,32 @@ struct SpotifyPodcastVideoCard: View {
 }
 
 struct SpotifyPodcastVideoPlayer: View {
-    let store: PlayerStore
+    @ObservedObject var store: PlayerStore
     let episode: SpotifyPodcastEpisode
     let startAt: Double
-    let onFullEpisode: () -> Void
-    @Environment(\.dismiss) private var dismiss
+    let onFullEpisode: (SpotifyPodcastEpisode) -> Void
     @Environment(\.scenePhase) private var scenePhase
     @State private var player = AVPlayer()
     @State private var audioOnly = false
     @State private var speed: Float = 1
-    @State private var sleepMinutes: Int?
-    @State private var scrubPosition: Double?
-    @State private var choosingPlaylist = false
+    @State private var timer: Date?
     @State private var caption = ""
     @State private var captionReceiver: PodcastPreviewCaptionReceiver?
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 18) {
-                header
-                media
-                Button {
-                    audioOnly.toggle()
-                } label: {
-                    Label(audioOnly ? "Chuyển sang video" : "Chỉ nghe âm thanh",
-                          systemImage: audioOnly ? "play.rectangle" : "headphones")
-                        .font(.subheadline.weight(.semibold))
-                        .padding(.horizontal, 14).frame(minHeight: 44)
-                        .playerGlass(cornerRadius: 14, interactive: true)
-                }
-                HStack(spacing: 12) {
-                    AsyncArtworkView(urlString: episode.show?.artwork ?? episode.artwork, cornerRadius: 10, fallbackIcon: "mic")
-                        .frame(width: 50, height: 50)
-                    VStack(alignment: .leading, spacing: 5) {
-                        Text(episode.title).font(.title2.bold())
-                        Text(episode.show?.title ?? "Bản xem trước").font(.footnote).foregroundStyle(.secondary)
-                    }
-                    Spacer(minLength: 0)
-                    PodcastSaveButton(library: store.spotifyPersonalLibrary, podcasts: store.spotifyPodcasts, episode: episode) {
-                        choosingPlaylist = true
-                    }
-                }
-                TimelineView(.periodic(from: .now, by: 0.2)) { _ in
-                    transport
-                }
-                HStack {
-                    SpotifyShareMenu(url: episode.url) {
-                        Label("Chia sẻ tập", systemImage: "square.and.arrow.up")
-                            .frame(minHeight: 44)
-                    }
-                    Spacer()
-                    Button("Xem tập đầy đủ", action: onFullEpisode)
-                        .frame(minHeight: 44)
-                }
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(AppColors.spotifyGreen)
-                PodcastVideoDetails(store: store, episode: episode) { dismiss() }
-            }
-            .frame(maxWidth: 650)
-            .padding(18)
-            .frame(maxWidth: .infinity)
-        }
-        .background(Color(hex: 0x111820).ignoresSafeArea())
-        .buttonStyle(.plain)
-        .overlay {
-            if choosingPlaylist {
-                let close = { choosingPlaylist = false }
-                PlaylistTray(close: close) {
-                    PlaylistEditorSheet(store: store, library: store.spotifyPersonalLibrary, episode: episode, onClose: close)
-                }
+        PodcastPlaybackLayout(store: store, episode: episode, canSwitchMode: episode.hasVideo,
+                              audioOnly: $audioOnly, onFullEpisode: { onFullEpisode(episode) },
+                              clipSource: {
+            player.pause()
+            return PodcastClipSource(position: podcastSeconds(player.currentTime()),
+                                     duration: podcastSeconds(player.currentItem?.duration),
+                                     previewURL: episode.previewURL, showsVideo: !audioOnly)
+        }, onNext: onFullEpisode, transcriptPreview: episode.previewURL, caption: caption,
+                              playback: playbackSnapshot, togglePlayback: togglePlayback, seek: seek) {
+            media
+        } transport: {
+            TimelineView(.periodic(from: .now, by: 0.25)) { _ in
+                transport
             }
         }
         .onAppear {
@@ -198,131 +155,69 @@ struct SpotifyPodcastVideoPlayer: View {
             let receiver = PodcastPreviewCaptionReceiver { caption = $0 }
             _ = receiver.attach(to: item)
             captionReceiver = receiver
+            player.allowsExternalPlayback = true
             player.replaceCurrentItem(with: item)
             if startAt.isFinite, startAt > 0 {
                 player.seek(to: CMTime(seconds: startAt, preferredTimescale: 600))
             }
-            player.play()
+            player.playImmediately(atRate: speed)
         }
         .onDisappear { player.pause() }
         .onChange(of: scenePhase) { if $0 == .background { player.pause() } }
         .onChange(of: store.isPlaying) { if $0 { player.pause() } }
-        .task(id: sleepMinutes) {
-            guard let sleepMinutes else { return }
-            try? await Task.sleep(nanoseconds: UInt64(sleepMinutes) * 60_000_000_000)
-            guard !Task.isCancelled else { return }
-            player.pause()
-            self.sleepMinutes = nil
-        }
-    }
-
-    private var header: some View {
-        HStack {
-            PlaylistIconButton(icon: "chevron.down", title: "Đóng video") { dismiss() }
-            Text(episode.show?.title ?? "Video podcast")
-                .font(.headline).lineLimit(1).frame(maxWidth: .infinity)
-            SpotifyEpisodeOptions(store: store, episode: episode, onSave: { choosingPlaylist = true })
+        .task(id: timer) {
+            guard let timer else { return }
+            do {
+                try await Task.sleep(for: .seconds(max(0, timer.timeIntervalSinceNow)))
+                player.pause()
+                self.timer = nil
+            } catch {}
         }
     }
 
     private var media: some View {
-        Color.black.aspectRatio(audioOnly ? 1 : 16.0 / 9, contentMode: .fit)
-            .overlay {
-                if audioOnly {
-                    AsyncArtworkView(urlString: episode.artwork, cornerRadius: 0, fallbackIcon: "headphones")
-                } else {
-                    PodcastVideoSurface(player: player, gravity: .resizeAspect)
-                }
-            }
+        PodcastVideoSurface(player: player, gravity: .resizeAspect)
             .overlay(alignment: .bottom) {
                 PodcastCaptionOverlay(text: caption).padding(12)
             }
-            .clipShape(RoundedRectangle(cornerRadius: 20))
+            .clipped()
             .accessibilityHidden(true)
     }
 
     private var transport: some View {
-        let duration = podcastSeconds(player.currentItem?.duration)
-        let position = min(scrubPosition ?? podcastSeconds(player.currentTime()), duration)
-        let playing = player.timeControlStatus != .paused
-        return VStack(spacing: 12) {
+        let playback = playbackSnapshot()
+        return VStack(spacing: 8) {
             if player.currentItem?.status == .failed {
                 Text("Không phát được video xem trước.").font(.subheadline).foregroundStyle(.secondary)
             }
-            Slider(value: Binding(get: { position }, set: { scrubPosition = $0 }), in: 0...max(duration, 1)) { editing in
-                if !editing, let scrubPosition {
-                    seek(scrubPosition, duration: duration)
-                    self.scrubPosition = nil
-                }
-            }
-            .tint(AppColors.spotifyGreen)
-            .disabled(duration <= 0)
-            .accessibilityLabel("Vị trí phát")
-
-            HStack {
-                Text(podcastTime(position))
-                Spacer()
-                Text("−" + podcastTime(max(0, duration - position)))
-            }
-            .font(.caption.monospacedDigit())
-            .foregroundStyle(.secondary)
-            HStack {
-                Menu {
-                    ForEach([Float(0.75), 1, 1.25, 1.5, 2], id: \.self) { rate in
-                        Button("\(rate.formatted())×") {
-                            speed = rate
-                            if playing { player.playImmediately(atRate: rate) }
-                        }
-                    }
-                } label: {
-                    Text("\(speed.formatted())×").frame(width: 44, height: 44)
-                }
-                .accessibilityLabel("Tốc độ phát")
-                Spacer()
-                skipButton("gobackward.15", label: "Lùi 15 giây", time: position - 15, duration: duration)
-                Spacer()
-                Button {
-                    if playing {
-                        player.pause()
-                    } else {
-                        if duration > 0 && position >= duration - 0.2 { seek(0, duration: duration) }
-                        player.playImmediately(atRate: speed)
-                    }
-                } label: {
-                    Image(systemName: playing ? "pause.fill" : "play.fill")
-                        .font(.title2.bold()).foregroundStyle(Color.black)
-                        .frame(width: 58, height: 58)
-                        .background(AppColors.spotifyGreen, in: RoundedRectangle(cornerRadius: 20))
-                }
-                .accessibilityLabel(playing ? "Tạm dừng" : "Phát")
-                Spacer()
-                skipButton("goforward.15", label: "Tiến 15 giây", time: position + 15, duration: duration)
-                Spacer()
-                Menu {
-                    ForEach([5, 15, 30], id: \.self) { minutes in
-                        Button("\(minutes) phút") { sleepMinutes = minutes }
-                    }
-                    if sleepMinutes != nil { Button("Tắt hẹn giờ") { sleepMinutes = nil } }
-                } label: {
-                    Image(systemName: "timer").frame(width: 44, height: 44)
-                        .foregroundStyle(sleepMinutes == nil ? Color.primary : AppColors.spotifyGreen)
-                }
-                .accessibilityLabel("Hẹn giờ tắt")
-            }
-            .font(.headline)
+            PodcastTransport(position: playback.position, duration: playback.duration, playing: playback.playing,
+                             ready: playback.ready,
+                             speed: speed, setSpeed: { rate in
+                speed = rate
+                if playback.playing { player.playImmediately(atRate: rate) }
+            }, timer: $timer, seek: seek, togglePlayback: togglePlayback)
         }
     }
 
-    private func skipButton(_ icon: String, label: String, time: Double, duration: Double) -> some View {
-        Button { seek(time, duration: duration) } label: {
-            Image(systemName: icon).font(.title2).frame(width: 44, height: 44)
-        }
-        .disabled(duration <= 0)
-        .accessibilityLabel(label)
+    private func playbackSnapshot() -> PodcastPlaybackSnapshot {
+        PodcastPlaybackSnapshot(position: podcastSeconds(player.currentTime()),
+                                duration: podcastSeconds(player.currentItem?.duration),
+                                playing: player.timeControlStatus != .paused,
+                                ready: player.currentItem?.status == .readyToPlay)
     }
 
-    private func seek(_ time: Double, duration: Double) {
-        player.seek(to: CMTime(seconds: min(max(time, 0), duration), preferredTimescale: 600))
+    private func togglePlayback() {
+        let playback = playbackSnapshot()
+        if playback.playing {
+            player.pause()
+        } else {
+            if playback.duration > 0, playback.position >= playback.duration - 0.2 { seek(0) }
+            player.playImmediately(atRate: speed)
+        }
+    }
+
+    private func seek(_ seconds: Double) {
+        player.seek(to: CMTime(seconds: seconds, preferredTimescale: 600))
     }
 }
 
@@ -349,6 +244,7 @@ struct PodcastSaveButton: View {
     @ObservedObject var library: PersonalLibrary
     @ObservedObject var podcasts: SpotifyPodcastStore
     let episode: SpotifyPodcastEpisode
+    var savedTint: Color = AppColors.spotifyGreen
     let action: () -> Void
 
     var body: some View {
@@ -356,7 +252,7 @@ struct PodcastSaveButton: View {
         Button(action: action) {
             Image(systemName: saved ? "checkmark.circle.fill" : "plus.circle")
                 .font(.title3.weight(.semibold))
-                .foregroundStyle(saved ? AppColors.spotifyGreen : Color.white)
+                .foregroundStyle(saved ? savedTint : Color.white)
                 .frame(width: 44, height: 44)
                 .background(.black.opacity(0.66), in: Circle())
         }
@@ -365,7 +261,7 @@ struct PodcastSaveButton: View {
     }
 }
 
-private struct PodcastVideoSurface: UIViewRepresentable {
+struct PodcastVideoSurface: UIViewRepresentable {
     let player: AVPlayer
     let gravity: AVLayerVideoGravity
 
@@ -386,12 +282,12 @@ private struct PodcastVideoSurface: UIViewRepresentable {
     }
 }
 
-private func podcastSeconds(_ time: CMTime?) -> Double {
+func podcastSeconds(_ time: CMTime?) -> Double {
     guard let seconds = time?.seconds, seconds.isFinite else { return 0 }
     return max(0, seconds)
 }
 
-private func podcastTime(_ seconds: Double) -> String {
+func podcastTime(_ seconds: Double) -> String {
     let total = Int(seconds)
     if total >= 3_600 {
         return String(format: "%d:%02d:%02d", total / 3_600, total / 60 % 60, total % 60)

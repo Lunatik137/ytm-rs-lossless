@@ -324,6 +324,42 @@ final class YtmEngine {
         }
     }
 
+    func setArtistFollowing(_ id: String, following: Bool) async throws {
+        guard let account = cookie, isSignedIn else { throw URLError(.userAuthenticationRequired) }
+        guard id.range(of: #"^UC[a-zA-Z0-9_-]{22}$"#, options: .regularExpression) != nil else {
+            throw URLError(.badURL)
+        }
+        let endpoint = following ? "subscription/subscribe" : "subscription/unsubscribe"
+        let response = try await callWebRemix(endpoint, body: ["channelIds": [id]], forAccount: account)
+        try checkLibraryWrite(response)
+    }
+
+    func ownsLibraryPlaylist(_ browseID: String) async throws -> Bool {
+        guard let account = cookie, isSignedIn else { throw URLError(.userAuthenticationRequired) }
+        let id = try YtmLibraryPlaylist.id(browseID)
+        let response = try await callWebRemix("browse", body: ["browseId": "VL" + id], forAccount: account)
+        return try YtmLibraryPlaylist.isOwned(response, id: id)
+    }
+
+    func removeLibraryPlaylist(_ browseID: String, deleteOwned: Bool) async throws {
+        guard let account = cookie, isSignedIn else { throw URLError(.userAuthenticationRequired) }
+        let id = try YtmLibraryPlaylist.id(browseID)
+        let response: [String: Any]
+        if deleteOwned {
+            response = try await callWebRemix("playlist/delete", body: ["playlistId": id], forAccount: account)
+        } else {
+            response = try await callWebRemix("like/removelike", body: ["target": ["playlistId": id]], forAccount: account)
+        }
+        try checkLibraryWrite(response)
+    }
+
+    private func checkLibraryWrite(_ response: [String: Any]) throws {
+        guard response["error"] == nil, response["errors"] == nil,
+              JsonSafe.string(response["status"]).map({ $0 == "STATUS_SUCCEEDED" }) ?? true else {
+            throw URLError(.badServerResponse)
+        }
+    }
+
     func parseSubscribedArtistsPage(_ response: [String: Any], isContinuation: Bool = false) throws -> ArtistSearchPage {
         if !isContinuation, let contents = JsonSafe.dict(response["contents"]), !contents.isEmpty {
             return parseArtistPage(contents, includeSubscribedChannels: true)
@@ -375,31 +411,50 @@ final class YtmEngine {
             subtitle: sub,
             thumb: thumb,
             tracks: deduplicateTracks(tracks, limit: 300),
-            platform: .YOUTUBE
+            platform: .YOUTUBE,
+            playlistDescription: kind == "playlist" ? findHeaderText(root, key: "description") : nil
         )
     }
 
-    func createPlaylist(title: String, firstTrack: TrackItem?) async throws {
-        guard isSignedIn else { throw URLError(.userAuthenticationRequired) }
-        var body: [String: Any] = ["title": title, "description": "", "privacyStatus": "PRIVATE"]
-        if let firstTrack {
-            body["videoIds"] = [firstTrack.id.hasPrefix("yt:") ? String(firstTrack.id.dropFirst(3)) : firstTrack.id]
-        }
-        let response = try await callWebRemix("playlist/create", body: body)
-        guard JsonSafe.string(response["playlistId"])?.isEmpty == false else {
+    func createPlaylist(title: String) async throws -> String {
+        guard let account = cookie, isSignedIn else { throw URLError(.userAuthenticationRequired) }
+        let body = ["title": title, "description": "", "privacyStatus": "PRIVATE"]
+        let response = try await callWebRemix("playlist/create", body: body, forAccount: account)
+        guard let id = JsonSafe.string(response["playlistId"]), !id.isEmpty else {
             throw URLError(.badServerResponse)
         }
+        return "VL" + (try YtmLibraryPlaylist.id(id))
     }
 
     func addToPlaylist(_ playlist: CardItem, track: TrackItem) async throws {
-        guard isSignedIn else { throw URLError(.userAuthenticationRequired) }
-        let videoId = track.id.hasPrefix("yt:") ? String(track.id.dropFirst(3)) : track.id
-        let playlistId = playlist.id.hasPrefix("VL") ? String(playlist.id.dropFirst(2)) : playlist.id
-        let response = try await callWebRemix("browse/edit_playlist", body: [
-            "playlistId": playlistId,
-            "actions": [["action": "ACTION_ADD_VIDEO", "addedVideoId": videoId,
-                         "dedupeOption": "DEDUPE_OPTION_DROP_DUPLICATE"]]
-        ])
+        guard let account = cookie, isSignedIn else { throw URLError(.userAuthenticationRequired) }
+        guard let videoId = track.youtubeVideoID else { throw URLError(.badURL) }
+        try await editPlaylist(playlist.id, actions: [["action": "ACTION_ADD_VIDEO", "addedVideoId": videoId,
+                                                       "dedupeOption": "DEDUPE_OPTION_DROP_DUPLICATE"]], account: account)
+    }
+
+    func updatePlaylist(_ playlistID: String, title: String, description: String?) async throws {
+        guard let account = cookie, isSignedIn else { throw URLError(.userAuthenticationRequired) }
+        var actions = [["action": "ACTION_SET_PLAYLIST_NAME", "playlistName": title]]
+        if let description {
+            actions.append(["action": "ACTION_SET_PLAYLIST_DESCRIPTION", "playlistDescription": description])
+        }
+        try await editPlaylist(playlistID, actions: actions, account: account)
+    }
+
+    func removePlaylistTrack(_ track: TrackItem, from browseID: String) async throws {
+        guard let account = cookie, isSignedIn else { throw URLError(.userAuthenticationRequired) }
+        guard let videoID = track.youtubeVideoID else { throw URLError(.badURL) }
+        let id = try YtmLibraryPlaylist.id(browseID)
+        let response = try await callWebRemix("browse", body: ["browseId": "VL" + id], forAccount: account)
+        let actions = YtmLibraryPlaylist.removalActions(in: response, videoID: videoID)
+        guard !actions.isEmpty else { throw URLError(.badServerResponse) }
+        try await editPlaylist(id, actions: actions, account: account)
+    }
+
+    private func editPlaylist(_ playlistID: String, actions: [[String: String]], account: String) async throws {
+        let id = try YtmLibraryPlaylist.id(playlistID)
+        let response = try await callWebRemix("browse/edit_playlist", body: ["playlistId": id, "actions": actions], forAccount: account)
         guard JsonSafe.string(response["status"]) == "STATUS_SUCCEEDED" else {
             throw URLError(.badServerResponse)
         }
@@ -562,7 +617,9 @@ final class YtmEngine {
     // MARK: - InnerTube HTTP
 
     private func callWebRemix(_ endpoint: String, body: [String: Any], authenticated: Bool = true,
-                              continuation: String? = nil) async throws -> [String: Any] {
+                              continuation: String? = nil, forAccount account: String? = nil) async throws -> [String: Any] {
+        let currentCookie = cookie
+        if let account, currentCookie != account { throw CancellationError() }
         var fullBody = body
         fullBody["context"] = [
             "client": [
@@ -590,7 +647,7 @@ final class YtmEngine {
         req.setValue("\(Self.origin)/", forHTTPHeaderField: "Referer")
         req.setValue(Self.visionOsUA, forHTTPHeaderField: "User-Agent")
 
-        if authenticated, let ck = cookie?.trimmingCharacters(in: .whitespacesAndNewlines), !ck.isEmpty,
+        if authenticated, let ck = currentCookie?.trimmingCharacters(in: .whitespacesAndNewlines), !ck.isEmpty,
            let sapisid = extractSapisid(ck) {
             req.setValue(ck, forHTTPHeaderField: "Cookie")
             req.setValue(sapisidHash(sapisid), forHTTPHeaderField: "Authorization")

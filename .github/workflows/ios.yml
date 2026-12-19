@@ -1,4 +1,4 @@
-name: Build iOS IPA
+name: Build iOS
 run-name: ${{ inputs.title || github.event.head_commit.message }}
 
 on:

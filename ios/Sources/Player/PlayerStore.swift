@@ -55,6 +55,7 @@ final class PlayerStore: ObservableObject {
     @Published var recentSearchEntriesYt: [RecentSearchEntry] = []
     @Published var recentSearchEntriesSp: [RecentSearchEntry] = []
     @Published private(set) var recentlyPlayedYouTubeArtists: [String] = []
+    @Published private(set) var recentlyPlayedSpotifyTracks: [TrackItem] = []
     @Published private(set) var discoveryVideos: [TrackItem] = []
 
     @Published var collectionDetail: CollectionDetail? = nil
@@ -146,6 +147,8 @@ final class PlayerStore: ObservableObject {
     @Published private(set) var searchSubmitted = false
     private var collectionTask: Task<Void, Never>?
     @Published private var artistSyncTasks: [PlatformMode: Task<Void, Never>] = [:]
+    private var libraryAccountRevisions: [PlatformMode: UUID] = [:]
+    private var libraryWrites = Set<LibraryEntryID>()
     private var playTask: Task<Void, Never>?
     private var prepareTask: Task<Void, Never>?
     private var tailScanTask: Task<Void, Never>?
@@ -253,6 +256,10 @@ final class PlayerStore: ObservableObject {
             platform = mode
         }
         recentlyPlayedYouTubeArtists = defaults.stringArray(forKey: "ytm_recently_played_artists") ?? []
+        if let history = defaults.data(forKey: "spotify_recent_tracks"),
+           let tracks = try? JSONDecoder().decode([TrackItem].self, from: history) {
+            recentlyPlayedSpotifyTracks = tracks
+        }
         let ytmCookie = defaults.string(forKey: "ytm_cookie")?.trimmingCharacters(in: .whitespacesAndNewlines)
         let spDc = defaults.string(forKey: "spotify_sp_dc")?.trimmingCharacters(in: .whitespacesAndNewlines)
         ytm.cookie = (ytmCookie?.isEmpty == false) ? ytmCookie : nil
@@ -371,7 +378,11 @@ final class PlayerStore: ObservableObject {
             if self.isBuffering != buffering { self.isBuffering = buffering }
             if playing, !buffering, let track = self.currentTrack, track.id != self.lastRecordedListeningTrackID {
                 self.lastRecordedListeningTrackID = track.id
-                if track.youtubeVideoID != nil {
+                if track.isSpotify {
+                    let history = [track] + self.recentlyPlayedSpotifyTracks.filter { $0.libraryKey != track.libraryKey }
+                    self.recentlyPlayedSpotifyTracks = Array(history.prefix(36))
+                    self.defaults.set(try? JSONEncoder().encode(self.recentlyPlayedSpotifyTracks), forKey: "spotify_recent_tracks")
+                } else if track.youtubeVideoID != nil {
                     let artist = track.artist.trimmingCharacters(in: .whitespacesAndNewlines)
                     if !artist.isEmpty, artist != self.recentlyPlayedYouTubeArtists.first {
                         var artists = self.recentlyPlayedYouTubeArtists
@@ -825,6 +836,9 @@ final class PlayerStore: ObservableObject {
 
     func onSpotifySignedIn(spDc: String) {
         resetArtistSync(on: .SPOTIFY)
+        if spotify.spDc != spDc { clearSpotifyRecentHistory() }
+        spotifyHome = SpotifyHomeResponse()
+        defaults.removeObject(forKey: "cache_sp_home")
         spotify.spDc = spDc
         defaults.set(spDc, forKey: "spotify_sp_dc")
         spotifySignedIn = true
@@ -840,7 +854,10 @@ final class PlayerStore: ObservableObject {
 
     func signOutSpotify() {
         resetArtistSync(on: .SPOTIFY)
+        clearSpotifyRecentHistory()
         homeRequests[.SPOTIFY] = nil
+        spotifyHome = SpotifyHomeResponse()
+        defaults.removeObject(forKey: "cache_sp_home")
         libraryRequests[.SPOTIFY] = nil
         spotify.spDc = nil
         defaults.removeObject(forKey: "spotify_sp_dc")
@@ -852,6 +869,12 @@ final class PlayerStore: ObservableObject {
         spotifyLibrary = SpotifyLibraryResponse(likedTotal: localOnly.count, likedTracks: localOnly)
         if let d = try? JSONEncoder().encode(spotifyLibrary) { defaults.set(d, forKey: "cache_sp_lib") }
         if platform == .SPOTIFY { loadHome(force: true) }
+    }
+
+    private func clearSpotifyRecentHistory() {
+        recentlyPlayedSpotifyTracks = []
+        defaults.removeObject(forKey: "spotify_recent_tracks")
+        spotifyPodcasts.clearListeningHistory()
     }
 
     func selectYtmMood(_ mood: String) {
@@ -998,9 +1021,96 @@ final class PlayerStore: ObservableObject {
     }
 
     private func resetArtistSync(on mode: PlatformMode) {
+        libraryAccountRevisions[mode] = UUID()
         artistSyncTasks.removeValue(forKey: mode)?.cancel()
         providerArtists[mode] = nil
         artistSyncFailures.remove(mode)
+    }
+
+    func isLibrarySignedIn(on mode: PlatformMode) -> Bool {
+        mode == .SPOTIFY ? spotifySignedIn : ytmSignedIn
+    }
+
+    func addLibraryArtists(_ artists: [SavedArtist], on mode: PlatformMode) async throws {
+        guard isLibrarySignedIn(on: mode) else {
+            try library(on: mode).addArtists(artists)
+            return
+        }
+        let revision = libraryAccountRevisions[mode]
+        for artist in artists where artist.platform == mode {
+            guard libraryAccountRevisions[mode] == revision else { throw CancellationError() }
+            try await setLibraryArtist(artist, following: true)
+        }
+    }
+
+    func setLibraryArtist(_ artist: SavedArtist, following: Bool) async throws {
+        let mode = artist.platform
+        let local = library(on: mode)
+        guard isLibrarySignedIn(on: mode) else {
+            if following { try local.addArtists([artist]) } else { try local.removeArtist(artist) }
+            return
+        }
+        let key = LibraryEntryID.artist(artist.id)
+        guard libraryWrites.insert(key).inserted else { throw CancellationError() }
+        defer { libraryWrites.remove(key) }
+        let revision = libraryAccountRevisions[mode]
+        if mode == .SPOTIFY {
+            try await spotify.setArtistFollowing(artist.card.id, following: following)
+        } else {
+            try await ytm.setArtistFollowing(artist.card.id, following: following)
+        }
+        guard libraryAccountRevisions[mode] == revision else { throw CancellationError() }
+        artistSyncTasks.removeValue(forKey: mode)?.cancel()
+        var artists = (providerArtists[mode] ?? []).filter { $0.id != artist.id }
+        if following { artists.insert(artist, at: 0) }
+        providerArtists[mode] = artists
+        if following { try local.revealProviderArtist(artist) } else { try local.removeArtist(artist) }
+    }
+
+    struct PlaylistRemoval {
+        let card: CardItem
+        let platform: PlatformMode
+        let deletesOwnedPlaylist: Bool
+        fileprivate let accountRevision: UUID?
+
+        var confirmationMessage: String {
+            if deletesOwnedPlaylist { return "Xóa vĩnh viễn “\(card.title)” khỏi tài khoản YouTube Music?" }
+            let service = platform == .SPOTIFY ? "Spotify" : "YouTube Music"
+            return "Bỏ “\(card.title)” khỏi thư viện \(service) của bạn?"
+        }
+    }
+
+    func preparePlaylistRemoval(_ card: CardItem, on mode: PlatformMode) async throws -> PlaylistRemoval {
+        guard isLibrarySignedIn(on: mode) else { throw URLError(.userAuthenticationRequired) }
+        let revision = libraryAccountRevisions[mode]
+        let owned = mode == .YOUTUBE ? try await ytm.ownsLibraryPlaylist(card.id) : false
+        guard libraryAccountRevisions[mode] == revision else { throw CancellationError() }
+        return PlaylistRemoval(card: card, platform: mode, deletesOwnedPlaylist: owned, accountRevision: revision)
+    }
+
+    func removeProviderPlaylist(_ removal: PlaylistRemoval) async throws {
+        let mode = removal.platform
+        guard isLibrarySignedIn(on: mode), libraryAccountRevisions[mode] == removal.accountRevision else {
+            throw URLError(.userAuthenticationRequired)
+        }
+        let key = LibraryEntryID.providerPlaylist(removal.card, on: mode)
+        guard libraryWrites.insert(key).inserted else { throw CancellationError() }
+        defer { libraryWrites.remove(key) }
+        if mode == .SPOTIFY {
+            try await spotify.removeLibraryPlaylist(removal.card.id)
+        } else {
+            try await ytm.removeLibraryPlaylist(removal.card.id, deleteOwned: removal.deletesOwnedPlaylist)
+        }
+        guard libraryAccountRevisions[mode] == removal.accountRevision else { throw CancellationError() }
+        libraryRequests[mode] = nil
+        if mode == .SPOTIFY {
+            spotifyLibrary.playlists.removeAll { LibraryEntryID.providerPlaylist($0, on: mode) == key }
+            defaults.set(try? JSONEncoder().encode(spotifyLibrary), forKey: "cache_sp_lib")
+        } else {
+            ytmLibrary.playlists.removeAll { LibraryEntryID.providerPlaylist($0, on: mode) == key }
+            defaults.set(try? JSONEncoder().encode(ytmLibrary), forKey: "cache_ytm_lib")
+        }
+        try library(on: mode).clearRemovedProviderPlaylist(key)
     }
 
     private func loadLibraryIfNeeded() {
@@ -1124,6 +1234,7 @@ final class PlayerStore: ObservableObject {
     func playPodcast(_ episode: SpotifyPodcastEpisode) {
         spotifyPodcasts.stopPreview()
         if isPlaying { togglePlayPause() }
+        spotifyPodcasts.beginPlaybackQueue(episode)
         podcastPlaybackEpisode = episode
     }
 
@@ -1133,6 +1244,7 @@ final class PlayerStore: ObservableObject {
             ? spotifyPodcasts.previewPlayer?.currentTime().seconds ?? 0 : 0
         spotifyPodcasts.stopPreview()
         if isPlaying { togglePlayPause() }
+        spotifyPodcasts.beginPlaybackQueue(episode)
         podcastVideo = PodcastVideoSelection(episode: episode, startAt: time)
     }
 
@@ -1802,35 +1914,95 @@ final class PlayerStore: ObservableObject {
         return try await ytm.searchArtists(query, continuation: continuation)
     }
 
-    func createPlaylist(title: String, on mode: PlatformMode, firstTrack: TrackItem?) async throws {
+    func createPlaylist(title: String, on mode: PlatformMode) async throws -> CardItem {
         let title = title.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !title.isEmpty else { return }
-        if mode == .SPOTIFY {
-            let id = try await spotify.createPlaylist(title: title)
-            if let firstTrack {
-                do {
-                    try await spotify.addToPlaylist(id, track: firstTrack)
-                } catch {
-                    if platform == mode { loadLibrary() }
-                    throw NSError(domain: "Playlist", code: 1, userInfo: [
-                        NSLocalizedDescriptionKey: "Đã tạo playlist nhưng chưa thêm được bài. Hãy chọn playlist vừa tạo để thêm lại."
-                    ])
-                }
-            }
-        } else {
-            try await ytm.createPlaylist(title: title, firstTrack: firstTrack)
-        }
-        if platform == mode { loadLibrary() }
-        statusMessage = firstTrack == nil ? "Đã tạo playlist" : "Đã tạo playlist và thêm bài hát"
+        guard !title.isEmpty else { throw URLError(.badURL) }
+        guard isLibrarySignedIn(on: mode) else { throw URLError(.userAuthenticationRequired) }
+        let revision = libraryAccountRevisions[mode]
+        let id = mode == .SPOTIFY ? try await spotify.createPlaylist(title: title)
+            : try await ytm.createPlaylist(title: title)
+        guard libraryAccountRevisions[mode] == revision else { throw CancellationError() }
+        let card = CardItem(title: title, kind: "playlist", id: id)
+        rememberPlaylist(card, on: mode)
+        statusMessage = "Đã tạo playlist"
+        return card
     }
 
     func addToPlaylist(_ playlist: CardItem, track: TrackItem) async throws {
-        if track.isSpotify {
+        let mode = track.libraryPlatform
+        let revision = libraryAccountRevisions[mode]
+        if mode == .SPOTIFY {
             try await spotify.addToPlaylist(playlist.id, track: track)
         } else {
             try await ytm.addToPlaylist(playlist, track: track)
         }
+        guard libraryAccountRevisions[mode] == revision else { throw CancellationError() }
         statusMessage = "Đã thêm bài hát vào playlist"
+    }
+
+    func addToPlaylist(_ playlist: CardItem, episode: SpotifyPodcastEpisode) async throws {
+        let revision = libraryAccountRevisions[.SPOTIFY]
+        try await spotify.addToPlaylist(playlist.id, episode: episode)
+        guard libraryAccountRevisions[.SPOTIFY] == revision else { throw CancellationError() }
+        statusMessage = "Đã thêm tập vào playlist"
+    }
+
+    func updatePlaylist(_ detail: CollectionDetail, title: String, description: String?) async throws {
+        let mode = detail.platform
+        let revision = libraryAccountRevisions[mode]
+        let key = LibraryEntryID.providerPlaylist(detail.playlistCard, on: mode)
+        guard libraryWrites.insert(key).inserted else { throw CancellationError() }
+        defer { libraryWrites.remove(key) }
+        if mode == .SPOTIFY {
+            try await spotify.updatePlaylist(detail.id, title: title, description: description)
+        } else {
+            try await ytm.updatePlaylist(detail.id, title: title, description: description)
+        }
+        guard libraryAccountRevisions[mode] == revision else { throw CancellationError() }
+        var card = detail.playlistCard
+        card.title = title
+        rememberPlaylist(card, on: mode)
+        if collectionDetail?.id == detail.id, collectionDetail?.platform == mode {
+            collectionDetail?.title = title
+            if let description { collectionDetail?.playlistDescription = description }
+        }
+        statusMessage = "Đã lưu thay đổi trên \(mode == .SPOTIFY ? "Spotify" : "YouTube Music")"
+    }
+
+    func removePlaylistTrack(_ track: TrackItem, from detail: CollectionDetail) async throws {
+        let mode = detail.platform
+        let revision = libraryAccountRevisions[mode]
+        let key = LibraryEntryID.providerPlaylist(detail.playlistCard, on: mode)
+        guard libraryWrites.insert(key).inserted else { throw CancellationError() }
+        defer { libraryWrites.remove(key) }
+        if mode == .SPOTIFY {
+            try await spotify.removePlaylistTrack(track, from: detail.id)
+        } else {
+            try await ytm.removePlaylistTrack(track, from: detail.id)
+        }
+        guard libraryAccountRevisions[mode] == revision else { throw CancellationError() }
+        if collectionDetail?.id == detail.id, collectionDetail?.platform == mode {
+            collectionDetail?.tracks.removeAll { $0.libraryKey == track.libraryKey }
+        }
+        statusMessage = "Đã bỏ bài hát khỏi playlist"
+    }
+
+    private func rememberPlaylist(_ card: CardItem, on mode: PlatformMode) {
+        libraryRequests[mode] = nil
+        let key = LibraryEntryID.providerPlaylist(card, on: mode)
+        var playlists = mode == .SPOTIFY ? spotifyLibrary.playlists : ytmLibrary.playlists
+        if let index = playlists.firstIndex(where: { LibraryEntryID.providerPlaylist($0, on: mode) == key }) {
+            playlists[index].title = card.title
+        } else {
+            playlists.insert(card, at: 0)
+        }
+        if mode == .SPOTIFY {
+            spotifyLibrary.playlists = playlists
+            defaults.set(try? JSONEncoder().encode(spotifyLibrary), forKey: "cache_sp_lib")
+        } else {
+            ytmLibrary.playlists = playlists
+            defaults.set(try? JSONEncoder().encode(ytmLibrary), forKey: "cache_ytm_lib")
+        }
     }
 
     func downloadTrack(_ track: TrackItem) {

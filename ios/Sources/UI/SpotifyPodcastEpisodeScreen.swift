@@ -22,10 +22,7 @@ struct SpotifyPodcastEpisodeScreen: View {
                     if store.isPlaying { store.togglePlayPause() }
                 }
                 if podcasts.previewID == episode.id && podcasts.previewPlaying && !podcasts.previewMuted {
-                    MiniPlayerTitle(title: podcasts.previewCaption.isEmpty ? episode.title : podcasts.previewCaption,
-                                    manualDrag: nil, active: true)
-                        .padding(8)
-                        .background(.black.opacity(0.48), in: RoundedRectangle(cornerRadius: 8))
+                    PodcastSpokenPreview(podcasts: podcasts)
                 }
 
                 if !episode.description.isEmpty {
@@ -109,7 +106,7 @@ struct SpotifyPodcastEpisodeScreen: View {
             PlaylistIconButton(icon: saved ? "checkmark.circle.fill" : "plus.circle", title: "Lưu tập vào danh sách phát") {
                 store.playlistEditorTarget = .episode(episode)
             }
-            SpotifyShareMenu(url: episode.url) {
+            SpotifyShareButton(url: episode.url) {
                 Image(systemName: "square.and.arrow.up")
                     .frame(width: 44, height: 44)
                     .playerGlass(cornerRadius: 14, interactive: true)

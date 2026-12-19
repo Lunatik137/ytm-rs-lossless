@@ -85,7 +85,7 @@ struct SpotifyPodcastShowScreen: View {
             await loadEpisodes()
         }
         .task(id: podcasts.sessionID) {
-            if podcasts.followed == nil { await podcasts.refreshFollowing() }
+            if podcasts.followed == nil { await podcasts.refreshFollowing(force: false) }
         }
     }
 
@@ -153,7 +153,8 @@ struct SpotifyPodcastShowScreen: View {
                 if podcasts.signedIn {
                     Task {
                         do { try await podcasts.setFollowing([currentShow], following: !followed) }
-                        catch { self.error = "Không thể cập nhật theo dõi trên Spotify." }
+                        catch is CancellationError { return }
+                        catch { self.error = SpotifyPodcastFollowRequest.errorMessage(for: error) }
                     }
                 } else {
                     store.openLogin(.SPOTIFY)
@@ -163,7 +164,8 @@ struct SpotifyPodcastShowScreen: View {
                     .font(.subheadline.weight(.semibold))
                     .padding(.horizontal, 13)
                     .frame(minHeight: 44)
-                    .playerGlass(cornerRadius: 16, tint: followed ? AppColors.spotifyGreen.opacity(0.19) : nil, interactive: true)
+                    .foregroundStyle(followed ? AppColors.spotifyGreen : .black)
+                    .background(followed ? AppColors.spotifyGreen.opacity(0.14) : AppColors.spotifyGreen, in: Capsule())
             }
             .buttonStyle(.plain)
             .disabled(podcasts.saving)
@@ -176,7 +178,7 @@ struct SpotifyPodcastShowScreen: View {
                     .playerGlass(cornerRadius: 15, interactive: true)
             } content: { close in
                 Text(currentShow.title).font(.headline).accessibilityAddTraits(.isHeader)
-                SpotifyShareMenu(url: currentShow.url) {
+                SpotifyShareButton(url: currentShow.url) {
                     PlaylistActionLabel(title: "Chia sẻ chương trình", icon: "square.and.arrow.up", animated: true)
                 }
                 .buttonStyle(.plain)

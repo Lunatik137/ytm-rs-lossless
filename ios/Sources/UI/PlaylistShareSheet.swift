@@ -3,32 +3,16 @@ import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
 
-struct SpotifyShareActions: View {
-    let url: URL
-
-    var body: some View {
-        ShareLink(item: url) {
-            Label("Chia sẻ liên kết Spotify", systemImage: "link")
-        }
-        Link(destination: url) {
-            Label("Mở Spotify để chia sẻ", systemImage: "arrow.up.right")
-        }
-    }
-}
-
-struct SpotifyShareMenu<Label: View>: View {
+struct SpotifyShareButton<Label: View>: View {
     let url: URL
     @ViewBuilder let label: () -> Label
 
     var body: some View {
-        Menu {
-            SpotifyShareActions(url: url)
-        } label: {
-            label()
-        }
-        .accessibilityLabel("Chia sẻ trên Spotify")
+        ShareLink(item: url, label: label)
+            .accessibilityLabel("Chia sẻ liên kết")
     }
 }
+
 struct PlaylistShareContent {
     let title: String
     let subtitle: String

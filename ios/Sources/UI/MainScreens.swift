@@ -96,6 +96,8 @@ struct HomeScreen: View {
             switch store.platform == .SPOTIFY ? store.selectedSpotifyFilter : "" {
             case "Podcast", "Đang theo dõi":
                 SpotifyPodcastScreen(store: store, podcasts: store.spotifyPodcasts)
+            case "Tất cả":
+                SpotifyAllHome(store: store, podcasts: store.spotifyPodcasts)
             default:
                 GeometryReader { bounds in
                     homeContent(width: bounds.size.width)
@@ -207,8 +209,6 @@ struct HomeScreen: View {
 
                     if !spHome.recommendedTracks.isEmpty {
                         switch store.selectedSpotifyFilter {
-                        case "Tất cả":
-                            quickTracks("Gợi ý hôm nay", tracks: spHome.recommendedTracks, columns: 2)
                         case "Nhạc":
                             let tracks = Array(spHome.recommendedTracks.prefix(10))
                             SectionHeaderView(title: "Gợi ý hôm nay")
@@ -786,6 +786,14 @@ struct CollectionDetailView: View {
     @ObservedObject var store: PlayerStore
     let detail: CollectionDetail
     @State private var sharing = false
+    @State private var addingTracks = false
+    @State private var editingPlaylist = false
+    @State private var titleDraft = ""
+    @State private var descriptionDraft = ""
+    @State private var writingPlaylist = false
+    @State private var trackToRemove: TrackItem?
+    @State private var playlistToRemove: PlayerStore.PlaylistRemoval?
+    @State private var playlistError: String?
 
     var body: some View {
         Group {
@@ -800,20 +808,50 @@ struct CollectionDetailView: View {
                 PlaylistShareSheet(content: PlaylistShareContent(detail: detail, link: link))
             }
         }
+        .fullScreenCover(isPresented: $addingTracks, onDismiss: {
+            guard store.collectionDetail?.id == detail.id, store.platform == detail.platform else { return }
+            store.openCard(detail.playlistCard)
+        }) {
+            LibraryCatalogPicker(store: store, playlist: detail)
+        }
+        .sheet(isPresented: $editingPlaylist) { playlistEditor }
+        .appDialog("Bỏ bài hát?", message: trackToRemove.map { "Bỏ “\($0.title)” khỏi danh sách phát này?" },
+                   isPresented: Binding(get: { trackToRemove != nil }, set: { if !$0 { trackToRemove = nil } }),
+                   confirmTitle: "Bỏ bài hát", cancelTitle: "Hủy", role: .destructive) {
+            guard let track = trackToRemove else { return }
+            writePlaylist { try await store.removePlaylistTrack(track, from: detail) }
+        }
+        .appDialog("Bỏ playlist?", message: playlistToRemove?.confirmationMessage,
+                   isPresented: Binding(get: { playlistToRemove != nil }, set: { if !$0 { playlistToRemove = nil } }),
+                   confirmTitle: playlistToRemove?.deletesOwnedPlaylist == true ? "Xóa vĩnh viễn" : "Bỏ khỏi thư viện",
+                   cancelTitle: "Hủy", role: .destructive) {
+            guard let removal = playlistToRemove else { return }
+            writePlaylist {
+                try await store.removeProviderPlaylist(removal)
+                if store.collectionDetail?.id == detail.id, store.platform == detail.platform { store.closeCollection() }
+            }
+        }
+        .libraryError($playlistError)
+    }
+
+    private var canManagePlaylist: Bool {
+        store.isLibrarySignedIn(on: detail.platform) && detail.playlistShareURL != nil
+            && !store.loadingCollection && store.error == nil
     }
 
     private var playlistDetail: some View {
         let service = detail.platform == .SPOTIFY ? "Spotify" : "YouTube Music"
         let subtitle = detail.subtitle.trimmingCharacters(in: .whitespacesAndNewlines)
         return PlaylistDetailPage(title: detail.title, subtitle: subtitle.isEmpty ? service : subtitle,
-                                  description: "", tracks: detail.tracks, loading: store.loadingCollection,
+                                  description: detail.playlistDescription ?? "", tracks: detail.tracks, loading: store.loadingCollection,
+                                  tracksUnavailable: store.error != nil,
                                   source: PlaylistArtworkSource(url: detail.thumb), onBack: store.closeCollection) { size in
             AsyncArtworkView(urlString: detail.thumb, cornerRadius: 16, fallbackTint: AppColors.providerAccent(detail.platform))
                 .frame(width: size, height: size)
         } controls: {
             HStack {
                 if let link = detail.playlistShareURL, detail.platform == .SPOTIFY {
-                    SpotifyShareMenu(url: link) {
+                    SpotifyShareButton(url: link) {
                         Image(systemName: "square.and.arrow.up")
                             .frame(width: 44, height: 44)
                             .playerGlass(cornerRadius: 15, interactive: true)
@@ -822,6 +860,33 @@ struct CollectionDetailView: View {
                 } else if detail.playlistShareURL != nil {
                     PlaylistIconButton(icon: "square.and.arrow.up", title: "Chia sẻ playlist") { sharing = true }
                         .disabled(store.loadingCollection)
+                }
+                if canManagePlaylist {
+                    Menu {
+                        Button { addingTracks = true } label: { Label("Thêm bài hát", systemImage: "plus") }
+                        Button {
+                            titleDraft = detail.title
+                            descriptionDraft = detail.playlistDescription ?? ""
+                            editingPlaylist = true
+                        } label: {
+                            Label("Tên và mô tả", systemImage: "pencil")
+                        }
+                        if isInLibrary {
+                            Button(role: .destructive) {
+                                writePlaylist {
+                                    playlistToRemove = try await store.preparePlaylistRemoval(detail.playlistCard, on: detail.platform)
+                                }
+                            } label: {
+                                Label("Bỏ khỏi thư viện", systemImage: "trash")
+                            }
+                        }
+                    } label: {
+                        Image(systemName: "ellipsis")
+                            .frame(width: 44, height: 44)
+                            .playerGlass(cornerRadius: 15, interactive: true)
+                    }
+                    .accessibilityLabel("Tùy chọn playlist")
+                    .disabled(writingPlaylist)
                 }
                 Spacer()
                 if !detail.tracks.isEmpty {
@@ -846,9 +911,57 @@ struct CollectionDetailView: View {
                 }
             } else {
                 LazyVStack(spacing: 4) {
-                    LibraryTrackRows(store: store, tracks: detail.tracks)
+                    LibraryTrackRows(store: store, tracks: detail.tracks,
+                                     onRemoveFromPlaylist: canManagePlaylist && !writingPlaylist ? { trackToRemove = $0 } : nil)
                 }
             }
+        }
+    }
+
+    private var isInLibrary: Bool {
+        let playlists = detail.platform == .SPOTIFY ? store.spotifyLibrary.playlists : store.ytmLibrary.playlists
+        let id = LibraryEntryID.providerPlaylist(detail.playlistCard, on: detail.platform)
+        return playlists.contains { LibraryEntryID.providerPlaylist($0, on: detail.platform) == id }
+    }
+
+    private var playlistEditor: some View {
+        NavigationStack {
+            Form {
+                TextField("Tên danh sách phát", text: $titleDraft)
+                TextField("Mô tả", text: $descriptionDraft, axis: .vertical)
+            }
+            .navigationTitle("Sửa danh sách phát")
+            .navigationBarTitleDisplayMode(.inline)
+            .disabled(writingPlaylist)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Hủy") { editingPlaylist = false }.disabled(writingPlaylist)
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Lưu") {
+                        let title = titleDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let description = descriptionDraft == (detail.playlistDescription ?? "") ? nil : descriptionDraft
+                        writePlaylist {
+                            try await store.updatePlaylist(detail, title: title, description: description)
+                            editingPlaylist = false
+                        }
+                    }
+                    .disabled(writingPlaylist || titleDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            }
+        }
+        .interactiveDismissDisabled(writingPlaylist)
+        .libraryError($playlistError)
+    }
+
+    private func writePlaylist(_ action: @escaping () async throws -> Void) {
+        guard !writingPlaylist else { return }
+        writingPlaylist = true
+        Task {
+            defer { writingPlaylist = false }
+            do { try await action() }
+            catch is CancellationError { return }
+            catch { playlistError = error.localizedDescription }
         }
     }
 
@@ -971,6 +1084,31 @@ struct QueueRowReorder {
     let update: (CGFloat) -> Void
     let finish: (CGFloat) -> Void
     let cancel: () -> Void
+
+    func gesture(active: GestureState<Bool>) -> some Gesture {
+        LongPressGesture(minimumDuration: 0.45, maximumDistance: 10)
+            .sequenced(before: DragGesture(minimumDistance: 0, coordinateSpace: .global))
+            .updating(active) { value, active, _ in
+                switch value {
+                case .first(true), .second(true, _): active = true
+                default: break
+                }
+            }
+            .onChanged { value in
+                switch value {
+                case .first(true): update(0)
+                case .second(true, let drag): update(drag?.translation.height ?? 0)
+                default: break
+                }
+            }
+            .onEnded { value in
+                if case .second(true, let drag) = value {
+                    finish(drag?.translation.height ?? 0)
+                } else {
+                    cancel()
+                }
+            }
+    }
 }
 
 struct TrackRowView: View {
@@ -1095,28 +1233,7 @@ struct TrackRowView: View {
     }
 
     private func queueGesture(_ reorder: QueueRowReorder) -> some Gesture {
-        LongPressGesture(minimumDuration: 0.45, maximumDistance: 10)
-            .sequenced(before: DragGesture(minimumDistance: 0, coordinateSpace: .global))
-            .updating($reorderActive) { value, active, _ in
-                switch value {
-                case .first(true), .second(true, _): active = true
-                default: break
-                }
-            }
-            .onChanged { value in
-                switch value {
-                case .first(true): reorder.update(0)
-                case .second(true, let drag): reorder.update(drag?.translation.height ?? 0)
-                default: break
-                }
-            }
-            .onEnded { value in
-                if case .second(true, let drag) = value {
-                    reorder.finish(drag?.translation.height ?? 0)
-                } else {
-                    reorder.cancel()
-                }
-            }
+        reorder.gesture(active: $reorderActive)
     }
 }
 

@@ -69,6 +69,7 @@ struct SpotifyPodcastPicker: View {
                     .frame(maxWidth: .infinity)
             }
             .scrollDismissesKeyboard(.interactively)
+            .disabled(podcasts.saving)
         }
         .padding(.top, 8)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -78,7 +79,7 @@ struct SpotifyPodcastPicker: View {
                 Button {
                     Task { await followSelection() }
                 } label: {
-                    Text("Theo dõi (\(selected.count))")
+                    Text(podcasts.saving ? "Đang theo dõi…" : "Theo dõi (\(selected.count))")
                         .fontWeight(.bold)
                         .padding(.horizontal, 24)
                         .frame(minHeight: 46)
@@ -87,9 +88,9 @@ struct SpotifyPodcastPicker: View {
                 }
                 .buttonStyle(.plain)
                 .disabled(podcasts.saving)
+                .opacity(podcasts.saving ? 0.65 : 1)
                 .frame(maxWidth: .infinity)
                 .padding(10)
-                .playerGlass(cornerRadius: 18)
             }
         }
         .interactiveDismissDisabled(podcasts.saving)
@@ -97,8 +98,9 @@ struct SpotifyPodcastPicker: View {
         .libraryError($error)
         .task(id: search) { await performSearch(search) }
         .task {
-            if podcasts.feed == nil { await podcasts.refreshFeed() }
-            if podcasts.followed == nil { await podcasts.refreshFollowing() }
+            async let discovery: Void = podcasts.refreshFeed(force: false)
+            async let following: Void = podcasts.refreshFollowing(force: false)
+            _ = await (discovery, following)
         }
     }
 
@@ -212,12 +214,15 @@ struct SpotifyPodcastPicker: View {
     }
 
     private func followSelection() async {
+        guard !podcasts.saving else { return }
         do {
             try await podcasts.setFollowing(selected, following: true)
             dismiss()
+        } catch is CancellationError {
+            return
         } catch {
             selected.removeAll { podcasts.isFollowing($0) }
-            self.error = "Không thể theo dõi tất cả chương trình đã chọn. Hãy thử lại."
+            self.error = SpotifyPodcastFollowRequest.errorMessage(for: error)
         }
     }
 }

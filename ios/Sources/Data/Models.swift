@@ -248,6 +248,11 @@ struct CollectionDetail: Codable, Hashable, Identifiable {
     var thumb: String? = nil
     var tracks: [TrackItem] = []
     var platform: PlatformMode = .YOUTUBE
+    var playlistDescription: String? = nil
+
+    var playlistCard: CardItem {
+        CardItem(title: title, subtitle: subtitle, thumb: thumb, kind: kind, id: id)
+    }
 
     var playlistShareURL: URL? {
         guard kind == "playlist" else { return nil }

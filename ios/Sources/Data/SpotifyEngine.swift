@@ -63,6 +63,7 @@ final class SpotifyEngine {
     private let defaults: UserDefaults
     private let lock = NSLock()
     private let authActor = SpotifySessionCoordinator()
+    private let requestCooldown = SpotifyRequestCooldown()
 
     private var _spDc: String?
     private var sessionGeneration = 0
@@ -467,6 +468,9 @@ final class SpotifyEngine {
 
     private func pathfinder(_ operation: String, variables: [String: Any],
                             forAccount account: String? = nil) async throws -> [String: Any] {
+        let endpoint = URL(string: "https://api-partner.spotify.com/pathfinder/v2/query")!
+        let host = endpoint.host ?? ""
+        try await requestCooldown.check(host: host)
         var sess = try await ensureSession(force: false)
         for attempt in 0...1 {
             if attempt == 1 {
@@ -488,7 +492,7 @@ final class SpotifyEngine {
                     ]
                 ]
             ]
-            var req = URLRequest(url: URL(string: "https://api-partner.spotify.com/pathfinder/v2/query")!)
+            var req = URLRequest(url: endpoint)
             req.httpMethod = "POST"
             req.httpBody = try JSONSerialization.data(withJSONObject: payload)
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -498,7 +502,7 @@ final class SpotifyEngine {
             req.setValue("en", forHTTPHeaderField: "Accept-Language")
             req.setValue(Self.ua, forHTTPHeaderField: "User-Agent")
 
-            let (data, resp) = try await http.data(for: req)
+            let (data, resp) = try await spotifyResponse(for: req)
             let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
             if code == 401 && attempt == 0 { continue }
             let rawStr = String(data: data, encoding: .utf8) ?? ""
@@ -524,6 +528,7 @@ final class SpotifyEngine {
     }
 
     private func webApiRequest(_ url: URL, method: String = "GET", forAccount account: String? = nil) async throws -> Data {
+        try await requestCooldown.check(host: url.host ?? "")
         let sess = try await ensureSession(force: false)
         if let account, sess.spDcUsed != account || spDc != account {
             throw URLError(.userAuthenticationRequired)
@@ -535,12 +540,22 @@ final class SpotifyEngine {
         req.setValue(sess.clientVersion, forHTTPHeaderField: "Spotify-App-Version")
         req.setValue(Self.ua, forHTTPHeaderField: "User-Agent")
 
-        let (data, resp) = try await http.data(for: req)
+        let (data, resp) = try await spotifyResponse(for: req)
         let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
         guard (200...299).contains(code) else {
             throw NSError(domain: "SpotifyEngine", code: code, userInfo: [NSLocalizedDescriptionKey: "Spotify Web API HTTP \(code)"])
         }
         return data
+    }
+
+    private func spotifyResponse(for request: URLRequest) async throws -> (Data, URLResponse) {
+        let host = request.url?.host ?? ""
+        try await requestCooldown.check(host: host)
+        let (data, response) = try await http.data(for: request)
+        if let response = response as? HTTPURLResponse, response.statusCode == 429 {
+            throw await requestCooldown.limited(host: host, retryAfter: response.value(forHTTPHeaderField: "Retry-After"))
+        }
+        return (data, response)
     }
 
     // MARK: - Public Operations
@@ -563,6 +578,7 @@ final class SpotifyEngine {
 
     func home() async throws -> SpotifyHomeResponse {
         _ = try await ensureSession()
+        async let recentlyPlayed = homeRecentlyPlayed()
         let homeJson = try? await homePayload(facet: "")
 
         var greeting = ""
@@ -575,15 +591,15 @@ final class SpotifyEngine {
                 ?? JsonSafe.string(grObj?["translatedBaseText"])
                 ?? ""
 
-            let sections = JsonSafe.dictArray(
-                JsonSafe.dict(JsonSafe.dict(homeData["sectionContainer"])?["sections"])?["items"]
-            )
+            let sectionPage = JsonSafe.dict(JsonSafe.dict(homeData["sectionContainer"])?["sections"])
+            let sections = JsonSafe.dictArray((JsonSafe.dict(sectionPage?["data"]) ?? sectionPage)?["items"])
             for sec in sections {
                 let tObj = JsonSafe.dict(JsonSafe.dict(sec["data"])?["title"])
                 let title = JsonSafe.string(tObj?["transformedLabel"])
                     ?? JsonSafe.string(tObj?["translatedBaseText"])
                     ?? ""
-                let items = JsonSafe.dictArray(JsonSafe.dict(sec["sectionItems"])?["items"])
+                let itemPage = JsonSafe.dict(sec["sectionItems"])
+                let items = JsonSafe.dictArray((JsonSafe.dict(itemPage?["data"]) ?? itemPage)?["items"])
                 var cards: [CardItem] = []
                 for it in items {
                     guard let content = JsonSafe.dict(it["content"]),
@@ -660,8 +676,19 @@ final class SpotifyEngine {
         return SpotifyHomeResponse(
             greeting: greeting.isEmpty ? fallbackGreeting : greeting,
             recommendedTracks: Array(uniqRec),
+            recentlyPlayed: await recentlyPlayed,
             shelves: shelves
         )
+    }
+
+    private func homeRecentlyPlayed() async -> [TrackItem] {
+        guard let account = spDc, isSignedIn,
+              let url = URL(string: "https://api.spotify.com/v1/me/player/recently-played?limit=36"),
+              let data = try? await webApiRequest(url, forAccount: account), spDc == account,
+              let response = JsonSafe.parseObject(data) else { return [] }
+        var seen = Set<String>()
+        return JsonSafe.dictArray(response["items"]).compactMap { parseRestTrack(JsonSafe.dict($0["track"])) }
+            .filter { seen.insert($0.libraryKey).inserted }
     }
 
     func suggestions(_ query: String) async throws -> SuggestResponse {
@@ -901,7 +928,7 @@ final class SpotifyEngine {
         return (SearchResponse(query: q, tracks: tracks, albums: albums, artists: artists, playlists: playlists), [])
     }
 
-    func podcastDiscovery() async throws -> SpotifyPodcastFeed {
+    func podcastDiscovery() async throws -> (feed: SpotifyPodcastFeed, publicFeed: SpotifyPodcastFeed?) {
         let publicClient = SpotifyPublicPodcasts(session: http)
         async let publicFeed = try? publicClient.discovery()
         var home: SpotifyPodcastFeed?
@@ -937,10 +964,10 @@ final class SpotifyEngine {
             var seen = Set(hydrated.map(\.id))
             home.episodes = hydrated + publicEpisodes.filter { seen.insert($0.id).inserted }
             home.recentEpisodes = publicResult?.recentEpisodes ?? []
-            return home
+            return (home, publicResult)
         }
-        if let publicResult { return publicResult }
-        if let home, !home.shows.isEmpty { return home }
+        if let publicResult { return (publicResult, publicResult) }
+        if let home, !home.shows.isEmpty { return (home, nil) }
         try Task.checkCancellation()
         do {
             let response = try await podcastSearch("podcast", types: "show,episode", offset: 0)
@@ -950,11 +977,11 @@ final class SpotifyEngine {
             let episodes = try? SpotifyPodcastPayload.page(JsonSafe.dict(response["episodes"]), offset: 0) {
                 SpotifyPodcastPayload.episode($0)
             }
-            return SpotifyPodcastFeed(shows: shows.items, episodes: episodes?.items ?? [])
+            return (SpotifyPodcastFeed(shows: shows.items, episodes: episodes?.items ?? []), nil)
         } catch {
             try Task.checkCancellation()
             let shows = try await searchWebPlayerPodcasts("podcast", offset: 0)
-            return SpotifyPodcastFeed(shows: shows.items, episodes: [])
+            return (SpotifyPodcastFeed(shows: shows.items, episodes: []), nil)
         }
     }
 
@@ -1138,19 +1165,64 @@ final class SpotifyEngine {
 
     func setPodcastLibrary(_ ids: [String], type: String, saved: Bool) async throws {
         guard let account = spDc, isSignedIn else { throw URLError(.userAuthenticationRequired) }
-        let uris = ids.compactMap { SpotifyPodcastPayload.id($0, type: type) }.map { "spotify:\(type):\($0)" }
-        guard ["show", "episode"].contains(type), uris.count == ids.count, !uris.isEmpty, uris.count <= 40 else {
+        let normalizedIDs = ids.compactMap { SpotifyPodcastPayload.id($0, type: type) }
+        guard ["show", "episode"].contains(type), normalizedIDs.count == ids.count, !ids.isEmpty, ids.count <= 40 else {
             throw URLError(.badURL)
         }
+        if type == "show" {
+            let follow = SpotifyPodcastFollowRequest(ids: normalizedIDs, following: saved)
+            try await follow.send { path, query, method in
+                let url = try self.podcastEndpoint(path, query: query)
+                _ = try await self.webApiRequest(url, method: method, forAccount: account)
+            } webPlayer: {
+                try await self.setLibraryFromWebPlayer(follow.uris, saved: saved, account: account)
+            }
+            return
+        }
+        let uris = normalizedIDs.map { "spotify:episode:\($0)" }
         let url = try podcastEndpoint("/v1/me/library", query: [.init(name: "uris", value: uris.joined(separator: ","))])
         do {
             _ = try await webApiRequest(url, method: saved ? "PUT" : "DELETE", forAccount: account)
-        } catch let error as NSError where error.domain == "SpotifyEngine" && [400, 403, 404, 405].contains(error.code) {
+        } catch where SpotifyPodcastFollowRequest.canFallback(from: error) {
             try Task.checkCancellation()
-            let operation = saved ? "addToLibrary" : "removeFromLibrary"
-            let response = try await pathfinder(operation, variables: ["libraryItemUris": uris], forAccount: account)
-            guard response["errors"] == nil, JsonSafe.dict(response["data"]) != nil else {
-                throw URLError(.badServerResponse)
+            try await setLibraryFromWebPlayer(uris, saved: saved, account: account)
+        }
+    }
+
+    private func setLibraryFromWebPlayer(_ uris: [String], saved: Bool, account: String) async throws {
+        let operation = saved ? "addToLibrary" : "removeFromLibrary"
+        let response = try await pathfinder(operation, variables: ["libraryItemUris": uris], forAccount: account)
+        guard response["errors"] == nil, JsonSafe.dict(response["data"]) != nil else {
+            throw URLError(.badServerResponse)
+        }
+    }
+
+    func setArtistFollowing(_ id: String, following: Bool) async throws {
+        guard let id = SpotifyPodcastPayload.id(id, type: "artist") else { throw URLError(.badURL) }
+        try await updateLibraryItem("spotify:artist:\(id)", saved: following, legacyPath: "/v1/me/following",
+                                    legacyQuery: [.init(name: "type", value: "artist"), .init(name: "ids", value: id)])
+    }
+
+    func removeLibraryPlaylist(_ rawID: String) async throws {
+        guard let id = SpotifyPodcastPayload.id(rawID, type: "playlist") else { throw URLError(.badURL) }
+        try await updateLibraryItem("spotify:playlist:\(id)", saved: false, legacyPath: "/v1/playlists/\(id)/followers",
+                                    legacyQuery: [])
+    }
+
+    private func updateLibraryItem(_ uri: String, saved: Bool, legacyPath: String, legacyQuery: [URLQueryItem]) async throws {
+        guard let account = spDc, isSignedIn else { throw URLError(.userAuthenticationRequired) }
+        let method = saved ? "PUT" : "DELETE"
+        let url = try podcastEndpoint("/v1/me/library", query: [.init(name: "uris", value: uri)])
+        do {
+            _ = try await webApiRequest(url, method: method, forAccount: account)
+        } catch where SpotifyPodcastFollowRequest.canFallback(from: error) {
+            try Task.checkCancellation()
+            do {
+                let legacyURL = try podcastEndpoint(legacyPath, query: legacyQuery)
+                _ = try await webApiRequest(legacyURL, method: method, forAccount: account)
+            } catch where SpotifyPodcastFollowRequest.canFallback(from: error) {
+                try Task.checkCancellation()
+                try await setLibraryFromWebPlayer([uri], saved: saved, account: account)
             }
         }
     }
@@ -1381,43 +1453,55 @@ final class SpotifyEngine {
             return CollectionDetail(id: cleanId, kind: "artist", title: fallbackTitle, subtitle: "Top Tracks", thumb: fallbackThumb, tracks: tracks, platform: .SPOTIFY)
 
         default:
-            if let pf = try? await pathfinder("fetchPlaylist", variables: ["uri": "spotify:playlist:\(cleanId)", "offset": 0, "limit": 100, "enableWatchFeedEntrypoint": false]),
-               let p = JsonSafe.dict(JsonSafe.dict(pf["data"])?["playlistV2"]) {
+            let pf: [String: Any]?
+            do {
+                pf = try await pathfinder("fetchPlaylist", variables: ["uri": "spotify:playlist:\(cleanId)", "offset": 0, "limit": 100, "enableWatchFeedEntrypoint": false])
+            } catch let error as NSError where error.domain == "SpotifyEngine" && error.code == 429 {
+                throw error
+            } catch {
+                try Task.checkCancellation()
+                pf = nil
+            }
+            if let pf, pf["errors"] == nil, let p = JsonSafe.dict(JsonSafe.dict(pf["data"])?["playlistV2"]) {
                 let title = JsonSafe.string(p["name"]) ?? fallbackTitle
                 let owner = JsonSafe.string(JsonSafe.dict(JsonSafe.dict(p["ownerV2"])?["data"])?["name"]) ?? "Spotify"
                 let thumb = pickPfImages(JsonSafe.dict(p["images"])?["items"]) ?? fallbackThumb
-                let tracks = JsonSafe.dictArray(JsonSafe.dict(p["content"])?["items"]).compactMap { row -> TrackItem? in
+                let content = SpotifyPlaylistPayload(p)
+                let tracks = (content.rows ?? []).compactMap(JsonSafe.dict).compactMap { row -> TrackItem? in
                     let wrap = JsonSafe.dict(row["itemV2"]) ?? JsonSafe.dict(row["item"]) ?? row
                     let data = JsonSafe.dict(wrap["data"]) ?? wrap
                     let uri = JsonSafe.string(wrap["_uri"]) ?? JsonSafe.string(wrap["uri"]) ?? JsonSafe.string(data["uri"])
                     return parsePfTrack(data, uriHint: uri)
                 }
-                if !tracks.isEmpty {
-                    return CollectionDetail(id: cleanId, kind: "playlist", title: title, subtitle: owner, thumb: thumb ?? tracks.first?.thumb, tracks: tracks, platform: .SPOTIFY)
+                if content.isKnownEmpty || !tracks.isEmpty {
+                    return CollectionDetail(id: cleanId, kind: "playlist", title: title, subtitle: owner, thumb: thumb ?? tracks.first?.thumb, tracks: tracks, platform: .SPOTIFY, playlistDescription: JsonSafe.string(p["description"]))
                 }
             }
             let v = try await webApiGet("https://api.spotify.com/v1/playlists/\(cleanId)")
             let title = JsonSafe.string(v["name"]) ?? fallbackTitle
             let owner = JsonSafe.string(JsonSafe.dict(v["owner"])?["display_name"]) ?? "Spotify"
             let thumb = JsonSafe.dictArray(v["images"]).first.flatMap { JsonSafe.string($0["url"]) } ?? fallbackThumb
-            let tracks = JsonSafe.dictArray(JsonSafe.dict(v["tracks"])?["items"]).compactMap { parseRestTrack(JsonSafe.dict($0["track"])) }
-            return CollectionDetail(id: cleanId, kind: "playlist", title: title, subtitle: owner, thumb: thumb ?? tracks.first?.thumb, tracks: tracks, platform: .SPOTIFY)
+            let content = SpotifyPlaylistPayload(v)
+            guard content.rows != nil || content.isKnownEmpty else { throw URLError(.badServerResponse) }
+            let tracks = (content.rows ?? []).compactMap(JsonSafe.dict)
+                .compactMap { parseRestTrack(JsonSafe.dict($0["item"]) ?? JsonSafe.dict($0["track"])) }
+            return CollectionDetail(id: cleanId, kind: "playlist", title: title, subtitle: owner, thumb: thumb ?? tracks.first?.thumb, tracks: tracks, platform: .SPOTIFY, playlistDescription: JsonSafe.string(v["description"]))
         }
     }
 
     func createPlaylist(title: String) async throws -> String {
-        guard isSignedIn else { throw URLError(.userAuthenticationRequired) }
+        guard let account = spDc, isSignedIn else { throw URLError(.userAuthenticationRequired) }
         let body: [String: Any] = ["name": title, "public": false]
         let result: [String: Any]
         do {
-            result = try await playlistRequest("https://api.spotify.com/v1/me/playlists", body: body)
+            result = try await playlistRequest("https://api.spotify.com/v1/me/playlists", body: body, account: account)
         } catch let error as NSError where error.domain == "SpotifyEngine" && [404, 405].contains(error.code) {
-            let profile = try await webApiGet("https://api.spotify.com/v1/me")
-            guard let id = JsonSafe.string(profile["id"]), !id.isEmpty else { throw URLError(.badServerResponse) }
+            let profile = try await webApiRequest(podcastEndpoint("/v1/me", query: []), forAccount: account)
+            guard let id = JsonSafe.string(JsonSafe.parseObject(profile)?["id"]), !id.isEmpty else { throw URLError(.badServerResponse) }
             let endpoint = URL(string: "https://api.spotify.com/v1/users")!
                 .appendingPathComponent(id)
                 .appendingPathComponent("playlists")
-            result = try await playlistRequest(endpoint.absoluteString, body: body)
+            result = try await playlistRequest(endpoint.absoluteString, body: body, account: account)
         }
         guard let id = JsonSafe.string(result["id"]), !id.isEmpty else {
             throw URLError(.badServerResponse)
@@ -1439,41 +1523,71 @@ final class SpotifyEngine {
     }
 
     func addToPlaylist(_ playlistId: String, track: TrackItem) async throws {
-        guard isSignedIn else { throw URLError(.userAuthenticationRequired) }
-        let id = playlistId.split(separator: ":").last.map(String.init) ?? ""
-        guard id.range(of: #"^[a-zA-Z0-9]+$"#, options: .regularExpression) != nil, track.isSpotify,
-              track.spotifyTrackId.range(of: #"^[a-zA-Z0-9]{22}$"#, options: .regularExpression) != nil else {
+        guard track.isSpotify, let trackID = SpotifyPodcastPayload.id(track.spotifyTrackId, type: "track") else {
             throw URLError(.badURL)
         }
-        let uri = "spotify:track:\(track.spotifyTrackId)"
+        try await addPlaylistItem("spotify:track:\(trackID)", to: playlistId)
+    }
+
+    func addToPlaylist(_ playlistId: String, episode: SpotifyPodcastEpisode) async throws {
+        guard let id = SpotifyPodcastPayload.id(episode.id, type: "episode") else { throw URLError(.badURL) }
+        try await addPlaylistItem("spotify:episode:\(id)", to: playlistId)
+    }
+
+    private func addPlaylistItem(_ uri: String, to playlistID: String) async throws {
+        guard let account = spDc, isSignedIn else { throw URLError(.userAuthenticationRequired) }
+        guard let id = SpotifyPodcastPayload.id(playlistID, type: "playlist") else { throw URLError(.badURL) }
         if let result = try? await pathfinder("addToPlaylist", variables: [
             "playlistUri": "spotify:playlist:\(id)",
             "playlistItemUris": [uri],
             "newPosition": ["moveType": "BOTTOM_OF_PLAYLIST", "fromUid": NSNull()],
             "interactionId": NSNull()
-        ]), result["errors"] == nil, JsonSafe.dict(result["data"]) != nil {
+        ], forAccount: account), result["errors"] == nil, JsonSafe.dict(result["data"]) != nil {
             return
         }
         let endpoint = "https://api.spotify.com/v1/playlists/\(id)"
         do {
-            _ = try await playlistRequest("\(endpoint)/items", body: ["uris": [uri]])
+            _ = try await playlistRequest("\(endpoint)/items", body: ["uris": [uri]], account: account)
         } catch let error as NSError where error.domain == "SpotifyEngine" && [404, 405].contains(error.code) {
-            _ = try await playlistRequest("\(endpoint)/tracks", body: ["uris": [uri]])
+            _ = try await playlistRequest("\(endpoint)/tracks", body: ["uris": [uri]], account: account)
         }
     }
 
-    private func playlistRequest(_ address: String, body: [String: Any]) async throws -> [String: Any] {
-        let session = try await ensureSession(force: false)
+    func updatePlaylist(_ playlistID: String, title: String, description: String?) async throws {
+        guard let account = spDc, isSignedIn else { throw URLError(.userAuthenticationRequired) }
+        guard let id = SpotifyPodcastPayload.id(playlistID, type: "playlist") else { throw URLError(.badURL) }
+        var body: [String: Any] = ["name": title]
+        if let description { body["description"] = description }
+        _ = try await playlistRequest("https://api.spotify.com/v1/playlists/\(id)", body: body, method: "PUT", account: account)
+    }
+
+    func removePlaylistTrack(_ track: TrackItem, from playlistID: String) async throws {
+        guard let account = spDc, isSignedIn else { throw URLError(.userAuthenticationRequired) }
+        guard track.isSpotify, let trackID = SpotifyPodcastPayload.id(track.spotifyTrackId, type: "track"),
+              let id = SpotifyPodcastPayload.id(playlistID, type: "playlist") else { throw URLError(.badURL) }
+        let items = [["uri": "spotify:track:\(trackID)"]]
+        let endpoint = "https://api.spotify.com/v1/playlists/\(id)"
+        do {
+            _ = try await playlistRequest("\(endpoint)/items", body: ["items": items], method: "DELETE", account: account)
+        } catch let error as NSError where error.domain == "SpotifyEngine" && [404, 405].contains(error.code) {
+            _ = try await playlistRequest("\(endpoint)/tracks", body: ["tracks": items], method: "DELETE", account: account)
+        }
+    }
+
+    private func playlistRequest(_ address: String, body: [String: Any], method: String = "POST", account: String) async throws -> [String: Any] {
         guard let url = URL(string: address) else { throw URLError(.badURL) }
+        try await requestCooldown.check(host: url.host ?? "")
+        let session = try await ensureSession(force: false)
+        guard session.spDcUsed == account, spDc == account else { throw CancellationError() }
         var request = URLRequest(url: url, timeoutInterval: 15)
-        request.httpMethod = "POST"
+        request.httpMethod = method
         request.httpBody = try JSONSerialization.data(withJSONObject: body)
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("Bearer \(session.accessToken)", forHTTPHeaderField: "Authorization")
         request.setValue(session.clientToken, forHTTPHeaderField: "Client-Token")
         request.setValue(session.clientVersion, forHTTPHeaderField: "Spotify-App-Version")
         request.setValue(Self.ua, forHTTPHeaderField: "User-Agent")
-        let (data, response) = try await http.data(for: request)
+        let (data, response) = try await spotifyResponse(for: request)
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
         guard (200...299).contains(status) else {
             throw NSError(domain: "SpotifyEngine", code: status,

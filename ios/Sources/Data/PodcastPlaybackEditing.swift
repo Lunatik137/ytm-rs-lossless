@@ -1,0 +1,53 @@
+import Foundation
+
+struct PodcastClipRange: Codable, Equatable {
+    private(set) var start: Int
+    private(set) var end: Int
+
+    init(position: Int, duration: Int) {
+        let duration = max(duration, 1)
+        start = min(max(position, 0), max(0, duration - 15))
+        end = min(start + 15, duration)
+    }
+
+    mutating func trimStart(to time: Int) {
+        start = min(max(time, 0), end - 1)
+    }
+
+    mutating func trimEnd(to time: Int, duration: Int) {
+        end = max(start + 1, min(time, duration))
+    }
+}
+
+struct SavedPodcastClip: Codable, Identifiable, Equatable {
+    var id = UUID()
+    let episodeID: String
+    let isPreview: Bool
+    let range: PodcastClipRange
+}
+
+struct PodcastPlaybackQueue {
+    private(set) var upcoming: [SpotifyPodcastEpisode] = []
+    private var excluded: Set<String> = []
+
+    init(current: SpotifyPodcastEpisode? = nil) {
+        if let current { excluded.insert(current.id) }
+    }
+
+    mutating func append(_ episodes: [SpotifyPodcastEpisode], videoSession: Bool) {
+        for episode in episodes where !videoSession || episode.hasVideo || episode.videoAvailable == nil {
+            if excluded.insert(episode.id).inserted { upcoming.append(episode) }
+        }
+    }
+
+    mutating func move(from source: Int, to destination: Int) {
+        guard source != destination, upcoming.indices.contains(source), upcoming.indices.contains(destination) else { return }
+        let episode = upcoming.remove(at: source)
+        upcoming.insert(episode, at: destination)
+    }
+
+    mutating func take(id: String) -> SpotifyPodcastEpisode? {
+        guard let index = upcoming.firstIndex(where: { $0.id == id }) else { return nil }
+        return upcoming.remove(at: index)
+    }
+}

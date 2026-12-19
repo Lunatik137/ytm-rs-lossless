@@ -829,7 +829,7 @@ struct NowPlayingView: View {
     }
 }
 
-private struct QueueLift {
+struct QueueLift {
     let source: Int
     let revision: UInt64
     let translation: CGFloat
@@ -1094,15 +1094,10 @@ struct TrackActionsSheet: View {
             Divider()
             if let shareURL {
                 ShareLink(item: shareURL) {
-                    PlaylistActionLabel(title: "Chia sẻ bài hát", icon: "square.and.arrow.up", animated: true)
+                    PlaylistActionLabel(title: track.isSpotify ? "Chia sẻ liên kết" : "Chia sẻ bài hát",
+                                        icon: "square.and.arrow.up", animated: true)
                 }
                 .buttonStyle(.plain)
-                if track.isSpotify {
-                    Link(destination: shareURL) {
-                        PlaylistActionLabel(title: "Mở Spotify để chia sẻ", icon: "arrow.up.right")
-                    }
-                    .buttonStyle(.plain)
-                }
             }
             PlaylistActionRow(title: "Thêm vào danh sách phát", icon: "plus.circle") {
                 store.playlistEditorTarget = .track(track)
