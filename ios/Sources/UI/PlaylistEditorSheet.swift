@@ -292,32 +292,42 @@ struct PlaylistCover: View {
 }
 
 struct PlaylistForm: View {
-    let library: PersonalLibrary
     let platform: PlatformMode
     let coverOnly: Bool
-    @State private var original: PersonalPlaylist
+    let remote: Bool
+    let artworkURL: String?
+    let onDelete: (() async throws -> Void)?
+    let onSave: (PersonalPlaylist, Bool?) async throws -> Void
+    private let original: PersonalPlaylist
+    private let originalVisibility: Bool?
     @State private var draft: PersonalPlaylist
-
-    @Environment(\.dismiss) private var dismiss
-    @FocusState private var metadataFocus: MetadataField?
-    @State private var photo: PhotosPickerItem?
+    @State private var visibility: Bool?
+    @State private var choosingCover = false
+    @State private var saving = false
+    @State private var confirmingDelete = false
     @State private var confirmingDiscard = false
     @State private var error: String?
+    @Environment(\.dismiss) private var dismiss
+    @FocusState private var focused: Bool
 
-    private enum MetadataField: Hashable { case title, description }
-
-    private var loadingPhoto: Bool { photo != nil }
-    private var coverChanged: Bool { draft.cover != original.cover }
-    private var hasUnsavedChanges: Bool {
-        loadingPhoto || coverChanged || draft.title != original.title || draft.description != original.description
-    }
-
-    init(library: PersonalLibrary, draft: PersonalPlaylist, platform: PlatformMode, coverOnly: Bool = false) {
-        self.library = library
+    init(draft: PersonalPlaylist, platform: PlatformMode, coverOnly: Bool, remote: Bool = false,
+         artworkURL: String? = nil, isPublic: Bool? = nil, onDelete: (() async throws -> Void)?,
+         onSave: @escaping (PersonalPlaylist, Bool?) async throws -> Void) {
+        original = draft
+        originalVisibility = isPublic
         self.platform = platform
         self.coverOnly = coverOnly
-        _original = State(initialValue: draft)
+        self.remote = remote
+        self.artworkURL = artworkURL
+        self.onDelete = onDelete
+        self.onSave = onSave
         _draft = State(initialValue: draft)
+        _visibility = State(initialValue: isPublic)
+    }
+
+    private var changed: Bool {
+        draft.title != original.title || draft.description != original.description ||
+            draft.cover != original.cover || visibility != originalVisibility
     }
 
     var body: some View {
@@ -327,158 +337,214 @@ struct PlaylistForm: View {
             } else {
                 metadataEditor
                     .appSheetBackground()
-                    .presentationDetents([.height(420), .large])
+                    .presentationDetents([.height(350), .large])
                     .presentationDragIndicator(.visible)
+                    .fullScreenCover(isPresented: $choosingCover) { coverEditor }
             }
         }
-        .appDialog("Bạn có chắc muốn bỏ thay đổi?",
-                   message: "Các chỉnh sửa chưa lưu của danh sách phát sẽ bị bỏ.",
+        .preferredColorScheme(.dark)
+        .interactiveDismissDisabled(changed || saving)
+        .appDialog("Bỏ thay đổi?", message: "Các chỉnh sửa chưa lưu sẽ bị bỏ.",
                    isPresented: $confirmingDiscard, confirmTitle: "Bỏ thay đổi",
-                   cancelTitle: "Tiếp tục chỉnh sửa", role: .destructive) {
-            dismiss()
+                   cancelTitle: "Tiếp tục chỉnh sửa", role: .destructive) { dismiss() }
+        .appDialog("Xác nhận", message: remote ? "Bỏ “\(draft.title)” khỏi thư viện?" : "Xóa “\(draft.title)”?",
+                   isPresented: $confirmingDelete, confirmTitle: remote ? "Bỏ khỏi thư viện" : "Xóa",
+                   cancelTitle: "Hủy", role: .destructive) {
+            if let onDelete { perform(onDelete) }
         }
-        .interactiveDismissDisabled(hasUnsavedChanges || confirmingDiscard)
         .libraryError($error)
-        .task(id: photo) {
-            guard let selected = photo else { return }
-            do {
-                let image = try await selected.loadTransferable(type: PlaylistCoverImage.self)
-                guard !Task.isCancelled, photo == selected else { return }
-                guard let image else { throw CocoaError(.fileReadCorruptFile) }
-                draft.cover = image.data
-                photo = nil
-            } catch {
-                guard !Task.isCancelled, photo == selected else { return }
-                photo = nil
-                self.error = "Không thể đọc ảnh đã chọn. Hãy thử chọn lại ảnh."
-            }
-        }
-    }
-
-    private func cancelEditing() {
-        guard hasUnsavedChanges else {
-            dismiss()
-            return
-        }
-        metadataFocus = nil
-        confirmingDiscard = true
-    }
-
-    private var metadataEditor: some View {
-        NavigationStack {
-            Form {
-                Section("Ảnh bìa") {
-                    HStack(spacing: 16) {
-                        PlaylistCover(playlist: draft, size: 80, platform: platform)
-                        VStack(alignment: .leading, spacing: 8) {
-                            PhotosPicker(selection: $photo, matching: .images) {
-                                Label("Chọn ảnh", systemImage: "photo")
-                            }
-                            if loadingPhoto { ProgressView() }
-                            if draft.cover != nil {
-                                Button("Dùng ảnh mặc định") {
-                                    draft.cover = nil
-                                    photo = nil
-                                }
-                                .buttonStyle(.borderless)
-                            }
-                        }
-                    }
-                }
-                Section("Thông tin playlist") {
-                    TextField("Tên playlist", text: $draft.title)
-                        .focused($metadataFocus, equals: .title)
-                    TextField("Mô tả", text: $draft.description, axis: .vertical)
-                        .focused($metadataFocus, equals: .description)
-                        .lineLimit(3...6)
-                }
-            }
-            .scrollContentBackground(.hidden)
-            .navigationTitle("Tên và mô tả")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("Hủy", action: cancelEditing) }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("Lưu") { save() }
-                        .disabled(loadingPhoto || draft.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                }
-            }
-        }
     }
 
     private var coverEditor: some View {
-        GeometryReader { bounds in
-            let previewSize = max(1, min(340, bounds.size.width - 48, bounds.size.height * 0.54))
-            ScrollView {
-                VStack(spacing: 18) {
-                    HStack {
-                        PlaylistIconButton(icon: "xmark", title: "Hủy", action: cancelEditing)
-                        Spacer(minLength: 8)
-                        Text("Ảnh bìa").font(.headline).accessibilityAddTraits(.isHeader)
-                        Spacer(minLength: 8)
-                        Button("Lưu") { save() }
-                            .font(.subheadline.weight(.semibold))
-                            .padding(.horizontal, 13)
-                            .frame(minHeight: 44)
-                            .playerGlass(cornerRadius: 14, interactive: true)
-                            .buttonStyle(.plain)
-                            .disabled(loadingPhoto)
-                    }
-
-                    Spacer(minLength: 12)
-                    PlaylistCover(playlist: draft, size: previewSize, platform: platform)
-                    Spacer(minLength: 12)
-
-                    PhotosPicker(selection: $photo, matching: .images) {
-                        Label("Chọn ảnh từ thư viện", systemImage: "photo")
-                            .font(.subheadline.weight(.semibold))
-                            .padding(.horizontal, 16)
-                            .frame(minHeight: 44)
-                            .playerGlass(cornerRadius: 15, interactive: true)
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(loadingPhoto)
-
-                    if loadingPhoto {
-                        ProgressView().accessibilityLabel("Đang đọc ảnh")
-                    } else if draft.cover != nil {
-                        Button("Dùng ảnh mặc định") { draft.cover = nil; photo = nil }
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
-                            .frame(minHeight: 44)
-                            .buttonStyle(.plain)
-                    }
-                }
-                .padding(.horizontal, 18)
-                .padding(.vertical, 10)
-                .frame(minHeight: bounds.size.height)
-            }
+        PlaylistCoverEditor(draft: draft, artworkURL: artworkURL, remote: remote, saving: saving) { data in
+            draft.cover = data
+            if coverOnly { save() } else { choosingCover = false }
         }
-        .background(Color(hex: 0x1B1D23).ignoresSafeArea())
+    }
+
+    private var metadataEditor: some View {
+        ScrollView {
+            VStack(spacing: 22) {
+                HStack {
+                    Button("Hủy") {
+                        focused = false
+                        if changed { confirmingDiscard = true } else { dismiss() }
+                    }
+                    Spacer()
+                    Text("Tên và thông tin chi tiết").font(.headline).multilineTextAlignment(.center)
+                    Spacer()
+                    Button("Lưu", action: save)
+                        .foregroundStyle(AppColors.spotifyGreen)
+                        .disabled(!changed || draft.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }.font(.subheadline.bold()).frame(minHeight: 44)
+                HStack(spacing: 14) {
+                    Button { focused = false; choosingCover = true } label: {
+                        DraftArtwork(draft: draft, artworkURL: artworkURL, size: 104)
+                            .overlay(alignment: .bottomTrailing) {
+                                if !remote || platform == .SPOTIFY {
+                                    Image(systemName: "pencil").frame(width: 32, height: 32)
+                                        .background(.black.opacity(0.65), in: Circle()).padding(6)
+                                }
+                            }
+                    }
+                    .disabled(remote && platform != .SPOTIFY)
+                    .accessibilityLabel("Chỉnh sửa ảnh bìa")
+                    VStack(spacing: 12) {
+                        TextField("Tên danh sách phát", text: $draft.title)
+                            .padding(7).background(.white.opacity(0.13), in: RoundedRectangle(cornerRadius: 5))
+                        TextField("Thêm phần mô tả", text: $draft.description, axis: .vertical)
+                            .focused($focused).lineLimit(2...5).padding(7)
+                            .background(.white.opacity(0.13), in: RoundedRectangle(cornerRadius: 5))
+                    }.font(.subheadline)
+                }
+                VStack(alignment: .leading, spacing: 8) {
+                    if remote && platform == .SPOTIFY {
+                        Button { visibility = !(visibility ?? true) } label: {
+                            Label(visibility == false ? "Đặt thành công khai" : "Đặt thành riêng tư",
+                                  systemImage: visibility == false ? "globe" : "lock")
+                                .frame(minHeight: 44)
+                        }
+                    }
+                    if onDelete != nil {
+                        Button { focused = false; confirmingDelete = true } label: {
+                            Label(remote ? "Bỏ khỏi thư viện" : "Xóa danh sách phát", systemImage: "trash")
+                                .frame(minHeight: 44)
+                        }
+                    }
+                }.frame(maxWidth: .infinity, alignment: .leading)
+            }.padding(18)
+        }
+        .buttonStyle(.plain).disabled(saving)
+        .overlay { if saving { ProgressView() } }
+        .onAppear { focused = true }
     }
 
     private func save() {
-        guard !loadingPhoto else { return }
-        do {
-            try persist()
-            dismiss()
-        } catch {
-            self.error = error.localizedDescription
-        }
+        draft.title = draft.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        perform { try await onSave(draft, visibility == originalVisibility ? nil : visibility) }
     }
 
-    private func persist() throws {
-        guard var playlist = library.playlists.first(where: { $0.id == draft.id }) else {
-            throw CocoaError(.fileNoSuchFile, userInfo: [NSLocalizedDescriptionKey: "Không tìm thấy playlist trong thư viện."])
+    private func perform(_ action: @escaping () async throws -> Void) {
+        guard !saving else { return }
+        saving = true
+        Task {
+            defer { saving = false }
+            do { try await action(); dismiss() }
+            catch is CancellationError { dismiss() }
+            catch { self.error = error.localizedDescription }
         }
-        if !coverOnly, draft.title != original.title {
-            playlist.title = draft.title.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+}
+
+private struct DraftArtwork: View {
+    let draft: PersonalPlaylist
+    let artworkURL: String?
+    let size: CGFloat
+
+    var body: some View {
+        Group {
+            if let data = draft.cover, let image = UIImage(data: data) {
+                Image(uiImage: image).resizable().scaledToFill()
+            } else {
+                AsyncArtworkView(urlString: artworkURL ?? draft.artworkSource.url, cornerRadius: 0,
+                                 fallbackURLString: draft.artworkSource.fallbackURL)
+            }
+        }.frame(width: size, height: size).clipShape(RoundedRectangle(cornerRadius: 6))
+    }
+}
+
+private struct PlaylistCoverEditor: View {
+    @State var draft: PersonalPlaylist
+    let artworkURL: String?
+    let remote: Bool
+    let saving: Bool
+    let apply: (Data?) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var photo: PhotosPickerItem?
+    @State private var changed = false
+    @State private var palette: ArtworkPalette?
+    @State private var error: String?
+
+    var body: some View {
+        GeometryReader { bounds in
+            ScrollView {
+                VStack(spacing: 20) {
+                    HStack {
+                        Button { dismiss() } label: {
+                            Image(systemName: "xmark").font(.title2).frame(width: 44, height: 44)
+                        }.accessibilityLabel("Đóng")
+                        Spacer()
+                        if photo != nil || saving { ProgressView() }
+                        else if changed { Button("Lưu") { apply(draft.cover) }.font(.headline) }
+                    }
+                    Spacer(minLength: 16)
+                    DraftArtwork(draft: draft, artworkURL: artworkURL,
+                                 size: min(bounds.size.width * 0.8, bounds.size.height * 0.54, 420))
+                    Spacer(minLength: 16)
+                    Button("Tạo ảnh bìa", action: generate)
+                        .font(.headline).foregroundStyle(.black).padding(.horizontal, 25)
+                        .frame(minHeight: 48).background(.white, in: Capsule())
+                    PhotosPicker(selection: $photo, matching: .images) {
+                        Text("Thay đổi ảnh bìa").font(.headline).frame(minHeight: 44)
+                    }
+                    if !remote && draft.cover != nil {
+                        Button("Dùng ảnh mặc định") { draft.cover = nil; changed = true }
+                    }
+                }.padding(18).frame(minHeight: bounds.size.height)
+            }
         }
-        if !coverOnly, draft.description != original.description {
-            playlist.description = draft.description.trimmingCharacters(in: .whitespacesAndNewlines)
+        .buttonStyle(.plain).foregroundStyle(.white).disabled(saving)
+        .background(LinearGradient(colors: [palette?.primary ?? .gray, palette?.darkBase ?? .black],
+                                   startPoint: .top, endPoint: .bottom).ignoresSafeArea())
+        .task(id: draft.cover) {
+            var source = draft.artworkSource
+            source.url = artworkURL ?? source.url
+            palette = await source.palette()
         }
-        if coverChanged { playlist.cover = draft.cover }
-        try library.savePlaylist(playlist)
+        .task(id: photo) {
+            guard let selected = photo else { return }
+            do {
+                guard let value = try await selected.loadTransferable(type: PlaylistCoverImage.self),
+                      let image = UIImage(data: value.data) else { throw CocoaError(.fileReadCorruptFile) }
+                try Task.checkCancellation()
+                let scale = 512 / min(image.size.width, image.size.height)
+                let width = image.size.width * scale
+                let height = image.size.height * scale
+                render { image.draw(in: CGRect(x: (512-width)/2, y: (512-height)/2, width: width, height: height)) }
+            } catch {
+                guard !Task.isCancelled else { return }
+                self.error = "Không thể đọc ảnh đã chọn."
+            }
+            photo = nil
+        }
+        .libraryError($error)
+    }
+
+    private func generate() {
+        let color = Color(hue: Double.random(in: 0...1), saturation: 0.76, brightness: 0.85)
+        let art = ZStack(alignment: .bottomLeading) {
+            LinearGradient(colors: [color, .black], startPoint: .topLeading, endPoint: .bottomTrailing)
+            Image(systemName: "waveform").font(.system(size: 240)).foregroundStyle(.white.opacity(0.2)).offset(x: 155, y: -162)
+            Text(draft.title).font(.system(size: 72, weight: .black, design: .rounded))
+                .foregroundStyle(.white).lineLimit(4).minimumScaleFactor(0.45).padding(32)
+        }.frame(width: 512, height: 512).clipped()
+        guard let image = ImageRenderer(content: art).uiImage else { return }
+        render { image.draw(at: .zero) }
+    }
+
+    private func render(_ draw: () -> Void) {
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        let renderer = UIGraphicsImageRenderer(size: CGSize(width: 512, height: 512), format: format)
+        let image = renderer.image { _ in draw() }
+        for quality in [0.88, 0.72, 0.55, 0.35] {
+            if let data = image.jpegData(compressionQuality: CGFloat(quality)), data.base64EncodedData().count <= 256 * 1024 {
+                draft.cover = data
+                changed = true
+                return
+            }
+        }
+        error = "Ảnh quá lớn. Hãy chọn ảnh khác."
     }
 }
 

@@ -3,6 +3,34 @@ import XCTest
 @testable import YtmRsLossless
 
 final class SpotifyPlaylistLoadingTests: XCTestCase {
+    func testPlaylistSuggestionsExcludeExistingDuplicatesAndOtherProviders() {
+        let existing = TrackItem(id: "sp:one", title: "One")
+        let next = TrackItem(id: "sp:two", title: "Two")
+        let candidates = PlaylistSuggestions.candidates([
+            TrackItem(id: "one", title: "One", spotify: true),
+            TrackItem(id: "youtube", title: "Video"), next, next
+        ], excluding: [existing], mode: .SPOTIFY)
+        XCTAssertEqual(candidates, [next])
+        XCTAssertEqual(PlaylistSuggestions.page(candidates, offset: 5), [next])
+        XCTAssertTrue(PlaylistSuggestions.page([], offset: 5).isEmpty)
+    }
+
+    func testPlaylistSuggestionsWrapAfterRefresh() {
+        let tracks = (0..<7).map { TrackItem(id: "sp:\($0)", title: "Song") }
+        XCTAssertEqual(PlaylistSuggestions.page(tracks, offset: 5).map(\.id),
+                       ["sp:5", "sp:6", "sp:0", "sp:1", "sp:2"])
+    }
+
+    func testPlaylistReadsEpisodesWithoutTreatingTracksAsEpisodes() {
+        let id = "1234567890123456789012"
+        let episode = ["uri": "spotify:episode:\(id)", "name": "Episode", "type": "episode"]
+        let track = ["uri": "spotify:track:\(id)", "name": "Track"]
+        let rest = SpotifyPlaylistPayload(["items": ["items": [["item": episode], ["item": track]]]])
+        let web = SpotifyPlaylistPayload(["content": ["items": [["itemV2": ["data": episode]]]]])
+        XCTAssertEqual(rest.episodes.map(\.id), [id])
+        XCTAssertEqual(web.episodes.map(\.id), [id])
+    }
+
     func testEmptyPlaylistIsRecognizedWithoutRestFallback() {
         let empty = SpotifyPlaylistPayload(["content": ["totalCount": 0, "items": [] as [Any]]])
         XCTAssertTrue(empty.isKnownEmpty)

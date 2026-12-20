@@ -249,6 +249,8 @@ struct CollectionDetail: Codable, Hashable, Identifiable {
     var tracks: [TrackItem] = []
     var platform: PlatformMode = .YOUTUBE
     var playlistDescription: String? = nil
+    var playlistPublic: Bool?
+    var playlistEpisodes: [SpotifyPodcastEpisode]?
 
     var playlistCard: CardItem {
         CardItem(title: title, subtitle: subtitle, thumb: thumb, kind: kind, id: id)

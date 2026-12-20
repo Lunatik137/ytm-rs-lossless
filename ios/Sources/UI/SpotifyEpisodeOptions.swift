@@ -141,21 +141,74 @@ struct PodcastPreviewControl: View {
 
 struct PodcastSpokenPreview: View {
     @ObservedObject var podcasts: SpotifyPodcastStore
+    var fallbackDescription: String = ""
 
     var body: some View {
-        TimelineView(.periodic(from: .now, by: 0.16)) { _ in
+        TimelineView(.periodic(from: .now, by: 0.12)) { _ in
             let time = podcastSeconds(podcasts.previewPlayer?.currentTime())
-            let text = podcasts.previewCaption.isEmpty
-                ? PodcastPreviewCue.text(at: time, in: podcasts.previewSpeechCues) : podcasts.previewCaption
-            if !text.isEmpty {
-                MiniPlayerTitle(title: text, manualDrag: nil, active: podcasts.previewPlaying)
-                    .id(text)
-                    .frame(height: 36)
-                    .padding(.horizontal, 8)
-                    .background(.black.opacity(0.48), in: RoundedRectangle(cornerRadius: 8))
+            if !podcasts.previewCaption.isEmpty {
+                captionPill(spoken: podcasts.previewCaption, upcoming: "")
+            } else if let cue = activeCue(at: time) {
+                let parts = splitWords(for: cue, at: time)
+                captionPill(spoken: parts.spoken, upcoming: parts.upcoming)
+            } else if !fallbackDescription.isEmpty {
+                Text(fallbackDescription)
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+                    .frame(maxWidth: .infinity, minHeight: 36, alignment: .topLeading)
+            } else {
+                Color.clear.frame(height: 36)
             }
         }
-        .frame(height: 36)
+        .frame(minHeight: 36)
+    }
+
+    private func activeCue(at time: Double) -> PodcastPreviewCue? {
+        podcasts.previewSpeechCues.last { $0.start <= time && time < $0.end }
+            ?? podcasts.previewSpeechCues.last { $0.start <= time }
+            ?? podcasts.previewSpeechCues.first
+    }
+
+    private func splitWords(for cue: PodcastPreviewCue, at time: Double) -> (spoken: String, upcoming: String) {
+        let words = cue.text.split(whereSeparator: \.isWhitespace).map(String.init)
+        guard !words.isEmpty else { return ("", "") }
+        let span = max(cue.end - cue.start, 0.4)
+        let progress = min(max((time - cue.start) / span, 0), 1)
+        let spokenCount = min(words.count, max(1, Int(ceil(progress * Double(words.count)))))
+
+        let windowSize = 6
+        let startIdx: Int
+        if words.count <= windowSize {
+            startIdx = 0
+        } else {
+            startIdx = max(0, min(spokenCount - 4, words.count - windowSize))
+        }
+        let endIdx = min(words.count, startIdx + windowSize)
+        let visibleSpokenEnd = min(max(spokenCount, startIdx + 1), endIdx)
+        let spoken = words[startIdx..<visibleSpokenEnd].joined(separator: " ")
+        let upcoming = visibleSpokenEnd < endIdx ? words[visibleSpokenEnd..<endIdx].joined(separator: " ") : ""
+        return (spoken, upcoming)
+    }
+
+    private func captionPill(spoken: String, upcoming: String) -> some View {
+        let combined: Text = {
+            let lead = Text(spoken).foregroundColor(.white).fontWeight(.bold)
+            if upcoming.isEmpty { return lead }
+            return lead + Text(" " + upcoming).foregroundColor(.white.opacity(0.42)).fontWeight(.semibold)
+        }()
+
+        return HStack {
+            Spacer(minLength: 0)
+            combined
+                .font(.system(size: 16))
+                .lineLimit(1)
+                .truncationMode(.tail)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(.black.opacity(0.56), in: RoundedRectangle(cornerRadius: 8))
+            Spacer(minLength: 0)
+        }
     }
 }
 

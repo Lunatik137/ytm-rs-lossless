@@ -170,6 +170,81 @@ struct PlaylistActionRow: View {
     }
 }
 
+struct AnimatedGoogleShareIcon: View {
+    var animated = true
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        if animated && !reduceMotion {
+            TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { timeline in
+                let cycle = timeline.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 2.6)
+                iconCanvas(phase: cycle / 2.6)
+            }
+        } else {
+            iconCanvas(phase: 0.75)
+        }
+    }
+
+    private func iconCanvas(phase: Double) -> some View {
+        // Material Symbols `share` (24x24): root node (6,12) connected to (18,5) & (18,19).
+        let branchProgress: Double
+        let targetPop: Double
+        let rootPulse: Double
+        if phase < 0.32 {
+            let t = phase / 0.32
+            let eased = t * t * (3 - 2 * t)
+            branchProgress = 0.25 + 0.75 * eased
+            targetPop = 0
+            rootPulse = sin(t * .pi)
+        } else if phase < 0.56 {
+            let t = (phase - 0.32) / 0.24
+            branchProgress = 1.0
+            targetPop = sin(t * .pi)
+            rootPulse = 0
+        } else {
+            branchProgress = 1.0
+            targetPop = 0
+            rootPulse = 0
+        }
+
+        return Canvas { context, size in
+            let s = min(size.width, size.height) / 24.0
+            let ox = (size.width - 24 * s) / 2
+            let oy = (size.height - 24 * s) / 2
+            func pt(_ x: Double, _ y: Double) -> CGPoint {
+                CGPoint(x: ox + x * s, y: oy + y * s)
+            }
+
+            let root = pt(6.0, 12.0)
+            let top = pt(18.0 + 0.9 * targetPop, 5.2 - 0.9 * targetPop)
+            let bottom = pt(18.0 + 0.9 * targetPop, 18.8 + 0.9 * targetPop)
+
+            func lerp(_ a: CGPoint, _ b: CGPoint, _ t: Double) -> CGPoint {
+                CGPoint(x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t)
+            }
+
+            var branches = Path()
+            branches.move(to: root)
+            branches.addLine(to: lerp(root, top, branchProgress))
+            branches.move(to: root)
+            branches.addLine(to: lerp(root, bottom, branchProgress))
+            context.stroke(
+                branches,
+                with: .foreground,
+                style: StrokeStyle(lineWidth: 2.0 * s, lineCap: .round, lineJoin: .round)
+            )
+
+            let rootR = (2.9 + 0.55 * rootPulse) * s
+            let nodeR = (2.85 + 0.55 * targetPop) * s
+            for (center, radius) in [(root, rootR), (top, nodeR), (bottom, nodeR)] {
+                let rect = CGRect(x: center.x - radius, y: center.y - radius, width: radius * 2, height: radius * 2)
+                context.fill(Path(ellipseIn: rect), with: .foreground)
+            }
+        }
+        .frame(width: 22, height: 22)
+    }
+}
+
 struct PlaylistActionLabel: View {
     let title: String
     var subtitle: String? = nil
@@ -180,7 +255,9 @@ struct PlaylistActionLabel: View {
     var body: some View {
         HStack(spacing: 16) {
             Group {
-                if animated && !reduceMotion {
+                if icon == "square.and.arrow.up" && animated {
+                    AnimatedGoogleShareIcon(animated: true)
+                } else if animated && !reduceMotion {
                     TimelineView(.animation(minimumInterval: 0.05)) { timeline in
                         let phase = timeline.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 3)
                         Image(systemName: icon).offset(y: -2 * max(0, sin(phase * .pi * 2)))

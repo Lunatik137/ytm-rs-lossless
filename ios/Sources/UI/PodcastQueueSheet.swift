@@ -1,12 +1,13 @@
 import SwiftUI
 
 struct PodcastQueueSheet: View {
+    let store: PlayerStore
     let podcasts: SpotifyPodcastStore
     let current: SpotifyPodcastEpisode
     let onSelect: (SpotifyPodcastEpisode) -> Void
 
     var body: some View {
-        PodcastQueueContent(podcasts: podcasts, current: current, onSelect: onSelect)
+        PodcastQueueContent(store: store, podcasts: podcasts, current: current, onSelect: onSelect)
             .background(Color(hex: 0x191919).ignoresSafeArea())
             .preferredColorScheme(.dark)
             .tint(.white)
@@ -16,12 +17,14 @@ struct PodcastQueueSheet: View {
 }
 
 struct PodcastQueueContent: View {
+    let store: PlayerStore
     @ObservedObject var podcasts: SpotifyPodcastStore
     let current: SpotifyPodcastEpisode
     let onSelect: (SpotifyPodcastEpisode) -> Void
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var lift: QueueLift?
+    @State private var savingEpisode: SpotifyPodcastEpisode?
     private let stride: CGFloat = 68
 
     var body: some View {
@@ -32,10 +35,14 @@ struct PodcastQueueContent: View {
                 .padding(.horizontal, 20)
                 .padding(.top, 24)
 
-            episodeLabel(current, current: true)
-                .padding(.horizontal, 20)
-                .accessibilityElement(children: .combine)
-                .accessibilityValue("Tập hiện tại")
+            HStack(spacing: 4) {
+                episodeLabel(current, current: true)
+                    .accessibilityElement(children: .combine)
+                    .accessibilityValue("Tập hiện tại")
+                SpotifyEpisodeOptions(store: store, episode: current, onSave: { savingEpisode = current }, horizontalIcon: true)
+            }
+            .padding(.leading, 20)
+            .padding(.trailing, 10)
 
             Divider().padding(.horizontal, 20)
             ScrollView {
@@ -62,6 +69,14 @@ struct PodcastQueueContent: View {
             .scrollDisabled(lift != nil)
         }
         .buttonStyle(.plain)
+        .overlay {
+            if let episode = savingEpisode {
+                let close = { savingEpisode = nil }
+                PlaylistTray(close: close) {
+                    PlaylistEditorSheet(store: store, library: store.spotifyPersonalLibrary, episode: episode, onClose: close)
+                }
+            }
+        }
     }
 
     private func row(_ episode: SpotifyPodcastEpisode, index: Int) -> some View {
@@ -72,7 +87,10 @@ struct PodcastQueueContent: View {
                 update: { updateLift(index: index, distance: $0) },
                 finish: { finishLift(index: index, distance: $0) },
                 cancel: { if lift?.source == index { lift = nil } }
-            )
+            ),
+            options: {
+                SpotifyEpisodeOptions(store: store, episode: episode, onSave: { savingEpisode = episode }, horizontalIcon: true)
+            }
         ) {
             episodeLabel(episode, current: false)
         }
@@ -134,14 +152,15 @@ struct PodcastQueueContent: View {
     }
 }
 
-private struct PodcastQueueRow<Label: View>: View {
+private struct PodcastQueueRow<Label: View, Options: View>: View {
     let onPlay: () -> Void
     let reorder: QueueRowReorder
+    @ViewBuilder let options: () -> Options
     @ViewBuilder let label: () -> Label
     @GestureState private var dragging = false
 
     var body: some View {
-        HStack(spacing: 4) {
+        HStack(spacing: 0) {
             label().contentShape(Rectangle())
                 .gesture(reorder.gesture(active: $dragging).exclusively(before: TapGesture()).onEnded { value in
                     if case .second = value { onPlay() }
@@ -149,9 +168,10 @@ private struct PodcastQueueRow<Label: View>: View {
                 .accessibilityElement(children: .combine)
                 .accessibilityAddTraits(.isButton)
                 .accessibilityAction { onPlay() }
+            options()
             Image(systemName: "line.3.horizontal")
                 .foregroundStyle(.secondary)
-                .frame(width: 44, height: 44)
+                .frame(width: 38, height: 44)
                 .contentShape(Rectangle())
                 .gesture(reorder.gesture(active: $dragging))
                 .accessibilityHidden(true)

@@ -152,7 +152,7 @@ struct LibraryScreen: View {
             }
         }
         .fullScreenCover(isPresented: $choosingArtists) {
-            LibraryCatalogPicker(store: store, library: library, mode: store.platform, playlistID: nil)
+            LibraryCatalogPicker(store: store, library: library, mode: store.platform)
         }
         .fullScreenCover(isPresented: $choosingPodcasts, onDismiss: {
             if let show = pickedPodcast {

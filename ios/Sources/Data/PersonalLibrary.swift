@@ -305,6 +305,12 @@ final class PersonalLibrary: ObservableObject {
                   platform: platform, legacyFile: folder.appendingPathComponent("Library.json"))
     }
 
+    func reloadPlaylists() throws {
+        let data = try Data(contentsOf: file)
+        contents = try JSONDecoder().decode(Contents.self, from: data)
+        loadError = nil
+    }
+
     func savePlaylist(_ draft: PersonalPlaylist, addedAt date: Date = .now) throws {
         var updated = contents
         if let index = updated.playlists.firstIndex(where: { $0.id == draft.id }) {

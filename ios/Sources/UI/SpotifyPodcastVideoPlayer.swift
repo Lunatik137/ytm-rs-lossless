@@ -142,7 +142,7 @@ struct SpotifyPodcastVideoPlayer: View {
                                      duration: podcastSeconds(player.currentItem?.duration),
                                      previewURL: episode.previewURL, showsVideo: !audioOnly)
         }, onNext: onFullEpisode, transcriptPreview: episode.previewURL, caption: caption,
-                              playback: playbackSnapshot, togglePlayback: togglePlayback, seek: seek) {
+                              playback: playbackSnapshot, togglePlayback: togglePlayback, seek: seek) { _ in
             media
         } transport: {
             TimelineView(.periodic(from: .now, by: 0.25)) { _ in
@@ -150,7 +150,7 @@ struct SpotifyPodcastVideoPlayer: View {
             }
         }
         .onAppear {
-            guard let url = episode.previewURL else { return }
+            guard player.currentItem == nil, let url = episode.previewURL else { return }
             let item = AVPlayerItem(url: url)
             let receiver = PodcastPreviewCaptionReceiver { caption = $0 }
             _ = receiver.attach(to: item)

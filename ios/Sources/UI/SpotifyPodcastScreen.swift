@@ -88,11 +88,11 @@ struct SpotifyPodcastScreen: View {
         .task(id: automaticFocus) {
             let episodes = following ? podcasts.latest : podcasts.feed?.episodes ?? []
             guard let focus = automaticFocus,
-                  let episode = episodes.first(where: { $0.id == focus.id && $0.previewURL != nil }),
+                  let episode = episodes.first(where: { $0.id == focus.id }),
                   podcasts.previewID != episode.id, podcasts.previewFailedID != episode.id else { return }
-            try? await Task.sleep(nanoseconds: 1_250_000_000)
+            try? await Task.sleep(nanoseconds: 750_000_000)
             guard !Task.isCancelled, automaticFocus == focus, podcasts.previewID == nil else { return }
-            podcasts.startPreview(episode)
+            podcasts.startPreview(episode, muted: store.isPlaying)
         }
         .onDisappear { podcasts.stopPreview() }
         .onChange(of: following) { _ in podcasts.stopPreview() }
@@ -160,7 +160,7 @@ struct SpotifyPodcastScreen: View {
             ForEach(feed.discoveryRows) { row in
                 switch row {
                 case .header(let section):
-                    sectionTitle(section.title)
+                    sectionTitle(SpotifyEngine.localizeHomeTitle(section.title))
                 case .episode(let episode):
                     feedCard(episode)
                 case .shorts:
@@ -227,9 +227,6 @@ struct SpotifyPodcastScreen: View {
                             .accessibilityLabel("Xem \(show.title) trên Spotify")
                         }
                     }
-                    Text("Ảnh bìa từ Spotify")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
                 }
             }
 
@@ -407,8 +404,8 @@ struct SpotifyPodcastEpisodeCard: View {
                     SpotifyEpisodeOptions(store: store, episode: episode, onShow: onShow, onDetails: onDetails)
                 }
             }
-            if podcasts.previewID == episode.id && podcasts.previewPlaying && !podcasts.previewMuted {
-                PodcastSpokenPreview(podcasts: podcasts)
+            if podcasts.previewID == episode.id && podcasts.previewPlaying {
+                PodcastSpokenPreview(podcasts: podcasts, fallbackDescription: episode.description)
             } else if !episode.description.isEmpty {
                 Text(episode.description).font(.subheadline).foregroundStyle(.secondary).lineLimit(2)
                     .frame(minHeight: 36, alignment: .topLeading)

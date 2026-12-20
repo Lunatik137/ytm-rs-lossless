@@ -527,4 +527,98 @@ final class CoreLogicTests: XCTestCase {
             XCTAssertEqual(round.crossfadeDurationSec, 8)
         }
     }
+
+    func testPlaybackDurationClampsDoubledFragmentedMp4Duration() {
+        // 3:19 track (199s) reported as 6:38 (398s) by AVPlayer on YouTube fMP4 itag 140
+        XCTAssertEqual(PlaybackDuration.resolve(reportedMs: 398_000, expectedMs: 199_000, positionMs: 7_000), 199_000)
+        // Short 10s track doubled to 20s
+        XCTAssertEqual(PlaybackDuration.resolve(reportedMs: 20_000, expectedMs: 10_000, positionMs: 1_000), 10_000)
+        // Normal slight variance (e.g. FLAC master 4s longer than metadata) keeps reported duration
+        XCTAssertEqual(PlaybackDuration.resolve(reportedMs: 203_000, expectedMs: 199_000, positionMs: 10_000), 203_000)
+        // If playback actually advances past expected duration, allow the real stream length
+        XCTAssertEqual(PlaybackDuration.resolve(reportedMs: 398_000, expectedMs: 199_000, positionMs: 205_000), 398_000)
+        // Missing reported or expected durations fall back cleanly
+        XCTAssertEqual(PlaybackDuration.resolve(reportedMs: 0, expectedMs: 199_000), 199_000)
+        XCTAssertEqual(PlaybackDuration.resolve(reportedMs: 210_000, expectedMs: 0), 210_000)
+    }
+
+    func testSpotifyHomeShelfMergingAndVietnameseLocalization() {
+        let shelves = [
+            ShelfItem(title: "Recently played", cards: [
+                CardItem(title: "Happy Hits!", subtitle: "Spotify", kind: "playlist", id: "pl1")
+            ]),
+            ShelfItem(title: "More like Shiki", cards: [
+                CardItem(title: "V-Pop", subtitle: "Spotify", kind: "playlist", id: "pl2"),
+                CardItem(title: "Hip-hop Việt", subtitle: "Spotify", kind: "playlist", id: "pl3")
+            ]),
+            ShelfItem(title: "More like Shiki", cards: [
+                CardItem(title: "Shiki Radio", subtitle: "Spotify", kind: "playlist", id: "pl4"),
+                CardItem(title: "Hip-hop Việt", subtitle: "Spotify", kind: "playlist", id: "pl3")
+            ]),
+            ShelfItem(title: "Made For You", cards: [
+                CardItem(title: "Heartbreak Mix", subtitle: "Spotify", kind: "playlist", id: "pl5")
+            ]),
+            ShelfItem(title: "Dành cho bạn", cards: [
+                CardItem(title: "Sad Mix", subtitle: "Spotify", kind: "playlist", id: "pl6")
+            ]),
+            ShelfItem(title: "Fresh new music", cards: [
+                CardItem(title: "Obito", subtitle: "Artist", kind: "artist", id: "ar1", round: true)
+            ]),
+            ShelfItem(title: "Today's biggest hits", cards: [
+                CardItem(title: "Viral Hits", subtitle: "Spotify", kind: "playlist", id: "pl7")
+            ]),
+            ShelfItem(title: "Based on your recent listening", cards: [
+                CardItem(title: "Hot Hits Vietnam", subtitle: "Spotify", kind: "playlist", id: "pl8")
+            ]),
+            ShelfItem(title: "Focus", cards: [
+                CardItem(title: "lofi beats", subtitle: "Spotify", kind: "playlist", id: "pl9")
+            ])
+        ]
+
+        let merged = SpotifyEngine.mergeHomeShelves(shelves)
+        XCTAssertEqual(merged.map(\.title), [
+            "Nghe gần đây",
+            "Tương tự Shiki",
+            "Dành cho bạn",
+            "Nhạc mới phát hành",
+            "Bản hit lớn nhất hôm nay",
+            "Dựa trên nhạc bạn nghe gần đây",
+            "Tập trung"
+        ])
+        XCTAssertEqual(merged[1].cards.map(\.id), ["pl2", "pl3", "pl4"])
+        XCTAssertEqual(merged[2].cards.map(\.id), ["pl5", "pl6"])
+        XCTAssertEqual(merged[3].cards.first?.subtitle, "Nghệ sĩ")
+    }
+
+    func testSpotifyPodcastTranscriptParsingSupportsReadAlongJsonAndWebVtt() {
+        let json = """
+        {
+          "section": [
+            {"startMs": 0, "text": {"sentence": {"text": "Xin chào các bạn"}}},
+            {"startMs": 4500, "text": {"sentence": {"text": "Hôm nay kể chuyện ma"}}}
+          ]
+        }
+        """
+        let cues = SpotifyEngine.parsePodcastTranscript(data: Data(json.utf8), durationMs: 12_000)
+        XCTAssertEqual(cues.count, 2)
+        XCTAssertEqual(cues[0].text, "Xin chào các bạn")
+        XCTAssertEqual(cues[0].start, 0, accuracy: 0.01)
+        XCTAssertEqual(cues[0].end, 4.5, accuracy: 0.01)
+        XCTAssertEqual(cues[1].text, "Hôm nay kể chuyện ma")
+        XCTAssertEqual(cues[1].end, 12.0, accuracy: 0.01)
+
+        let vtt = """
+        WEBVTT
+
+        00:00:01.000 --> 00:00:04.500
+        Câu đầu tiên
+
+        00:00:05.000 --> 00:00:09.000
+        Câu thứ hai
+        """
+        let vttCues = SpotifyEngine.parsePodcastTranscript(data: Data(vtt.utf8))
+        XCTAssertEqual(vttCues.count, 2)
+        XCTAssertEqual(vttCues[0].text, "Câu đầu tiên")
+        XCTAssertEqual(vttCues[1].start, 5.0, accuracy: 0.01)
+    }
 }

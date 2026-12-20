@@ -54,6 +54,7 @@ final class PlayerStore: ObservableObject {
     @Published var searchResults: SearchResponse? = nil
     @Published var recentSearchEntriesYt: [RecentSearchEntry] = []
     @Published var recentSearchEntriesSp: [RecentSearchEntry] = []
+    @Published private(set) var recentlyPlayedYouTubeTracks: [TrackItem] = []
     @Published private(set) var recentlyPlayedYouTubeArtists: [String] = []
     @Published private(set) var recentlyPlayedSpotifyTracks: [TrackItem] = []
     @Published private(set) var discoveryVideos: [TrackItem] = []
@@ -344,7 +345,12 @@ final class PlayerStore: ObservableObject {
         let track = saved.queue[saved.index]
         queue = saved.queue
         queueIndex = saved.index
-        let restoredDuration = max(saved.durationMs, Int64(track.effectiveDurationSec) * 1_000, 0)
+        let expectedDuration = Int64(track.effectiveDurationSec) * 1_000
+        let restoredDuration = PlaybackDuration.resolve(
+            reportedMs: saved.durationMs,
+            expectedMs: expectedDuration,
+            positionMs: saved.positionMs
+        )
         playbackClock.update(positionMs: min(max(saved.positionMs, 0), restoredDuration), durationMs: restoredDuration)
         pendingResumeMs = positionMs
         refreshArtworkPalette(track)
@@ -383,6 +389,8 @@ final class PlayerStore: ObservableObject {
                     self.recentlyPlayedSpotifyTracks = Array(history.prefix(36))
                     self.defaults.set(try? JSONEncoder().encode(self.recentlyPlayedSpotifyTracks), forKey: "spotify_recent_tracks")
                 } else if track.youtubeVideoID != nil {
+                    let history = [track] + self.recentlyPlayedYouTubeTracks.filter { $0.libraryKey != track.libraryKey }
+                    self.recentlyPlayedYouTubeTracks = Array(history.prefix(36))
                     let artist = track.artist.trimmingCharacters(in: .whitespacesAndNewlines)
                     if !artist.isEmpty, artist != self.recentlyPlayedYouTubeArtists.first {
                         var artists = self.recentlyPlayedYouTubeArtists
@@ -395,7 +403,12 @@ final class PlayerStore: ObservableObject {
             }
 
             let fallbackDur = Int64(self.currentTrack?.effectiveDurationSec ?? 0) * 1000
-            let effectiveDur = playerDurMs > 0 ? playerDurMs : (self.durationMs > 0 ? self.durationMs : fallbackDur)
+            let expectedDur = (self.activeAudio?.durationMs ?? 0) > 0 ? (self.activeAudio?.durationMs ?? 0) : fallbackDur
+            let effectiveDur = PlaybackDuration.resolve(
+                reportedMs: playerDurMs,
+                expectedMs: expectedDur > 0 ? expectedDur : self.durationMs,
+                positionMs: posMs
+            )
             let followsPlayer = self.activeSeek == nil && self.pendingResumeMs == nil
             let position = effectiveDur > 0 ? min(max(posMs, 0), effectiveDur) : max(posMs, 0)
             if playing, let resumeAt = self.recoveryPositionMs, position - resumeAt >= 30_000 {
@@ -552,12 +565,14 @@ final class PlayerStore: ObservableObject {
                     headB: headBeat,
                     remainingAMs: 16_000
                 )
+                let nextExpectedDur = stream.durationMs > 0 ? stream.durationMs : Int64(nextTrack.effectiveDurationSec) * 1000
                 self.playerEngine.prepareStandbyNext(
                     token: token,
                     url: streamUrl,
                     seekToMs: Int64(hint.entrySkipMs),
                     isHls: stream.isHls,
                     headers: stream.httpHeaders,
+                    expectedDurationMs: nextExpectedDur,
                     nextTrack: nextTrack
                 )
             } catch {
@@ -1687,6 +1702,7 @@ final class PlayerStore: ObservableObject {
                         normalizeVolume: settings.normalizeVolume,
                         isHls: stream.isHls,
                         headers: stream.httpHeaders,
+                        expectedDurationMs: dur,
                         track: track
                     )
                 } else {
@@ -1937,6 +1953,9 @@ final class PlayerStore: ObservableObject {
             try await ytm.addToPlaylist(playlist, track: track)
         }
         guard libraryAccountRevisions[mode] == revision else { throw CancellationError() }
+        if collectionDetail?.kind == "playlist", collectionDetail?.platform == mode, collectionDetail?.id == playlist.id {
+            collectionDetail?.tracks.append(track)
+        }
         statusMessage = "Đã thêm bài hát vào playlist"
     }
 
@@ -1944,17 +1963,90 @@ final class PlayerStore: ObservableObject {
         let revision = libraryAccountRevisions[.SPOTIFY]
         try await spotify.addToPlaylist(playlist.id, episode: episode)
         guard libraryAccountRevisions[.SPOTIFY] == revision else { throw CancellationError() }
+        if collectionDetail?.kind == "playlist", collectionDetail?.platform == .SPOTIFY, collectionDetail?.id == playlist.id {
+            let episodes = collectionDetail?.playlistEpisodes ?? []
+            collectionDetail?.playlistEpisodes = episodes + [episode]
+        }
         statusMessage = "Đã thêm tập vào playlist"
     }
 
-    func updatePlaylist(_ detail: CollectionDetail, title: String, description: String?) async throws {
+    func playlistRecent(on mode: PlatformMode) -> [TrackItem] {
+        mode == .SPOTIFY ? recentlyPlayedSpotifyTracks + spotifyHome.recentlyPlayed : recentlyPlayedYouTubeTracks
+    }
+
+    func playlistSuggestions(for tracks: [TrackItem], on mode: PlatformMode, rotation: Int) async -> [TrackItem] {
+        let recent = playlistRecent(on: mode)
+        let shelves = mode == .SPOTIFY ? spotifyHome.shelves : ytmHome.shelves
+        let home = mode == .SPOTIFY ? spotifyHome.recommendedTracks : ytmHome.quickPicks
+        let likes = mode == .SPOTIFY ? spotifyLibrary.likedTracks : ytmLibrary.liked
+        let seeds = tracks.isEmpty ? recent : tracks
+        let seed = seeds.isEmpty ? nil : seeds[rotation % seeds.count]
+        var pool = home + recent + likes
+        for shelf in shelves {
+            pool += shelf.tracks + shelf.cards.compactMap(\.track)
+        }
+        if let seed, seed.libraryPlatform == mode {
+            do {
+                let radio = mode == .SPOTIFY ? try await spotify.radio(for: seed) : try await ytm.radio(for: seed)
+                pool = radio + pool
+            } catch let error as NSError where error.domain == "SpotifyEngine" && error.code == 429 {
+                return PlaylistSuggestions.candidates(pool, excluding: tracks, mode: mode)
+            } catch {
+                if Task.isCancelled { return [] }
+            }
+        }
+        var results = PlaylistSuggestions.candidates(pool, excluding: tracks, mode: mode)
+        if results.count < 6 && !Task.isCancelled {
+            let artist = seed?.artist.split(separator: ",").first.map(String.init)
+            let query = artist ?? ["V-Pop", "Pop", "K-Pop"][rotation % 3]
+            if let matches = try? await searchLibraryCatalog(query, on: mode) {
+                results = PlaylistSuggestions.candidates(results + matches.tracks + matches.videos, excluding: tracks, mode: mode)
+            }
+            if results.isEmpty && !Task.isCancelled {
+                await loadHome(force: false, on: mode)?.value
+                let picks = mode == .SPOTIFY ? spotifyHome.recommendedTracks : ytmHome.quickPicks
+                let refreshed = mode == .SPOTIFY ? spotifyHome.shelves : ytmHome.shelves
+                let songs = refreshed.flatMap { $0.tracks + $0.cards.compactMap(\.track) }
+                results = PlaylistSuggestions.candidates(picks + songs, excluding: tracks, mode: mode)
+            }
+        }
+        return results
+    }
+
+    func playlistEpisodes(matching term: String) async throws -> [SpotifyPodcastEpisode] {
+        try await spotify.searchPlaylistEpisodes(term)
+    }
+
+    func playlistContents(_ card: CardItem, on mode: PlatformMode) async throws -> CollectionDetail {
+        if mode == .SPOTIFY {
+            return try await spotify.collection(id: card.id, kind: card.kind, fallbackTitle: card.title, fallbackThumb: card.thumb)
+        }
+        return try await ytm.collection(browseId: card.id, kind: card.kind, fallbackTitle: card.title, fallbackThumb: card.thumb)
+    }
+
+    func refreshPlaylist(_ detail: CollectionDetail) async throws {
+        let revision = libraryAccountRevisions[detail.platform]
+        let refreshed = try await playlistContents(detail.playlistCard, on: detail.platform)
+        guard !Task.isCancelled, libraryAccountRevisions[detail.platform] == revision,
+              collectionDetail == detail else { return }
+        collectionDetail = refreshed
+        error = nil
+    }
+
+    func uploadCover(_ data: Data, for detail: CollectionDetail) async throws {
+        let revision = libraryAccountRevisions[.SPOTIFY]
+        try await spotify.uploadPlaylistCover(detail.id, jpeg: data)
+        guard libraryAccountRevisions[.SPOTIFY] == revision else { throw CancellationError() }
+    }
+
+    func updatePlaylist(_ detail: CollectionDetail, title: String, description: String?, isPublic: Bool? = nil) async throws {
         let mode = detail.platform
         let revision = libraryAccountRevisions[mode]
         let key = LibraryEntryID.providerPlaylist(detail.playlistCard, on: mode)
         guard libraryWrites.insert(key).inserted else { throw CancellationError() }
         defer { libraryWrites.remove(key) }
         if mode == .SPOTIFY {
-            try await spotify.updatePlaylist(detail.id, title: title, description: description)
+            try await spotify.updatePlaylist(detail.id, title: title, description: description, isPublic: isPublic)
         } else {
             try await ytm.updatePlaylist(detail.id, title: title, description: description)
         }
@@ -1965,6 +2057,7 @@ final class PlayerStore: ObservableObject {
         if collectionDetail?.id == detail.id, collectionDetail?.platform == mode {
             collectionDetail?.title = title
             if let description { collectionDetail?.playlistDescription = description }
+            if let isPublic { collectionDetail?.playlistPublic = isPublic }
         }
         statusMessage = "Đã lưu thay đổi trên \(mode == .SPOTIFY ? "Spotify" : "YouTube Music")"
     }

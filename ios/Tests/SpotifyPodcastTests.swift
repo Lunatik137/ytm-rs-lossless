@@ -14,6 +14,22 @@ final class SpotifyPodcastTests: XCTestCase {
         XCTAssertEqual(try JSONDecoder().decode(SavedPodcastClip.self, from: JSONEncoder().encode(clip)), clip)
     }
 
+    func testRelatedShortsKeepVideoOrderWithoutConsumingPlaybackQueue() {
+        func episode(_ id: String, video: Bool = true) -> SpotifyPodcastEpisode {
+            SpotifyPodcastEpisode(id: id, title: id, description: "", artwork: nil, durationMs: 0,
+                                  releaseDate: "", explicit: false, show: nil, videoAvailable: video)
+        }
+        var queue = PodcastPlaybackQueue(current: episode("current"))
+        queue.append([episode("audio", video: false), episode("a"), episode("b"), episode("c"), episode("d")],
+                     videoSession: false)
+        let before = queue.upcoming
+        let videos = queue.relatedShorts(currentID: "current", recommendations: [
+            episode("current"), episode("b"), episode("audio2", video: false), episode("new")
+        ])
+        XCTAssertEqual(videos.map(\.id), ["a", "b", "c", "new", "d"])
+        XCTAssertEqual(queue.upcoming, before)
+    }
+
     func testPodcastQueueUsesTheReorderedNextEpisodeAndDoesNotReinsertPlayedEpisodes() throws {
         func episode(_ id: String, video: Bool?) -> SpotifyPodcastEpisode {
             SpotifyPodcastEpisode(id: id, title: id, description: "", artwork: nil, durationMs: 100_000,
