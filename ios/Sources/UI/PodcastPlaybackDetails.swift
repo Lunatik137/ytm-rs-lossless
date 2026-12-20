@@ -257,6 +257,7 @@ struct PodcastTranscriptPage: View {
         let activeIdx = state.cues.lastIndex { $0.start <= position && position < $0.end } ?? -1
         let textScale = CGFloat(settings.lyricsTextScale)
         let alignment: Alignment = settings.lyricsCentered ? .center : .leading
+        let scaleAnchor: UnitPoint = settings.lyricsCentered ? .center : .leading
         let textAlign: TextAlignment = settings.lyricsCentered ? .center : .leading
 
         VStack(spacing: 0) {
@@ -326,7 +327,7 @@ struct PodcastTranscriptPage: View {
                                         .multilineTextAlignment(textAlign)
                                         .shadow(color: isActive && settings.lyricsGlow ? accent.opacity(0.45) : .clear, radius: 10)
                                         .frame(maxWidth: .infinity, alignment: alignment)
-                                        .scaleEffect(isActive ? 1.0 : 0.92, anchor: alignment)
+                                        .scaleEffect(isActive ? 1.0 : 0.92, anchor: scaleAnchor)
                                         .opacity(lineOpacity)
                                         .blur(radius: blurRadius)
                                         .padding(.vertical, 2)
