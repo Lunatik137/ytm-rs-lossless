@@ -199,7 +199,8 @@ final class SpotifyPodcastStore: ObservableObject {
         return url
     }
 
-    func fetchTranscript(for episode: SpotifyPodcastEpisode) async -> (cues: [PodcastPreviewCue], source: String) {
+    func fetchTranscript(for episode: SpotifyPodcastEpisode,
+                         onPartial: ([PodcastPreviewCue]) -> Void) async -> (cues: [PodcastPreviewCue], source: String) {
         let official = await engine.podcastTranscript(for: episode.id, durationMs: episode.durationMs)
         if !official.isEmpty {
             return (official, "Spotify · Lời podcast")
@@ -216,7 +217,8 @@ final class SpotifyPodcastStore: ObservableObject {
         }
         if let generated = try? await PodcastPreviewTranscription.cues(
             for: AVURLAsset(url: previewURL),
-            episodeTitle: episode.title
+            episodeTitle: episode.title,
+            onPartial: onPartial
         ), !generated.isEmpty {
             previewSpeechCache[previewURL] = generated
             return (generated, "Nhận diện giọng nói (Xem trước)")
