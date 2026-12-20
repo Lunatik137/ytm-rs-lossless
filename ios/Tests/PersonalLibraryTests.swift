@@ -3,6 +3,21 @@ import XCTest
 
 final class PersonalLibraryTests: XCTestCase {
     @MainActor
+    func testReloadPlaylistRefreshesFromDiskAndPreservesLastGoodDataOnFailure() throws {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: file) }
+        let library = PersonalLibrary(file: file)
+        let other = PersonalLibrary(file: file)
+        let playlist = PersonalPlaylist(title: "Fresh")
+        try other.savePlaylist(playlist)
+        try library.reloadPlaylists()
+        XCTAssertEqual(library.playlists, [playlist])
+        try Data("invalid".utf8).write(to: file)
+        XCTAssertThrowsError(try library.reloadPlaylists())
+        XCTAssertEqual(library.playlists, [playlist])
+    }
+
+    @MainActor
     func testLegacyLibrarySplitsMixedPlaylistsAndProviderMetadataOnlyOnce() throws {
         let legacyFile = temporaryFile()
         let directory = legacyFile.deletingLastPathComponent()

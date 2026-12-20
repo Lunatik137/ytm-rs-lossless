@@ -34,6 +34,13 @@ struct PodcastPlaybackQueue {
         if let current { excluded.insert(current.id) }
     }
 
+    func relatedShorts(currentID: String, recommendations: [SpotifyPodcastEpisode]) -> [SpotifyPodcastEpisode] {
+        let videos = upcoming.filter(\.hasVideo)
+        let ordered = Array(videos.prefix(3)) + recommendations + Array(videos.dropFirst(3))
+        var seen: Set<String> = [currentID]
+        return Array(ordered.filter { $0.hasVideo && seen.insert($0.id).inserted }.prefix(8))
+    }
+
     mutating func append(_ episodes: [SpotifyPodcastEpisode], videoSession: Bool) {
         for episode in episodes where !videoSession || episode.hasVideo || episode.videoAvailable == nil {
             if excluded.insert(episode.id).inserted { upcoming.append(episode) }

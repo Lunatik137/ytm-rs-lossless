@@ -89,6 +89,7 @@ struct TopPlatformHeader: View {
 struct HomeScreen: View {
     @ObservedObject var store: PlayerStore
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var podcastScrollTrigger = 0
 
     var body: some View {
         VStack(spacing: 5) {
@@ -109,12 +110,13 @@ struct HomeScreen: View {
     private var spotifyFilters: some View {
         let current = store.selectedSpotifyFilter
         let podcastSelected = current == "Podcast" || current == "Đang theo dõi"
-        return ScrollView(.horizontal, showsIndicators: false) {
-            ScrollViewReader { proxy in
+        return ScrollViewReader { proxy in
+            ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
                     ForEach(["Tất cả", "Nhạc", "Playlist"], id: \.self) { filter in
                         spotifyFilter(filter, selected: current == filter)
                             .playerGlass(cornerRadius: 16, interactive: true)
+                            .id(filter)
                     }
                     HStack(spacing: 2) {
                         spotifyFilter("Podcast", selected: current == "Podcast")
@@ -125,16 +127,29 @@ struct HomeScreen: View {
                     }
                     .playerGlass(cornerRadius: 18)
                     .id("podcastFilters")
+                    Color.clear
+                        .frame(width: 8, height: 1)
+                        .id("podcastFiltersEnd")
                 }
-                .padding(.horizontal, 16)
+                .padding(.leading, 16)
+                .padding(.trailing, 8)
                 .padding(.vertical, 4)
-                .task(id: podcastSelected) {
-                    guard podcastSelected else { return }
-                    await Task.yield()
-                    if !Task.isCancelled {
-                        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) {
-                            proxy.scrollTo("podcastFilters", anchor: .trailing)
-                        }
+            }
+            .task(id: "\(current)-\(podcastScrollTrigger)") {
+                if podcastSelected {
+                    try? await Task.sleep(nanoseconds: 60_000_000)
+                    guard !Task.isCancelled else { return }
+                    withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.25)) {
+                        proxy.scrollTo("podcastFiltersEnd", anchor: .trailing)
+                    }
+                    try? await Task.sleep(nanoseconds: 180_000_000)
+                    guard !Task.isCancelled else { return }
+                    withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) {
+                        proxy.scrollTo("podcastFiltersEnd", anchor: .trailing)
+                    }
+                } else if current == "Tất cả" {
+                    withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) {
+                        proxy.scrollTo("Tất cả", anchor: .leading)
                     }
                 }
             }
@@ -143,7 +158,12 @@ struct HomeScreen: View {
     }
 
     private func spotifyFilter(_ filter: String, selected: Bool) -> some View {
-        Button { store.selectSpotifyFilter(filter) } label: {
+        Button {
+            store.selectSpotifyFilter(filter)
+            if filter == "Podcast" || filter == "Đang theo dõi" {
+                podcastScrollTrigger += 1
+            }
+        } label: {
             Text(filter)
                 .font(.subheadline.weight(.semibold))
                 .foregroundStyle(selected ? Color.black : Color.primary)
@@ -188,7 +208,7 @@ struct HomeScreen: View {
                         loadingSpinner(accent: accent)
                     }
 
-                    ForEach(store.ytmHome.shelves) { shelf in
+                    ForEach(SpotifyEngine.mergeHomeShelves(store.ytmHome.shelves)) { shelf in
                         if !shelf.tracks.isEmpty {
                             trackShelf(shelf.title, tracks: shelf.tracks, width: width, accent: accent)
                         }
@@ -220,7 +240,7 @@ struct HomeScreen: View {
                         }
                     }
 
-                    ForEach(spHome.shelves) { shelf in
+                    ForEach(SpotifyEngine.mergeHomeShelves(spHome.shelves)) { shelf in
                         let cards = store.selectedSpotifyFilter == "Playlist"
                             ? shelf.cards.filter { $0.kind == "playlist" }
                             : shelf.cards
@@ -786,10 +806,10 @@ struct CollectionDetailView: View {
     @ObservedObject var store: PlayerStore
     let detail: CollectionDetail
     @State private var sharing = false
-    @State private var addingTracks = false
+    @State private var refresh = 0
+    @State private var editingCover = false
+    @State private var customCover: Data?
     @State private var editingPlaylist = false
-    @State private var titleDraft = ""
-    @State private var descriptionDraft = ""
     @State private var writingPlaylist = false
     @State private var trackToRemove: TrackItem?
     @State private var playlistToRemove: PlayerStore.PlaylistRemoval?
@@ -808,13 +828,9 @@ struct CollectionDetailView: View {
                 PlaylistShareSheet(content: PlaylistShareContent(detail: detail, link: link))
             }
         }
-        .fullScreenCover(isPresented: $addingTracks, onDismiss: {
-            guard store.collectionDetail?.id == detail.id, store.platform == detail.platform else { return }
-            store.openCard(detail.playlistCard)
-        }) {
-            LibraryCatalogPicker(store: store, playlist: detail)
-        }
-        .sheet(isPresented: $editingPlaylist) { playlistEditor }
+        .sheet(isPresented: $editingPlaylist) { playlistEditor(coverOnly: false) }
+        .fullScreenCover(isPresented: $editingCover) { playlistEditor(coverOnly: true) }
+        .onChange(of: detail.id) { _ in customCover = nil }
         .appDialog("Bỏ bài hát?", message: trackToRemove.map { "Bỏ “\($0.title)” khỏi danh sách phát này?" },
                    isPresented: Binding(get: { trackToRemove != nil }, set: { if !$0 { trackToRemove = nil } }),
                    confirmTitle: "Bỏ bài hát", cancelTitle: "Hủy", role: .destructive) {
@@ -845,9 +861,22 @@ struct CollectionDetailView: View {
         return PlaylistDetailPage(title: detail.title, subtitle: subtitle.isEmpty ? service : subtitle,
                                   description: detail.playlistDescription ?? "", tracks: detail.tracks, loading: store.loadingCollection,
                                   tracksUnavailable: store.error != nil,
-                                  source: PlaylistArtworkSource(url: detail.thumb), onBack: store.closeCollection) { size in
-            AsyncArtworkView(urlString: detail.thumb, cornerRadius: 16, fallbackTint: AppColors.providerAccent(detail.platform))
-                .frame(width: size, height: size)
+                                  episodesCount: detail.playlistEpisodes?.count ?? 0,
+                                  source: PlaylistArtworkSource(cover: customCover, url: detail.thumb),
+                                  onBack: store.closeCollection, onRefresh: {
+                guard !store.loadingCollection, !writingPlaylist else { return }
+                do { try await store.refreshPlaylist(detail) }
+                catch is CancellationError { return }
+                catch { playlistError = error.localizedDescription }
+                refresh += 1
+            }, onEdit: canManagePlaylist ? { editingPlaylist = true } : nil,
+               onCover: canManagePlaylist && detail.platform == .SPOTIFY ? { editingCover = true } : nil) { size in
+            if let customCover, let image = UIImage(data: customCover) {
+                Image(uiImage: image).resizable().scaledToFill().frame(width: size, height: size).clipped()
+            } else {
+                AsyncArtworkView(urlString: detail.thumb, cornerRadius: 16, fallbackTint: AppColors.providerAccent(detail.platform))
+                    .frame(width: size, height: size)
+            }
         } controls: {
             HStack {
                 if let link = detail.playlistShareURL, detail.platform == .SPOTIFY {
@@ -863,10 +892,7 @@ struct CollectionDetailView: View {
                 }
                 if canManagePlaylist {
                     Menu {
-                        Button { addingTracks = true } label: { Label("Thêm bài hát", systemImage: "plus") }
                         Button {
-                            titleDraft = detail.title
-                            descriptionDraft = detail.playlistDescription ?? ""
                             editingPlaylist = true
                         } label: {
                             Label("Tên và mô tả", systemImage: "pencil")
@@ -889,6 +915,14 @@ struct CollectionDetailView: View {
                     .disabled(writingPlaylist)
                 }
                 Spacer()
+                if canManagePlaylist {
+                    Button("Chỉnh sửa") { editingPlaylist = true }
+                        .font(.subheadline.weight(.semibold))
+                        .padding(.horizontal, 13)
+                        .frame(minHeight: 44)
+                        .playerGlass(cornerRadius: 15, interactive: true)
+                        .buttonStyle(.plain)
+                }
                 if !detail.tracks.isEmpty {
                     PlaylistIconButton(icon: "play.fill", title: "Phát playlist") { store.playQueue(detail.tracks) }
                 }
@@ -903,7 +937,7 @@ struct CollectionDetailView: View {
                                                 thumb: detail.thumb, kind: detail.kind, id: detail.id))
                     }
                     .padding(.horizontal, 18)
-                } else {
+                } else if !canManagePlaylist && (detail.playlistEpisodes ?? []).isEmpty {
                     Text("Danh sách phát chưa có bài hát.")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
@@ -915,6 +949,23 @@ struct CollectionDetailView: View {
                                      onRemoveFromPlaylist: canManagePlaylist && !writingPlaylist ? { trackToRemove = $0 } : nil)
                 }
             }
+            ForEach(detail.playlistEpisodes ?? []) { episode in
+                Button { store.openPodcastEpisode(episode) } label: {
+                    HStack {
+                        AsyncArtworkView(urlString: episode.artwork, cornerRadius: 6).frame(width: 48, height: 48)
+                        Text(episode.title).lineLimit(2)
+                        Spacer()
+                    }.padding(.horizontal, 16)
+                }.buttonStyle(.plain)
+            }
+            if canManagePlaylist {
+                PlaylistAddSection(store: store, mode: detail.platform, tracks: detail.tracks,
+                                   episodes: detail.playlistEpisodes ?? [], refresh: refresh, addTrack: { track in
+                    try await store.addToPlaylist(detail.playlistCard, track: track)
+                }, addEpisode: { episode in
+                    try await store.addToPlaylist(detail.playlistCard, episode: episode)
+                }).id(detail.id)
+            }
         }
     }
 
@@ -924,34 +975,25 @@ struct CollectionDetailView: View {
         return playlists.contains { LibraryEntryID.providerPlaylist($0, on: detail.platform) == id }
     }
 
-    private var playlistEditor: some View {
-        NavigationStack {
-            Form {
-                TextField("Tên danh sách phát", text: $titleDraft)
-                TextField("Mô tả", text: $descriptionDraft, axis: .vertical)
+    private func playlistEditor(coverOnly: Bool) -> some View {
+        let draft = PersonalPlaylist(title: detail.title, description: detail.playlistDescription ?? "",
+                                     cover: customCover, tracks: detail.tracks)
+        return PlaylistForm(draft: draft, platform: detail.platform, coverOnly: coverOnly,
+                            remote: true, artworkURL: detail.thumb, isPublic: detail.playlistPublic,
+                            onDelete: isInLibrary && detail.platform == .SPOTIFY ? {
+            let removal = try await store.preparePlaylistRemoval(detail.playlistCard, on: detail.platform)
+            try await store.removeProviderPlaylist(removal)
+            store.closeCollection()
+        } : nil, onSave: { updated, visibility in
+            if updated.cover != customCover, let data = updated.cover {
+                try await store.uploadCover(data, for: detail)
+                customCover = data
             }
-            .navigationTitle("Sửa danh sách phát")
-            .navigationBarTitleDisplayMode(.inline)
-            .disabled(writingPlaylist)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("Hủy") { editingPlaylist = false }.disabled(writingPlaylist)
-                }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("Lưu") {
-                        let title = titleDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-                        let description = descriptionDraft == (detail.playlistDescription ?? "") ? nil : descriptionDraft
-                        writePlaylist {
-                            try await store.updatePlaylist(detail, title: title, description: description)
-                            editingPlaylist = false
-                        }
-                    }
-                    .disabled(writingPlaylist || titleDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                }
+            if !coverOnly && (updated.title != detail.title || updated.description != draft.description || visibility != nil) {
+                let description = updated.description == draft.description ? nil : updated.description
+                try await store.updatePlaylist(detail, title: updated.title, description: description, isPublic: visibility)
             }
-        }
-        .interactiveDismissDisabled(writingPlaylist)
-        .libraryError($playlistError)
+        })
     }
 
     private func writePlaylist(_ action: @escaping () async throws -> Void) {
@@ -1254,8 +1296,9 @@ struct CardShelfRow: View {
                                 .font(.system(size: 13.5, weight: .semibold))
                                 .foregroundColor(.white)
                                 .lineLimit(1)
-                            if !c.subtitle.isEmpty {
-                                Text(c.subtitle)
+                            let displaySubtitle = SpotifyEngine.localizeCardSubtitle(c.subtitle, kind: c.kind)
+                            if !displaySubtitle.isEmpty {
+                                Text(displaySubtitle)
                                     .font(.system(size: 12))
                                     .foregroundColor(AppColors.textSecondary)
                                     .lineLimit(1)

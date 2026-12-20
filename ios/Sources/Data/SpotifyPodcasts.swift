@@ -33,6 +33,7 @@ struct SpotifyPodcastEpisode: Codable, Identifiable, Hashable {
     var shortVideoURL: URL? { videoPreview ? previewURL : nil }
     var url: URL { URL(string: "https://open.spotify.com/episode/\(id)")! }
     var embedURL: URL { URL(string: "https://open.spotify.com/embed/episode/\(id)")! }
+    var videoEmbedURL: URL { URL(string: "https://open.spotify.com/embed/episode/\(id)/video")! }
 }
 
 struct SpotifyPodcastFeed: Codable {
@@ -227,7 +228,12 @@ enum SpotifyPodcastPayload {
             ?? (JsonSafe.string(JsonSafe.dict(data["contentRating"])?["label"]) == "EXPLICIT"
                 || ratings.contains { JsonSafe.string($0) == "EXPLICIT" })
         let preview = JsonSafe.dict(data["preview"])
-        let video = ArtworkURL.remote(JsonSafe.string(JsonSafe.dict(preview?["video"])?["url"]))
+        let mediaPreview = JsonSafe.dict(data["mediaPreview"])
+        let video = ArtworkURL.remote(
+            JsonSafe.string(JsonSafe.dict(preview?["video"])?["url"])
+            ?? JsonSafe.string(JsonSafe.dict(data["videoPreview"])?["url"])
+            ?? JsonSafe.string(JsonSafe.dict(mediaPreview?["video"])?["url"])
+        )
         let audio = ArtworkURL.remote(JsonSafe.string(JsonSafe.dict(preview?["audio"])?["url"])
                                      ?? JsonSafe.string(data["audio_preview_url"]))
         let thumbnail = JsonSafe.dict(JsonSafe.dict(data["videoPreviewThumbnail"])?["imagePreview"])

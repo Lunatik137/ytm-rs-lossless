@@ -37,6 +37,9 @@ struct PlaylistDetailPage<Artwork: View, Controls: View, Content: View>: View {
     var episodesCount = 0
     let source: PlaylistArtworkSource
     let onBack: () -> Void
+    let onRefresh: () async -> Void
+    var onEdit: (() -> Void)?
+    var onCover: (() -> Void)?
     @ViewBuilder let artwork: (CGFloat) -> Artwork
     @ViewBuilder let controls: () -> Controls
     @ViewBuilder let content: () -> Content
@@ -44,6 +47,7 @@ struct PlaylistDetailPage<Artwork: View, Controls: View, Content: View>: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.artworkRefreshGeneration) private var refreshGeneration
+    @State private var armed = false
     @State private var artworkPalette: ArtworkPalette?
 
     private struct PaletteRequest: Equatable {
@@ -73,6 +77,7 @@ struct PlaylistDetailPage<Artwork: View, Controls: View, Content: View>: View {
                 .frame(maxWidth: 760)
                 .frame(maxWidth: .infinity)
             }
+            .refreshable { await onRefresh() }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background {
@@ -116,18 +121,48 @@ struct PlaylistDetailPage<Artwork: View, Controls: View, Content: View>: View {
         }
     }
 
+    @ViewBuilder private var cover: some View {
+        let size: CGFloat = dynamicTypeSize.isAccessibilitySize ? 128 : 112
+        if let onCover {
+            Button {
+                if armed { armed = false; onCover() }
+                else { withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.18)) { armed = true } }
+            } label: {
+                artwork(size)
+                    .blur(radius: armed ? 4 : 0)
+                    .overlay {
+                        if armed {
+                            Color.black.opacity(0.38)
+                            Image(systemName: "pencil").font(.title).foregroundStyle(.white)
+                        }
+                    }
+                    .clipShape(RoundedRectangle(cornerRadius: 16))
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(armed ? "Mở trình chỉnh sửa ảnh bìa" : "Hiện nút sửa ảnh bìa")
+            .task(id: armed) {
+                guard armed else { return }
+                do { try await Task.sleep(nanoseconds: 5_000_000_000) } catch { return }
+                armed = false
+            }
+        } else {
+            artwork(size)
+        }
+    }
+
     private var playlistHeader: some View {
         let layout = dynamicTypeSize.isAccessibilitySize
             ? AnyLayout(VStackLayout(alignment: .leading, spacing: 14))
             : AnyLayout(HStackLayout(alignment: .center, spacing: 16))
         return VStack(alignment: .leading, spacing: 12) {
             layout {
-                artwork(dynamicTypeSize.isAccessibilitySize ? 128 : 112)
+                cover
                     .shadow(color: .black.opacity(0.24), radius: 12, x: 0, y: 6)
                 VStack(alignment: .leading, spacing: 6) {
                     Text(title)
                         .font(.system(.title2, design: .rounded, weight: .bold))
                         .accessibilityAddTraits(.isHeader)
+                        .onTapGesture { onEdit?() }
                     if !subtitle.isEmpty {
                         Text(subtitle).font(.subheadline.weight(.medium))
                     }
@@ -140,7 +175,7 @@ struct PlaylistDetailPage<Artwork: View, Controls: View, Content: View>: View {
                 Text(description)
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
-                    .textSelection(.enabled)
+                    .onTapGesture { onEdit?() }
             }
         }
         .padding(.horizontal, 18)

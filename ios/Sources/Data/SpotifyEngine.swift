@@ -499,7 +499,7 @@ final class SpotifyEngine {
             req.setValue("Bearer \(sess.accessToken)", forHTTPHeaderField: "Authorization")
             req.setValue(sess.clientToken, forHTTPHeaderField: "Client-Token")
             req.setValue(sess.clientVersion, forHTTPHeaderField: "Spotify-App-Version")
-            req.setValue("en", forHTTPHeaderField: "Accept-Language")
+            req.setValue("vi-VN,vi;q=0.9", forHTTPHeaderField: "Accept-Language")
             req.setValue(Self.ua, forHTTPHeaderField: "User-Agent")
 
             let (data, resp) = try await spotifyResponse(for: req)
@@ -527,7 +527,7 @@ final class SpotifyEngine {
         return object
     }
 
-    private func webApiRequest(_ url: URL, method: String = "GET", forAccount account: String? = nil) async throws -> Data {
+    private func webApiRequest(_ url: URL, method: String = "GET", forAccount account: String? = nil, jpegBody: Data? = nil) async throws -> Data {
         try await requestCooldown.check(host: url.host ?? "")
         let sess = try await ensureSession(force: false)
         if let account, sess.spDcUsed != account || spDc != account {
@@ -535,6 +535,10 @@ final class SpotifyEngine {
         }
         var req = URLRequest(url: url)
         req.httpMethod = method
+        if let jpegBody {
+            req.httpBody = jpegBody
+            req.setValue("image/jpeg", forHTTPHeaderField: "Content-Type")
+        }
         req.setValue("Bearer \(sess.accessToken)", forHTTPHeaderField: "Authorization")
         req.setValue(sess.clientToken, forHTTPHeaderField: "Client-Token")
         req.setValue(sess.clientVersion, forHTTPHeaderField: "Spotify-App-Version")
@@ -559,6 +563,140 @@ final class SpotifyEngine {
     }
 
     // MARK: - Public Operations
+
+    static func localizeHomeTitle(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "Nghe tiếp" }
+        let lower = trimmed.lowercased()
+
+        let prefixes: [(String, String)] = [
+            ("more like ", "Tương tự "),
+            ("similar to ", "Tương tự "),
+            ("because you listened to ", "Vì bạn đã nghe "),
+            ("because you listen to ", "Vì bạn nghe "),
+            ("because you like ", "Vì bạn thích "),
+            ("fans of ", "Người hâm mộ "),
+            ("best of ", "Tuyển tập "),
+        ]
+        for (prefix, viPrefix) in prefixes where lower.hasPrefix(prefix) {
+            if lower == "similar to your interests" { return "Tương tự sở thích của bạn" }
+            let rest = trimmed.dropFirst(prefix.count).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !rest.isEmpty { return viPrefix + rest }
+        }
+        if lower.hasPrefix("made for "), lower != "made for you" {
+            let rest = trimmed.dropFirst("made for ".count).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !rest.isEmpty { return "Dành cho " + rest }
+        }
+
+        switch lower {
+        case "similar to your interests": return "Tương tự sở thích của bạn"
+        case "episodes you might like": return "Các tập bạn có thể thích"
+        case "top podcasts", "top podcasts in vietnam", "vietnam's top podcasts": return "Podcast hàng đầu"
+        case "trending podcasts": return "Podcast thịnh hành"
+        case "popular podcasts": return "Podcast phổ biến"
+        case "new episodes": return "Tập mới"
+        case "recommended episodes": return "Tập đề xuất"
+        case "discover podcasts": return "Khám phá podcast"
+        case "recently played": return "Nghe gần đây"
+        case "jump back in", "listen again": return "Nghe tiếp"
+        case "quick picks": return "Phát nhanh"
+        case "made for you", "for you", "recommended for you", "picked for you", "mixed for you": return "Dành cho bạn"
+        case "recommended for today": return "Đề xuất cho hôm nay"
+        case "fresh new music": return "Nhạc mới phát hành"
+        case "new releases", "new releases for you": return "Mới phát hành dành cho bạn"
+        case "today's biggest hits", "today’s biggest hits": return "Bản hit lớn nhất hôm nay"
+        case "based on your recent listening": return "Dựa trên nhạc bạn nghe gần đây"
+        case "focus": return "Tập trung"
+        case "popular albums": return "Album nổi tiếng"
+        case "popular albums and singles": return "Album và đĩa đơn nổi tiếng"
+        case "recommended albums": return "Album đề xuất"
+        case "popular artists": return "Nghệ sĩ phổ biến"
+        case "popular radio", "recommended radio", "recommended radios": return "Đài phát đề xuất"
+        case "recommended music videos": return "Video nhạc đề xuất"
+        case "charts": return "Bảng xếp hạng"
+        case "top hits playlists": return "Playlist thịnh hành"
+        case "chill & late night": return "Nhạc thư giãn"
+        case "trending picks", "trending now", "trending songs": return "Đang thịnh hành"
+        case "your top mixes": return "Tuyển tập hàng đầu của bạn"
+        case "your favorite artists": return "Nghệ sĩ yêu thích của bạn"
+        case "discover picks for you": return "Khám phá dành cho bạn"
+        case "forgotten favorites": return "Bài hát yêu thích cũ"
+        case "from your library": return "Từ thư viện của bạn"
+        case "throwback": return "Nhạc xưa"
+        case "mood": return "Tâm trạng"
+        case "chill": return "Thư giãn"
+        case "workout": return "Tập luyện"
+        case "party": return "Tiệc tùng"
+        case "sleep": return "Ngủ ngon"
+        case "episodes for you": return "Tập podcast dành cho bạn"
+        case "your shows": return "Chương trình của bạn"
+        case "shows to try": return "Chương trình đáng thử"
+        case "audiobooks for you": return "Sách nói dành cho bạn"
+        default: return trimmed
+        }
+    }
+
+    static func localizeCardSubtitle(_ raw: String, kind: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        switch trimmed.lowercased() {
+        case "artist": return "Nghệ sĩ"
+        case "top tracks": return "Bài hát phổ biến"
+        default:
+            if trimmed.isEmpty && kind == "artist" { return "Nghệ sĩ" }
+            if trimmed.lowercased().hasPrefix("song · ") {
+                return "Bài hát · " + trimmed.dropFirst("song · ".count)
+            }
+            return trimmed
+        }
+    }
+
+    static func mergeHomeShelves(_ shelves: [ShelfItem]) -> [ShelfItem] {
+        var merged: [ShelfItem] = []
+        var indexByTitle: [String: Int] = [:]
+        var seenCardsByShelf: [Int: Set<String>] = [:]
+        var seenTracksByShelf: [Int: Set<String>] = [:]
+
+        for shelf in shelves {
+            let title = localizeHomeTitle(shelf.title)
+            let key = title.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current)
+            let normalizedCards = shelf.cards.map { card -> CardItem in
+                let sub = localizeCardSubtitle(card.subtitle, kind: card.kind)
+                guard sub != card.subtitle else { return card }
+                return CardItem(title: card.title, subtitle: sub, thumb: card.thumb,
+                                kind: card.kind, id: card.id, round: card.round, track: card.track)
+            }
+
+            if let existingIdx = indexByTitle[key] {
+                var seenCards = seenCardsByShelf[existingIdx] ?? []
+                for card in normalizedCards {
+                    if seenCards.insert("\(card.kind):\(card.id)").inserted {
+                        merged[existingIdx].cards.append(card)
+                    }
+                }
+                seenCardsByShelf[existingIdx] = seenCards
+
+                var seenTracks = seenTracksByShelf[existingIdx] ?? []
+                for track in shelf.tracks {
+                    if seenTracks.insert(track.id).inserted {
+                        merged[existingIdx].tracks.append(track)
+                    }
+                }
+                seenTracksByShelf[existingIdx] = seenTracks
+            } else {
+                var seenCards = Set<String>()
+                let uniqueCards = normalizedCards.filter { seenCards.insert("\($0.kind):\($0.id)").inserted }
+                var seenTracks = Set<String>()
+                let uniqueTracks = shelf.tracks.filter { seenTracks.insert($0.id).inserted }
+                guard !uniqueCards.isEmpty || !uniqueTracks.isEmpty else { continue }
+                let idx = merged.count
+                indexByTitle[key] = idx
+                seenCardsByShelf[idx] = seenCards
+                seenTracksByShelf[idx] = seenTracks
+                merged.append(ShelfItem(title: title, cards: uniqueCards, tracks: uniqueTracks))
+            }
+        }
+        return merged
+    }
 
     private func homePayload(facet: String) async throws -> [String: Any] {
         let sess = try await ensureSession()
@@ -638,12 +776,12 @@ final class SpotifyEngine {
                             JsonSafe.dict(JsonSafe.dict(data["visuals"])?["avatarImage"])?["sources"]
                         )
                         if !arid.isEmpty && !name.isEmpty {
-                            cards.append(CardItem(title: name, subtitle: "Artist", thumb: thumb, kind: "artist", id: arid, round: true))
+                            cards.append(CardItem(title: name, subtitle: "Nghệ sĩ", thumb: thumb, kind: "artist", id: arid, round: true))
                         }
                     }
                 }
                 if !cards.isEmpty {
-                    shelves.append(ShelfItem(title: title.isEmpty ? "Jump back in" : title, cards: cards))
+                    shelves.append(ShelfItem(title: Self.localizeHomeTitle(title), cards: cards))
                 }
             }
         }
@@ -654,22 +792,22 @@ final class SpotifyEngine {
             let vpop = try? await search("V-Pop Trending")
             if let top = top {
                 recTracks.append(contentsOf: top.tracks.prefix(10))
-                if !top.playlists.isEmpty { shelves.append(ShelfItem(title: "Top Hits Playlists", cards: Array(top.playlists.prefix(8)))) }
-                if !top.albums.isEmpty { shelves.append(ShelfItem(title: "Popular Albums", cards: Array(top.albums.prefix(8)))) }
+                if !top.playlists.isEmpty { shelves.append(ShelfItem(title: "Playlist thịnh hành", cards: Array(top.playlists.prefix(8)))) }
+                if !top.albums.isEmpty { shelves.append(ShelfItem(title: "Album nổi tiếng", cards: Array(top.albums.prefix(8)))) }
             }
             if let chill = chill, !chill.playlists.isEmpty {
-                shelves.append(ShelfItem(title: "Chill & Late Night", cards: Array(chill.playlists.prefix(8))))
+                shelves.append(ShelfItem(title: "Nhạc thư giãn", cards: Array(chill.playlists.prefix(8))))
             }
             if let vpop = vpop, !vpop.playlists.isEmpty {
-                shelves.append(ShelfItem(title: "Trending Picks", cards: Array(vpop.playlists.prefix(8))))
+                shelves.append(ShelfItem(title: "Đang thịnh hành", cards: Array(vpop.playlists.prefix(8))))
             }
         }
 
         let hour = Calendar.current.component(.hour, from: Date())
         let fallbackGreeting: String
-        if (5...11).contains(hour) { fallbackGreeting = "Good morning" }
-        else if (12...17).contains(hour) { fallbackGreeting = "Good afternoon" }
-        else { fallbackGreeting = "Good evening" }
+        if (5...11).contains(hour) { fallbackGreeting = "Chào buổi sáng" }
+        else if (12...17).contains(hour) { fallbackGreeting = "Chào buổi chiều" }
+        else { fallbackGreeting = "Chào buổi tối" }
 
         var seen = Set<String>()
         let uniqRec = recTracks.filter { seen.insert($0.id).inserted }.prefix(12)
@@ -677,7 +815,7 @@ final class SpotifyEngine {
             greeting: greeting.isEmpty ? fallbackGreeting : greeting,
             recommendedTracks: Array(uniqRec),
             recentlyPlayed: await recentlyPlayed,
-            shelves: shelves
+            shelves: Self.mergeHomeShelves(shelves)
         )
     }
 
@@ -895,7 +1033,7 @@ final class SpotifyEngine {
                 let uri = JsonSafe.string(wrap["uri"]) ?? JsonSafe.string(wrap["_uri"]) ?? JsonSafe.string(data["uri"])
                 if tn.localizedCaseInsensitiveContains("Track") || uri?.contains(":track:") == true {
                     return parsePfTrack(data, uriHint: uri).map {
-                        CardItem(title: $0.title, subtitle: "Song · \($0.artist)", thumb: $0.thumb, kind: "song", id: $0.id, track: $0)
+                        CardItem(title: $0.title, subtitle: "Bài hát · \($0.artist)", thumb: $0.thumb, kind: "song", id: $0.id, track: $0)
                     }
                 }
                 if tn.localizedCaseInsensitiveContains("Artist") || uri?.hasPrefix("spotify:artist:") == true {
@@ -1163,6 +1301,146 @@ final class SpotifyEngine {
         try await SpotifyPublicPodcasts(session: http).episode(episode.id, show: episode.show)
     }
 
+    func podcastTranscript(for episodeID: String, durationMs: Int = 0) async -> [PodcastPreviewCue] {
+        guard let cleanID = SpotifyPodcastPayload.id(episodeID, type: "episode") else { return [] }
+        if isSignedIn, let url = URL(string: "https://spclient.wg.spotify.com/transcript-read-along/v2/episode/\(cleanID)?format=json") {
+            if let data = try? await webApiRequest(url) {
+                let cues = Self.parsePodcastTranscript(data: data, durationMs: durationMs)
+                if !cues.isEmpty { return cues }
+                if let obj = JsonSafe.parseObject(data),
+                   let nestedURL = Self.extractTranscriptURL(from: obj),
+                   let nestedData = try? await fetchTranscriptData(nestedURL) {
+                    let nestedCues = Self.parsePodcastTranscript(data: nestedData, durationMs: durationMs)
+                    if !nestedCues.isEmpty { return nestedCues }
+                }
+            }
+        }
+        return []
+    }
+
+    private func fetchTranscriptData(_ url: URL) async throws -> Data {
+        if url.host?.hasSuffix("spotify.com") == true, isSignedIn {
+            if let data = try? await webApiRequest(url) { return data }
+        }
+        var req = URLRequest(url: url, timeoutInterval: 10)
+        req.setValue(Self.ua, forHTTPHeaderField: "User-Agent")
+        let (data, resp) = try await http.data(for: req)
+        guard let code = (resp as? HTTPURLResponse)?.statusCode, (200...299).contains(code) else {
+            throw URLError(.badServerResponse)
+        }
+        return data
+    }
+
+    private static func extractTranscriptURL(from object: [String: Any]) -> URL? {
+        for key in ["url", "transcriptUrl", "transcript_url", "cdnUrl", "uri"] {
+            if let raw = JsonSafe.string(object[key]), raw.hasPrefix("https://"), let url = URL(string: raw) {
+                return url
+            }
+        }
+        for key in ["transcripts", "items", "variants"] {
+            for row in JsonSafe.dictArray(object[key]) {
+                if let url = extractTranscriptURL(from: row) { return url }
+            }
+        }
+        return nil
+    }
+
+    static func parsePodcastTranscript(data: Data, durationMs: Int = 0) -> [PodcastPreviewCue] {
+        if let object = JsonSafe.parseObject(data) {
+            var rawEntries: [(start: Double, end: Double?, text: String)] = []
+            let sections = JsonSafe.dictArray(object["section"]) + JsonSafe.dictArray(object["sections"])
+            for sec in sections {
+                let startMs = JsonSafe.int64(sec["startMs"]) ?? JsonSafe.int64(sec["start_ms"])
+                    ?? JsonSafe.int64(sec["startTimeMs"]) ?? -1
+                guard startMs >= 0 else { continue }
+                let textObj = JsonSafe.dict(sec["text"])
+                let titleObj = JsonSafe.dict(sec["title"])
+                let fallbackObj = JsonSafe.dict(sec["fallback"])
+                let text = JsonSafe.string(JsonSafe.dict(textObj?["sentence"])?["text"])
+                    ?? JsonSafe.string(textObj?["text"])
+                    ?? JsonSafe.string(sec["text"])
+                    ?? JsonSafe.string(titleObj?["text"])
+                    ?? JsonSafe.string(fallbackObj?["text"])
+                    ?? ""
+                let clean = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !clean.isEmpty else { continue }
+                let endMs = JsonSafe.int64(sec["endMs"]) ?? JsonSafe.int64(sec["end_ms"])
+                rawEntries.append((Double(startMs) / 1_000, endMs.map { Double($0) / 1_000 }, clean))
+            }
+
+            if rawEntries.isEmpty {
+                let lines = JsonSafe.dictArray(object["lines"]) + JsonSafe.dictArray(object["cues"])
+                for line in lines {
+                    let startMs = JsonSafe.int64(line["startTimeMs"]) ?? JsonSafe.int64(line["startMs"]) ?? -1
+                    guard startMs >= 0 else { continue }
+                    let words = (JsonSafe.string(line["words"]) ?? JsonSafe.string(line["text"]) ?? "")
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !words.isEmpty else { continue }
+                    let endMs = JsonSafe.int64(line["endTimeMs"]) ?? JsonSafe.int64(line["endMs"])
+                    rawEntries.append((Double(startMs) / 1_000, endMs.map { Double($0) / 1_000 }, words))
+                }
+            }
+
+            if !rawEntries.isEmpty {
+                rawEntries.sort { $0.start < $1.start }
+                let totalSec = durationMs > 0 ? Double(durationMs) / 1_000 : 0
+                return rawEntries.enumerated().map { idx, item in
+                    let nextStart = idx + 1 < rawEntries.count ? rawEntries[idx + 1].start : max(totalSec, item.start + 4.0)
+                    let end = item.end.flatMap { $0 > item.start ? $0 : nil } ?? max(nextStart, item.start + 1.0)
+                    return PodcastPreviewCue(start: item.start, end: end, text: item.text)
+                }
+            }
+        }
+
+        if let text = String(data: data, encoding: .utf8), text.contains("-->") {
+            return parseWebVTT(text)
+        }
+        return []
+    }
+
+    private static func parseWebVTT(_ raw: String) -> [PodcastPreviewCue] {
+        let lines = raw.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
+        var cues: [PodcastPreviewCue] = []
+        var i = 0
+        while i < lines.count {
+            let line = lines[i].trimmingCharacters(in: .whitespaces)
+            if line.contains("-->") {
+                let parts = line.components(separatedBy: "-->")
+                if parts.count >= 2,
+                   let start = parseVttTimestamp(parts[0]),
+                   let end = parseVttTimestamp(parts[1].components(separatedBy: .whitespaces).first ?? "") {
+                    i += 1
+                    var body: [String] = []
+                    while i < lines.count {
+                        let next = lines[i].trimmingCharacters(in: .whitespaces)
+                        if next.isEmpty { break }
+                        body.append(next.replacingOccurrences(of: #"<[^>]+>"#, with: "", options: .regularExpression))
+                        i += 1
+                    }
+                    let joined = body.joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !joined.isEmpty {
+                        cues.append(PodcastPreviewCue(start: start, end: max(end, start + 0.5), text: joined))
+                    }
+                    continue
+                }
+            }
+            i += 1
+        }
+        return cues
+    }
+
+    private static func parseVttTimestamp(_ raw: String) -> Double? {
+        let clean = raw.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: ",", with: ".")
+        let parts = clean.split(separator: ":")
+        if parts.count == 3, let h = Double(parts[0]), let m = Double(parts[1]), let s = Double(parts[2]) {
+            return h * 3600 + m * 60 + s
+        }
+        if parts.count == 2, let m = Double(parts[0]), let s = Double(parts[1]) {
+            return m * 60 + s
+        }
+        return nil
+    }
+
     func setPodcastLibrary(_ ids: [String], type: String, saved: Bool) async throws {
         guard let account = spDc, isSignedIn else { throw URLError(.userAuthenticationRequired) }
         let normalizedIDs = ids.compactMap { SpotifyPodcastPayload.id($0, type: type) }
@@ -1171,22 +1449,37 @@ final class SpotifyEngine {
         }
         if type == "show" {
             let follow = SpotifyPodcastFollowRequest(ids: normalizedIDs, following: saved)
+            do {
+                try await setLibraryFromWebPlayer(follow.uris, saved: saved, account: account)
+                return
+            } catch where shouldFallbackFromWebPlayer(error) {
+                try Task.checkCancellation()
+            }
             try await follow.send { path, query, method in
                 let url = try self.podcastEndpoint(path, query: query)
                 _ = try await self.webApiRequest(url, method: method, forAccount: account)
             } webPlayer: {
-                try await self.setLibraryFromWebPlayer(follow.uris, saved: saved, account: account)
+                throw URLError(.badServerResponse)
             }
             return
         }
         let uris = normalizedIDs.map { "spotify:episode:\($0)" }
-        let url = try podcastEndpoint("/v1/me/library", query: [.init(name: "uris", value: uris.joined(separator: ","))])
         do {
-            _ = try await webApiRequest(url, method: saved ? "PUT" : "DELETE", forAccount: account)
-        } catch where SpotifyPodcastFollowRequest.canFallback(from: error) {
-            try Task.checkCancellation()
             try await setLibraryFromWebPlayer(uris, saved: saved, account: account)
+            return
+        } catch where shouldFallbackFromWebPlayer(error) {
+            try Task.checkCancellation()
         }
+        let url = try podcastEndpoint("/v1/me/library", query: [.init(name: "uris", value: uris.joined(separator: ","))])
+        _ = try await webApiRequest(url, method: saved ? "PUT" : "DELETE", forAccount: account)
+    }
+
+    private func shouldFallbackFromWebPlayer(_ error: Error) -> Bool {
+        if error is CancellationError { return false }
+        if let urlError = error as? URLError, urlError.code == .userAuthenticationRequired { return false }
+        let nsError = error as NSError
+        if nsError.domain == "SpotifyEngine" && nsError.code == 401 { return false }
+        return true
     }
 
     private func setLibraryFromWebPlayer(_ uris: [String], saved: Bool, account: String) async throws {
@@ -1211,19 +1504,20 @@ final class SpotifyEngine {
 
     private func updateLibraryItem(_ uri: String, saved: Bool, legacyPath: String, legacyQuery: [URLQueryItem]) async throws {
         guard let account = spDc, isSignedIn else { throw URLError(.userAuthenticationRequired) }
+        do {
+            try await setLibraryFromWebPlayer([uri], saved: saved, account: account)
+            return
+        } catch where shouldFallbackFromWebPlayer(error) {
+            try Task.checkCancellation()
+        }
         let method = saved ? "PUT" : "DELETE"
         let url = try podcastEndpoint("/v1/me/library", query: [.init(name: "uris", value: uri)])
         do {
             _ = try await webApiRequest(url, method: method, forAccount: account)
         } catch where SpotifyPodcastFollowRequest.canFallback(from: error) {
             try Task.checkCancellation()
-            do {
-                let legacyURL = try podcastEndpoint(legacyPath, query: legacyQuery)
-                _ = try await webApiRequest(legacyURL, method: method, forAccount: account)
-            } catch where SpotifyPodcastFollowRequest.canFallback(from: error) {
-                try Task.checkCancellation()
-                try await setLibraryFromWebPlayer([uri], saved: saved, account: account)
-            }
+            let legacyURL = try podcastEndpoint(legacyPath, query: legacyQuery)
+            _ = try await webApiRequest(legacyURL, method: method, forAccount: account)
         }
     }
 
@@ -1252,27 +1546,27 @@ final class SpotifyEngine {
     func followedArtists() async throws -> [CardItem] {
         guard isSignedIn else { throw URLError(.userAuthenticationRequired) }
         do {
-            var url = URLComponents(string: "https://api.spotify.com/v1/me/following")!
-            let query = [URLQueryItem(name: "type", value: "artist"), URLQueryItem(name: "limit", value: "50")]
-            var cursor: String?
-            var cursors = Set<String>()
-            var ids = Set<String>()
-            var artists: [CardItem] = []
-            repeat {
-                try Task.checkCancellation()
-                url.queryItems = query + (cursor.map { [URLQueryItem(name: "after", value: $0)] } ?? [])
-                guard let requestURL = url.url else { throw URLError(.badURL) }
-                let response = try await webApiGet(requestURL.absoluteString)
-                let page = try parseFollowedArtistsPage(response)
-                artists.append(contentsOf: page.artists.filter { ids.insert($0.id).inserted })
-                cursor = page.continuation
-                if let cursor, !cursors.insert(cursor).inserted { throw URLError(.badServerResponse) }
-            } while cursor != nil
-            return artists
-        } catch {
-            try Task.checkCancellation()
             return try await followedArtistsFromWebPlayer()
+        } catch where shouldFallbackFromWebPlayer(error) {
+            try Task.checkCancellation()
         }
+        var url = URLComponents(string: "https://api.spotify.com/v1/me/following")!
+        let query = [URLQueryItem(name: "type", value: "artist"), URLQueryItem(name: "limit", value: "50")]
+        var cursor: String?
+        var cursors = Set<String>()
+        var ids = Set<String>()
+        var artists: [CardItem] = []
+        repeat {
+            try Task.checkCancellation()
+            url.queryItems = query + (cursor.map { [URLQueryItem(name: "after", value: $0)] } ?? [])
+            guard let requestURL = url.url else { throw URLError(.badURL) }
+            let response = try await webApiGet(requestURL.absoluteString)
+            let page = try parseFollowedArtistsPage(response)
+            artists.append(contentsOf: page.artists.filter { ids.insert($0.id).inserted })
+            cursor = page.continuation
+            if let cursor, !cursors.insert(cursor).inserted { throw URLError(.badServerResponse) }
+        } while cursor != nil
+        return artists
     }
 
     func parseFollowedArtistsPage(_ response: [String: Any]) throws -> ArtistSearchPage {
@@ -1445,12 +1739,12 @@ final class SpotifyEngine {
                     return parsePfTrack(tObj, uriHint: JsonSafe.string(tObj["uri"]))
                 }
                 if !tracks.isEmpty {
-                    return CollectionDetail(id: cleanId, kind: "artist", title: name, subtitle: "Top Tracks", thumb: thumb, tracks: tracks, platform: .SPOTIFY)
+                    return CollectionDetail(id: cleanId, kind: "artist", title: name, subtitle: "Bài hát phổ biến", thumb: thumb, tracks: tracks, platform: .SPOTIFY)
                 }
             }
             let top = try await webApiGet("https://api.spotify.com/v1/artists/\(cleanId)/top-tracks?market=US")
             let tracks = JsonSafe.dictArray(top["tracks"]).compactMap { parseRestTrack($0) }
-            return CollectionDetail(id: cleanId, kind: "artist", title: fallbackTitle, subtitle: "Top Tracks", thumb: fallbackThumb, tracks: tracks, platform: .SPOTIFY)
+            return CollectionDetail(id: cleanId, kind: "artist", title: fallbackTitle, subtitle: "Bài hát phổ biến", thumb: fallbackThumb, tracks: tracks, platform: .SPOTIFY)
 
         default:
             let pf: [String: Any]?
@@ -1471,10 +1765,13 @@ final class SpotifyEngine {
                     let wrap = JsonSafe.dict(row["itemV2"]) ?? JsonSafe.dict(row["item"]) ?? row
                     let data = JsonSafe.dict(wrap["data"]) ?? wrap
                     let uri = JsonSafe.string(wrap["_uri"]) ?? JsonSafe.string(wrap["uri"]) ?? JsonSafe.string(data["uri"])
+                    guard uri?.hasPrefix("spotify:episode:") != true else { return nil }
                     return parsePfTrack(data, uriHint: uri)
                 }
-                if content.isKnownEmpty || !tracks.isEmpty {
-                    return CollectionDetail(id: cleanId, kind: "playlist", title: title, subtitle: owner, thumb: thumb ?? tracks.first?.thumb, tracks: tracks, platform: .SPOTIFY, playlistDescription: JsonSafe.string(p["description"]))
+                if content.isKnownEmpty || !tracks.isEmpty || !content.episodes.isEmpty {
+                    return CollectionDetail(id: cleanId, kind: "playlist", title: title, subtitle: owner, thumb: thumb ?? tracks.first?.thumb, tracks: tracks, platform: .SPOTIFY, playlistDescription: JsonSafe.string(p["description"]),
+                                            playlistPublic: p["public"] as? Bool ?? p["isPublic"] as? Bool,
+                                            playlistEpisodes: content.episodes)
                 }
             }
             let v = try await webApiGet("https://api.spotify.com/v1/playlists/\(cleanId)")
@@ -1484,8 +1781,14 @@ final class SpotifyEngine {
             let content = SpotifyPlaylistPayload(v)
             guard content.rows != nil || content.isKnownEmpty else { throw URLError(.badServerResponse) }
             let tracks = (content.rows ?? []).compactMap(JsonSafe.dict)
-                .compactMap { parseRestTrack(JsonSafe.dict($0["item"]) ?? JsonSafe.dict($0["track"])) }
-            return CollectionDetail(id: cleanId, kind: "playlist", title: title, subtitle: owner, thumb: thumb ?? tracks.first?.thumb, tracks: tracks, platform: .SPOTIFY, playlistDescription: JsonSafe.string(v["description"]))
+                .compactMap { row -> TrackItem? in
+                    let item = JsonSafe.dict(row["item"]) ?? JsonSafe.dict(row["track"])
+                    guard item?["type"] as? String != "episode" else { return nil }
+                    return parseRestTrack(item)
+                }
+            return CollectionDetail(id: cleanId, kind: "playlist", title: title, subtitle: owner, thumb: thumb ?? tracks.first?.thumb, tracks: tracks, platform: .SPOTIFY, playlistDescription: JsonSafe.string(v["description"]),
+                                            playlistPublic: v["public"] as? Bool ?? v["isPublic"] as? Bool,
+                                            playlistEpisodes: content.episodes)
         }
     }
 
@@ -1553,11 +1856,28 @@ final class SpotifyEngine {
         }
     }
 
-    func updatePlaylist(_ playlistID: String, title: String, description: String?) async throws {
+    func searchPlaylistEpisodes(_ query: String) async throws -> [SpotifyPodcastEpisode] {
+        let response = try await podcastSearch(query, types: "episode", offset: 0)
+        return JsonSafe.dictArray(JsonSafe.dict(response["episodes"])?["items"]).compactMap {
+            SpotifyPodcastPayload.episode($0)
+        }
+    }
+
+    func uploadPlaylistCover(_ playlistID: String, jpeg: Data) async throws {
+        guard let account = spDc, isSignedIn else { throw URLError(.userAuthenticationRequired) }
+        guard let id = SpotifyPodcastPayload.id(playlistID, type: "playlist"),
+              let url = URL(string: "https://api.spotify.com/v1/playlists/\(id)/images") else { throw URLError(.badURL) }
+        let body = jpeg.base64EncodedData()
+        guard body.count <= 256 * 1024 else { throw CocoaError(.fileWriteOutOfSpace) }
+        _ = try await webApiRequest(url, method: "PUT", forAccount: account, jpegBody: body)
+    }
+
+    func updatePlaylist(_ playlistID: String, title: String, description: String?, isPublic: Bool? = nil) async throws {
         guard let account = spDc, isSignedIn else { throw URLError(.userAuthenticationRequired) }
         guard let id = SpotifyPodcastPayload.id(playlistID, type: "playlist") else { throw URLError(.badURL) }
         var body: [String: Any] = ["name": title]
         if let description { body["description"] = description }
+        if let isPublic { body["public"] = isPublic }
         _ = try await playlistRequest("https://api.spotify.com/v1/playlists/\(id)", body: body, method: "PUT", account: account)
     }
 
@@ -1672,14 +1992,14 @@ final class SpotifyEngine {
         let id = String(uri.dropFirst("spotify:artist:".count))
         guard !id.isEmpty else { return nil }
         let thumb = pickPfCoverSources(JsonSafe.dict(JsonSafe.dict(data["visuals"])?["avatarImage"])?["sources"])
-        return CardItem(title: name, subtitle: "Artist", thumb: thumb, kind: "artist", id: id, round: true)
+        return CardItem(title: name, subtitle: "Nghệ sĩ", thumb: thumb, kind: "artist", id: id, round: true)
     }
 
     private func parseRestArtistCard(_ artist: [String: Any]) -> CardItem? {
         guard let id = JsonSafe.string(artist["id"]), !id.isEmpty,
               let name = JsonSafe.string(artist["name"]), !name.isEmpty else { return nil }
         let thumb = JsonSafe.dictArray(artist["images"]).first.flatMap { JsonSafe.string($0["url"]) }
-        return CardItem(title: name, subtitle: "Artist", thumb: thumb, kind: "artist", id: id, round: true)
+        return CardItem(title: name, subtitle: "Nghệ sĩ", thumb: thumb, kind: "artist", id: id, round: true)
     }
 
     private func parsePfAlbumCard(_ data: [String: Any]?) -> CardItem? {

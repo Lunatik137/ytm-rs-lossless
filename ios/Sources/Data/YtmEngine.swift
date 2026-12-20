@@ -105,9 +105,18 @@ final class YtmEngine {
             }
             if let q = Self.moodQueries[mood] {
                 let sr = try await search(q)
+                let viMood: String
+                switch mood {
+                case "Relax": viMood = "Thư giãn"
+                case "Energize": viMood = "Nạp năng lượng"
+                case "Workout": viMood = "Tập thể dục"
+                case "Focus": viMood = "Tập trung"
+                case "Commute": viMood = "Đi làm"
+                default: viMood = mood
+                }
                 var outShelves: [ShelfItem] = []
-                if !sr.playlists.isEmpty { outShelves.append(ShelfItem(title: "\(mood) Playlists", cards: sr.playlists)) }
-                if !sr.albums.isEmpty { outShelves.append(ShelfItem(title: "\(mood) Albums", cards: sr.albums)) }
+                if !sr.playlists.isEmpty { outShelves.append(ShelfItem(title: "Playlist \(viMood)", cards: sr.playlists)) }
+                if !sr.albums.isEmpty { outShelves.append(ShelfItem(title: "Album \(viMood)", cards: sr.albums)) }
                 return YtmHomeResponse(quickPicks: Array(sr.tracks.prefix(12)), shelves: outShelves)
             }
         }
@@ -578,9 +587,9 @@ final class YtmEngine {
 
         if let picked = mp4Formats.first, let url = JsonSafe.string(picked["url"]) {
             let bitrateBps = JsonSafe.int(picked["averageBitrate"]) ?? JsonSafe.int(picked["bitrate"]) ?? 128_000
-            let durMs = JsonSafe.int64(picked["approxDurationMs"])
-                ?? (JsonSafe.int64(JsonSafe.dict(resp["videoDetails"])?["lengthSeconds"]).map { $0 * 1000 })
-                ?? 0
+            let approxMs = JsonSafe.int64(picked["approxDurationMs"]).flatMap { $0 > 0 ? $0 : nil }
+            let lengthMs = JsonSafe.int64(JsonSafe.dict(resp["videoDetails"])?["lengthSeconds"]).flatMap { $0 > 0 ? $0 * 1000 : nil }
+            let durMs = approxMs ?? lengthMs ?? 0
             let contentLength = JsonSafe.int64(picked["contentLength"])
             return ResolvedAudio(
                 url: url,

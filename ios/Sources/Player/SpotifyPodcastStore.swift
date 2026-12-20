@@ -27,6 +27,7 @@ final class SpotifyPodcastStore: ObservableObject {
     private var captionReceiver: PodcastPreviewCaptionReceiver?
     private var previewSpeechTask: Task<Void, Never>?
     private var previewSpeechTitle: String?
+    private var previewSpeechEpisode: SpotifyPodcastEpisode?
     private var previewSpeechCache: [URL: [PodcastPreviewCue]] = [:]
     @Published private(set) var previewPlayer: AVPlayer?
     @Published private(set) var previewID: String?
@@ -198,6 +199,31 @@ final class SpotifyPodcastStore: ObservableObject {
         return url
     }
 
+    func fetchTranscript(for episode: SpotifyPodcastEpisode) async -> (cues: [PodcastPreviewCue], source: String) {
+        let official = await engine.podcastTranscript(for: episode.id, durationMs: episode.durationMs)
+        if !official.isEmpty {
+            return (official, "Spotify · Lời podcast")
+        }
+        let previewURL: URL?
+        if let existing = refreshedPreviewURLs[episode.id] ?? episode.previewURL {
+            previewURL = existing
+        } else {
+            previewURL = try? await engine.podcastPreview(episode).previewURL
+        }
+        guard let previewURL else { return ([], "") }
+        if let cached = previewSpeechCache[previewURL], !cached.isEmpty {
+            return (cached, "Nhận diện giọng nói (Xem trước)")
+        }
+        if let generated = try? await PodcastPreviewTranscription.cues(
+            for: AVURLAsset(url: previewURL),
+            episodeTitle: episode.title
+        ), !generated.isEmpty {
+            previewSpeechCache[previewURL] = generated
+            return (generated, "Nhận diện giọng nói (Xem trước)")
+        }
+        return ([], "")
+    }
+
     private func setPreviewMuted(_ muted: Bool) {
         guard previewMuted != muted else { return }
         previewMuted = muted
@@ -216,6 +242,7 @@ final class SpotifyPodcastStore: ObservableObject {
         previewSpeechTask?.cancel()
         previewSpeechTask = nil
         previewSpeechTitle = nil
+        previewSpeechEpisode = nil
         previewSpeechCues = []
         previewPlayer?.pause()
         previewPlayer = nil
@@ -231,6 +258,7 @@ final class SpotifyPodcastStore: ObservableObject {
         player.isMuted = previewMuted
         previewPlayer = player
         previewSpeechTitle = episode.title
+        previewSpeechEpisode = episode
         let receiver = PodcastPreviewCaptionReceiver { [weak self, weak item] text in
             guard let item, self?.previewPlayer?.currentItem === item else { return }
             self?.previewCaption = text
@@ -258,7 +286,7 @@ final class SpotifyPodcastStore: ObservableObject {
                 }
             }
         player.play()
-        if !previewMuted { preparePreviewSpeech() }
+        preparePreviewSpeech()
     }
 
     private func preparePreviewSpeech() {
@@ -268,18 +296,30 @@ final class SpotifyPodcastStore: ObservableObject {
             previewSpeechCues = cached
             return
         }
+        let episode = previewSpeechEpisode
         previewSpeechTask = Task { [weak self, weak item] in
-            let cues = try? await PodcastPreviewTranscription.cues(for: asset, episodeTitle: title) { cues in
+            var resolved = (try? await PodcastPreviewTranscription.cues(for: asset, episodeTitle: title) { cues in
                 guard let item, self?.previewPlayer?.currentItem === item else { return }
                 self?.previewSpeechCues = cues
+            }) ?? []
+            if resolved.isEmpty, let episode {
+                let official = await self?.engine.podcastTranscript(for: episode.id, durationMs: episode.durationMs) ?? []
+                if !official.isEmpty {
+                    let baseStart = official.first?.start ?? 0
+                    resolved = official.prefix(30).map { cue in
+                        let start = max(0, cue.start - baseStart)
+                        let end = max(start + 1.0, cue.end - baseStart)
+                        return PodcastPreviewCue(start: start, end: end, text: cue.text)
+                    }
+                }
             }
             guard !Task.isCancelled, let self, let item, self.previewPlayer?.currentItem === item else { return }
-            guard let cues, !cues.isEmpty else { return }
+            guard !resolved.isEmpty else { return }
             if previewSpeechCache.count >= 8, let old = previewSpeechCache.keys.first {
                 previewSpeechCache.removeValue(forKey: old)
             }
-            previewSpeechCache[asset.url] = cues
-            previewSpeechCues = cues
+            previewSpeechCache[asset.url] = resolved
+            previewSpeechCues = resolved
         }
     }
 

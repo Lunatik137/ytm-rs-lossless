@@ -49,6 +49,9 @@ struct SpotifyAllHome: View {
             let shortcuts = shortcuts(for: home, history: history, playlists: playlists)
             let shows = podcasts.feed?.shows ?? []
             let videos = podcasts.feed?.recommendedShorts ?? []
+            let mergedShelves = SpotifyEngine.mergeHomeShelves(home.shelves).filter { shelf in
+                !(shelf.title == "Nghe gần đây" && !history.isEmpty)
+            }
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 26) {
                     if let error = store.error {
@@ -58,9 +61,9 @@ struct SpotifyAllHome: View {
                     if !history.isEmpty { recentShelf(history) }
                     if !shows.isEmpty { showShelf(shows, artworkSize: artworkSize) }
                     if !home.recommendedTracks.isEmpty { listeningShelf(home.recommendedTracks, width: width) }
-                    ForEach(Array(home.shelves.enumerated()), id: \.offset) { _, shelf in
+                    ForEach(mergedShelves) { shelf in
                         let cards = shelf.cards.filter { $0.track == nil }
-                        if !cards.isEmpty { cardShelf(homeTitle(shelf.title), cards: cards, artworkSize: artworkSize) }
+                        if !cards.isEmpty { cardShelf(shelf.title, cards: cards, artworkSize: artworkSize) }
                     }
                     if !playlists.isEmpty {
                         cardShelf("Playlist của bạn", cards: playlists, artworkSize: artworkSize)
@@ -69,7 +72,11 @@ struct SpotifyAllHome: View {
                     if !artists.isEmpty {
                         cardShelf("Nghệ sĩ bạn theo dõi", cards: artists, artworkSize: artworkSize)
                     }
-                    if let featured = home.shelves.lazy.flatMap(\.cards).first(where: \.isRegularPlaylist) {
+                    let libraryPlaylistIDs = Set(playlists.map(\.id))
+                    let featured = mergedShelves.lazy.flatMap(\.cards)
+                        .first(where: { $0.isRegularPlaylist && !libraryPlaylistIDs.contains($0.id) })
+                        ?? mergedShelves.lazy.flatMap(\.cards).first(where: \.isRegularPlaylist)
+                    if let featured {
                         VStack(alignment: .leading, spacing: 10) {
                             heading("Playlist nổi bật")
                             SpotifyHomeFeaturedPlaylist(playlist: featured) { store.openCard(featured) }
@@ -269,23 +276,6 @@ struct SpotifyAllHome: View {
     private func heading(_ title: String) -> some View {
         Text(title).font(.title3.bold()).accessibilityAddTraits(.isHeader)
             .padding(.horizontal, 16)
-    }
-
-    private func homeTitle(_ title: String) -> String {
-        switch title.lowercased() {
-        case "popular albums": return "Album nổi tiếng"
-        case "popular albums and singles": return "Album và đĩa đơn nổi tiếng"
-        case "popular artists": return "Nghệ sĩ phổ biến"
-        case "recommended radio": return "Đài phát đề xuất"
-        case "charts": return "Bảng xếp hạng"
-        case "made for you", "for you": return "Dành cho bạn"
-        case "new releases for you": return "Mới phát hành dành cho bạn"
-        case "top hits playlists": return "Playlist thịnh hành"
-        case "chill & late night": return "Nhạc thư giãn"
-        case "trending picks": return "Đang thịnh hành"
-        case "jump back in": return "Nghe tiếp"
-        default: return title
-        }
     }
 
     private func refresh() async {

@@ -1,10 +1,6 @@
 import SwiftUI
 
 struct LibraryCatalogPicker: View {
-    private enum TrackDestination {
-        case local(UUID)
-        case provider(CollectionDetail)
-    }
     private struct Request: Equatable {
         let term: String
         let mode: PlatformMode
@@ -13,7 +9,6 @@ struct LibraryCatalogPicker: View {
 
     @ObservedObject var store: PlayerStore
     @ObservedObject var library: PersonalLibrary
-    private let destination: TrackDestination?
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -27,8 +22,6 @@ struct LibraryCatalogPicker: View {
     @State private var searchFailed = false
     @State private var selected: [SavedArtist] = []
     @State private var savingArtists = false
-    @State private var addedTracks = Set<String>()
-    @State private var addingTrack = false
     @State private var artistSuggestions: [PlatformMode: [CardItem]] = [:]
     @State private var nextArtistPage: String?
     @State private var discoveryIndex = 0
@@ -60,65 +53,25 @@ struct LibraryCatalogPicker: View {
         return saved + shelves.flatMap(\.cards).filter { $0.kind == "artist" }
     }
 
-    init(store: PlayerStore, library: PersonalLibrary, mode: PlatformMode, playlistID: UUID?) {
+    init(store: PlayerStore, library: PersonalLibrary, mode: PlatformMode) {
         self.store = store
         self.library = library
-        destination = playlistID.map(TrackDestination.local)
         self.mode = mode
-    }
-
-    init(store: PlayerStore, playlist: CollectionDetail) {
-        self.store = store
-        library = store.library(on: playlist.platform)
-        mode = playlist.platform
-        destination = .provider(playlist)
     }
 
     var body: some View {
         let activeRequest = request
         let suggestionMode: PlatformMode? = term.isEmpty ? mode : nil
-        return Group {
-            if let destination {
-                trackPicker(destination)
-            } else {
-                artistPicker
-                    .task { await store.refreshLibraryArtists() }
-                    .task(id: suggestionMode) {
-                        if let suggestionMode { await fillArtistSuggestions(for: suggestionMode) }
-                    }
+        return artistPicker
+            .task { await store.refreshLibraryArtists() }
+            .task(id: suggestionMode) {
+                if let suggestionMode { await fillArtistSuggestions(for: suggestionMode) }
             }
-        }
         .tint(store.accentColor)
-        .interactiveDismissDisabled(savingArtists || addingTrack)
+        .interactiveDismissDisabled(savingArtists)
         .libraryError($error)
         .task(id: activeRequest) { await search(activeRequest) }
         .onDisappear { artistPageTask?.cancel() }
-    }
-
-    private func trackPicker(_ destination: TrackDestination) -> some View {
-        NavigationStack {
-            VStack(spacing: 12) {
-                TextField("Tìm bài hát", text: $query)
-                    .submitLabel(.search)
-                    .padding(12)
-                    .background(.white.opacity(0.09), in: RoundedRectangle(cornerRadius: 12))
-                    .padding(.horizontal, 16)
-
-                ScrollView {
-                    catalogResults {
-                        trackResults(destination)
-                    }
-                }
-                .scrollDismissesKeyboard(.interactively)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-            }
-            .padding(.top, 8)
-            .navigationTitle("Thêm bài hát")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("Đóng") { dismiss() }.disabled(addingTrack) }
-            }
-        }
     }
 
     private var artistPicker: some View {
@@ -355,70 +308,6 @@ struct LibraryCatalogPicker: View {
         .accessibilityValue(saved ? "Đã lưu" : chosen ? "Đã chọn" : "Chưa chọn")
     }
 
-    @ViewBuilder
-    private func trackResults(_ destination: TrackDestination) -> some View {
-        let source = term.isEmpty ? (mode == .SPOTIFY ? store.spotifyHome.recommendedTracks : store.ytmHome.quickPicks) : results.tracks + results.videos
-        let (existing, provider): (Set<String>, Bool) = {
-            switch destination {
-            case .local(let id):
-                return (Set(library.playlists.first { $0.id == id }?.tracks.map(\.libraryKey) ?? []), false)
-            case .provider(let playlist):
-                return (Set(playlist.tracks.map(\.libraryKey)).union(addedTracks), true)
-            }
-        }()
-        var seen = Set<String>()
-        let tracks = source.filter { !$0.id.isEmpty && seen.insert($0.libraryKey).inserted }
-        if tracks.isEmpty {
-            message(term.isEmpty ? "Nhập tên bài hát hoặc nghệ sĩ để tìm." : "Không tìm thấy bài hát.")
-        }
-        LazyVStack(spacing: 4) {
-            ForEach(tracks, id: \.libraryKey) { track in
-                let added = existing.contains(track.libraryKey)
-                Button {
-                    switch destination {
-                    case .local(let id):
-                        do { try library.toggleTrack(track, in: id) }
-                        catch { self.error = error.localizedDescription }
-                    case .provider(let playlist):
-                        Task { await addTrack(track, to: playlist) }
-                    }
-                } label: {
-                    HStack(spacing: 12) {
-                        AsyncArtworkView(urlString: track.artworkURL, cornerRadius: 8, fallbackURLString: track.youtubeThumbnailURL)
-                            .frame(width: 46, height: 46)
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text(track.title).foregroundStyle(.primary).lineLimit(1)
-                            Text(track.artist).font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                        }
-                        Spacer()
-                        Image(systemName: added ? "checkmark.circle.fill" : "plus.circle")
-                            .font(.title3)
-                    }
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 5)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .disabled(provider && (addingTrack || added))
-                .accessibilityValue(added ? "Đã thêm" : "Chưa thêm")
-            }
-        }
-    }
-
-    private func addTrack(_ track: TrackItem, to playlist: CollectionDetail) async {
-        guard !addingTrack, track.libraryPlatform == playlist.platform else { return }
-        addingTrack = true
-        defer { addingTrack = false }
-        do {
-            try await store.addToPlaylist(playlist.playlistCard, track: track)
-            addedTracks.insert(track.libraryKey)
-        } catch is CancellationError {
-            return
-        } catch {
-            self.error = error.localizedDescription
-        }
-    }
-
     private func message(_ text: String) -> some View {
         Text(text).foregroundStyle(.secondary).padding(24)
     }
@@ -464,16 +353,9 @@ struct LibraryCatalogPicker: View {
         searchFailed = false
         do {
             try await Task.sleep(nanoseconds: 240_000_000)
-            let response: SearchResponse
-            let continuation: String?
-            if destination == nil {
-                let page = try await store.searchLibraryArtists(pending.term, on: pending.mode)
-                response = SearchResponse(query: pending.term, artists: page.artists)
-                continuation = page.continuation
-            } else {
-                response = try await store.searchLibraryCatalog(pending.term, on: pending.mode)
-                continuation = nil
-            }
+            let page = try await store.searchLibraryArtists(pending.term, on: pending.mode)
+            let response = SearchResponse(query: pending.term, artists: page.artists)
+            let continuation = page.continuation
             guard !Task.isCancelled, pending == request else { return }
             withAnimation(reduceMotion ? nil : .spring(response: 0.36, dampingFraction: 0.74)) {
                 results = response
@@ -482,7 +364,7 @@ struct LibraryCatalogPicker: View {
             }
         } catch {
             guard !Task.isCancelled, pending == request else { return }
-            let matches = destination == nil ? knownArtists.filter { ArtistSearchPage.name($0.title, startsWith: pending.term) } : []
+            let matches = knownArtists.filter { ArtistSearchPage.name($0.title, startsWith: pending.term) }
             results = SearchResponse(query: pending.term, artists: matches)
             searchFailed = matches.isEmpty
             completedRequest = pending

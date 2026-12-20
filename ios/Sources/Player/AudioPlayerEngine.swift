@@ -58,6 +58,8 @@ final class AudioPlayerEngine {
 
     private var desiredRate: Float = 1.0
     private var baseVolume: Float = 1.0
+    private var activeExpectedDurationMs: Int64 = 0
+    private var standbyExpectedDurationMs: Int64 = 0
     private var lastLoadedArtworkUrl: String?
     private var lastLoadedArtwork: MPMediaItemArtwork?
     private var lastNowPlayingTiming: NowPlayingTiming?
@@ -108,6 +110,7 @@ final class AudioPlayerEngine {
         resumeAfterInterruption = false
         cancelAutoMix()
         clearActiveObservers()
+        activeExpectedDurationMs = 0
         activePlayer.pause()
         activePlayer.replaceCurrentItem(with: nil)
         if clearNowPlaying {
@@ -124,6 +127,7 @@ final class AudioPlayerEngine {
         normalizeVolume: Bool,
         isHls: Bool,
         headers: [String: String] = [:],
+        expectedDurationMs: Int64 = 0,
         track: TrackItem
     ) {
         endPlaybackRequest()
@@ -133,6 +137,7 @@ final class AudioPlayerEngine {
         cancelAutoMix()
         desiredRate = min(max(speed, 0.75), 2.0)
         baseVolume = normalizeVolume ? 0.92 : 1.0
+        activeExpectedDurationMs = expectedDurationMs > 0 ? expectedDurationMs : Int64(track.effectiveDurationSec) * 1000
         activePlayer.volume = baseVolume
 
         clearActiveObservers()
@@ -176,6 +181,7 @@ final class AudioPlayerEngine {
         seekToMs: Int64,
         isHls: Bool,
         headers: [String: String] = [:],
+        expectedDurationMs: Int64 = 0,
         nextTrack: TrackItem
     ) {
         if mixingToken != nil { return }
@@ -183,6 +189,7 @@ final class AudioPlayerEngine {
         preparedToken = token
         preparedReady = false
         standbyNextTrack = nextTrack
+        standbyExpectedDurationMs = expectedDurationMs > 0 ? expectedDurationMs : Int64(nextTrack.effectiveDurationSec) * 1000
 
         let asset = AVURLAsset(url: url, options: [
             "AVURLAssetHTTPHeaderFieldsKey": ["User-Agent": YtmEngine.visionOsUA].merging(headers) { _, value in value }
@@ -360,8 +367,11 @@ final class AudioPlayerEngine {
             self.lyricsTransitionRecovery = nil
             guard self.playbackRequested, self.initialSeekItem == nil,
                   self.activePlayer === player, player.currentItem === item, item.status == .readyToPlay, player.timeControlStatus == .paused else { return }
-            let end = item.duration.seconds
-            guard !end.isFinite || end <= 0 || end - player.currentTime().seconds > 0.15 else { return }
+            let posSec = player.currentTime().seconds
+            let posMs = (posSec.isFinite && posSec >= 0) ? Int64(posSec * 1000.0) : 0
+            let endMs = self.effectiveDurationMs(for: item, positionMs: posMs)
+            let end = endMs > 0 ? Double(endMs) / 1000.0 : item.duration.seconds
+            guard !end.isFinite || end <= 0 || end - posSec > 0.15 else { return }
             self.play()
         }
     }
@@ -496,6 +506,8 @@ final class AudioPlayerEngine {
         standbyStatusObs = nil
 
         activeIsA.toggle()
+        activeExpectedDurationMs = standbyExpectedDurationMs
+        standbyExpectedDurationMs = 0
         promotedPlayer.volume = baseVolume
         if promotedPlayer.timeControlStatus == .playing || isPlaying {
             promotedPlayer.rate = desiredRate
@@ -535,6 +547,7 @@ final class AudioPlayerEngine {
         preparedToken = nil
         preparedReady = false
         standbyNextTrack = nil
+        standbyExpectedDurationMs = 0
     }
 
     private func attachActiveItemObservers(item: AVPlayerItem, track: TrackItem) {
@@ -689,8 +702,8 @@ final class AudioPlayerEngine {
                 guard let self, self.observedOwner === owner else { return }
                 let posSec = CMTimeGetSeconds(time)
                 let posMs = (posSec.isFinite && posSec >= 0) ? Int64(posSec * 1000.0) : 0
-                let durSec = owner.currentItem.map { CMTimeGetSeconds($0.duration) } ?? 0
-                let durMs = (durSec.isFinite && durSec > 0) ? Int64(durSec * 1000.0) : 0
+                let durMs = self.effectiveDurationMs(for: owner.currentItem, positionMs: posMs)
+                let durSec = Double(durMs) / 1000.0
                 let playing = owner.timeControlStatus == .playing
                 let buffering = self.playbackRequested && !playing
                 self.onTick?(posMs, durMs, playing, buffering)
@@ -704,14 +717,20 @@ final class AudioPlayerEngine {
                 guard let self, self.observedOwner === p else { return }
                 let posSec = CMTimeGetSeconds(p.currentTime())
                 let posMs = (posSec.isFinite && posSec >= 0) ? Int64(posSec * 1000.0) : 0
-                let durSec = p.currentItem.map { CMTimeGetSeconds($0.duration) } ?? 0
-                let durMs = (durSec.isFinite && durSec > 0) ? Int64(durSec * 1000.0) : 0
+                let durMs = self.effectiveDurationMs(for: p.currentItem, positionMs: posMs)
+                let durSec = Double(durMs) / 1000.0
                 let playing = p.timeControlStatus == .playing
                 let buffering = self.playbackRequested && !playing
                 self.onTick?(posMs, durMs, playing, buffering)
                 self.updateNowPlayingPlaybackProgress(posSec: posSec, durSec: durSec, rate: playing ? self.desiredRate : 0)
             }
         }
+    }
+
+    private func effectiveDurationMs(for item: AVPlayerItem?, positionMs: Int64) -> Int64 {
+        let rawSec = item.map { CMTimeGetSeconds($0.duration) } ?? 0
+        let rawMs = (rawSec.isFinite && rawSec > 0) ? Int64(rawSec * 1000.0) : 0
+        return PlaybackDuration.resolve(reportedMs: rawMs, expectedMs: activeExpectedDurationMs, positionMs: positionMs)
     }
 
     private func updateNowPlayingMetadata(track: TrackItem) {
@@ -748,9 +767,12 @@ final class AudioPlayerEngine {
 
     private func syncNowPlayingTiming(force: Bool) {
         guard let item = activePlayer.currentItem else { return }
+        let posSec = CMTimeGetSeconds(activePlayer.currentTime())
+        let posMs = (posSec.isFinite && posSec >= 0) ? Int64(posSec * 1000.0) : 0
+        let durMs = effectiveDurationMs(for: item, positionMs: posMs)
         updateNowPlayingPlaybackProgress(
-            posSec: CMTimeGetSeconds(activePlayer.currentTime()),
-            durSec: CMTimeGetSeconds(item.duration),
+            posSec: posSec,
+            durSec: Double(durMs) / 1000.0,
             rate: isPlaying ? desiredRate : 0,
             force: force
         )
