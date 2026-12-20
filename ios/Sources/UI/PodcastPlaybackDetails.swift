@@ -219,6 +219,12 @@ struct PodcastPlaybackDetails: View {
                     }
                 }
             }
+            .background {
+                GeometryReader { proxy in
+                    Color.clear.preference(key: PodcastSwipeExclusions.self,
+                                           value: .init(shelf: proxy.frame(in: .global)))
+                }
+            }
         }
     }
 

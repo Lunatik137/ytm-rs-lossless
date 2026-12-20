@@ -1,6 +1,24 @@
 import SwiftUI
 import UIKit
 
+struct PodcastBackGesture {
+    private var startedRightward: Bool?
+    private(set) var offset: CGFloat = 0
+
+    mutating func update(_ translation: CGSize) {
+        if startedRightward == nil { startedRightward = Self.isRightward(translation) }
+        if startedRightward == true { offset = max(0, translation.width) }
+    }
+
+    private static func isRightward(_ drag: CGSize) -> Bool {
+        drag.width > abs(drag.height) * 1.35
+    }
+
+    func shouldClose(_ drag: CGSize, projected: CGFloat) -> Bool {
+        startedRightward != false && Self.isRightward(drag) && (drag.width >= 80 || (drag.width >= 24 && projected >= 150))
+    }
+}
+
 enum NowPlayingPageSwipe {
     static func offset(_ translation: CGFloat, width: CGFloat, atBoundary: Bool) -> CGFloat {
         guard width > 0 else { return 0 }
@@ -25,6 +43,10 @@ enum PlayerSurfaceSwipe: Equatable {
     case page
     case dismiss
     case scroll
+
+    static func shouldDismiss(distance: CGFloat, projected: CGFloat) -> Bool {
+        distance > 100 || (distance > 25 && projected > 145)
+    }
 
     init?(translation: CGSize, allowsPaging: Bool, allowsDismissal: Bool) {
         let horizontal = abs(translation.width)
@@ -62,6 +84,57 @@ struct PlayerPageTranslation: ViewModifier {
 
     func body(content: Content) -> some View {
         content.offset(x: selectedOffset + motion.dragOffset)
+    }
+}
+
+struct PlayerPagePan: ViewModifier {
+    let excludesPoint: (CGPoint) -> Bool
+    let changed: (CGFloat) -> Void
+    let ended: (CGFloat, CGFloat) -> Void
+    let cancelled: () -> Void
+    @GestureState private var legacySwipeActive = false
+    @State private var legacySwipeAxis: PlayerDragAxis?
+
+    func body(content: Content) -> some View {
+        let pages = content.contentShape(Rectangle())
+        if #available(iOS 18.0, *) {
+            pages.gesture(HorizontalPlayerPan(excludesPoint: excludesPoint, changed: changed,
+                                              ended: ended, cancelled: cancelled))
+        } else {
+            pages.simultaneousGesture(legacyPageSwipe())
+                .onChange(of: legacySwipeActive) { active in
+                    if !active {
+                        Task { @MainActor in
+                            if !legacySwipeActive && legacySwipeAxis != nil {
+                                legacySwipeAxis = nil
+                                cancelled()
+                            }
+                        }
+                    }
+                }
+        }
+    }
+
+    private func legacyPageSwipe() -> some Gesture {
+        DragGesture(minimumDistance: 12, coordinateSpace: .global)
+            .updating($legacySwipeActive) { _, active, _ in active = true }
+            .onChanged { swipe in
+                let drag = swipe.translation
+                if legacySwipeAxis == nil {
+                    if excludesPoint(swipe.startLocation) { return }
+                    if abs(drag.width) > abs(drag.height) * 1.2 {
+                        legacySwipeAxis = .horizontal
+                    } else if abs(drag.height) > abs(drag.width) * 1.2 {
+                        legacySwipeAxis = .vertical
+                    }
+                }
+                if legacySwipeAxis == .horizontal { changed(drag.width) }
+            }
+            .onEnded { swipe in
+                defer { legacySwipeAxis = nil }
+                guard legacySwipeAxis == .horizontal else { return }
+                ended(swipe.translation.width, swipe.predictedEndTranslation.width)
+            }
     }
 }
 

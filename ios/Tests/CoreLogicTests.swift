@@ -30,6 +30,27 @@ final class CoreLogicTests: XCTestCase {
         XCTAssertEqual(PlayerStore.playingIndexAfterMove(3, from: 4, to: 6), 3)
     }
 
+    func testPodcastBackGestureAcceptsRightwardPullAndFlickOnly() {
+        var scroll = PodcastBackGesture()
+        scroll.update(CGSize(width: 2, height: 20))
+        scroll.update(CGSize(width: 110, height: 25))
+        XCTAssertEqual(scroll.offset, 0)
+        XCTAssertFalse(scroll.shouldClose(CGSize(width: 110, height: 25), projected: 180))
+        XCTAssertTrue(PodcastBackGesture().shouldClose(CGSize(width: 100, height: 20), projected: 110))
+        XCTAssertTrue(PodcastBackGesture().shouldClose(CGSize(width: 32, height: -4), projected: 165))
+        XCTAssertFalse(PodcastBackGesture().shouldClose(CGSize(width: 32, height: 0), projected: 42))
+        XCTAssertFalse(PodcastBackGesture().shouldClose(CGSize(width: 100, height: 120), projected: 190))
+        XCTAssertFalse(PodcastBackGesture().shouldClose(CGSize(width: -110, height: 0), projected: -200))
+    }
+
+    func testMusicAndPodcastDismissWithLongPullOrFastDownwardFlick() {
+        XCTAssertTrue(PlayerSurfaceSwipe.shouldDismiss(distance: 101, projected: 101))
+        XCTAssertTrue(PlayerSurfaceSwipe.shouldDismiss(distance: 30, projected: 160))
+        XCTAssertFalse(PlayerSurfaceSwipe.shouldDismiss(distance: 25, projected: 180))
+        XCTAssertFalse(PlayerSurfaceSwipe.shouldDismiss(distance: 60, projected: 120))
+        XCTAssertFalse(PlayerSurfaceSwipe.shouldDismiss(distance: -150, projected: -200))
+    }
+
     func testArtworkSwipePagesHorizontallyAndPreservesVerticalGestures() {
         XCTAssertEqual(PlayerSurfaceSwipe(translation: CGSize(width: -72, height: 12),
                                           allowsPaging: true, allowsDismissal: false), .page)

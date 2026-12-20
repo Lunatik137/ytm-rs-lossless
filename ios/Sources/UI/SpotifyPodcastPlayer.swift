@@ -3,13 +3,12 @@ import AVKit
 import SwiftUI
 
 struct SpotifyPodcastPlayer: View {
-    let store: PlayerStore
+    @ObservedObject var store: PlayerStore
     let episode: SpotifyPodcastEpisode
-    @State private var audioOnly = false
     @State private var timer: Date?
 
     var body: some View {
-        PodcastEpisodePlayback(store: store, episode: episode, audioOnly: $audioOnly, timer: $timer) {
+        PodcastEpisodePlayback(store: store, episode: episode, audioOnly: $store.podcastAudioOnly, timer: $timer) {
             store.podcastPlaybackEpisode = $0
         }
         .id(episode.id)
@@ -25,7 +24,35 @@ private struct PodcastEpisodePlayback: View {
     @Environment(\.scenePhase) private var scenePhase
     @StateObject private var controls = PodcastEmbedControls()
     @State private var muted = false
-    @State private var progress: PodcastPlaybackProgress?
+    @State private var reportedAt = Date.now
+    @State private var liveProgress: PodcastPlaybackProgress?
+    private var progress: PodcastPlaybackProgress? {
+        if let saved = store.pendingPodcastResume {
+            return PodcastPlaybackProgress(positionMs: saved.resumePositionMs, durationMs: saved.durationMs,
+                                           paused: true, buffering: false)
+        }
+        return liveProgress
+    }
+
+    private func seekPlayback(_ seconds: Double) {
+        if let saved = store.pendingPodcastResume {
+            let position = min(max(0, Int(seconds * 1_000)), saved.durationMs)
+            store.pendingPodcastResume = SpotifyPodcastListeningEntry(episode: saved.episode, positionMs: position,
+                                                                      durationMs: saved.durationMs)
+            let update = PodcastPlaybackProgress(positionMs: position, durationMs: saved.durationMs, paused: true, buffering: false)
+            store.spotifyPodcasts.recordListening(episode, progress: update, force: true)
+        } else {
+            controls.seek(to: Int(seconds.rounded()))
+        }
+    }
+
+    private func togglePlayback() {
+        if store.pendingPodcastResume != nil {
+            store.pendingPodcastResume = nil
+        } else {
+            controls.setPlaying(progress?.paused ?? true)
+        }
+    }
 
     var body: some View {
         let showsVideo = episode.hasVideo && !audioOnly
@@ -38,41 +65,61 @@ private struct PodcastEpisodePlayback: View {
                                          previewURL: nil, showsVideo: showsVideo)
             },
             onNext: onNext, hasEmbeddedPlayer: true,
+            transcriptPosition: {
+                progress?.estimatedPosition(after: Date.now.timeIntervalSince(reportedAt)) ?? 0
+            },
             playback: {
                 PodcastPlaybackSnapshot(position: Double(progress?.positionMs ?? 0) / 1_000,
                                         duration: Double(progress?.durationMs ?? episode.durationMs) / 1_000,
                                         playing: progress?.paused == false,
-                                        ready: controls.readyVideoMode == showsVideo)
+                                        ready: store.pendingPodcastResume != nil || controls.readyVideoMode == showsVideo)
             },
-            togglePlayback: { controls.setPlaying(progress?.paused ?? true) },
-            seek: { controls.seek(to: Int($0.rounded())) }
+            togglePlayback: togglePlayback,
+            seek: seekPlayback
         ) { shortsVisible in
             let start = store.spotifyPodcasts.listeningHistory.first { $0.id == episode.id }?.resumePositionMs ?? 0
             ZStack {
-                SpotifyPodcastEmbed(episode: episode, preferVideo: showsVideo,
-                                    playingAllowed: !shortsVisible && store.podcastShorts == nil,
-                                    startPositionMs: start, allowsPictureInPicture: showsVideo,
-                                    muted: showsVideo && muted, controls: controls) { update in
-                    let previous = progress
-                    progress = update
-                    store.updatePodcastTime(episode, position: Double(update.positionMs) / 1_000,
-                                            duration: Double(update.durationMs) / 1_000,
-                                            rate: update.paused || update.buffering ? 0 : 1)
-                    store.spotifyPodcasts.recordListening(episode, progress: update)
-                    if (scenePhase == .active || !showsVideo), !shortsVisible, store.podcastShorts == nil, previous?.paused == false, episode.durationMs > 0,
-                       update.finishedEpisode(expectedDurationMs: episode.durationMs, previous: previous),
-                       let next = store.spotifyPodcasts.playbackQueue.upcoming.first,
-                       let selected = store.spotifyPodcasts.takePlaybackEpisode(next.id) {
-                        onNext(selected)
+                if store.pendingPodcastResume != nil {
+                    AsyncArtworkView(urlString: episode.videoArtwork ?? episode.artwork, cornerRadius: 0, fallbackIcon: "mic")
+                    if showsVideo && !store.podcastMinimized { PodcastPausedVideoOverlay(resume: togglePlayback) }
+                } else {
+                    SpotifyPodcastEmbed(episode: episode, preferVideo: showsVideo,
+                                        playingAllowed: !shortsVisible && store.podcastShorts == nil,
+                                        startPositionMs: start, allowsPictureInPicture: showsVideo,
+                                        automaticPictureInPicture: showsVideo, backgroundAudioEnabled: !showsVideo,
+                                        muted: showsVideo && muted, compact: store.podcastMinimized, controls: controls) { update in
+                        guard store.podcastPlaybackEpisode?.id == episode.id else { return }
+                        if !showsVideo, scenePhase == .background, !shortsVisible, store.podcastShorts == nil,
+                           controls.backgroundAudio.shouldResume(update, at: ProcessInfo.processInfo.systemUptime) {
+                            controls.continueAudio()
+                            controls.setPlaying(true)
+                        }
+                        let previous = liveProgress
+                        reportedAt = .now
+                        liveProgress = update
+                        store.updatePodcastTime(episode, position: Double(update.positionMs) / 1_000,
+                                                duration: Double(update.durationMs) / 1_000,
+                                                rate: update.paused || update.buffering ? 0 : 1)
+                        let wasLatest = store.spotifyPodcasts.listeningHistory.first?.id == episode.id
+                        store.spotifyPodcasts.recordListening(episode, progress: update)
+                        if !wasLatest || previous?.paused != false || update.paused || previous?.buffering == true {
+                            store.savePodcastBookmark(episode)
+                        }
+                        if (scenePhase == .active || !showsVideo), !shortsVisible, store.podcastShorts == nil, previous?.paused == false, episode.durationMs > 0,
+                           update.finishedEpisode(expectedDurationMs: episode.durationMs, previous: previous),
+                           let next = store.spotifyPodcasts.playbackQueue.upcoming.first,
+                           let selected = store.spotifyPodcasts.takePlaybackEpisode(next.id) {
+                            onNext(selected)
+                        }
                     }
+                    .opacity(!showsVideo || controls.readyVideoMode == true ? 1 : 0)
                 }
-                .opacity(!showsVideo || controls.readyVideoMode == true ? 1 : 0)
 
-                if showsVideo && controls.readyVideoMode == true && progress?.showsPausedVideo == true {
+                if !store.podcastMinimized && showsVideo && controls.readyVideoMode == true && progress?.showsPausedVideo == true {
                     PodcastPausedVideoOverlay { controls.setPlaying(true) }
                 }
 
-                if showsVideo && controls.readyVideoMode != true {
+                if store.pendingPodcastResume == nil && showsVideo && controls.readyVideoMode != true {
                     ZStack {
                         if let art = episode.videoArtwork ?? episode.artwork {
                             AsyncArtworkView(urlString: art, cornerRadius: 0, fallbackIcon: "video")
@@ -92,11 +139,46 @@ private struct PodcastEpisodePlayback: View {
                 position: Double(progress?.positionMs ?? 0) / 1_000,
                 duration: Double(progress?.durationMs ?? episode.durationMs) / 1_000,
                 playing: progress?.paused == false,
-                ready: controls.readyVideoMode == showsVideo,
+                ready: store.pendingPodcastResume != nil || controls.readyVideoMode == showsVideo,
                 timer: $timer,
-                seek: { controls.seek(to: Int($0.rounded())) },
-                togglePlayback: { controls.setPlaying(progress?.paused ?? true) }
+                seek: seekPlayback,
+                togglePlayback: togglePlayback
             )
+        }
+        .onChange(of: audioOnly) { _ in
+            controls.backgroundAudio.cancel()
+            store.savePodcastBookmark(episode)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.interruptionNotification)) { _ in
+            controls.backgroundAudio.cancel()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.routeChangeNotification)) { note in
+            if note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt == AVAudioSession.RouteChangeReason.oldDeviceUnavailable.rawValue {
+                controls.backgroundAudio.cancel()
+            }
+        }
+        .onChange(of: scenePhase) { phase in
+            let now = ProcessInfo.processInfo.systemUptime
+            if phase == .active || showsVideo || store.podcastShorts != nil {
+                controls.backgroundAudio.cancel()
+            } else if phase == .inactive {
+                controls.backgroundAudio.prepare(progress, at: now)
+                if progress?.paused == false { controls.continueAudio() }
+            } else if phase == .background, let progress {
+                if controls.backgroundAudio.shouldResume(progress, at: now) {
+                    controls.continueAudio()
+                    controls.setPlaying(true)
+                } else if !progress.paused {
+                    controls.continueAudio()
+                }
+            }
+            if phase == .background, showsVideo, store.podcastShorts == nil, progress?.paused == false {
+                controls.requestBackgroundVideo()
+            }
+            guard phase != .active, let update = liveProgress, update.positionMs > 0,
+                  store.podcastPlaybackEpisode?.id == episode.id else { return }
+            store.spotifyPodcasts.recordListening(episode, progress: update, force: true)
+            store.savePodcastBookmark(episode)
         }
         .onChange(of: store.isPlaying) { if $0 { controls.setPlaying(false) } }
         .task(id: timer) {
@@ -148,6 +230,7 @@ struct PodcastPlaybackLayout<Media: View, Transport: View>: View {
     let clipSource: () -> PodcastClipSource
     let onNext: (SpotifyPodcastEpisode) -> Void
     var hasEmbeddedPlayer = false
+    var transcriptPosition: (() -> Double)?
     var transcriptPreview: URL?
     var caption = ""
     let playback: () -> PodcastPlaybackSnapshot
@@ -166,6 +249,10 @@ struct PodcastPlaybackLayout<Media: View, Transport: View>: View {
     @State private var shortsDestination: SpotifyPodcastShorts.Destination?
     @State private var clip: PodcastClipSource?
     @State private var clipUnavailable = false
+    @State private var pageMotion = PlayerPageMotion()
+    @State private var playerAtTop = true
+    @State private var excludedFrames = PodcastSwipeExclusions.defaultValue
+    @GestureState(resetTransaction: Transaction(animation: .spring(response: 0.29, dampingFraction: 0.96))) private var dismissDrag: CGFloat = 0
     @State private var selectedTab = PodcastPlaybackTab.player
     @State private var showCompactPlayer = false
     @State private var showEmbedControls = false
@@ -187,61 +274,45 @@ struct PodcastPlaybackLayout<Media: View, Transport: View>: View {
             VStack(spacing: 0) {
                 if !videoFullscreen && !minimized {
                     header.padding(.horizontal, 16).padding(.vertical, 6)
+                        .contentShape(Rectangle())
+                        .simultaneousGesture(dismissSwipe(allowed: true))
                 }
                 HStack(spacing: 0) {
-                    ZStack {
-                        playerPage(fullSize: bounds.size)
-                            .opacity((minimized || selectedTab == .player) ? 1 : 0)
-                            .allowsHitTesting(!minimized && selectedTab == .player)
-                            .accessibilityHidden(minimized || selectedTab != .player)
-                        if !minimized && !videoFullscreen && selectedTab == .next {
-                            PodcastQueueContent(store: store, podcasts: store.spotifyPodcasts, current: episode, palette: palette) { item in
-                                if let next = store.spotifyPodcasts.takePlaybackEpisode(item.id) { onNext(next) }
+                    pages(fullSize: bounds.size)
+                        .frame(width: minimized ? (showCover ? 46 : 82) : nil, height: minimized ? 46 : nil)
+                        .clipShape(RoundedRectangle(cornerRadius: minimized ? 8 : 0))
+                        .padding(.leading, minimized ? 10 : 0)
+                        .overlay {
+                            if minimized {
+                                Button { store.podcastMinimized = false } label: {
+                                    Color.clear.contentShape(Rectangle())
+                                }
+                                .accessibilityLabel("Mở trình phát podcast")
                             }
                         }
-                        if !minimized && !videoFullscreen && selectedTab == .transcript {
-                            TimelineView(.periodic(from: .now, by: 0.35)) { _ in
-                                PodcastTranscriptPage(
-                                    episode: episode,
-                                    podcasts: store.spotifyPodcasts,
-                                    state: transcript,
-                                    store: store, accent: palette.accent,
-                                    caption: caption,
-                                    position: playback().position,
-                                    seek: seek,
-                                    previewURL: transcriptPreview
-                                )
-                            }
-                        }
-                    }
-                    .frame(width: minimized ? (showCover ? 56 : 100) : nil)
-                    .overlay {
-                        if minimized {
-                            Button { store.podcastMinimized = false } label: {
-                                Color.clear.contentShape(Rectangle())
-                            }
-                            .accessibilityLabel("Mở trình phát podcast")
-                        }
-                    }
                     if minimized { miniControls }
                 }
+                .padding(.bottom, minimized ? 2.5 : 0)
                 .overlay(alignment: .bottom) {
                     if minimized {
                         TimelineView(.periodic(from: .now, by: 0.5)) { _ in
-                            let state = playback()
-                            ProgressView(value: state.fraction)
-                                .tint(.white).padding(.horizontal, 8)
+                            MiniPlayerProgress(fraction: playback().fraction, accent: palette.accent)
                         }
-                        .allowsHitTesting(false)
+                        .frame(height: 2.5)
                     }
                 }
+                .simultaneousGesture(miniSwipe, including: minimized ? .all : .subviews)
                 if !videoFullscreen && !minimized { tabs }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .modifier(pageSwipe(width: bounds.size.width))
+            .onPreferenceChange(PodcastSwipeExclusions.self) {
+                excludedFrames = $0
+            }
         }
         .background {
             if minimized {
-                palette.darkBase
+                Color.clear.modifier(MiniPlayerSurface(glassEnabled: store.settings.liquidGlass, palette: palette))
             } else if videoFullscreen {
                 Color.black.ignoresSafeArea()
             } else {
@@ -249,6 +320,7 @@ struct PodcastPlaybackLayout<Media: View, Transport: View>: View {
                     .ignoresSafeArea()
             }
         }
+        .offset(y: reduceMotion || minimized ? 0 : dismissDrag)
         .task(id: store.settings.dynamicColor ? coverURL : nil) {
             coverPalette = nil
             guard store.settings.dynamicColor else { return }
@@ -269,6 +341,10 @@ struct PodcastPlaybackLayout<Media: View, Transport: View>: View {
                 if let target = state.seekTarget(state.position + offset) { seek(target) }
             }
             store.connectPodcastRemote(remote, episode: episode)
+            if let saved = store.pendingPodcastResume {
+                store.updatePodcastTime(episode, position: Double(saved.resumePositionMs) / 1_000,
+                                        duration: Double(saved.durationMs) / 1_000, rate: 0)
+            }
         }
         .statusBarHidden(videoFullscreen)
         .preferredColorScheme(.dark)
@@ -307,7 +383,11 @@ struct PodcastPlaybackLayout<Media: View, Transport: View>: View {
             PodcastSaveSheet(store: store, episode: episode)
         }
         .onChange(of: minimized) { small in
-            if small { showEmbedControls = false }
+            if small {
+                pageMotion.reset()
+                showEmbedControls = false
+                videoFullscreen = false
+            }
         }
         .onChange(of: audioOnly) { isAudio in
             showEmbedControls = false
@@ -315,15 +395,101 @@ struct PodcastPlaybackLayout<Media: View, Transport: View>: View {
         }
     }
 
+    private var visibleTab: PodcastPlaybackTab { minimized || videoFullscreen ? .player : selectedTab }
+
+    private func pages(fullSize: CGSize) -> some View {
+        GeometryReader { bounds in
+            ZStack {
+                playerPage(fullSize: fullSize)
+                    .modifier(pagePosition(.player, width: bounds.size.width))
+                if !minimized && !videoFullscreen {
+                    PodcastQueueContent(store: store, podcasts: store.spotifyPodcasts, current: episode, palette: palette) { item in
+                        if let next = store.spotifyPodcasts.takePlaybackEpisode(item.id) { onNext(next) }
+                    }
+                    .modifier(pagePosition(.next, width: bounds.size.width))
+                    if selectedTab != .player {
+                        TimelineView(.animation(minimumInterval: 0.08, paused: selectedTab != .transcript)) { _ in
+                            PodcastTranscriptPage(
+                                episode: episode, podcasts: store.spotifyPodcasts, state: transcript,
+                                store: store, accent: palette.accent, caption: caption,
+                                position: transcriptPosition?() ?? playback().position,
+                                seek: seek, previewURL: transcriptPreview
+                            )
+                        }
+                        .modifier(pagePosition(.transcript, width: bounds.size.width))
+                    }
+                }
+            }
+            .frame(width: bounds.size.width, height: bounds.size.height)
+            .clipped()
+        }
+    }
+
+    private func pagePosition(_ tab: PodcastPlaybackTab, width: CGFloat) -> some ViewModifier {
+        let tabs = PodcastPlaybackTab.allCases
+        let distance = (tabs.firstIndex(of: tab) ?? 0) - (tabs.firstIndex(of: visibleTab) ?? 0)
+        return PodcastPagePosition(motion: pageMotion, offset: CGFloat(distance) * width,
+                                   visible: tab == visibleTab, interactive: !minimized, reduceMotion: reduceMotion)
+    }
+
+    private func pageSwipe(width: CGFloat) -> PlayerPagePan {
+        PlayerPagePan(excludesPoint: { point in
+            minimized || videoFullscreen || (selectedTab == .player && excludedFrames.contains(point))
+        }, changed: { translation in
+            guard !reduceMotion, !minimized, !videoFullscreen else { return }
+            let edge = (selectedTab == .player && translation > 0) || (selectedTab == .transcript && translation < 0)
+            pageMotion.track(NowPlayingPageSwipe.offset(translation, width: width, atBoundary: edge))
+        }, ended: { translation, projected in
+            let tabs = PodcastPlaybackTab.allCases
+            guard !minimized, !videoFullscreen, let index = tabs.firstIndex(of: selectedTab) else {
+                pageMotion.reset()
+                return
+            }
+            let target = NowPlayingPageSwipe.targetIndex(from: index, count: tabs.count, width: width,
+                                                        translation: translation, projected: projected)
+            selectTab(tabs[target])
+        }, cancelled: { selectTab(selectedTab) })
+    }
+
+    private func selectTab(_ tab: PodcastPlaybackTab) {
+        let spring = tab == selectedTab ? Animation.spring(response: 0.29, dampingFraction: 0.96)
+                                      : Animation.spring(response: 0.35, dampingFraction: 0.98)
+        withAnimation(reduceMotion ? .easeOut(duration: 0.15) : spring) {
+            selectedTab = tab
+            pageMotion.reset()
+        }
+    }
+
+    private func dismissSwipe(allowed: Bool) -> some Gesture {
+        DragGesture(minimumDistance: 10, coordinateSpace: .global)
+            .updating($dismissDrag) { value, offset, _ in
+                guard allowed, !minimized, !videoFullscreen,
+                      PlayerSurfaceSwipe(translation: value.translation, allowsPaging: true, allowsDismissal: allowed) == .dismiss
+                else { return }
+                offset = value.translation.height
+            }
+            .onEnded { value in
+                guard allowed, !minimized, !videoFullscreen,
+                      PlayerSurfaceSwipe(translation: value.translation, allowsPaging: true, allowsDismissal: allowed) == .dismiss,
+                      PlayerSurfaceSwipe.shouldDismiss(distance: value.translation.height,
+                                                       projected: value.predictedEndTranslation.height) else { return }
+                store.podcastMinimized = true
+            }
+    }
+
     private func playerPage(fullSize: CGSize) -> some View {
         ScrollViewReader { reader in
             ScrollView {
                 VStack(spacing: 0) {
                     playerMedia(fullSize: fullSize)
+                        .simultaneousGesture(dismissSwipe(allowed: playerAtTop))
                         .id("podcastPlayerTop")
                         .background {
                             GeometryReader { proxy in
-                                Color.clear.preference(key: PodcastCompactPlayerKey.self,
+                                Color.clear
+                                    .preference(key: PodcastAtTopKey.self,
+                                                value: proxy.frame(in: .named("podcastPlayerScroll")).minY >= -1)
+                                    .preference(key: PodcastCompactPlayerKey.self,
                                     value: proxy.frame(in: .named("podcastPlayerScroll")).maxY <= 0)
                             }
                         }
@@ -336,7 +502,7 @@ struct PodcastPlaybackLayout<Media: View, Transport: View>: View {
                             PodcastPlaybackDetails(
                                 podcasts: store.spotifyPodcasts, episode: episode, transcript: transcript,
                                 caption: caption, cardColor: cardColor, canGenerateTranscript: transcriptPreview != nil,
-                                onSave: { choosingPlaylist = true }, onTranscript: { selectedTab = .transcript },
+                                onSave: { choosingPlaylist = true }, onTranscript: { selectTab(.transcript) },
                                 onShorts: { selection in
                                     if playback().playing { togglePlayback() }
                                     relatedShorts = selection
@@ -353,6 +519,10 @@ struct PodcastPlaybackLayout<Media: View, Transport: View>: View {
             }
             .scrollDisabled(videoFullscreen || minimized)
             .coordinateSpace(name: "podcastPlayerScroll")
+            .onPreferenceChange(PodcastAtTopKey.self) { playerAtTop = $0 }
+            .onChange(of: minimized) { small in
+                if small { reader.scrollTo("podcastPlayerTop", anchor: .top) }
+            }
             .onPreferenceChange(PodcastCompactPlayerKey.self) { hidden in
                 withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) {
                     showCompactPlayer = hidden
@@ -385,12 +555,12 @@ struct PodcastPlaybackLayout<Media: View, Transport: View>: View {
         .overlay {
             media(relatedShorts != nil)
                 .frame(width: minimized ? 400 : nil, height: minimized ? (showCover ? 400 : 224) : nil)
-                .scaleEffect(minimized ? (showCover ? 0.105 : 0.25) : 1)
+                .scaleEffect(minimized ? (showCover ? 0.115 : 0.205) : 1)
                 .allowsHitTesting(!showCover || showEmbedControls)
                 .accessibilityHidden(showCover && !showEmbedControls)
             if showCover && (!showEmbedControls || minimized) {
                 AsyncArtworkView(urlString: coverURL,
-                                 cornerRadius: minimized ? 6 : 17, fallbackIcon: "headphones", fallbackURLString: episode.artwork)
+                                 cornerRadius: minimized ? 8 : 17, fallbackIcon: "headphones", fallbackURLString: episode.artwork)
                     .background(Color.black)
                     .accessibilityHidden(true)
             }
@@ -425,9 +595,19 @@ struct PodcastPlaybackLayout<Media: View, Transport: View>: View {
                 .padding(.bottom, videoFullscreen ? 24 : 6)
             }
         }
-        .clipShape(RoundedRectangle(cornerRadius: showCover ? (minimized ? 6 : 17) : 0))
-        .padding(.horizontal, showCover ? (minimized ? 7 : 20) : 0)
-        .padding(.top, showCover ? (minimized ? 7 : 16) : 0)
+        .background {
+            if !showCover && !minimized && hasEmbeddedPlayer {
+                GeometryReader { proxy in
+                    let frame = proxy.frame(in: .global)
+                    Color.clear.preference(key: PodcastSwipeExclusions.self,
+                                           value: .init(videoControls: CGRect(x: frame.minX, y: frame.maxY - 64,
+                                                                              width: frame.width, height: 64)))
+                }
+            }
+        }
+        .clipShape(RoundedRectangle(cornerRadius: showCover ? (minimized ? 8 : 17) : 0))
+        .padding(.horizontal, showCover ? (minimized ? 0 : 20) : 0)
+        .padding(.top, showCover ? (minimized ? 0 : 16) : 0)
     }
 
     private func videoIcon(_ symbol: String) -> some View {
@@ -448,9 +628,7 @@ struct PodcastPlaybackLayout<Media: View, Transport: View>: View {
             ForEach(PodcastPlaybackTab.allCases, id: \.self) { tab in
                 let selected = selectedTab == tab
                 Button {
-                    withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.22)) {
-                        selectedTab = tab
-                    }
+                    selectTab(tab)
                 } label: {
                     VStack(spacing: 5) {
                         Text(tab.rawValue)
@@ -523,33 +701,70 @@ struct PodcastPlaybackLayout<Media: View, Transport: View>: View {
         }
     }
 
-    private var miniControls: some View {
-        HStack(spacing: 0) {
-            Button { store.podcastMinimized = false } label: {
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(episode.title).font(.subheadline.weight(.semibold))
-                    PodcastOutputLabel(show: episode.show?.title ?? "Podcast")
+    private var miniSwipe: some Gesture {
+        DragGesture(minimumDistance: 12).onEnded { value in
+            guard minimized else { return }
+            let drag = value.translation
+            let projected = value.predictedEndTranslation
+            if abs(drag.height) > abs(drag.width) {
+                if drag.height < -82 || (drag.height < -24 && projected.height < -125) {
+                    store.podcastMinimized = false
+                } else if drag.height > 64 || (drag.height > 22 && projected.height > 110) {
+                    store.closePodcastPlayer()
                 }
-                .lineLimit(1)
-                .frame(maxWidth: .infinity, minHeight: 48, alignment: .leading)
-                .padding(.leading, showCover ? 2 : 9)
+            } else {
+                switch MiniPlayerTrackSwipe(translation: drag.width, projected: projected.width) {
+                case .next:
+                    if let next = store.spotifyPodcasts.playbackQueue.upcoming.first,
+                       let item = store.spotifyPodcasts.takePlaybackEpisode(next.id) { onNext(item) }
+                case .previous:
+                    if let item = store.spotifyPodcasts.previousPlaybackEpisode() { onNext(item) }
+                case nil: break
+                }
+            }
+        }
+    }
+
+    private var miniControls: some View {
+        HStack(spacing: 4) {
+            Button { store.podcastMinimized = false } label: {
+                VStack(alignment: .leading, spacing: 2) {
+                    MiniPlayerTitle(title: episode.title, manualDrag: nil, active: minimized)
+                        .id(episode.id)
+                    Text(episode.show?.title ?? "Podcast")
+                        .font(.system(size: 12))
+                        .foregroundColor(AppColors.textSecondary)
+                        .lineLimit(1)
+                }
+                .frame(maxWidth: .infinity, minHeight: 46, alignment: .leading)
                 .contentShape(Rectangle())
             }
             .contextMenu {
                 Button("Đóng trình phát podcast", role: .destructive) { store.closePodcastPlayer() }
             }
-            PodcastRoutePicker().frame(width: 36, height: 44)
-            saveButton
+            PodcastSaveButton(library: store.spotifyPersonalLibrary, podcasts: store.spotifyPodcasts,
+                              episode: episode, savedTint: palette.accent, compact: true) { choosingPlaylist = true }
             TimelineView(.periodic(from: .now, by: 0.25)) { _ in
                 let state = playback()
                 Button(action: togglePlayback) {
-                    actionIcon(state.playing ? "pause.fill" : "play.fill")
+                    ZStack {
+                        if state.ready {
+                            Image(systemName: state.playing ? "pause.fill" : "play.fill")
+                                .font(.system(size: 20))
+                                .foregroundColor(.white)
+                        } else {
+                            ProgressView().tint(palette.accent).scaleEffect(0.8)
+                        }
+                    }
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
                 }
                 .disabled(!state.ready)
                 .accessibilityLabel(state.playing ? "Tạm dừng" : "Phát")
             }
         }
-        .padding(.trailing, 4)
+        .padding(.leading, 11)
+        .padding(.trailing, 10)
     }
 
     private var header: some View {
@@ -638,6 +853,46 @@ struct PodcastPlaybackLayout<Media: View, Transport: View>: View {
     }
 }
 
+private struct PodcastPagePosition: ViewModifier {
+    let motion: PlayerPageMotion
+    let offset: CGFloat
+    let visible: Bool
+    let interactive: Bool
+    let reduceMotion: Bool
+
+    func body(content: Content) -> some View {
+        content.frame(maxWidth: .infinity, maxHeight: .infinity)
+            .modifier(PlayerPageTranslation(motion: motion, selectedOffset: reduceMotion ? 0 : offset))
+            .opacity(reduceMotion && !visible ? 0 : 1)
+            .allowsHitTesting(visible && interactive)
+            .accessibilityHidden(!visible || !interactive)
+    }
+}
+
+struct PodcastSwipeExclusions: PreferenceKey {
+    struct Frames: Equatable {
+        var scrubber = CGRect.null
+        var shelf = CGRect.null
+        var videoControls = CGRect.null
+
+        func contains(_ point: CGPoint) -> Bool {
+            scrubber.contains(point) || shelf.contains(point) || videoControls.contains(point)
+        }
+    }
+    static let defaultValue = Frames()
+    static func reduce(value: inout Frames, nextValue: () -> Frames) {
+        let next = nextValue()
+        value.scrubber = value.scrubber.union(next.scrubber)
+        value.shelf = value.shelf.union(next.shelf)
+        value.videoControls = value.videoControls.union(next.videoControls)
+    }
+}
+
+private struct PodcastAtTopKey: PreferenceKey {
+    static let defaultValue = true
+    static func reduce(value: inout Bool, nextValue: () -> Bool) { value = nextValue() }
+}
+
 private struct PodcastCompactPlayerKey: PreferenceKey {
     static let defaultValue = false
 
@@ -664,6 +919,12 @@ struct PodcastTransport: View {
             VStack(spacing: 3) {
                 Slider(value: Binding(get: { elapsed }, set: { scrubbing = $0 }), in: 0...max(1, duration)) { editing in
                     if !editing, let scrubbing { move(to: scrubbing); self.scrubbing = nil }
+                }
+                .background {
+                    GeometryReader { proxy in
+                        Color.clear.preference(key: PodcastSwipeExclusions.self,
+                                               value: .init(scrubber: proxy.frame(in: .global)))
+                    }
                 }
                 .accessibilityLabel("Vị trí phát")
                 .accessibilityAdjustableAction { direction in
@@ -748,28 +1009,6 @@ struct PodcastTransport: View {
 
     private func move(to seconds: Double) {
         seek(min(max(seconds, 0), duration))
-    }
-}
-
-private struct PodcastOutputLabel: View {
-    let show: String
-    @State private var output: AVAudioSessionPortDescription?
-
-    var body: some View {
-        Group {
-            if let output, output.portType != .builtInSpeaker && output.portType != .builtInReceiver {
-                Label(output.portName, systemImage: output.portType == .airPlay ? "airplayaudio" : "headphones")
-                    .foregroundStyle(AppColors.spotifyGreen)
-            } else {
-                Text(show).foregroundStyle(.secondary)
-            }
-        }
-        .font(.caption)
-        .onAppear { output = AVAudioSession.sharedInstance().currentRoute.outputs.first }
-        .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.routeChangeNotification)
-            .receive(on: DispatchQueue.main)) { _ in
-            output = AVAudioSession.sharedInstance().currentRoute.outputs.first
-        }
     }
 }
 
