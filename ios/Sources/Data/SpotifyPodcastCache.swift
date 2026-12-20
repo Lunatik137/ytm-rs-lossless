@@ -1,5 +1,22 @@
 import Foundation
 
+struct PodcastFeedSnapshot {
+    private var sessionID: UUID?
+    private var feed: SpotifyPodcastFeed?
+
+    func isPinned(to session: UUID) -> Bool { sessionID == session }
+
+    mutating func capture(_ current: SpotifyPodcastFeed?, session: UUID) {
+        guard let current, !current.episodes.isEmpty else { return }
+        sessionID = session
+        feed = current
+    }
+
+    func displayed(_ current: SpotifyPodcastFeed?, session: UUID) -> SpotifyPodcastFeed? {
+        sessionID == session ? feed ?? current : current
+    }
+}
+
 struct SpotifyPodcastCache {
     struct Snapshot: Codable {
         let feed: SpotifyPodcastFeed

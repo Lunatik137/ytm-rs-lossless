@@ -46,6 +46,7 @@ struct PersonalPlaylist: Codable, Identifiable, Hashable {
                   episodeIDs.insert(episode.id).inserted else { return nil }
             var portable = episode
             portable.previewURL = nil
+            portable.audioPreviewURL = nil
             portable.videoPreview = false
             return portable
         }

@@ -5,7 +5,30 @@ import SwiftUI
 final class PodcastPlaybackTranscript: ObservableObject {
     @Published var requested = false
     @Published private(set) var loading = false
-    @Published private(set) var cues: [PodcastPreviewCue] = []
+    @Published private(set) var cues: [PodcastPreviewCue] = [] {
+        didSet {
+            lyrics = LyricsResponse(lines: cues.compactMap(\.lyricLine))
+            translatedBlocks.removeAll()
+            revision += 1
+        }
+    }
+    @Published private(set) var lyrics = LyricsResponse()
+    private(set) var revision = 0
+    private var translatedBlocks = Set<Int>()
+
+    func translate(block: Int, using engine: LyricsEngine) async {
+        let generation = revision
+        for index in [block, block + 1, block - 1] where index >= 0 {
+            let start = index * 6
+            guard start < lyrics.lines.count, !translatedBlocks.contains(index) else { continue }
+            let range = start..<min(start + 6, lyrics.lines.count)
+            let lines = await engine.translateLines(Array(lyrics.lines[range]), targetLang: "vi")
+            guard !Task.isCancelled, generation == revision else { return }
+            lyrics.lines.replaceSubrange(range, with: lines)
+            translatedBlocks.insert(index)
+        }
+    }
+
     @Published private(set) var sourceLabel = ""
     private var loadedEpisodeID: String?
 
@@ -69,6 +92,7 @@ struct PodcastPlaybackDetails: View {
     let episode: SpotifyPodcastEpisode
     @ObservedObject var transcript: PodcastPlaybackTranscript
     let caption: String
+    let cardColor: Color
     let canGenerateTranscript: Bool
     let onSave: () -> Void
     let onTranscript: () -> Void
@@ -80,7 +104,7 @@ struct PodcastPlaybackDetails: View {
 
     var body: some View {
         VStack(spacing: 14) {
-            PodcastCommentsCard(episode: episode)
+            PodcastCommentsCard(episode: episode, cardColor: cardColor)
             if let show = showDetails ?? episode.show { aboutShow(show) }
             aboutEpisode
             if !related.isEmpty { relatedEpisodes }
@@ -109,7 +133,7 @@ struct PodcastPlaybackDetails: View {
     }
 
     private func aboutShow(_ show: SpotifyPodcastShow) -> some View {
-        PodcastDetailCard(title: "Giới thiệu về podcast") {
+        PodcastDetailCard(cardColor: cardColor, title: "Giới thiệu về podcast") {
             HStack(spacing: 10) {
                 Link(destination: show.url) {
                     HStack(spacing: 10) {
@@ -157,7 +181,7 @@ struct PodcastPlaybackDetails: View {
     }
 
     private var aboutEpisode: some View {
-        PodcastDetailCard(title: "Giới thiệu về tập") {
+        PodcastDetailCard(cardColor: cardColor, title: "Giới thiệu về tập") {
             HStack(spacing: 12) {
                 VStack(alignment: .leading, spacing: 5) {
                     Text(episode.title).font(.subheadline.weight(.semibold))
@@ -182,7 +206,7 @@ struct PodcastPlaybackDetails: View {
 
     private var relatedEpisodes: some View {
         let videos = related
-        return PodcastDetailCard(title: "Khám phá các tập liên quan") {
+        return PodcastDetailCard(cardColor: cardColor, title: "Khám phá các tập liên quan") {
             ScrollView(.horizontal, showsIndicators: false) {
                 LazyHStack(alignment: .top, spacing: 10) {
                     ForEach(Array(videos.enumerated()), id: \.element.id) { index, item in
@@ -199,7 +223,7 @@ struct PodcastPlaybackDetails: View {
     }
 
     private var readAlong: some View {
-        PodcastDetailCard(title: "Đọc theo") {
+        PodcastDetailCard(cardColor: cardColor, title: "Đọc theo") {
             Button(action: onTranscript) {
                 HStack(alignment: .top, spacing: 12) {
                     if !caption.isEmpty {
@@ -224,6 +248,7 @@ struct PodcastPlaybackDetails: View {
 }
 
 private struct PodcastDetailCard<Content: View>: View {
+    let cardColor: Color
     let title: String
     @ViewBuilder let content: () -> Content
 
@@ -234,7 +259,7 @@ private struct PodcastDetailCard<Content: View>: View {
         }
         .padding(16)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color(hex: 0x222222), in: RoundedRectangle(cornerRadius: 18))
+        .background(cardColor, in: RoundedRectangle(cornerRadius: 18))
     }
 }
 
@@ -242,22 +267,22 @@ struct PodcastTranscriptPage: View {
     let episode: SpotifyPodcastEpisode
     @ObservedObject var podcasts: SpotifyPodcastStore
     @ObservedObject var state: PodcastPlaybackTranscript
-    let settings: AppSettings
+    @ObservedObject var store: PlayerStore
+    let accent: Color
     let caption: String
     let position: Double
     let seek: (Double) -> Void
-    let canGenerate: Bool
     var previewURL: URL? = nil
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var userScrolledAway = false
-
-    private var accent: Color { AppColors.spotifyGreen }
+    private struct TranslationRequest: Equatable {
+        let revision: Int
+        let block: Int
+    }
 
     var body: some View {
-        let activeIdx = state.cues.lastIndex { $0.start <= position && position < $0.end } ?? -1
+        let settings = store.settings
+        let positionMs = position.isFinite ? Int64(max(0, position) * 1000) : 0
         let textScale = CGFloat(settings.lyricsTextScale)
         let alignment: Alignment = settings.lyricsCentered ? .center : .leading
-        let scaleAnchor: UnitPoint = settings.lyricsCentered ? .center : .leading
         let textAlign: TextAlignment = settings.lyricsCentered ? .center : .leading
 
         VStack(spacing: 0) {
@@ -292,103 +317,16 @@ struct PodcastTranscriptPage: View {
             .padding(.top, 8)
             .padding(.bottom, 4)
 
-            if !state.cues.isEmpty {
-                ScrollViewReader { proxy in
-                    ZStack(alignment: .bottom) {
-                        ScrollView(showsIndicators: false) {
-                            LazyVStack(alignment: settings.lyricsCentered ? .center : .leading, spacing: 14) {
-                                Color.clear.frame(height: 56)
-                                ForEach(Array(state.cues.enumerated()), id: \.offset) { idx, cue in
-                                    let isActive = idx == activeIdx
-                                    let dist = activeIdx >= 0 ? abs(idx - activeIdx) : 0
-                                    let lineOpacity: Double = {
-                                        if isActive { return 1.0 }
-                                        if !settings.lyricsDimDistant || activeIdx < 0 { return 0.72 }
-                                        switch dist {
-                                        case 0: return 1.0
-                                        case 1: return 0.72
-                                        case 2: return 0.56
-                                        case 3: return 0.42
-                                        case 4: return 0.30
-                                        default: return 0.22
-                                        }
-                                    }()
-                                    let blurRadius: CGFloat = {
-                                        if isActive || !settings.lyricsBlurDistant || activeIdx < 0 || dist <= 1 { return 0 }
-                                        return min(CGFloat(dist - 1) * 0.9, 3.2)
-                                    }()
-
-                                    Text(cue.text)
-                                        .font(.system(
-                                            size: (isActive ? 23 : 21) * textScale,
-                                            weight: isActive ? .bold : (settings.lyricsBold ? .semibold : .medium)
-                                        ))
-                                        .foregroundColor(.white.opacity(isActive ? 1.0 : (activeIdx > idx ? 0.54 : 0.68)))
-                                        .multilineTextAlignment(textAlign)
-                                        .shadow(color: isActive && settings.lyricsGlow ? accent.opacity(0.45) : .clear, radius: 10)
-                                        .frame(maxWidth: .infinity, alignment: alignment)
-                                        .scaleEffect(isActive ? 1.0 : 0.92, anchor: scaleAnchor)
-                                        .opacity(lineOpacity)
-                                        .blur(radius: blurRadius)
-                                        .padding(.vertical, 2)
-                                        .id(idx)
-                                        .contentShape(Rectangle())
-                                        .onTapGesture {
-                                            userScrolledAway = false
-                                            seek(cue.start)
-                                        }
-                                }
-                                Color.clear.frame(height: 110)
-                            }
-                            .padding(.horizontal, 20)
-                        }
-                        .simultaneousGesture(
-                            DragGesture().onChanged { swipe in
-                                let drag = swipe.translation
-                                if !userScrolledAway && abs(drag.height) > abs(drag.width) * 1.2 {
-                                    userScrolledAway = true
-                                }
-                            }
-                        )
-                        .onChange(of: activeIdx) { newIdx in
-                            guard !userScrolledAway, newIdx >= 0 else { return }
-                            withAnimation(reduceMotion ? nil : .spring(response: 0.52, dampingFraction: 0.88)) {
-                                proxy.scrollTo(newIdx, anchor: .center)
-                            }
-                        }
-                        .mask(
-                            LinearGradient(
-                                stops: [
-                                    .init(color: .clear, location: 0.0),
-                                    .init(color: .black, location: 0.08),
-                                    .init(color: .black, location: 0.88),
-                                    .init(color: .clear, location: 1.0)
-                                ],
-                                startPoint: .top,
-                                endPoint: .bottom
-                            )
-                        )
-
-                        if userScrolledAway && activeIdx >= 0 {
-                            Button {
-                                userScrolledAway = false
-                                withAnimation(reduceMotion ? nil : .spring(response: 0.48, dampingFraction: 0.88)) {
-                                    proxy.scrollTo(activeIdx, anchor: .center)
-                                }
-                            } label: {
-                                Label("Đồng bộ lại", systemImage: "scope")
-                                    .font(.system(size: 13, weight: .semibold))
-                                    .lineLimit(1)
-                                    .fixedSize(horizontal: true, vertical: false)
-                                    .foregroundColor(.white)
-                                    .padding(.horizontal, 14)
-                                    .padding(.vertical, 8)
-                                    .background(Capsule().fill(accent.opacity(0.94)))
-                                    .shadow(color: .black.opacity(0.45), radius: 8, y: 4)
-                            }
-                            .padding(.bottom, 12)
-                        }
-                    }
+            if !state.lyrics.lines.isEmpty {
+                let effective = max(0, positionMs + Int64(settings.lyricsOffsetMs))
+                let block = (state.lyrics.activeLineIndex(at: effective) ?? 0) / 6
+                let request = settings.lyricsTranslateLang == "vi" && !state.loading
+                    ? TranslationRequest(revision: state.revision, block: block) : nil
+                KaraokeLyricsView(store: store, transcript: .init(
+                    lyrics: state.lyrics, positionMs: positionMs, accent: accent, seek: seek
+                ))
+                .task(id: request) {
+                    if let request { await state.translate(block: request.block, using: store.lyricsEngine) }
                 }
             } else if !caption.isEmpty {
                 ScrollView(showsIndicators: false) {

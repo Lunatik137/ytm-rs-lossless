@@ -9,7 +9,7 @@ struct SpotifyPodcastEpisodeScreen: View {
 
     private var show: SpotifyPodcastShow? { episode.show ?? store.podcastShow }
     private var artwork: String? { episode.artwork ?? show?.artwork }
-    private var saved: Bool { podcasts.savedEpisodeIDs.contains(episode.id) || store.spotifyPersonalLibrary.playlists.contains { $0.contains(episode) } }
+    private var saved: Bool { podcasts.isSaved(episode, in: store.spotifyPersonalLibrary) }
 
     var body: some View {
         ScrollView {

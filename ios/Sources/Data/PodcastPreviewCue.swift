@@ -5,6 +5,14 @@ struct PodcastPreviewCue: Equatable {
     let end: TimeInterval
     let text: String
 
+    var lyricLine: LyricLine? {
+        let words = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !words.isEmpty, start.isFinite, end.isFinite, start >= 0, end > start,
+              end * 1_000 < Double(Int64.max) else { return nil }
+        let startMs = Int64((start * 1_000).rounded())
+        return LyricLine(startMs: startMs, endMs: max(startMs + 1, Int64((end * 1_000).rounded())), text: words)
+    }
+
     static func phrases(from words: [Self]) -> [Self] {
         var phrases: [Self] = []
         var line: [Self] = []

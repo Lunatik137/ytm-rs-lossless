@@ -88,6 +88,19 @@ final class SpotifyPodcastTests: XCTestCase {
         XCTAssertEqual(feed.recommendedShorts.map(\.id), ["chart", "home-a", "home-b"])
     }
 
+    func testTranscriptUsesLyricMillisecondsAndKeepsSeekTimeIndependentOfOffset() throws {
+        let cue = PodcastPreviewCue(start: 2.125, end: 4.5, text: "  Xin chào  ")
+        let line = try XCTUnwrap(cue.lyricLine)
+        XCTAssertEqual(line.text, "Xin chào")
+        XCTAssertEqual(line.endMs, 4500)
+        let lyrics = LyricsResponse(lines: [line])
+        XCTAssertNil(lyrics.activeLineIndex(at: 1925))
+        XCTAssertEqual(lyrics.activeLineIndex(at: 1925 + 200), 0)
+        XCTAssertEqual(Double(line.startMs) / 1000, cue.start)
+        XCTAssertNil(PodcastPreviewCue(start: .nan, end: 1, text: "Invalid").lyricLine)
+        XCTAssertNil(PodcastPreviewCue(start: 2, end: 1, text: "Invalid").lyricLine)
+    }
+
     func testPreviewSpeechShowsThePhraseAtThePlayheadAndClearsDuringSilence() {
         let phrases = PodcastPreviewCue.phrases(from: [
             .init(start: 0.3, end: 0.6, text: "Xin"),
@@ -109,6 +122,35 @@ final class SpotifyPodcastTests: XCTestCase {
         XCTAssertEqual(SpotifyPodcastPayload.show(withFollowers)?.followerCount, 1200)
     }
 
+    func testVideoPreviewSkipsInvalidPrimaryAndPreservesAudioFallback() throws {
+        let video = "https://media.example.org/preview.mp4"
+        let audio = "https://media.example.org/preview.mp3"
+        let row: [String: Any] = [
+            "id": episodeID, "name": "Episode", "videoPreview": ["url": ""],
+            "preview": ["video": ["url": "invalid"]],
+            "mediaPreview": ["video": ["url": video]], "audioPreview": audio
+        ]
+        let episode = try XCTUnwrap(SpotifyPodcastPayload.episode(row))
+        XCTAssertEqual(episode.shortVideoURL?.absoluteString, video)
+        XCTAssertEqual(episode.audioPreviewURL?.absoluteString, audio)
+        let progress = PodcastPlaybackProgress(positionMs: 12_000, durationMs: 100_000, paused: false, buffering: false)
+        let history = try XCTUnwrap(SpotifyPodcastListeningEntry.updating([], episode: episode, progress: progress))
+        XCTAssertNil(history.first?.episode.audioPreviewURL)
+    }
+
+    func testAudioPreviewUsesAlternateFieldsWhenPrimaryURLIsMissingOrInvalid() {
+        let audio = "https://media.example.org/preview.mp3"
+        var row: [String: Any] = ["id": episodeID, "name": "Episode", "preview": ["audio": ["url": ""]]]
+        row["mediaPreview"] = ["audio": ["url": audio]]
+        XCTAssertEqual(SpotifyPodcastPayload.episode(row)?.previewURL?.absoluteString, audio)
+        row["mediaPreview"] = nil
+        row["audioPreview"] = ["url": audio]
+        XCTAssertEqual(SpotifyPodcastPayload.episode(row)?.previewURL?.absoluteString, audio)
+        row["audioPreview"] = nil
+        row["audio_preview_url"] = audio
+        XCTAssertEqual(SpotifyPodcastPayload.episode(row)?.previewURL?.absoluteString, audio)
+    }
+
     func testShortsNeverUseAnAudioPreviewEvenWhenSpotifyListsTheEpisodeAsVideo() throws {
         let audio = "https://media.example.org/preview.mp3"
         let video = "https://media.example.org/preview.mp4"
@@ -124,6 +166,14 @@ final class SpotifyPodcastTests: XCTestCase {
         var playable = base
         playable["preview"] = ["audio": ["url": audio], "video": ["url": video]]
         XCTAssertEqual(SpotifyPodcastPayload.episode(playable)?.shortVideoURL?.absoluteString, video)
+    }
+
+    func testShortSwipeAdvancesOnePageAndIgnoresScrubbingAndSmallDrags() {
+        XCTAssertEqual(PodcastShortSwipe.step(vertical: -30, horizontal: 4, projected: -400, height: 800), 1)
+        XCTAssertEqual(PodcastShortSwipe.step(vertical: 270, horizontal: 32, projected: 290, height: 800), -1)
+        XCTAssertEqual(PodcastShortSwipe.step(vertical: 30, horizontal: 200, projected: 500, height: 800), 0)
+        XCTAssertEqual(PodcastShortSwipe.step(vertical: -30, horizontal: 3, projected: -40, height: 800), 0)
+        XCTAssertEqual(PodcastShortSwipe.step(vertical: -30, horizontal: 3, projected: 400, height: 800), 0)
     }
 
     func testDiscoveryAlternatesPlayableVideoAndAudioWithoutDuplicates() {
@@ -160,6 +210,29 @@ final class SpotifyPodcastTests: XCTestCase {
         }
     }
 
+    func testPodcastMiniPlayerAndRemoteSeekUseTheSameTimeline() {
+        let loaded = PodcastPlaybackSnapshot(position: 5, duration: 10, playing: true, ready: true)
+        XCTAssertEqual(loaded.fraction, 0.5)
+        XCTAssertEqual(loaded.seekTarget(loaded.position - 15), 0)
+        XCTAssertEqual(loaded.seekTarget(loaded.position + 15), 10)
+        XCTAssertEqual(loaded.seekTarget(4.25), 4.25)
+        XCTAssertNil(loaded.seekTarget(.nan))
+        let loading = PodcastPlaybackSnapshot(position: 5, duration: 0, playing: false, ready: false)
+        XCTAssertEqual(loading.fraction, 0)
+        XCTAssertNil(loading.seekTarget(5))
+    }
+
+    func testPausedVideoOverlayRequiresLoadedPlaybackWithoutBuffering() {
+        func visible(paused: Bool = true, buffering: Bool = false, duration: Int = 60000) -> Bool {
+            PodcastPlaybackProgress(positionMs: 0, durationMs: duration, paused: paused, buffering: buffering)
+                .showsPausedVideo
+        }
+        XCTAssertTrue(visible())
+        XCTAssertFalse(visible(paused: false))
+        XCTAssertFalse(visible(buffering: true))
+        XCTAssertFalse(visible(duration: 0))
+    }
+
     func testShortsAdvanceAtTheEndOfAFullEpisodeButNotAtTheEndOfATrailer() {
         func progress(_ position: Int, _ duration: Int, paused: Bool = false) -> PodcastPlaybackProgress {
             .init(positionMs: position, durationMs: duration, paused: paused, buffering: false)
@@ -169,6 +242,15 @@ final class SpotifyPodcastTests: XCTestCase {
         XCTAssertTrue(progress(300_000, 300_000).finishedEpisode(expectedDurationMs: 300_000, previous: nil))
         XCTAssertTrue(progress(0, 300_000, paused: true).finishedEpisode(expectedDurationMs: 300_000,
                                                                          previous: progress(299_500, 300_000)))
+    }
+
+    func testManualPreviewKeepsFocusUntilCardScrollsOutOfView() {
+        var frames = ["selected": CGRect(x: 0, y: -100, width: 300, height: 200),
+                      "center": CGRect(x: 0, y: 120, width: 300, height: 250)]
+        XCTAssertEqual(PodcastFeedFocus.episode(in: frames, viewportHeight: 500, manualID: "selected"), "selected")
+        frames["selected"] = CGRect(x: 0, y: -200, width: 300, height: 200)
+        XCTAssertEqual(PodcastFeedFocus.episode(in: frames, viewportHeight: 500, manualID: "selected"), "center")
+        XCTAssertNil(PodcastFeedFocus.episode(in: [:], viewportHeight: 500, manualID: "selected"))
     }
 
     func testAutoplayChoosesTheMostlyVisibleCardClosestToTheCenter() {
@@ -197,6 +279,18 @@ final class SpotifyPodcastTests: XCTestCase {
         XCTAssertEqual(SpotifyPublicPodcasts.episodeIDs(in: html), [episodeID])
         XCTAssertEqual(SpotifyPublicPodcasts.showID(from: "https://open.spotify.com/intl-vi/show/\(showID)?si=share"), showID)
         XCTAssertNil(SpotifyPublicPodcasts.showID(from: "https://example.com/show/\(showID)"))
+    }
+
+    func testVideoCardsUseFullPlayerOnlyWhenVideoClipIsMissing() throws {
+        var row: [String: Any] = ["id": episodeID, "name": "Video", "mediaTypes": ["AUDIO"]]
+        XCTAssertFalse(try XCTUnwrap(SpotifyPodcastPayload.episode(row)).needsEmbeddedPreview)
+        row["mediaTypes"] = ["AUDIO", "VIDEO"]
+        XCTAssertTrue(try XCTUnwrap(SpotifyPodcastPayload.episode(row)).needsEmbeddedPreview)
+        row["audio_preview_url"] = "https://example.org/clip.mp3"
+        XCTAssertTrue(try XCTUnwrap(SpotifyPodcastPayload.episode(row)).needsEmbeddedPreview)
+        row["video_preview_url"] = "https://example.org/clip.mp4"
+        XCTAssertFalse(try XCTUnwrap(SpotifyPodcastPayload.episode(row)).needsEmbeddedPreview)
+        XCTAssertEqual(SpotifyPodcastEpisode.feedPreviewLimitMs, 30_000)
     }
 
     func testPublicEpisodeReadsCreatorAndActualVideoPreview() throws {

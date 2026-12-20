@@ -6,13 +6,12 @@ struct SpotifyEpisodeOptions: View {
     var onShow: (() -> Void)?
     var onDetails: (() -> Void)?
     var onSave: (() -> Void)?
-    var onPreview: (() -> Void)?
     var onFullEpisode: (() -> Void)?
     var horizontalIcon = false
 
     @State private var showing = false
     @State private var openPickerAfterDismissal = false
-    @State private var openPreviewAfterDismissal = false
+    @State private var openFullEpisodeAfterDismissal = false
     @State private var error: String?
 
     var body: some View {
@@ -30,9 +29,9 @@ struct SpotifyEpisodeOptions: View {
                 openPickerAfterDismissal = false
                 if let onSave { onSave() } else { store.playlistEditorTarget = .episode(episode) }
             }
-            if openPreviewAfterDismissal {
-                openPreviewAfterDismissal = false
-                (onFullEpisode ?? onPreview)?()
+            if openFullEpisodeAfterDismissal {
+                openFullEpisodeAfterDismissal = false
+                onFullEpisode?()
             }
         }) {
             PlaylistActionSheet {
@@ -51,10 +50,9 @@ struct SpotifyEpisodeOptions: View {
                     PlaylistActionLabel(title: "Chia sẻ liên kết", icon: "square.and.arrow.up", animated: true)
                 }
                 .buttonStyle(.plain)
-                if onPreview != nil || onFullEpisode != nil {
-                    PlaylistActionRow(title: onFullEpisode == nil ? "Xem trước toàn màn hình" : "Phát tập đầy đủ",
-                                      icon: "play.rectangle") {
-                        openPreviewAfterDismissal = true
+                if onFullEpisode != nil {
+                    PlaylistActionRow(title: "Phát tập đầy đủ", icon: "play.rectangle") {
+                        openFullEpisodeAfterDismissal = true
                         showing = false
                     }
                 }
@@ -101,39 +99,41 @@ struct PodcastPreviewControl: View {
     var active: Bool { podcasts.previewID == episode.id }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Button {
-                podcasts.togglePreviewSound(episode, beforeSound: beforePlayback)
-            } label: {
-                HStack(spacing: 8) {
-                    if active && podcasts.previewPlaying && !podcasts.previewMuted {
-                        PodcastPreviewWave()
-                        TimelineView(.periodic(from: .now, by: 0.5)) { _ in
-                            let time = podcasts.previewPlayer?.currentTime().seconds ?? 0
-                            let seconds = time.isFinite ? max(0, Int(time)) : 0
-                            Text("Đang nghe thử \(String(format: "%02d:%02d", seconds / 60, seconds % 60))")
-                                .monospacedDigit()
+        if podcasts.hasPreview(episode) || !podcasts.unavailablePreviews.contains(episode.id) {
+            VStack(alignment: .leading, spacing: 8) {
+                Button {
+                    podcasts.togglePreviewSound(episode, beforeSound: beforePlayback)
+                } label: {
+                    HStack(spacing: 8) {
+                        if active && podcasts.previewPlaying && !podcasts.previewMuted {
+                            PodcastPreviewWave()
+                            TimelineView(.periodic(from: .now, by: 0.5)) { _ in
+                                let time = podcasts.previewPlayer?.currentTime().seconds ?? 0
+                                let seconds = time.isFinite ? max(0, Int(time)) : 0
+                                Text("Đang nghe thử \(String(format: "%02d:%02d", seconds / 60, seconds % 60))")
+                                    .monospacedDigit()
+                            }
+                        } else if active && podcasts.previewMuted {
+                            Image(systemName: "speaker.slash.fill")
+                            Text("Bật âm nghe thử")
+                        } else if active {
+                            ProgressView().controlSize(.small)
+                            Text("Đang tải…")
+                        } else {
+                            Image(systemName: "waveform")
+                            Text("Nghe thử")
                         }
-                    } else if active && podcasts.previewMuted {
-                        Image(systemName: "speaker.slash.fill")
-                        Text("Bật âm nghe thử")
-                    } else if active {
-                        ProgressView().controlSize(.small)
-                        Text("Đang tải…")
-                    } else {
-                        Image(systemName: "waveform")
-                        Text("Nghe thử")
                     }
+                    .font(.subheadline.weight(.semibold))
+                    .padding(.horizontal, 10)
+                    .frame(minHeight: 44)
+                    .playerGlass(cornerRadius: 13, interactive: true)
                 }
-                .font(.subheadline.weight(.semibold))
-                .padding(.horizontal, 10)
-                .frame(minHeight: 44)
-                .playerGlass(cornerRadius: 13, interactive: true)
-            }
-            .buttonStyle(.plain)
-            .accessibilityHint(active && !podcasts.previewMuted ? "Tắt âm bản nghe thử" : "Bật âm bản nghe thử")
-            if podcasts.previewFailedID == episode.id, let message = podcasts.previewError {
-                Text(message).font(.caption).foregroundStyle(.secondary)
+                .buttonStyle(.plain)
+                .accessibilityHint(active && !podcasts.previewMuted ? "Tắt âm bản nghe thử" : "Bật âm bản nghe thử")
+                if podcasts.previewFailedID == episode.id, let message = podcasts.previewError {
+                    Text(message).font(.caption).foregroundStyle(.secondary)
+                }
             }
         }
     }

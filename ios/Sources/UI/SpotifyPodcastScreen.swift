@@ -22,26 +22,32 @@ struct SpotifyPodcastScreen: View {
     @ObservedObject var store: PlayerStore
     @ObservedObject var podcasts: SpotifyPodcastStore
     var inLibrary = false
+    @Environment(\.mainTabVisible) private var mainTabVisible
     @Environment(\.scenePhase) private var scenePhase
     @State private var pickingShows = false
     @State private var pickedShow: SpotifyPodcastShow?
     @State private var previewFocus: PreviewFocus?
     @State private var restoredScroll: ScrollRestoreRequest?
+    @State private var snapshot = PodcastFeedSnapshot()
+
+    private var displayedFeed: SpotifyPodcastFeed? {
+        snapshot.displayed(podcasts.feed, session: podcasts.sessionID)
+    }
 
     private var following: Bool { inLibrary || store.selectedSpotifyFilter == "Đang theo dõi" }
     private var feedVisible: Bool {
-        store.tab == (inLibrary ? .LIBRARY : .HOME) && store.platform == .SPOTIFY && scenePhase == .active &&
+        mainTabVisible && store.platform == .SPOTIFY && scenePhase == .active &&
             !store.nowPlayingOpen && !pickingShows && store.podcastPlaybackEpisode == nil &&
             store.podcastVideo == nil && store.podcastShorts == nil && store.podcastShow == nil && store.podcastEpisode == nil
     }
     private var automaticFocus: PreviewFocus? { feedVisible ? previewFocus : nil }
 
     var body: some View {
-        let request = RefreshRequest(active: store.tab == (inLibrary ? .LIBRARY : .HOME) && scenePhase == .active,
+        let request = RefreshRequest(active: mainTabVisible && scenePhase == .active,
                                      session: podcasts.sessionID, following: following)
         let source: SpotifyPodcastStore.ScrollLocation = inLibrary ? .library : (following ? .following : .discovery)
         let restore = ScrollRestoreRequest(source: source, session: request.session, active: request.active,
-                                           ready: following ? !podcasts.latest.isEmpty : podcasts.feed != nil)
+                                           ready: following ? !podcasts.latest.isEmpty : displayedFeed?.episodes.isEmpty == false)
         return GeometryReader { viewport in
             ScrollViewReader { proxy in
                 ScrollView {
@@ -68,8 +74,11 @@ struct SpotifyPodcastScreen: View {
                 .task(id: restore) {
                     restoredScroll = nil
                     guard restore.active, restore.ready else { return }
+                    if !following, !snapshot.isPinned(to: restore.session) {
+                        snapshot.capture(podcasts.feed, session: restore.session)
+                    }
                     if let anchor = podcasts.scrollEpisodes[source] {
-                        let episodes = following ? podcasts.latest : podcasts.feed?.episodes ?? []
+                        let episodes = following ? podcasts.latest : displayedFeed?.episodes ?? []
                         if episodes.contains(where: { $0.id == anchor }) {
                             await Task.yield()
                             guard !Task.isCancelled else { return }
@@ -82,20 +91,28 @@ struct SpotifyPodcastScreen: View {
             }
             .id(source)
         }
-        .onChange(of: automaticFocus?.id) { candidate in
-            if podcasts.previewID != candidate { podcasts.stopPreview() }
+        .onChange(of: feedVisible) { visible in
+            if !visible { podcasts.stopPreview() }
         }
         .task(id: automaticFocus) {
-            let episodes = following ? podcasts.latest : podcasts.feed?.episodes ?? []
+            let episodes = following ? podcasts.latest : displayedFeed?.episodes ?? []
             guard let focus = automaticFocus,
                   let episode = episodes.first(where: { $0.id == focus.id }),
                   podcasts.previewID != episode.id, podcasts.previewFailedID != episode.id else { return }
             try? await Task.sleep(nanoseconds: 750_000_000)
             guard !Task.isCancelled, automaticFocus == focus, podcasts.previewID == nil else { return }
-            podcasts.startPreview(episode, muted: store.isPlaying)
+            guard await podcasts.resolveFeedPreview(episode), !Task.isCancelled,
+                  automaticFocus == focus, podcasts.previewID == nil else { return }
+            podcasts.startPreview(episode, muted: store.isPlaying || episode.needsEmbeddedPreview, videoCard: episode.hasVideo)
         }
         .onDisappear { podcasts.stopPreview() }
-        .onChange(of: following) { _ in podcasts.stopPreview() }
+        .onChange(of: following) { _ in
+            snapshot = PodcastFeedSnapshot()
+            podcasts.stopPreview()
+        }
+        .onChange(of: mainTabVisible) { visible in
+            if !visible { snapshot = PodcastFeedSnapshot() }
+        }
         .task(id: request) {
             if request.active { await refresh(force: false) }
         }
@@ -116,8 +133,12 @@ struct SpotifyPodcastScreen: View {
 
     private func updateViewport(_ frames: [String: CGRect], height: CGFloat, restore: ScrollRestoreRequest) {
         let episodeFrames = frames.filter { $0.key != PodcastCardFrames.top }
-        if let id = PodcastFeedFocus.episode(in: episodeFrames, viewportHeight: height),
-           let frame = episodeFrames[id] {
+        let candidate = PodcastFeedFocus.episode(in: episodeFrames, viewportHeight: height,
+                                                 manualID: podcasts.manualPreviewID)
+        if feedVisible, let active = podcasts.previewID, active != candidate {
+            podcasts.stopPreview()
+        }
+        if let id = candidate, let frame = episodeFrames[id] {
             let focus = PreviewFocus(id: id, position: Int((frame.midY / 4).rounded()))
             if previewFocus != focus { previewFocus = focus }
         } else {
@@ -133,7 +154,7 @@ struct SpotifyPodcastScreen: View {
 
     @ViewBuilder
     private var discoveryContent: some View {
-        if let feed = podcasts.feed {
+        if let feed = displayedFeed {
             VStack(alignment: .leading, spacing: 4) {
                 Text("Podcast").font(.system(.largeTitle, design: .rounded, weight: .heavy))
                     .accessibilityAddTraits(.isHeader)
@@ -305,10 +326,15 @@ struct SpotifyPodcastScreen: View {
     }
 
     private func refresh(force: Bool = true) async {
+        if force { podcasts.resetPreviewAvailability() }
         if following {
             await podcasts.refreshFollowing(force: force)
         } else {
+            let session = podcasts.sessionID
             await podcasts.refreshFeed(force: force)
+            if force, session == podcasts.sessionID, !following {
+                snapshot.capture(podcasts.feed, session: session)
+            }
         }
     }
 }
@@ -385,7 +411,7 @@ struct SpotifyPodcastEpisodeCard: View {
     var onDetails: (() -> Void)?
     var inShow = false
     @State private var palette: ArtworkPalette?
-    private var saved: Bool { podcasts.savedEpisodeIDs.contains(episode.id) || store.spotifyPersonalLibrary.playlists.contains { $0.contains(episode) } }
+    private var saved: Bool { podcasts.isSaved(episode, in: store.spotifyPersonalLibrary) }
 
     private var metadata: String {
         let totalMinutes = episode.durationMs / 60_000

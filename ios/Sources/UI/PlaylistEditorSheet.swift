@@ -41,37 +41,18 @@ struct PlaylistSaveButton: View {
 struct PlaylistEditorSheet: View {
     let store: PlayerStore
     @ObservedObject var library: PersonalLibrary
-    private let track: TrackItem?
-    private let episode: SpotifyPodcastEpisode?
-    private let onClose: () -> Void
-
-    init(store: PlayerStore, library: PersonalLibrary, track: TrackItem, onClose: @escaping () -> Void) {
-        self.store = store
-        self.library = library
-        self.track = track
-        self.episode = nil
-        self.onClose = onClose
-    }
-
-    init(store: PlayerStore, library: PersonalLibrary, episode: SpotifyPodcastEpisode, onClose: @escaping () -> Void) {
-        self.store = store
-        self.library = library
-        self.track = nil
-        self.episode = episode
-        self.onClose = onClose
-    }
+    let track: TrackItem
+    let onClose: () -> Void
 
     @State private var selected = Set<UUID>()
     @State private var remotePlaylists: [CardItem] = []
     @State private var addedRemote = Set<String>()
     @State private var creating = false
-    @State private var saveToYourEpisodes = false
     @State private var loading = false
     @State private var saving = false
     @State private var error: String?
-    @State private var selectionEdited = false
 
-    private var mode: PlatformMode { track?.isSpotify == false ? .YOUTUBE : .SPOTIFY }
+    private var mode: PlatformMode { track.libraryPlatform }
 
     var body: some View {
         let visiblePlaylists = remotePlaylists.filter { !library.isHidden(.providerPlaylist($0, on: mode)) }
@@ -106,17 +87,8 @@ struct PlaylistEditorSheet: View {
                         }
                         .accessibilityAddTraits(selected.contains(playlist.id) ? .isSelected : [])
                     }
-                    if episode != nil && store.spotifyPodcasts.signedIn {
-                        Button {
-                            selectionEdited = true
-                            saveToYourEpisodes.toggle()
-                        } label: {
-                            Label("Tập của bạn", systemImage: saveToYourEpisodes ? "checkmark.circle.fill" : "bookmark")
-                        }
-                        .accessibilityAddTraits(saveToYourEpisodes ? .isSelected : [])
-                    }
                 } header: {
-                    Text(track?.title ?? episode?.title ?? "").textCase(nil)
+                    Text(track.title).textCase(nil)
                 }
                 if loading || !visiblePlaylists.isEmpty {
                     Section(mode == .SPOTIFY ? "Playlist Spotify" : "Playlist YouTube Music") {
@@ -154,15 +126,7 @@ struct PlaylistEditorSheet: View {
         }
         .libraryError($error)
         .task {
-            if let episode {
-                selected = Set(library.playlists.filter { $0.contains(episode) }.map(\.id))
-                saveToYourEpisodes = store.spotifyPodcasts.savedEpisodeIDs.contains(episode.id)
-                await store.spotifyPodcasts.refreshSavedEpisodes([episode])
-                if !selectionEdited {
-                    saveToYourEpisodes = store.spotifyPodcasts.savedEpisodeIDs.contains(episode.id)
-                }
-            }
-            if let track { selected = Set(library.playlists.filter { $0.contains(track) }.map(\.id)) }
+            selected = Set(library.playlists.filter { $0.contains(track) }.map(\.id))
             guard store.isLibrarySignedIn(on: mode) else { return }
             let cached = mode == .SPOTIFY ? store.spotifyLibrary.playlists : store.ytmLibrary.playlists
             remotePlaylists = cached.filter(\.isRegularPlaylist)
@@ -179,15 +143,7 @@ struct PlaylistEditorSheet: View {
         Task {
             defer { saving = false }
             do {
-                if let episode {
-                    if selectionEdited && store.spotifyPodcasts.signedIn &&
-                        saveToYourEpisodes != store.spotifyPodcasts.savedEpisodeIDs.contains(episode.id) {
-                        try await store.spotifyPodcasts.toggleSavedEpisode(episode)
-                    }
-                    try library.setMembership(for: episode, selected: selected)
-                } else if let track {
-                    try library.setMembership(for: track, selected: selected)
-                }
+                try library.setMembership(for: track, selected: selected)
                 onClose()
             } catch {
                 self.error = error.localizedDescription
@@ -206,8 +162,7 @@ struct PlaylistEditorSheet: View {
         saving = true
         defer { saving = false }
         do {
-            if let track { try await store.addToPlaylist(playlist, track: track) }
-            if let episode { try await store.addToPlaylist(playlist, episode: episode) }
+            try await store.addToPlaylist(playlist, track: track)
             addedRemote.insert(playlist.id)
         } catch is CancellationError {
             return

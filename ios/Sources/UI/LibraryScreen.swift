@@ -50,6 +50,7 @@ struct LibraryScreen: View {
     @ObservedObject var store: PlayerStore
     @ObservedObject var library: PersonalLibrary
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.mainTabVisible) private var mainTabVisible
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     private let onSearchSelection: ((SearchDestination) -> Void)?
@@ -90,7 +91,7 @@ struct LibraryScreen: View {
     var body: some View {
         let downloadsOnly = showingDownloads
         let showingPodcasts = !isSearchPage && !downloadsOnly && store.platform == .SPOTIFY && filter == .podcasts
-        let shouldSyncArtists = !isSearchPage && store.tab == .LIBRARY && scenePhase == .active && !downloadsOnly && !showingPodcasts
+        let shouldSyncArtists = !isSearchPage && mainTabVisible && scenePhase == .active && !downloadsOnly && !showingPodcasts
         return VStack(alignment: .leading, spacing: 12) {
             if isSearchPage {
                 searchHeader
@@ -129,7 +130,9 @@ struct LibraryScreen: View {
         }
         .task(id: shouldSyncArtists) {
             if shouldSyncArtists {
-                await store.refreshLibraryArtists()
+                do { try await Task.sleep(nanoseconds: 180_000_000) }
+                catch { return }
+                await store.refreshLibraryArtists(onlyIfStale: true)
             }
         }
         .sheet(item: $panel, onDismiss: handlePanelDismissal) { panel in

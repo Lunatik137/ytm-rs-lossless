@@ -240,7 +240,11 @@ final class LosslessResolver {
                 resolved = await tryJioSaavnHq(track)
             case .YOUTUBE:
                 let vid = try await resolveYtmVideoId(track)
-                resolved = try await ytm.resolveAudioStream(videoId: vid)
+                let expectedMs = Int64(track.effectiveDurationSec) * 1000
+                let stream = try await ytm.resolveAudioStream(videoId: vid, fallbackMs: expectedMs)
+                if track.youtubeVideoID != nil || !PlaybackDuration.isInflated(stream.durationMs, relativeTo: expectedMs) {
+                    resolved = stream
+                }
             case .OFFLINE:
                 if let file = downloads.localFile(for: track) {
                     let ext = file.pathExtension.uppercased()
@@ -278,10 +282,14 @@ final class LosslessResolver {
         if let videoID = track.youtubeVideoID { return videoID }
         let query = LosslessMatching.buildQueries(track).first ?? track.title
         let res = try await ytm.search(query)
-        let best = res.tracks.max { a, b in
+        let expectedMs = Int64(track.effectiveDurationSec) * 1000
+        let best = res.tracks.filter { candidate in
+            let ms = Int64(candidate.effectiveDurationSec) * 1000
+            return !PlaybackDuration.isInflated(ms, relativeTo: expectedMs)
+        }.max { a, b in
             LosslessMatching.scoreMatch(target: track, candTitle: a.title, candArtist: a.artist, candDurSec: a.effectiveDurationSec)
                 < LosslessMatching.scoreMatch(target: track, candTitle: b.title, candArtist: b.artist, candDurSec: b.effectiveDurationSec)
-        } ?? res.tracks.first
+        }
         guard let found = best else {
             throw NSError(domain: "LosslessResolver", code: -5, userInfo: [NSLocalizedDescriptionKey: "Không tìm thấy trên YouTube Music: '\(track.title)'"])
         }

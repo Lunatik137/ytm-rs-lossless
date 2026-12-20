@@ -12,14 +12,6 @@ final class YtmEngine {
     static let androidVrUA =
         "com.google.android.apps.youtube.vr.oculus/1.61.48 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip"
 
-    private static let moodQueries: [String: String] = [
-        "Relax": "relax chill music mix",
-        "Energize": "energetic upbeat hits mix",
-        "Workout": "workout gym motivation music",
-        "Focus": "deep focus study instrumental music",
-        "Commute": "commute drive playlist hits"
-    ]
-
     private static func squareCrop(_ opts: String) -> Bool {
         let parts = opts.split(separator: "-").map(String.init)
         guard parts.contains("p") || parts.contains("c") else { return false }
@@ -88,54 +80,48 @@ final class YtmEngine {
         self.session = session
     }
 
-    func home(mood: String = "All") async throws -> YtmHomeResponse {
-        let root = try await callWebRemix("browse", body: ["browseId": "FEmusic_home"])
-        var shelves: [ShelfItem] = []
-        collectShelves(root, into: &shelves)
-
-        if mood != "All" {
-            if let moodParam = findMoodParam(root, mood: mood) {
-                let moodRoot = try await callWebRemix("browse", body: ["browseId": "FEmusic_home", "params": moodParam])
-                var moodShelves: [ShelfItem] = []
-                collectShelves(moodRoot, into: &moodShelves)
-                if !moodShelves.isEmpty {
-                    let qp = deduplicateTracks(moodShelves.flatMap { $0.tracks }, limit: 12)
-                    return YtmHomeResponse(quickPicks: qp, shelves: moodShelves)
-                }
+    func home(mood: String = "Tất cả", previous: [ShelfItem] = []) async throws -> YtmHomeResponse {
+        let account = cookie
+        let body = ["browseId": "FEmusic_home"]
+        var page = try await callWebRemix("browse", body: body, forAccount: account, homePage: true)
+        let visitor = JsonSafe.string(JsonSafe.dict(page["responseContext"])?["visitorData"])
+        if mood != "Tất cả" {
+            guard let params = findMoodParam(page, mood: mood) else {
+                throw NSError(domain: "YtmEngine", code: -4, userInfo: [
+                    NSLocalizedDescriptionKey: "YouTube Music hiện chưa có đề xuất cho mục này."
+                ])
             }
-            if let q = Self.moodQueries[mood] {
-                let sr = try await search(q)
-                let viMood: String
-                switch mood {
-                case "Relax": viMood = "Thư giãn"
-                case "Energize": viMood = "Nạp năng lượng"
-                case "Workout": viMood = "Tập thể dục"
-                case "Focus": viMood = "Tập trung"
-                case "Commute": viMood = "Đi làm"
-                default: viMood = mood
-                }
-                var outShelves: [ShelfItem] = []
-                if !sr.playlists.isEmpty { outShelves.append(ShelfItem(title: "Playlist \(viMood)", cards: sr.playlists)) }
-                if !sr.albums.isEmpty { outShelves.append(ShelfItem(title: "Album \(viMood)", cards: sr.albums)) }
-                return YtmHomeResponse(quickPicks: Array(sr.tracks.prefix(12)), shelves: outShelves)
-            }
+            page = try await callWebRemix("browse", body: ["browseId": "FEmusic_home", "params": params],
+                                          forAccount: account, homePage: true, visitor: visitor)
         }
-
-        let quickPicks = deduplicateTracks(shelves.flatMap { $0.tracks }, limit: 14)
-        let cardShelves: [ShelfItem] = shelves
-            .filter { !$0.cards.isEmpty || !$0.tracks.isEmpty }
-            .map { s in
-                if !s.cards.isEmpty { return s }
-                return ShelfItem(
-                    title: s.title,
-                    cards: s.tracks.map { t in
-                        CardItem(title: t.title, subtitle: t.artist, thumb: t.thumb, kind: "song", id: t.id, track: t)
-                    },
-                    tracks: s.tracks
-                )
+        var shelves: [ShelfItem] = []
+        collectShelves(page, into: &shelves)
+        var seen = Set<String>()
+        var partial = false
+        // Bound the number of round trips and keep usable pages on partial failure.
+        for _ in 0..<3 {
+            guard let cursor = YtmHomeFeed.continuation(page), !cursor.isEmpty,
+                  seen.insert(cursor).inserted else { break }
+            try Task.checkCancellation()
+            guard let next = try? await callWebRemix("browse", body: ["continuation": cursor],
+                                                     forAccount: account, homePage: true, visitor: visitor),
+                  let continuation = JsonSafe.dict(next["continuationContents"]) else {
+                partial = true
+                break
             }
-
-        return YtmHomeResponse(quickPicks: quickPicks, shelves: cardShelves)
+            collectShelves(continuation, into: &shelves)
+            page = next
+        }
+        try Task.checkCancellation()
+        guard !shelves.isEmpty else {
+            throw NSError(domain: "YtmEngine", code: -5, userInfo: [
+                NSLocalizedDescriptionKey: "Chưa tải được đề xuất từ YouTube Music. Hãy thử lại."
+            ])
+        }
+        let merged = YtmHomeFeed.merge(shelves, previous: previous, partial: partial)
+        let picks = merged.first { $0.title == "Phát nhanh" }?.tracks ?? []
+        let tracks = picks.isEmpty ? merged.flatMap(\.tracks) : picks
+        return YtmHomeResponse(quickPicks: deduplicateTracks(tracks, limit: 14), shelves: merged)
     }
 
     func suggestions(_ query: String) async throws -> SuggestResponse {
@@ -486,7 +472,7 @@ final class YtmEngine {
         return (try? await callWebRemix(endpoint, body: ["target": ["videoId": cleanId]])) != nil
     }
 
-    func resolveAudioStream(videoId: String) async throws -> ResolvedAudio {
+    func resolveAudioStream(videoId: String, fallbackMs: Int64 = 0) async throws -> ResolvedAudio {
         let cleanId = (videoId.hasPrefix("yt:") ? String(videoId.dropFirst(3)) : videoId)
             .trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanId.isEmpty else {
@@ -511,7 +497,7 @@ final class YtmEngine {
             ]
         ]
         let visionRes = try? await callPlayer(body: visionBody, clientName: "101", clientVersion: "1.02", userAgent: Self.visionOsUA)
-        if let res = visionRes, let audio = extractStreamFromPlayer(res, videoID: cleanId) {
+        if let res = visionRes, let audio = extractStreamFromPlayer(res, videoID: cleanId, fallbackMs: fallbackMs) {
             return audio
         }
 
@@ -533,7 +519,7 @@ final class YtmEngine {
             ]
         ]
         let iosRes = try? await callPlayer(body: iosBody, clientName: "92", clientVersion: "0.147.945", userAgent: Self.iosProducerUA)
-        if let res = iosRes, let audio = extractStreamFromPlayer(res, videoID: cleanId) {
+        if let res = iosRes, let audio = extractStreamFromPlayer(res, videoID: cleanId, fallbackMs: fallbackMs) {
             return audio
         }
 
@@ -555,7 +541,7 @@ final class YtmEngine {
             ]
         ]
         let vrRes = try await callPlayer(body: vrBody, clientName: "28", clientVersion: "1.61.48", userAgent: Self.androidVrUA)
-        if let audio = extractStreamFromPlayer(vrRes, videoID: cleanId) {
+        if let audio = extractStreamFromPlayer(vrRes, videoID: cleanId, fallbackMs: fallbackMs) {
             return audio
         }
 
@@ -566,7 +552,7 @@ final class YtmEngine {
     }
 
     /// Prioritize Apple-compatible `audio/mp4` (itag 140, 141, 139) and `hlsManifestUrl`; skip `audio/webm` which iOS AVPlayer cannot decode.
-    private func extractStreamFromPlayer(_ resp: [String: Any], videoID: String) -> ResolvedAudio? {
+    private func extractStreamFromPlayer(_ resp: [String: Any], videoID: String, fallbackMs: Int64) -> ResolvedAudio? {
         guard JsonSafe.string(JsonSafe.dict(resp["videoDetails"])?["videoId"]) == videoID else { return nil }
         guard let sd = JsonSafe.dict(resp["streamingData"]) else { return nil }
         let formats = JsonSafe.dictArray(sd["adaptiveFormats"])
@@ -587,9 +573,9 @@ final class YtmEngine {
 
         if let picked = mp4Formats.first, let url = JsonSafe.string(picked["url"]) {
             let bitrateBps = JsonSafe.int(picked["averageBitrate"]) ?? JsonSafe.int(picked["bitrate"]) ?? 128_000
-            let approxMs = JsonSafe.int64(picked["approxDurationMs"]).flatMap { $0 > 0 ? $0 : nil }
-            let lengthMs = JsonSafe.int64(JsonSafe.dict(resp["videoDetails"])?["lengthSeconds"]).flatMap { $0 > 0 ? $0 * 1000 : nil }
-            let durMs = approxMs ?? lengthMs ?? 0
+            let approxMs = JsonSafe.int64(picked["approxDurationMs"])
+            let seconds = JsonSafe.int64(JsonSafe.dict(resp["videoDetails"])?["lengthSeconds"])
+            let durMs = PlaybackDuration.youtube(approxMs: approxMs, lengthSeconds: seconds, fallbackMs: fallbackMs)
             let contentLength = JsonSafe.int64(picked["contentLength"])
             return ResolvedAudio(
                 url: url,
@@ -606,7 +592,7 @@ final class YtmEngine {
         }
 
         if let hls = JsonSafe.string(sd["hlsManifestUrl"]), !hls.isEmpty {
-            let durMs = JsonSafe.int64(JsonSafe.dict(resp["videoDetails"])?["lengthSeconds"]).map { $0 * 1000 } ?? 0
+            let durMs = PlaybackDuration.youtube(approxMs: nil, lengthSeconds: JsonSafe.int64(JsonSafe.dict(resp["videoDetails"])?["lengthSeconds"]), fallbackMs: fallbackMs)
             return ResolvedAudio(
                 url: hls,
                 codec: "HLS AAC",
@@ -626,18 +612,15 @@ final class YtmEngine {
     // MARK: - InnerTube HTTP
 
     private func callWebRemix(_ endpoint: String, body: [String: Any], authenticated: Bool = true,
-                              continuation: String? = nil, forAccount account: String? = nil) async throws -> [String: Any] {
+                              continuation: String? = nil, forAccount account: String? = nil,
+                              homePage: Bool = false, visitor: String? = nil) async throws -> [String: Any] {
         let currentCookie = cookie
         if let account, currentCookie != account { throw CancellationError() }
         var fullBody = body
-        fullBody["context"] = [
-            "client": [
-                "clientName": "WEB_REMIX",
-                "clientVersion": Self.webRemixVersion,
-                "hl": "en",
-                "gl": "US"
-            ]
-        ]
+        var client = ["clientName": "WEB_REMIX", "clientVersion": Self.webRemixVersion,
+                      "hl": homePage ? "vi" : "en", "gl": homePage ? "VN" : "US"]
+        if let visitor { client["visitorData"] = visitor }
+        fullBody["context"] = ["client": client]
         var components = URLComponents(string: "\(Self.origin)/youtubei/v1/\(endpoint)?prettyPrint=false")
         if let continuation {
             components?.queryItems?.append(URLQueryItem(name: "ctoken", value: continuation))
@@ -647,6 +630,10 @@ final class YtmEngine {
             throw NSError(domain: "YtmEngine", code: -1, userInfo: [NSLocalizedDescriptionKey: "Invalid YTM URL"])
         }
         var req = URLRequest(url: url)
+        if homePage {
+            req.cachePolicy = .reloadIgnoringLocalCacheData
+            req.setValue("vi-VN,vi;q=0.9", forHTTPHeaderField: "Accept-Language")
+        }
         req.httpMethod = "POST"
         req.httpBody = try JSONSerialization.data(withJSONObject: fullBody)
         req.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")
@@ -793,7 +780,7 @@ final class YtmEngine {
         if let dict = JsonSafe.dict(el) {
             if let chip = JsonSafe.dict(dict["chipCloudChipRenderer"]) {
                 let label = runsText(chip["text"])
-                if label.compare(mood, options: .caseInsensitive) == .orderedSame {
+                if YtmHomeFeed.label(label).compare(mood, options: .caseInsensitive) == .orderedSame {
                     return JsonSafe.string(
                         JsonSafe.dict(JsonSafe.dict(chip["navigationEndpoint"])?["browseEndpoint"])?["params"]
                     )
@@ -1086,8 +1073,8 @@ final class YtmEngine {
         let durRegex = try? NSRegularExpression(pattern: #"^\d{1,2}:\d{2}(:\d{2})?$"#)
         let filtered = parts.filter { part in
             let lower = part.lowercased()
-            if lower == "song" || lower == "video" || lower == "track" { return false }
-            if lower.hasSuffix("plays") || lower.hasSuffix("views") { return false }
+            if lower == "song" || lower == "bài hát" || lower == "video" || lower == "track" { return false }
+            if lower.hasSuffix("plays") || lower.hasSuffix("views") || lower.hasSuffix("lượt xem") || lower.hasSuffix("lượt phát") { return false }
             if let r = durRegex, r.firstMatch(in: part, range: NSRange(location: 0, length: part.utf16.count)) != nil {
                 return false
             }

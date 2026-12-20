@@ -208,18 +208,18 @@ struct HomeScreen: View {
                         loadingSpinner(accent: accent)
                     }
 
-                    ForEach(SpotifyEngine.mergeHomeShelves(store.ytmHome.shelves)) { shelf in
-                        if !shelf.tracks.isEmpty {
-                            trackShelf(shelf.title, tracks: shelf.tracks, width: width, accent: accent)
-                        }
-                        let cards = shelf.cards.filter { $0.track == nil }
-                        if !cards.isEmpty {
-                            SectionHeaderView(title: shelf.title)
-                            CardShelfRow(cards: cards, artworkSize: min(190, max(124, width * 0.43))) { store.openCard($0) }
-                        }
-                    }
                     if !store.ytmHome.quickPicks.isEmpty {
                         quickTracks("Phát nhanh", tracks: store.ytmHome.quickPicks, columns: 3)
+                    }
+                    ForEach(store.ytmHome.shelves, id: \.title) { shelf in
+                        let showTracks = !shelf.tracks.isEmpty && shelf.title != "Phát nhanh"
+                        if showTracks {
+                            trackShelf(shelf.title, tracks: shelf.tracks, width: width, accent: accent)
+                        }
+                        if !shelf.cards.isEmpty {
+                            if !showTracks { SectionHeaderView(title: shelf.title) }
+                            CardShelfRow(cards: shelf.cards, artworkSize: min(190, max(124, width * 0.43))) { store.openCard($0) }
+                        }
                     }
                 } else {
                     let spHome = store.spotifyHome
@@ -240,7 +240,7 @@ struct HomeScreen: View {
                         }
                     }
 
-                    ForEach(SpotifyEngine.mergeHomeShelves(spHome.shelves)) { shelf in
+                    ForEach(spHome.shelves) { shelf in
                         let cards = store.selectedSpotifyFilter == "Playlist"
                             ? shelf.cards.filter { $0.kind == "playlist" }
                             : shelf.cards

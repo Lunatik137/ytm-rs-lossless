@@ -26,6 +26,9 @@ struct SpotifyPodcastEmbed: UIViewRepresentable {
     var playingAllowed = true
     var startPositionMs = 0
     var autoplayOnLoad = true
+    var allowsPictureInPicture = false
+    var muted = false
+    var previewLimitMs: Int? = nil
     var controls: PodcastEmbedControls?
     var onProgress: (PodcastPlaybackProgress) -> Void = { _ in }
 
@@ -34,11 +37,12 @@ struct SpotifyPodcastEmbed: UIViewRepresentable {
     func makeUIView(context: Context) -> WKWebView {
         let config = WKWebViewConfiguration()
         config.allowsInlineMediaPlayback = true
+        config.allowsPictureInPictureMediaPlayback = true
         config.mediaTypesRequiringUserActionForPlayback = []
         config.userContentController.add(context.coordinator, name: "podcastPlayback")
         config.userContentController.addUserScript(WKUserScript(
             source: Self.videoOverlayCleanupScript,
-            injectionTime: .atDocumentEnd,
+            injectionTime: .atDocumentStart,
             forMainFrameOnly: false
         ))
         let webView = WKWebView(frame: .zero, configuration: config)
@@ -62,6 +66,7 @@ struct SpotifyPodcastEmbed: UIViewRepresentable {
             coordinator.uri = uri
             coordinator.preferVideo = preferVideo
             coordinator.playingAllowed = playingAllowed
+            coordinator.muted = muted
             coordinator.positionMs = position
             if let controls, controls.readyVideoMode != nil {
                 Task { @MainActor in controls.readyVideoMode = nil }
@@ -71,6 +76,10 @@ struct SpotifyPodcastEmbed: UIViewRepresentable {
         } else if coordinator.playingAllowed != playingAllowed {
             coordinator.playingAllowed = playingAllowed
             webView.evaluateJavaScript("window.allowPlayback = \(playingAllowed); if (!window.allowPlayback) { window.podcast?.pause(); }")
+        }
+        if coordinator.muted != muted {
+            coordinator.muted = muted
+            webView.evaluateJavaScript("window.setPodcastMuted?.(\(muted));")
         }
     }
 
@@ -86,6 +95,56 @@ struct SpotifyPodcastEmbed: UIViewRepresentable {
       if (window.__spotubeCleanEmbedInstalled) return;
       window.__spotubeCleanEmbedInstalled = true;
 
+      if (location.pathname.endsWith('/video')) {
+        document.documentElement.setAttribute('data-spotube-video', '1');
+      }
+      let pipAllowed = false;
+      let pipButton = null;
+      const updatePictureInPicture = video => {
+        if (!pipAllowed || !video) {
+          pipButton?.remove();
+          pipButton = null;
+          return;
+        }
+        video.autoPictureInPicture = true;
+        if (video.disablePictureInPicture || pipButton?.isConnected) return;
+        const native = video.webkitSupportsPresentationMode?.('picture-in-picture');
+        if (!native && !(document.pictureInPictureEnabled && video.requestPictureInPicture)) return;
+        pipButton = document.createElement('button');
+        pipButton.type = 'button';
+        pipButton.id = 'podcast-pip';
+        pipButton.setAttribute('aria-label', 'Hình trong hình');
+        pipButton.style.cssText = 'position:fixed;right:10px;top:8px;z-index:2147483647;width:40px;height:40px;border:0;border-radius:50%;background:rgba(0,0,0,.65);display:grid;place-items:center;padding:0';
+        pipButton.innerHTML = '<svg width="23" height="23" viewBox="0 0 24 24"><rect x="1" y="4" width="22" height="16" rx="3" stroke="white" stroke-width="1.8" fill="none"/><rect x="11" y="10" width="9" height="7" rx="1" fill="white"/></svg>';
+        pipButton.onclick = event => {
+          event.stopPropagation();
+          const current = document.querySelector('video');
+          if (!current) return;
+          if (current.webkitSupportsPresentationMode?.('picture-in-picture')) {
+            current.webkitSetPresentationMode('picture-in-picture');
+          } else {
+            current.requestPictureInPicture?.().catch(() => {});
+          }
+        };
+        document.body.appendChild(pipButton);
+      };
+      document.addEventListener('loadedmetadata', () => updatePictureInPicture(document.querySelector('video')), true);
+      let muted = null;
+      const applyMute = media => {
+        if (muted !== null && media instanceof HTMLMediaElement && media.muted !== muted) media.muted = muted;
+      };
+      window.addEventListener('message', event => {
+        if (event.source !== window.parent || typeof event.data?.podcastMuted !== 'boolean') return;
+        pipAllowed = event.data.allowPodcastPiP === true;
+        updatePictureInPicture(document.querySelector('video'));
+        muted = event.data.podcastMuted;
+        document.querySelectorAll('video, audio').forEach(applyMute);
+      });
+      for (const name of ['loadedmetadata', 'play']) {
+        document.addEventListener(name, event => applyMute(event.target), true);
+      }
+      window.parent.postMessage({podcastAudioReady: true}, '*');
+
       const style = document.createElement('style');
       style.id = 'spotube-clean-embed';
       style.textContent = `
@@ -95,6 +154,8 @@ struct SpotifyPodcastEmbed: UIViewRepresentable {
           opacity: 0 !important;
           pointer-events: none !important;
         }
+        html:is([data-spotube-video], :has(video)) :is(header, h1, h2, h3, [data-testid="cover-art"],
+          [data-testid="entity-title"], [data-testid="subtitle"], a[href*="open.spotify.com"]),
         a[aria-label*="Spotify" i],
         a[title*="Spotify" i],
         [data-testid*="spotify-logo" i],
@@ -118,8 +179,34 @@ struct SpotifyPodcastEmbed: UIViewRepresentable {
         el.setAttribute('data-spotube-hidden', '1');
       };
 
+      const resumePrompt = /^(?:want to save your place and come back later|bạn có muốn lưu vị trí (?:này |đang phát )?(?:để|và) quay lại sau)(?: không)?[?]?(?: *[x×])?$/i;
+      const hideResumePrompt = (root) => {
+        if (!root || !/save your place|lưu vị trí/i.test(root.textContent)) return;
+        const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+        let text = root.nodeType === Node.TEXT_NODE ? root : walker.nextNode();
+        while (text) {
+          if (/save your place|lưu vị trí/i.test(text.nodeValue)) {
+            let banner = null;
+            for (let el = text.parentElement; el && el !== document.body; el = el.parentElement) {
+              if (el.matches('script, style, video, audio') || el.querySelector('audio, video, iframe, input, [role="slider"]')) break;
+              const label = el.textContent.replace(/\\s+/g, ' ').trim();
+              if (resumePrompt.test(label)) banner = el;
+              else if (banner) break;
+              if (banner && el.querySelector('button, [role="button"]')) break;
+            }
+            if (banner) hide(banner);
+          }
+          text = walker.nextNode();
+        }
+      };
+      document.addEventListener('DOMContentLoaded', () => {
+        hideResumePrompt(document.body);
+        clean();
+      }, { once: true });
+
       const clean = () => {
         const video = document.querySelector('video');
+        updatePictureInPicture(video);
         if (!video) return;
         const vw = window.innerWidth || 1;
         const vh = window.innerHeight || 1;
@@ -134,7 +221,7 @@ struct SpotifyPodcastEmbed: UIViewRepresentable {
         const candidates = document.querySelectorAll('header, a, button, h1, h2, h3, img');
         const bottomRightButtons = [];
         candidates.forEach((el) => {
-          if (el.dataset?.spotubeHidden === '1' || el.querySelector('video')) return;
+          if (el === pipButton || el.dataset?.spotubeHidden === '1' || el.querySelector('video')) return;
           const r = el.getBoundingClientRect();
           if (r.width === 0 || r.height === 0) return;
 
@@ -170,7 +257,15 @@ struct SpotifyPodcastEmbed: UIViewRepresentable {
         if (raf) return;
         raf = requestAnimationFrame(() => { raf = 0; clean(); });
       };
-      new MutationObserver(schedule).observe(document.documentElement, { childList: true, subtree: true, attributes: true });
+      new MutationObserver((records) => {
+        for (const change of records) {
+          if (change.type === 'characterData') hideResumePrompt(change.target);
+          else change.addedNodes.forEach(hideResumePrompt);
+        }
+        if (records.some(change => change.type === 'childList' && change.addedNodes.length)) clean();
+        else if (records.some(change => change.type === 'attributes')) schedule();
+      }).observe(document.documentElement, { childList: true, subtree: true, characterData: true,
+        attributes: true, attributeFilter: ['aria-label', 'data-testid'] });
       window.addEventListener('resize', schedule);
     })();
     """
@@ -186,6 +281,19 @@ struct SpotifyPodcastEmbed: UIViewRepresentable {
         </style></head><body><div id="embed"></div>
         <script>
           window.allowPlayback = \(playingAllowed);
+          const embedOrigin = 'https://open.spotify.com';
+          let podcastMuted = \(muted);
+          window.setPodcastMuted = value => {
+            podcastMuted = value;
+            document.querySelectorAll('#embed iframe').forEach(frame => {
+              frame.contentWindow?.postMessage({podcastMuted, allowPodcastPiP: \(allowsPictureInPicture)}, embedOrigin);
+            });
+          };
+          window.addEventListener('message', event => {
+            if (event.origin === embedOrigin && event.data?.podcastAudioReady === true) {
+              window.setPodcastMuted(podcastMuted);
+            }
+          });
           let apiReady = false;
           function showFallback() {
             if (apiReady) return;
@@ -214,7 +322,9 @@ struct SpotifyPodcastEmbed: UIViewRepresentable {
                 player.seek(start);
                 player.resume();
               };
-              let configured = !preferVideo && position === 0;
+              const previewLimit = \(previewLimitMs ?? 0);
+              let previewTimer;
+              let configured = previewLimit > 0 || (!preferVideo && position === 0);
               player.addListener('ready', () => {
                 apiReady = true;
                 clearTimeout(fallbackTimer);
@@ -234,6 +344,20 @@ struct SpotifyPodcastEmbed: UIViewRepresentable {
                 }
               });
               player.addListener('playback_update', ({data}) => {
+                if (previewLimit > 0) {
+                  clearTimeout(previewTimer);
+                  if (data.position >= previewLimit) {
+                    if (!data.isPaused) player.pause();
+                  } else if (!data.isPaused && !data.isBuffering && data.position > 0) {
+                    previewTimer = setTimeout(() => {
+                      player.pause();
+                      window.webkit.messageHandlers.podcastPlayback.postMessage({
+                        uri, position: previewLimit, duration: data.duration,
+                        paused: true, buffering: false, video: preferVideo
+                      });
+                    }, previewLimit - data.position);
+                  }
+                }
                 if (clipStart !== null && data.position >= clipStart && data.position < clipEnd) {
                   clipStart = null;
                 }
@@ -257,6 +381,7 @@ struct SpotifyPodcastEmbed: UIViewRepresentable {
         var uri: String?
         var preferVideo = false
         var playingAllowed = true
+        var muted = false
         var positionMs = 0
         var paused = true
         weak var controls: PodcastEmbedControls?
@@ -266,6 +391,7 @@ struct SpotifyPodcastEmbed: UIViewRepresentable {
             guard message.frameInfo.isMainFrame, let body = message.body as? [String: Any],
                   let playing = body["uri"] as? String, playing == uri, body["video"] as? Bool == preferVideo else { return }
             if body["ready"] as? Bool == true {
+                message.webView?.evaluateJavaScript("window.setPodcastMuted?.(\(muted));")
                 controls?.readyVideoMode = preferVideo
                 return
             }

@@ -49,7 +49,7 @@ struct SpotifyAllHome: View {
             let shortcuts = shortcuts(for: home, history: history, playlists: playlists)
             let shows = podcasts.feed?.shows ?? []
             let videos = podcasts.feed?.recommendedShorts ?? []
-            let mergedShelves = SpotifyEngine.mergeHomeShelves(home.shelves).filter { shelf in
+            let mergedShelves = home.shelves.filter { shelf in
                 !(shelf.title == "Nghe gần đây" && !history.isEmpty)
             }
             ScrollView {
@@ -113,8 +113,8 @@ struct SpotifyAllHome: View {
         }
         .task(id: podcasts.sessionID) {
             async let feed: Void = podcasts.refreshFeed(force: false)
-            async let artists: Void = store.refreshLibraryArtists()
-            _ = await (feed, artists)
+            if store.providerArtists[.SPOTIFY] == nil { await store.refreshLibraryArtists() }
+            await feed
         }
         .onDisappear { podcasts.stopPreview() }
         .refreshable { await refresh() }

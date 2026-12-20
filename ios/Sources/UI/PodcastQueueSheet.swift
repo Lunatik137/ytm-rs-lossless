@@ -4,11 +4,12 @@ struct PodcastQueueSheet: View {
     let store: PlayerStore
     let podcasts: SpotifyPodcastStore
     let current: SpotifyPodcastEpisode
+    let palette: ArtworkPalette
     let onSelect: (SpotifyPodcastEpisode) -> Void
 
     var body: some View {
-        PodcastQueueContent(store: store, podcasts: podcasts, current: current, onSelect: onSelect)
-            .background(Color(hex: 0x191919).ignoresSafeArea())
+        PodcastQueueContent(store: store, podcasts: podcasts, current: current, palette: palette, onSelect: onSelect)
+            .background(KawarpMeshBackground(palette: palette, animate: false).ignoresSafeArea())
             .preferredColorScheme(.dark)
             .tint(.white)
             .presentationDetents([.medium, .large])
@@ -20,6 +21,7 @@ struct PodcastQueueContent: View {
     let store: PlayerStore
     @ObservedObject var podcasts: SpotifyPodcastStore
     let current: SpotifyPodcastEpisode
+    let palette: ArtworkPalette
     let onSelect: (SpotifyPodcastEpisode) -> Void
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -69,13 +71,8 @@ struct PodcastQueueContent: View {
             .scrollDisabled(lift != nil)
         }
         .buttonStyle(.plain)
-        .overlay {
-            if let episode = savingEpisode {
-                let close = { savingEpisode = nil }
-                PlaylistTray(close: close) {
-                    PlaylistEditorSheet(store: store, library: store.spotifyPersonalLibrary, episode: episode, onClose: close)
-                }
-            }
+        .sheet(item: $savingEpisode) { episode in
+            PodcastSaveSheet(store: store, episode: episode)
         }
     }
 
@@ -99,7 +96,7 @@ struct PodcastQueueContent: View {
         .background {
             if lifted {
                 RoundedRectangle(cornerRadius: 12)
-                    .fill(Color(hex: 0x343434))
+                    .fill(palette.secondary)
                     .shadow(color: .black.opacity(0.45), radius: 8, y: 4)
             }
         }
@@ -122,6 +119,7 @@ struct PodcastQueueContent: View {
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 4) {
                 Text(episode.title).font(.subheadline.weight(current ? .bold : .medium)).lineLimit(1)
+                    .foregroundStyle(current ? palette.accent : .white)
                 Text(episode.show?.title ?? "Podcast").font(.caption).foregroundStyle(.secondary).lineLimit(1)
             }
             Spacer(minLength: 0)

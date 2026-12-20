@@ -65,6 +65,25 @@ final class PersonalLibraryTests: XCTestCase {
     }
 
     @MainActor
+    func testEpisodeSelectionUpdatesMultiplePlaylistsWithoutDuplicates() throws {
+        let file = temporaryFile()
+        defer { try? FileManager.default.removeItem(at: file.deletingLastPathComponent()) }
+        let library = PersonalLibrary(file: file, platform: .SPOTIFY)
+        let first = PersonalPlaylist(title: "First")
+        let second = PersonalPlaylist(title: "Second")
+        try library.savePlaylist(first)
+        try library.savePlaylist(second)
+        let episode = SpotifyPodcastEpisode(id: "abcdefghijklmnopqrstuv", title: "Episode", description: "",
+                                            artwork: nil, durationMs: 500_000, releaseDate: "", explicit: false, show: nil)
+        try library.setMembership(for: episode, selected: [first.id, second.id])
+        XCTAssertEqual(library.playlists.map(\.episodes), [[episode], [episode]])
+        try library.setMembership(for: episode, selected: [second.id])
+        let reopened = PersonalLibrary(file: file, platform: .SPOTIFY)
+        XCTAssertEqual(reopened.playlists.filter { $0.contains(episode) }.map(\.id), [second.id])
+        XCTAssertEqual(reopened.playlists.flatMap(\.episodes), [episode])
+    }
+
+    @MainActor
     func testPodcastMembershipAndFrequentlyPlayedPlaylistsSurviveReload() throws {
         let file = temporaryFile()
         defer { try? FileManager.default.removeItem(at: file.deletingLastPathComponent()) }
