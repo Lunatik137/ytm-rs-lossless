@@ -28,9 +28,12 @@ struct SpotifyPodcastEpisode: Codable, Identifiable, Hashable {
     var videoArtwork: String?
     var videoPreview = false
     var videoAvailable: Bool?
+    var audioPreviewURL: URL?
 
     var hasVideo: Bool { videoPreview || videoAvailable == true }
     var shortVideoURL: URL? { videoPreview ? previewURL : nil }
+    var needsEmbeddedPreview: Bool { hasVideo && shortVideoURL == nil }
+    static let feedPreviewLimitMs = 30_000
     var url: URL { URL(string: "https://open.spotify.com/episode/\(id)")! }
     var embedURL: URL { URL(string: "https://open.spotify.com/embed/episode/\(id)")! }
     var videoEmbedURL: URL { URL(string: "https://open.spotify.com/embed/episode/\(id)/video")! }
@@ -111,6 +114,15 @@ struct SpotifyPodcastSection: Codable, Identifiable, Equatable {
     let episodeIDs: [String]
 }
 
+enum PodcastShortSwipe {
+    static func step(vertical: CGFloat, horizontal: CGFloat, projected: CGFloat, height: CGFloat) -> Int {
+        guard height > 0, abs(vertical) > abs(horizontal), abs(vertical) >= 10 else { return 0 }
+        let flick = projected * vertical > 0 && abs(projected) >= height * 0.30
+        guard abs(vertical) >= height * 0.24 || flick else { return 0 }
+        return vertical < 0 ? 1 : -1
+    }
+}
+
 enum PodcastFeedFocus {
     static func scrollAnchor(in frames: [String: CGRect], viewportHeight: CGFloat) -> String? {
         frames.filter { _, frame in frame.maxY > 0 && frame.minY < viewportHeight }
@@ -119,7 +131,11 @@ enum PodcastFeedFocus {
             }?.key
     }
 
-    static func episode(in frames: [String: CGRect], viewportHeight: CGFloat) -> String? {
+    static func episode(in frames: [String: CGRect], viewportHeight: CGFloat, manualID: String? = nil) -> String? {
+        if let manualID, let frame = frames[manualID], viewportHeight > 0,
+           frame.height > 0, frame.maxY > 0, frame.minY < viewportHeight {
+            return manualID
+        }
         let center = viewportHeight / 2
         return frames.filter { _, frame in
             let height = min(frame.height, viewportHeight)
@@ -133,11 +149,30 @@ enum PodcastFeedFocus {
     }
 }
 
+struct PodcastPlaybackSnapshot {
+    let position: Double
+    let duration: Double
+    let playing: Bool
+    let ready: Bool
+
+    var fraction: Double {
+        guard duration.isFinite, duration > 0, position.isFinite else { return 0 }
+        return min(1, max(0, position / duration))
+    }
+
+    func seekTarget(_ seconds: Double) -> Double? {
+        guard ready, seconds.isFinite, duration.isFinite, duration > 0 else { return nil }
+        return min(duration, max(0, seconds))
+    }
+}
+
 struct PodcastPlaybackProgress: Equatable {
     let positionMs: Int
     let durationMs: Int
     let paused: Bool
     let buffering: Bool
+
+    var showsPausedVideo: Bool { paused && !buffering && durationMs > 0 }
 
     func finishedEpisode(expectedDurationMs: Int, previous: Self?) -> Bool {
         guard durationMs > 0, !buffering,
@@ -168,6 +203,7 @@ struct SpotifyPodcastListeningEntry: Codable, Identifiable {
         var snapshot = episode
         snapshot.videoAvailable = episode.hasVideo
         snapshot.previewURL = nil
+        snapshot.audioPreviewURL = nil
         snapshot.videoPreview = false
         let entry = Self(episode: snapshot, positionMs: position, durationMs: progress.durationMs)
         return [entry] + entries.lazy.filter { $0.id != episode.id }.prefix(23)
@@ -229,13 +265,15 @@ enum SpotifyPodcastPayload {
                 || ratings.contains { JsonSafe.string($0) == "EXPLICIT" })
         let preview = JsonSafe.dict(data["preview"])
         let mediaPreview = JsonSafe.dict(data["mediaPreview"])
-        let video = ArtworkURL.remote(
-            JsonSafe.string(JsonSafe.dict(preview?["video"])?["url"])
-            ?? JsonSafe.string(JsonSafe.dict(data["videoPreview"])?["url"])
-            ?? JsonSafe.string(JsonSafe.dict(mediaPreview?["video"])?["url"])
-        )
-        let audio = ArtworkURL.remote(JsonSafe.string(JsonSafe.dict(preview?["audio"])?["url"])
-                                     ?? JsonSafe.string(data["audio_preview_url"]))
+        func previewLink(_ fields: [Any?]) -> URL? {
+            for field in fields {
+                let raw = JsonSafe.string(JsonSafe.dict(field)?["url"]) ?? JsonSafe.string(field)
+                if let url = ArtworkURL.remote(raw) { return url }
+            }
+            return nil
+        }
+        let video = previewLink([preview?["video"], data["videoPreview"], mediaPreview?["video"], data["video_preview_url"]])
+        let audio = previewLink([preview?["audio"], data["audio_preview_url"], data["audioPreview"], mediaPreview?["audio"]])
         let thumbnail = JsonSafe.dict(JsonSafe.dict(data["videoPreviewThumbnail"])?["imagePreview"])
         let videoArtwork = JsonSafe.dictArray(JsonSafe.dict(thumbnail?["data"])?["sources"]).last
             .flatMap { ArtworkURL.remote(JsonSafe.string($0["url"]))?.absoluteString }
@@ -244,7 +282,7 @@ enum SpotifyPodcastPayload {
                                      artwork: artwork(data) ?? parent?.artwork, durationMs: duration,
                                      releaseDate: String(date.prefix(10)), explicit: explicit, show: parent,
                                      previewURL: video ?? audio, videoArtwork: videoArtwork, videoPreview: video != nil,
-                                     videoAvailable: mediaTypes?.contains("VIDEO"))
+                                     videoAvailable: mediaTypes?.contains("VIDEO"), audioPreviewURL: video == nil ? nil : audio)
     }
 
     static func home(_ response: [String: Any]) throws -> SpotifyPodcastFeed {

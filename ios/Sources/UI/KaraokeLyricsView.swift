@@ -66,40 +66,55 @@ struct WordFlowLayout: Layout {
 
 struct KaraokeLyricsView: View {
     @ObservedObject var store: PlayerStore
+    struct Transcript {
+        let lyrics: LyricsResponse
+        let positionMs: Int64
+        let accent: Color
+        let seek: (Double) -> Void
+    }
+
+    var transcript: Transcript?
     var compact = false
     var followsPlayback = true
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var userScrolledAway: Bool = false
     @State private var adjustingOffset = false
-    @State private var romanizedLines: [String: String] = [:]
+
+    private var accent: Color { transcript?.accent ?? store.accentColor }
 
     var body: some View {
-        PlaybackTimeView(clock: store.playbackClock, active: followsPlayback && store.nowPlayingOpen) { time in
-            lyricsContent(positionMs: time.positionMs)
+        if let transcript {
+            lyricsContent(positionMs: transcript.positionMs)
+        } else {
+            PlaybackTimeView(clock: store.playbackClock, active: followsPlayback && store.nowPlayingOpen) { time in
+                lyricsContent(positionMs: time.positionMs)
+            }
         }
     }
 
     private func lyricsContent(positionMs: Int64) -> some View {
-        let lyrics = store.lyrics
+        let lyrics = transcript?.lyrics ?? store.lyrics
         let settings = store.settings
         let effectivePosMs = max(positionMs + Int64(settings.lyricsOffsetMs), 0)
 
         return VStack(spacing: 0) {
-            if !compact {
+            if !compact && transcript == nil {
                 header(lyrics)
             }
 
             if lyrics.lines.isEmpty {
                 plainLyrics(lyrics, settings: settings)
             } else {
-                let activeIdx = lyrics.activeLineIndex(at: effectivePosMs) ?? -1
+                let index = lyrics.activeLineIndex(at: effectivePosMs) ?? -1
+                let activeIdx = transcript != nil && index >= 0 && effectivePosMs >= lyrics.lines[index].endMs ? -1 : index
                 let scrollAnchor = compact ? UnitPoint(x: 0.5, y: 0.12) : .center
                 ScrollViewReader { proxy in
                     ZStack(alignment: .bottom) {
                         ScrollView(showsIndicators: false) {
                             LazyVStack(alignment: settings.lyricsCentered ? .center : .leading, spacing: 14) {
                                 Color.clear.frame(height: compact ? 4 : 56)
-                                ForEach(Array(lyrics.lines.enumerated()), id: \.offset) { idx, line in
+                                ForEach(lyrics.lines.indices, id: \.self) { idx in
+                                    let line = lyrics.lines[idx]
                                     lyricLineView(
                                         line: line,
                                         idx: idx,
@@ -112,7 +127,8 @@ struct KaraokeLyricsView: View {
                                     .contentShape(Rectangle())
                                     .onTapGesture {
                                         userScrolledAway = false
-                                        store.seekToMs(line.startMs)
+                                        if let transcript { transcript.seek(Double(line.startMs) / 1_000) }
+                                        else { store.seekToMs(line.startMs) }
                                     }
                                 }
                                 Color.clear.frame(height: compact ? 164 : 110)
@@ -140,7 +156,7 @@ struct KaraokeLyricsView: View {
                             }
                         }
                         .onAppear {
-                            if compact { proxy.scrollTo(max(activeIdx, 0), anchor: scrollAnchor) }
+                            if compact || transcript != nil { proxy.scrollTo(max(activeIdx, 0), anchor: scrollAnchor) }
                         }
                         .onChange(of: followsPlayback) { active in
                             if active && !userScrolledAway {
@@ -174,7 +190,7 @@ struct KaraokeLyricsView: View {
                                     .foregroundColor(.white)
                                     .padding(.horizontal, 14)
                                     .padding(.vertical, 8)
-                                    .background(Capsule().fill(store.accentColor.opacity(0.94)))
+                                    .background(Capsule().fill(accent.opacity(0.94)))
                                     .shadow(color: .black.opacity(0.45), radius: 8, y: 4)
                             }
                             .padding(.bottom, 12)
@@ -196,18 +212,6 @@ struct KaraokeLyricsView: View {
             catch { return }
             adjustingOffset = false
         }
-        .task(id: settings.lyricsRomanized ? lyrics.lines.map(\.text) : []) {
-            var lines: [String: String] = [:]
-            if settings.lyricsRomanized {
-                for text in Set(lyrics.lines.map(\.text)) {
-                    if let romanized = text.applyingTransform(.toLatin, reverse: false),
-                       romanized != text {
-                        lines[text] = romanized
-                    }
-                }
-            }
-            romanizedLines = lines
-        }
     }
 
     private func header(_ lyrics: LyricsResponse) -> some View {
@@ -219,7 +223,7 @@ struct KaraokeLyricsView: View {
             Spacer()
             if store.translatingLyrics {
                 HStack(spacing: 6) {
-                    ProgressView().tint(store.accentColor).scaleEffect(0.75)
+                    ProgressView().tint(accent).scaleEffect(0.75)
                     Text("Đang dịch…")
                         .font(.system(size: 12))
                         .foregroundColor(AppColors.textSecondary)
@@ -283,7 +287,7 @@ struct KaraokeLyricsView: View {
                     posMs: effectivePosMs,
                     startMs: line.startMs,
                     endMs: line.endMs,
-                    accent: store.accentColor,
+                    accent: accent,
                     centered: settings.lyricsCentered
                 )
             } else {
@@ -315,13 +319,21 @@ struct KaraokeLyricsView: View {
             let textAlign: TextAlignment = settings.lyricsCentered ? .center : .leading
 
             VStack(alignment: settings.lyricsCentered ? .center : .leading, spacing: 4) {
-                if isActive || isJustPast {
+                if transcript != nil && line.words.isEmpty {
+                    Text(line.text)
+                        .font(.system(size: 21 * CGFloat(settings.lyricsTextScale),
+                                      weight: settings.lyricsBold ? .bold : .semibold))
+                        .multilineTextAlignment(textAlign)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .foregroundColor(.white.opacity(isActive ? 1 : (activeIdx > idx ? 0.52 : 0.65)))
+                        .shadow(color: isActive && settings.lyricsGlow ? accent.opacity(0.55) : .clear, radius: 6)
+                } else if isActive || isJustPast {
                     ActiveKaraokeWordsView(
                         line: line,
                         effectivePosMs: effectivePosMs,
                         isActive: isActive,
                         isWordSynced: isWordSynced,
-                        accent: store.accentColor,
+                        accent: accent,
                         settings: settings
                     )
                 } else {
@@ -332,13 +344,14 @@ struct KaraokeLyricsView: View {
                     )
                 }
 
-                if settings.lyricsRomanized, let romanized = romanizedLines[line.text] {
-                    Text(romanized)
+                if settings.lyricsRomanized {
+                    RomanizedLyric(text: line.text)
+                        .equatable()
                         .font(.system(size: 13.5 * CGFloat(settings.lyricsTextScale)))
                         .foregroundColor(.white.opacity(isActive ? 0.78 : 0.45))
                         .multilineTextAlignment(textAlign)
                 }
-                if let tr = line.translation, !tr.isEmpty {
+                if settings.lyricsTranslateLang != "off", let tr = line.translation, !tr.isEmpty {
                     Text(tr)
                         .font(.system(size: 13.5 * CGFloat(settings.lyricsTextScale)))
                         .foregroundColor(.white.opacity(isActive ? 0.78 : 0.45))
@@ -355,111 +368,89 @@ struct KaraokeLyricsView: View {
 
     private var lyricsControlStrip: some View {
         ViewThatFits(in: .horizontal) {
-            HStack(spacing: 10) {
-                lyricsOptions.fixedSize(horizontal: true, vertical: false)
-                Spacer(minLength: 0)
-                lyricsOffsetControl
-            }
-            VStack(alignment: .trailing, spacing: 8) {
-                lyricsOptions.frame(maxWidth: .infinity, alignment: .leading)
-                lyricsOffsetControl
+            controls(dense: false)
+            controls(dense: true)
+            ScrollView(.horizontal, showsIndicators: false) {
+                controls(dense: true).fixedSize(horizontal: true, vertical: false)
             }
         }
     }
 
-    private var lyricsOptions: some View {
-        let s = store.settings
-        return HStack(spacing: 8) {
+    private func controls(dense: Bool) -> some View {
+        let settings = store.settings
+        let offset = settings.lyricsOffsetMs
+        let value = String(format: "%.2fs", Double(offset) / 1000)
+        let translated = settings.lyricsTranslateLang == "vi"
+        return HStack(spacing: dense ? 4 : 7) {
             Button {
                 store.updateSettings { $0.lyricsRomanized.toggle() }
             } label: {
                 Image(systemName: "character.book.closed")
-                    .foregroundStyle(s.lyricsRomanized ? store.accentColor : Color.white)
-                    .frame(minWidth: 28, minHeight: 44)
+                    .foregroundStyle(settings.lyricsRomanized ? accent : Color.white)
+                    .frame(width: dense ? 28 : 34, height: 44)
+                    .contentShape(Rectangle())
             }
-            .accessibilityLabel("Phiên âm lời bài hát")
-            .accessibilityAddTraits(s.lyricsRomanized ? .isSelected : [])
-            Button {
-                let next = s.lyricsTranslateLang == "vi" ? "off" : "vi"
-                store.updateSettings { $0.lyricsTranslateLang = next }
-            } label: {
-                Text(s.lyricsTranslateLang == "vi" ? "Dịch: VI" : "Dịch")
-                    .font(.system(size: 12, weight: .semibold))
-                    .lineLimit(1)
-                    .foregroundColor(s.lyricsTranslateLang != "off" ? .white : AppColors.textSecondary)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 6)
-                    .background(Capsule().fill(s.lyricsTranslateLang != "off" ? store.accentColor.opacity(0.32) : Color.white.opacity(0.08)))
+            .accessibilityLabel("Phiên âm")
+            .accessibilityAddTraits(settings.lyricsRomanized ? .isSelected : [])
+            option(translated && !dense ? "Dịch: VI" : "Dịch", active: translated, dense: dense) {
+                store.updateSettings { $0.lyricsTranslateLang = translated ? "off" : "vi" }
             }
-
-            Button {
+            option("Glow", active: settings.lyricsGlow, dense: dense) {
                 store.updateSettings { $0.lyricsGlow.toggle() }
-            } label: {
-                Text("Glow")
-                    .font(.system(size: 12, weight: .semibold))
-                    .lineLimit(1)
-                    .foregroundColor(s.lyricsGlow ? .white : AppColors.textSecondary)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 6)
-                    .background(Capsule().fill(s.lyricsGlow ? store.accentColor.opacity(0.32) : Color.white.opacity(0.08)))
             }
-
-            Button {
+            option("Mờ sâu", active: settings.lyricsBlurDistant, dense: dense) {
                 store.updateSettings { $0.lyricsBlurDistant.toggle() }
-            } label: {
-                Text("Mờ sâu")
-                    .font(.system(size: 12, weight: .semibold))
-                    .lineLimit(1)
-                    .foregroundColor(s.lyricsBlurDistant ? .white : AppColors.textSecondary)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 6)
-                    .background(Capsule().fill(s.lyricsBlurDistant ? store.accentColor.opacity(0.32) : Color.white.opacity(0.08)))
             }
-
+            Spacer(minLength: 0)
+            HStack(spacing: 0) {
+                offsetButton("minus", label: "Giảm độ lệch", step: -200, dense: dense)
+                    .disabled(offset <= -2_000)
+                ZStack {
+                    Text("-2.00s").hidden().accessibilityHidden(true)
+                    Text(value).accessibilityLabel("Độ lệch").accessibilityValue(value)
+                }
+                .font(.system(size: dense ? 12 : 13, weight: .semibold, design: .monospaced))
+                .transaction { $0.animation = nil }
+                offsetButton("plus", label: "Tăng độ lệch", step: 200, dense: dense)
+                    .disabled(offset >= 2_000)
+            }
+            .fixedSize(horizontal: true, vertical: false)
+            .foregroundStyle(.white)
+            .background(.white.opacity(0.09), in: RoundedRectangle(cornerRadius: 10))
         }
+        .lineLimit(1)
         .buttonStyle(.plain)
     }
 
-    private var lyricsOffsetControl: some View {
-        let offset = store.settings.lyricsOffsetMs
-        let value = String(format: "%.2fs", Double(offset) / 1000)
-        return HStack(spacing: 2) {
-            offsetButton("minus", label: "Giảm độ lệch lời bài hát", step: -200)
-                .disabled(offset <= -2_000)
-            ZStack {
-                Text("-2.00s").hidden().accessibilityHidden(true)
-                Text(value)
-                    .lineLimit(1)
-                    .accessibilityLabel("Độ lệch lời bài hát")
-                    .accessibilityValue(value)
-            }
-            .font(.system(.subheadline, design: .monospaced, weight: .semibold))
-            .fixedSize(horizontal: true, vertical: false)
-            .transaction { $0.animation = nil }
-            offsetButton("plus", label: "Tăng độ lệch lời bài hát", step: 200)
-                .disabled(offset >= 2_000)
+    private func option(_ label: String, active: Bool, dense: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(label)
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundColor(active ? .white : AppColors.textSecondary)
+                .padding(.horizontal, dense ? 6 : 9)
+                .padding(.vertical, 6)
+                .background(Capsule().fill(active ? accent.opacity(0.32) : Color.white.opacity(0.08)))
+                .frame(minHeight: 44)
+                .fixedSize(horizontal: true, vertical: false)
+                .contentShape(Rectangle())
         }
-        .padding(2)
-        .foregroundStyle(.white)
-        .background(.white.opacity(0.09), in: RoundedRectangle(cornerRadius: 10))
-        .fixedSize(horizontal: true, vertical: false)
+        .accessibilityAddTraits(active ? .isSelected : [])
     }
 
-    private func offsetButton(_ symbol: String, label: String, step: Int) -> some View {
+    private func offsetButton(_ symbol: String, label: String, step: Int, dense: Bool) -> some View {
         Button {
             var transaction = Transaction(animation: nil)
             transaction.disablesAnimations = true
             withTransaction(transaction) {
                 adjustingOffset = true
-                store.updateSettings { $0.lyricsOffsetMs += step }
+                store.updateSettings { $0.lyricsOffsetMs = min(2000, max(-2000, $0.lyricsOffsetMs + step)) }
             }
         } label: {
             Image(systemName: symbol)
-                .font(.system(size: 17, weight: .semibold))
-                .frame(width: 44, height: 44)
+                .font(.system(size: 15, weight: .semibold))
+                .frame(width: dense ? 32 : 40, height: 44)
                 .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
         .accessibilityLabel(label)
     }
 
@@ -468,6 +459,16 @@ struct KaraokeLyricsView: View {
         return "Lời bài hát · \(src)"
     }
 
+}
+
+private struct RomanizedLyric: View, Equatable {
+    let text: String
+
+    var body: some View {
+        if let romanized = text.applyingTransform(.toLatin, reverse: false), romanized != text {
+            Text(romanized)
+        }
+    }
 }
 
 private func buildInlineDisplayWords(_ line: LyricLine) -> [(word: LyricWord, shown: String)] {

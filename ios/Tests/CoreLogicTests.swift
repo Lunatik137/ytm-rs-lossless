@@ -1,8 +1,28 @@
 import XCTest
+import AVFoundation
 import Combine
 @testable import YtmRsLossless
 
 final class CoreLogicTests: XCTestCase {
+    @MainActor
+    func testRepeatedTabSwitchesOnlyPublishChangesAndKeepOneEntryPerTab() {
+        let navigation = MainNavigation()
+        var changes = 0
+        let subscription = navigation.$selected.dropFirst().sink { _ in changes += 1 }
+        for _ in 0..<100 {
+            for tab in MainTab.allCases {
+                navigation.select(tab)
+                navigation.select(tab)
+            }
+        }
+        XCTAssertEqual(changes, MainTab.allCases.count * 100 - 1)
+        XCTAssertEqual(navigation.visited, Set(MainTab.allCases))
+        navigation.resetForPlatformChange()
+        XCTAssertEqual(navigation.visited, [.SETTINGS])
+        XCTAssertEqual(navigation.selected, .SETTINGS)
+        subscription.cancel()
+    }
+
     func testQueueReorderingPreservesThePlayingTrackAcrossItsOriginalPosition() {
         XCTAssertEqual(PlayerStore.playingIndexAfterMove(3, from: 1, to: 5), 2)
         XCTAssertEqual(PlayerStore.playingIndexAfterMove(3, from: 5, to: 1), 4)
@@ -528,18 +548,78 @@ final class CoreLogicTests: XCTestCase {
         }
     }
 
+    @MainActor
+    func testPlayerEndsAndRestartsAtTheSameBoundaryForThreePasses() async throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".caf")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let format = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: 44_100, channels: 1))
+        let silence = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 176_400))
+        silence.frameLength = silence.frameCapacity
+        silence.floatChannelData?[0].update(repeating: 0, count: Int(silence.frameLength))
+        do {
+            let file = try AVAudioFile(forWriting: url, settings: format.settings)
+            try file.write(from: silence)
+        }
+
+        let engine = AudioPlayerEngine()
+        defer { engine.stopImmediately(clearNowPlaying: true) }
+        let finished = expectation(description: "Three one-second passes")
+        var passes = 0
+        engine.onEnded = { [weak engine] in
+            guard let engine else { return }
+            XCTAssertEqual(Double(engine.currentPositionMs), 1000, accuracy: 100)
+            passes += 1
+            if passes < 3 {
+                engine.restartFromBeginning {}
+            } else {
+                finished.fulfill()
+            }
+        }
+        engine.loadAndPlay(url: url, seekToMs: 0, speed: 1, normalizeVolume: false, isHls: false,
+                           expectedDurationMs: 1000, track: TrackItem(id: "repeat-fixture"))
+        await fulfillment(of: [finished], timeout: 10)
+        XCTAssertEqual(passes, 3)
+    }
+
+    func testPlaybackDurationClampsRepeatedTimelineAndRestoredPosition() {
+        let duration = PlaybackDuration.youtube(approxMs: 574_000, lengthSeconds: 191, fallbackMs: 0)
+        XCTAssertEqual(duration, 191_000)
+        for reported: Int64 in [191_000, 382_000, 574_000, 764_000] {
+            XCTAssertEqual(PlaybackDuration.resolve(reportedMs: reported, expectedMs: duration), duration)
+        }
+        XCTAssertEqual(PlaybackDuration.resumePosition(405_000, durationMs: duration), 0)
+        XCTAssertEqual(PlaybackDuration.resumePosition(duration, durationMs: duration), 0)
+        XCTAssertEqual(PlaybackDuration.resumePosition(83_000, durationMs: duration), 83_000)
+        XCTAssertEqual(PlaybackDuration.resumePosition(83_000, durationMs: 0), 83_000)
+    }
+
+    func testPlaybackDurationClampsYouTubeEstimatesButPreservesConfirmedLongMixes() {
+        XCTAssertEqual(PlaybackDuration.youtube(approxMs: 382_000, lengthSeconds: nil, fallbackMs: 191_000), 191_000)
+        XCTAssertEqual(PlaybackDuration.youtube(approxMs: 191_420, lengthSeconds: 191, fallbackMs: 0), 191_420)
+        XCTAssertEqual(PlaybackDuration.youtube(approxMs: 574_000, lengthSeconds: 574, fallbackMs: 191_000), 574_000)
+        XCTAssertEqual(PlaybackDuration.youtube(approxMs: nil, lengthSeconds: 3600, fallbackMs: 0), 3_600_000)
+        XCTAssertEqual(PlaybackDuration.youtube(approxMs: nil, lengthSeconds: .max, fallbackMs: 0), 0)
+    }
+
     func testPlaybackDurationClampsDoubledFragmentedMp4Duration() {
         // 3:19 track (199s) reported as 6:38 (398s) by AVPlayer on YouTube fMP4 itag 140
-        XCTAssertEqual(PlaybackDuration.resolve(reportedMs: 398_000, expectedMs: 199_000, positionMs: 7_000), 199_000)
+        XCTAssertEqual(PlaybackDuration.resolve(reportedMs: 398_000, expectedMs: 199_000), 199_000)
         // Short 10s track doubled to 20s
-        XCTAssertEqual(PlaybackDuration.resolve(reportedMs: 20_000, expectedMs: 10_000, positionMs: 1_000), 10_000)
+        XCTAssertEqual(PlaybackDuration.resolve(reportedMs: 20_000, expectedMs: 10_000), 10_000)
         // Normal slight variance (e.g. FLAC master 4s longer than metadata) keeps reported duration
-        XCTAssertEqual(PlaybackDuration.resolve(reportedMs: 203_000, expectedMs: 199_000, positionMs: 10_000), 203_000)
-        // If playback actually advances past expected duration, allow the real stream length
-        XCTAssertEqual(PlaybackDuration.resolve(reportedMs: 398_000, expectedMs: 199_000, positionMs: 205_000), 398_000)
+        XCTAssertEqual(PlaybackDuration.resolve(reportedMs: 203_000, expectedMs: 199_000), 203_000)
         // Missing reported or expected durations fall back cleanly
         XCTAssertEqual(PlaybackDuration.resolve(reportedMs: 0, expectedMs: 199_000), 199_000)
         XCTAssertEqual(PlaybackDuration.resolve(reportedMs: 210_000, expectedMs: 0), 210_000)
+    }
+
+    func testSpotifyHomeShelfPodcastPhrasesTranslateBeforeDynamicPrefixes() {
+        for label in ["Similar to your listening", "Tương tự your listening", "More like your listening history", "Similar to your listening history"] {
+            XCTAssertEqual(SpotifyEngine.localizeHomeTitle(label), "Tương tự nội dung bạn đã nghe")
+        }
+        XCTAssertEqual(SpotifyEngine.localizeHomeTitle("Popular with listeners of Monsieur Tuna"),
+                       "Phổ biến với người nghe Monsieur Tuna")
+        XCTAssertEqual(SpotifyEngine.localizeHomeTitle("Similar to Your Favorite Show"), "Tương tự Your Favorite Show")
     }
 
     func testSpotifyHomeShelfMergingAndVietnameseLocalization() {

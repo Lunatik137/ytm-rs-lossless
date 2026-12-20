@@ -86,13 +86,14 @@ struct SpotifyPodcastShorts: View {
     @AppStorage("podcastShortsAutoAdvance") private var autoAdvance = false
     @State private var index: Int
     @State private var choosingPlaylist = false
+    @State private var openPlaylistAfterActions = false
     @State private var showingEpisodeActions = false
     @State private var followError: String?
     @State private var muted = false
     @State private var activePlayer: AVPlayer?
     @State private var embedProgress: PodcastPlaybackProgress?
     @State private var dragOffset: CGFloat = 0
-    @State private var transitionOffset: CGFloat = 0
+    @State private var pageID: Int?
 
     init(store: PlayerStore, selection: PodcastShortsSelection, onNavigate: ((Destination) -> Void)? = nil) {
         self.store = store
@@ -100,6 +101,7 @@ struct SpotifyPodcastShorts: View {
         self.onNavigate = onNavigate
         _podcasts = ObservedObject(wrappedValue: store.spotifyPodcasts)
         _index = State(initialValue: selection.startingIndex)
+        _pageID = State(initialValue: selection.startingIndex)
     }
 
     var body: some View {
@@ -112,53 +114,52 @@ struct SpotifyPodcastShorts: View {
                     : geometry.size.height * 0.49
                 let centerOffset = (geometry.safeAreaInsets.bottom - geometry.safeAreaInsets.top) / 2
                 let pageHeight = max(geometry.size.height, 1)
-                let combinedOffset = dragOffset + transitionOffset
-                let dragRatio = min(abs(combinedOffset) / pageHeight, 1)
-                let dragScale = reduceMotion ? 1.0 : (1.0 - dragRatio * 0.06)
-                let dragRadius: CGFloat = reduceMotion ? 0 : (dragRatio * 18)
-                let neighborIndex: Int? = combinedOffset < -2
-                    ? (selection.episodes.indices.contains(index + 1) ? index + 1 : nil)
-                    : (combinedOffset > 2 ? (selection.episodes.indices.contains(index - 1) ? index - 1 : nil) : nil)
-
-                ZStack {
-                    if !scrolls, let neighborIndex {
-                        let neighbor = selection.episodes[neighborIndex]
-                        let neighborBaseY: CGFloat = neighborIndex > index ? pageHeight : -pageHeight
-                        let neighborScale = reduceMotion ? 1.0 : (0.94 + dragRatio * 0.06)
-                        neighborPreview(neighbor, chromeWidth: chromeWidth, stageHeight: stageHeight,
-                                        centerOffset: centerOffset)
-                            .scaleEffect(neighborScale)
-                            .opacity(0.65 + dragRatio * 0.35)
-                            .offset(y: neighborBaseY + combinedOffset)
-                            .allowsHitTesting(false)
-                    }
-
-                    Group {
-                        if scrolls {
-                            ScrollView { content(episode, chromeWidth: chromeWidth, stageHeight: stageHeight,
-                                                 scrolls: true, centerOffset: centerOffset) }
-                        } else {
-                            content(episode, chromeWidth: chromeWidth, stageHeight: stageHeight,
-                                    scrolls: false, centerOffset: centerOffset)
-                                .scaleEffect(dragScale)
-                                .clipShape(RoundedRectangle(cornerRadius: dragRadius))
-                                .offset(y: combinedOffset)
+                Group {
+                    if scrolls {
+                        ScrollView { content(episode, chromeWidth: chromeWidth, stageHeight: stageHeight,
+                                             scrolls: true, centerOffset: centerOffset) }
+                    } else if #available(iOS 17.0, *) {
+                        ScrollView(.vertical) {
+                            LazyVStack(spacing: 0) {
+                                ForEach(selection.episodes.indices, id: \.self) { page in
+                                    shortPage(page, chromeWidth: chromeWidth, stageHeight: stageHeight,
+                                              centerOffset: centerOffset)
+                                        .frame(width: geometry.size.width, height: pageHeight)
+                                        .id(page)
+                                }
+                            }
+                            .scrollTargetLayout()
                         }
+                        .scrollIndicators(.hidden)
+                        .scrollTargetBehavior(.paging)
+                        .scrollPosition(id: $pageID, anchor: .center)
+                        .onChange(of: pageID) { _, page in
+                            guard let page, page != index, selection.episodes.indices.contains(page) else { return }
+                            activate(page)
+                        }
+                    } else {
+                        ZStack {
+                            ForEach(max(0, index - 1)..<min(selection.episodes.count, index + 2), id: \.self) { page in
+                                shortPage(page, chromeWidth: chromeWidth, stageHeight: stageHeight,
+                                          centerOffset: centerOffset)
+                                    .offset(y: CGFloat(page - index) * pageHeight + dragOffset)
+                            }
+                        }
+                        .clipped()
+                        .contentShape(Rectangle())
+                        .simultaneousGesture(verticalSwipe(pageHeight: pageHeight))
                     }
                 }
-                .contentShape(Rectangle())
-                .simultaneousGesture(verticalSwipe(pageHeight: pageHeight), including: scrolls ? .none : .all)
-                .sheet(isPresented: $showingEpisodeActions) {
+                .sheet(isPresented: $showingEpisodeActions, onDismiss: {
+                    if openPlaylistAfterActions {
+                        openPlaylistAfterActions = false
+                        choosingPlaylist = true
+                    }
+                }) {
                     episodeActionsSheet(episode)
                 }
-                .overlay {
-                    if choosingPlaylist {
-                        let close = { choosingPlaylist = false }
-                        PlaylistTray(close: close) {
-                            PlaylistEditorSheet(store: store, library: store.spotifyPersonalLibrary, episode: episode, onClose: close)
-                        }
-                        .id(episode.id)
-                    }
+                .sheet(isPresented: $choosingPlaylist) {
+                    PodcastSaveSheet(store: store, episode: episode)
                 }
             } else {
                 VStack(spacing: 16) {
@@ -177,35 +178,37 @@ struct SpotifyPodcastShorts: View {
         .accessibilityAction(named: Text("Video trước")) { move(by: -1) }
     }
 
+    @ViewBuilder
+    private func shortPage(_ page: Int, chromeWidth: CGFloat, stageHeight: CGFloat, centerOffset: CGFloat) -> some View {
+        let episode = selection.episodes[page]
+        if page == index {
+            content(episode, chromeWidth: chromeWidth, stageHeight: stageHeight,
+                    scrolls: false, centerOffset: centerOffset)
+        } else {
+            neighborPreview(episode, chromeWidth: chromeWidth, stageHeight: stageHeight,
+                            centerOffset: centerOffset)
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+        }
+    }
+
+    private var snapAnimation: Animation? {
+        reduceMotion ? nil : .timingCurve(0.2, 0.8, 0.25, 1, duration: 0.27)
+    }
+
     private func verticalSwipe(pageHeight: CGFloat) -> some Gesture {
-        DragGesture(minimumDistance: 12)
+        DragGesture(minimumDistance: 10)
             .onChanged { value in
                 guard !choosingPlaylist, !showingEpisodeActions, followError == nil else { return }
                 let dy = value.translation.height
-                let dx = value.translation.width
-                guard abs(dy) > abs(dx) else { return }
-                let canAdvance = dy < 0 && selection.episodes.indices.contains(index + 1)
-                let canRetreat = dy > 0 && selection.episodes.indices.contains(index - 1)
-                dragOffset = (canAdvance || canRetreat) ? dy : dy * 0.24
+                guard abs(dy) > abs(value.translation.width) else { return }
+                let available = selection.episodes.indices.contains(index + (dy < 0 ? 1 : -1))
+                dragOffset = available ? min(pageHeight, max(-pageHeight, dy)) : dy * 0.18
             }
             .onEnded { value in
-                let dy = value.translation.height
-                let predicted = value.predictedEndTranslation.height
-                let step: Int
-                if (dy < -75 || predicted < -160), selection.episodes.indices.contains(index + 1) {
-                    step = 1
-                } else if (dy > 75 || predicted > 160), selection.episodes.indices.contains(index - 1) {
-                    step = -1
-                } else {
-                    step = 0
-                }
-                if step != 0 {
-                    move(by: step, pageHeight: pageHeight, fromDrag: true)
-                } else {
-                    withAnimation(reduceMotion ? nil : .interactiveSpring(response: 0.32, dampingFraction: 0.86)) {
-                        dragOffset = 0
-                    }
-                }
+                let step = PodcastShortSwipe.step(vertical: value.translation.height, horizontal: value.translation.width,
+                                                 projected: value.predictedEndTranslation.height, height: pageHeight)
+                move(by: step)
             }
     }
 
@@ -223,7 +226,14 @@ struct SpotifyPodcastShorts: View {
                 .ignoresSafeArea(.container, edges: .horizontal)
             VStack(spacing: 10) {
                 channelActions(episode)
-                episodeCard(episode)
+                VStack(spacing: 6) {
+                    episodeCard(episode)
+                    Capsule().fill(.white.opacity(0.25))
+                        .frame(height: 2)
+                        .frame(height: 14)
+                        .frame(height: PodcastShortProgress.barHeight, alignment: .top)
+                        .padding(.horizontal, 12)
+                }
             }
             .frame(width: chromeWidth)
         }
@@ -239,7 +249,7 @@ struct SpotifyPodcastShorts: View {
             header(episode.show?.title ?? episode.title).frame(width: chromeWidth)
             PodcastShortVideo(podcasts: podcasts, episode: episode, muted: $muted,
                               activePlayer: $activePlayer, embedProgress: $embedProgress,
-                              playingAllowed: scenePhase == .active && !choosingPlaylist && !showingEpisodeActions && followError == nil) { progress in
+                              playingAllowed: !choosingPlaylist && !showingEpisodeActions && followError == nil) { progress in
                 guard selection.episodes[index].id == episode.id,
                       autoAdvance, scenePhase == .active,
                       progress.finishedEpisode(expectedDurationMs: episode.durationMs, previous: nil) else { return }
@@ -413,10 +423,8 @@ struct SpotifyPodcastShorts: View {
                 openFullVideo(episode)
             }
             PlaylistActionRow(title: "Thêm vào danh sách phát", icon: "plus.circle") {
+                openPlaylistAfterActions = true
                 showingEpisodeActions = false
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
-                    choosingPlaylist = true
-                }
             }
             ForEach(store.spotifyPersonalLibrary.frequentPlaylists()) { playlist in
                 PlaylistActionRow(title: playlist.title, subtitle: playlist.contains(episode) ? "Đã thêm" : "Thêm nhanh",
@@ -488,27 +496,24 @@ struct SpotifyPodcastShorts: View {
         store.openPodcastEpisode(episode)
     }
 
-    private func move(by step: Int, pageHeight: CGFloat = 680, fromDrag: Bool = false) {
+    private func activate(_ page: Int) {
+        activePlayer?.pause()
+        activePlayer = nil
+        embedProgress = nil
+        index = page
+    }
+
+    private func move(by step: Int) {
         let next = index + step
-        guard !choosingPlaylist, !showingEpisodeActions, followError == nil, selection.episodes.indices.contains(next) else {
-            withAnimation(reduceMotion ? nil : .interactiveSpring(response: 0.3, dampingFraction: 0.86)) {
-                dragOffset = 0
-                transitionOffset = 0
-            }
+        guard step != 0, !choosingPlaylist, !showingEpisodeActions, followError == nil,
+              selection.episodes.indices.contains(next) else {
+            withAnimation(snapAnimation) { dragOffset = 0 }
             return
         }
-        UIImpactFeedbackGenerator(style: .light).impactOccurred()
-        let enterFrom: CGFloat = step > 0 ? (pageHeight + dragOffset) : (-pageHeight + dragOffset)
-        dragOffset = 0
-        embedProgress = nil
-        index = next
-        if reduceMotion {
-            transitionOffset = 0
-        } else {
-            transitionOffset = fromDrag ? enterFrom : (step > 0 ? pageHeight * 0.35 : -pageHeight * 0.35)
-            withAnimation(.interactiveSpring(response: 0.36, dampingFraction: 0.86)) {
-                transitionOffset = 0
-            }
+        withAnimation(snapAnimation) {
+            dragOffset = 0
+            pageID = next
+            activate(next)
         }
     }
 }
@@ -542,9 +547,11 @@ private struct PodcastShortCenteredLayout: Layout {
 }
 
 private struct PodcastShortProgress: View {
+    static let barHeight: CGFloat = 38
     let player: AVPlayer?
     let embedProgress: PodcastPlaybackProgress?
     @GestureState private var showingTime = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         TimelineView(.periodic(from: .now, by: 0.25)) { _ in
@@ -557,37 +564,37 @@ private struct PodcastShortProgress: View {
             let total = duration > 0 ? podcastTime(duration) : "–:–"
 
             GeometryReader { geometry in
-                Capsule().fill(.white.opacity(0.17))
-                    .overlay(alignment: .leading) {
-                        Capsule().fill(.white)
-                            .frame(width: geometry.size.width * fraction)
+                let width = geometry.size.width * CGFloat(min(1, max(0, fraction)))
+                ZStack(alignment: .leading) {
+                    Capsule().fill(.white.opacity(0.25))
+                    Capsule().fill(.white).frame(width: width)
+                    if showingTime {
+                        Circle().fill(.white)
+                            .frame(width: 13, height: 13)
+                            .offset(x: width - 6.5)
                     }
+                }
+                .frame(height: showingTime ? 5 : 2)
+                .frame(height: 14)
             }
-            .frame(height: 2)
-            .frame(height: 38, alignment: .top)
-            .overlay(alignment: .top) {
+            .frame(height: Self.barHeight)
+            .overlay(alignment: .bottom) {
                 if showingTime {
-                    HStack {
-                        Text(elapsed)
-                        Spacer()
-                        Text(total)
-                    }
-                    .font(.caption.monospacedDigit())
-                    .padding(.top, 7)
-                    .accessibilityHidden(true)
-                    .allowsHitTesting(false)
+                    Text("\(elapsed)/\(total)")
+                        .font(.subheadline.monospacedDigit().weight(.semibold))
+                        .foregroundStyle(.white)
+                        .accessibilityHidden(true)
+                        .allowsHitTesting(false)
                 }
             }
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.13), value: showingTime)
             .accessibilityElement(children: .ignore)
             .accessibilityLabel("Tiến độ video")
             .accessibilityValue("\(elapsed) trên \(total)")
         }
         .contentShape(Rectangle())
-        .gesture(LongPressGesture(minimumDuration: 0.35, maximumDistance: 16)
-            .sequenced(before: DragGesture(minimumDistance: 0))
-            .updating($showingTime) { gesture, state, _ in
-                if case .second(true, _) = gesture { state = true }
-            })
+        .simultaneousGesture(DragGesture(minimumDistance: 0)
+            .updating($showingTime) { _, state, _ in state = true })
     }
 }
 
@@ -616,7 +623,7 @@ private struct PodcastShortVideo: View {
         Color.black
         .overlay {
             if let item {
-                PodcastVideoSurface(player: player, gravity: .resizeAspect)
+                PodcastVideoSurface(player: player, gravity: .resizeAspect, allowsPictureInPicture: playingAllowed)
                     .accessibilityHidden(true)
                     .onReceive(item.publisher(for: \.status).receive(on: DispatchQueue.main)) { status in
                         if status == .failed, self.item === item { fallbackToEmbedOrFail() }
@@ -635,8 +642,9 @@ private struct PodcastShortVideo: View {
             } else if useVideoEmbed {
                 ZStack {
                     SpotifyPodcastEmbed(episode: episode, preferVideo: true,
-                                        playingAllowed: playingAllowed, autoplayOnLoad: true,
-                                        controls: embedControls) { update in
+                                        playingAllowed: playingAllowed, autoplayOnLoad: true, allowsPictureInPicture: true,
+                                        muted: muted, controls: embedControls) { update in
+                        guard playbackPermitted else { return }
                         embedProgress = update
                         onEnd(update)
                     }
@@ -659,7 +667,9 @@ private struct PodcastShortVideo: View {
                     Button("Thử lại") { loadAttempt += 1 }.frame(minHeight: 44).foregroundStyle(.white)
                 }
             } else {
-                ProgressView().accessibilityLabel("Đang tải video")
+                AsyncArtworkView(urlString: episode.videoArtwork ?? episode.artwork ?? episode.show?.artwork,
+                                 cornerRadius: 0, fallbackIcon: "video")
+                    .overlay { ProgressView().tint(.white).accessibilityLabel("Đang tải video") }
             }
         }
         .overlay(alignment: .bottom) {
@@ -691,7 +701,6 @@ private struct PodcastShortVideo: View {
             player.pause()
             player.replaceCurrentItem(with: nil)
             if activePlayer === player { activePlayer = nil }
-            embedProgress = nil
             item = nil
             captionReceiver = nil
             caption = ""

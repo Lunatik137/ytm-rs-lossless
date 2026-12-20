@@ -3,6 +3,22 @@ import XCTest
 @testable import YtmRsLossless
 
 final class SpotifyPodcastCacheTests: XCTestCase {
+    func testScrollingKeepsVisibleFeedUntilRefreshAndNeverCrossesSessions() {
+        let session = UUID()
+        var snapshot = PodcastFeedSnapshot()
+        let first = SpotifyPodcastEpisode(id: "first", title: "First", description: "",
+                                         artwork: nil, durationMs: 500, releaseDate: "", explicit: false, show: nil)
+        let cached = SpotifyPodcastFeed(episodes: [first])
+        let fresh = SpotifyPodcastFeed(episodes: [first], fromHome: true)
+        snapshot.capture(nil, session: session)
+        XCTAssertFalse(snapshot.isPinned(to: session))
+        snapshot.capture(cached, session: session)
+        XCTAssertEqual(snapshot.displayed(fresh, session: session)?.fromHome, false)
+        XCTAssertNil(snapshot.displayed(nil, session: UUID()))
+        snapshot.capture(fresh, session: session)
+        XCTAssertEqual(snapshot.displayed(cached, session: session)?.fromHome, true)
+    }
+
     func testCacheKeepsPublicEpisodesWhenRefreshOnlyHasShows() throws {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: folder) }

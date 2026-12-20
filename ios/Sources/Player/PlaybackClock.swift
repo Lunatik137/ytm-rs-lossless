@@ -7,20 +7,31 @@ struct PlaybackTime: Equatable, Sendable {
 }
 
 enum PlaybackDuration {
+    static func youtube(approxMs: Int64?, lengthSeconds: Int64?, fallbackMs: Int64) -> Int64 {
+        let approx = max(approxMs ?? 0, 0)
+        guard let seconds = lengthSeconds, seconds > 0, seconds <= Int64.max / 1000 else {
+            return resolve(reportedMs: approx, expectedMs: fallbackMs)
+        }
+        let length = seconds * 1000
+        // Preserve subsecond timing only when both fields describe the same recording.
+        return approx > 0 && abs(approx - length) <= 2_000 ? approx : length
+    }
+
+    static func resumePosition(_ savedMs: Int64, durationMs: Int64) -> Int64 {
+        guard durationMs <= 0 || savedMs < durationMs else { return 0 }
+        return max(savedMs, 0)
+    }
+
     /// Guards against Apple AVPlayer inflating `AVPlayerItem.duration` (~2x) on fragmented MP4
     /// streams (such as YouTube Music adaptive `audio/mp4` itag 140/141/139).
-    static func resolve(reportedMs: Int64, expectedMs: Int64, positionMs: Int64 = 0) -> Int64 {
+    static func resolve(reportedMs: Int64, expectedMs: Int64) -> Int64 {
         guard reportedMs > 0 else { return max(expectedMs, 0) }
-        guard expectedMs > 0 else { return reportedMs }
-        if positionMs > expectedMs + 2_000 {
-            return max(reportedMs, positionMs)
-        }
-        let delta = reportedMs - expectedMs
-        let ratio = Double(reportedMs) / Double(expectedMs)
-        if delta >= 3_000 && ratio >= 1.45 {
-            return expectedMs
-        }
-        return reportedMs
+        return isInflated(reportedMs, relativeTo: expectedMs) ? expectedMs : reportedMs
+    }
+
+    static func isInflated(_ reportedMs: Int64, relativeTo expectedMs: Int64) -> Bool {
+        guard expectedMs > 0, reportedMs > expectedMs else { return false }
+        return reportedMs - expectedMs >= 3_000 && Double(reportedMs) / Double(expectedMs) >= 1.45
     }
 }
 

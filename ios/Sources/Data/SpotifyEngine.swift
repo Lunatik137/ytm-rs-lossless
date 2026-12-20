@@ -569,7 +569,27 @@ final class SpotifyEngine {
         guard !trimmed.isEmpty else { return "Nghe tiếp" }
         let lower = trimmed.lowercased()
 
+        switch lower.trimmingCharacters(in: CharacterSet(charactersIn: " :")) {
+        case "similar to your listening", "more like your listening", "tương tự your listening",
+             "similar to your listening history", "similar to your recent listening", "more like your listening history":
+            return "Tương tự nội dung bạn đã nghe"
+        case "based on your listening", "based on your listening history", "your listening":
+            return "Dựa trên nội dung bạn đã nghe"
+        case "similar to your interests", "more like your interests": return "Tương tự sở thích của bạn"
+        case "episodes you may like", "episodes you might enjoy", "episodes picked for you":
+            return "Các tập bạn có thể thích"
+        case "discover episodes for you", "explore episodes for you": return "Khám phá các tập dành cho bạn"
+        case "shows you might like", "podcasts you might like", "recommended podcasts":
+            return "Podcast bạn có thể thích"
+        case "popular with listeners like you": return "Phổ biến với người nghe có cùng sở thích"
+        case "video podcasts", "popular video podcasts": return "Podcast có video"
+        case "continue listening", "keep listening": return "Nghe tiếp"
+        case "new episodes from your shows": return "Tập mới từ chương trình bạn theo dõi"
+        default: break
+        }
         let prefixes: [(String, String)] = [
+            ("popular with listeners of ", "Phổ biến với người nghe "),
+            ("popular among listeners of ", "Phổ biến với người nghe "),
             ("more like ", "Tương tự "),
             ("similar to ", "Tương tự "),
             ("because you listened to ", "Vì bạn đã nghe "),
@@ -579,7 +599,6 @@ final class SpotifyEngine {
             ("best of ", "Tuyển tập "),
         ]
         for (prefix, viPrefix) in prefixes where lower.hasPrefix(prefix) {
-            if lower == "similar to your interests" { return "Tương tự sở thích của bạn" }
             let rest = trimmed.dropFirst(prefix.count).trimmingCharacters(in: .whitespacesAndNewlines)
             if !rest.isEmpty { return viPrefix + rest }
         }
@@ -589,7 +608,6 @@ final class SpotifyEngine {
         }
 
         switch lower {
-        case "similar to your interests": return "Tương tự sở thích của bạn"
         case "episodes you might like": return "Các tập bạn có thể thích"
         case "top podcasts", "top podcasts in vietnam", "vietnam's top podcasts": return "Podcast hàng đầu"
         case "trending podcasts": return "Podcast thịnh hành"

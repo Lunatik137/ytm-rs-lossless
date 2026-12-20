@@ -1,10 +1,48 @@
 import AVFoundation
+import Combine
 import Foundation
 import MediaPlayer
 import UIKit
 
 @MainActor
+final class PodcastRemoteSession: ObservableObject {
+    var setPlaying: ((Bool?) -> Void)?
+    var seek: ((Double) -> Void)?
+    var skip: ((Double) -> Void)?
+}
+
+@MainActor
 final class AudioPlayerEngine {
+    private weak var podcastRemote: PodcastRemoteSession?
+    private var podcastID: String?
+
+    func connectPodcastRemote(_ remote: PodcastRemoteSession, episode: SpotifyPodcastEpisode) {
+        guard podcastRemote !== remote else { return }
+        configureAudioSession()
+        artworkTask?.cancel()
+        podcastRemote = remote
+        podcastID = episode.id
+        lastNowPlayingTiming = nil
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = [
+            MPMediaItemPropertyTitle: episode.title,
+            MPMediaItemPropertyArtist: episode.show?.title ?? "Podcast",
+            MPMediaItemPropertyPlaybackDuration: Double(episode.durationMs) / 1_000,
+            MPNowPlayingInfoPropertyPlaybackRate: 0
+        ]
+    }
+
+    func disconnectPodcastRemote() {
+        podcastRemote = nil
+        podcastID = nil
+        lastNowPlayingTiming = nil
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+    }
+
+    func updatePodcastTime(_ episode: SpotifyPodcastEpisode, position: Double, duration: Double, rate: Float) {
+        guard podcastID == episode.id, duration > 0 else { return }
+        publishTiming(posSec: position, durSec: duration, rate: rate, force: false)
+    }
+
     private let deckA = AVPlayer()
     private let deckB = AVPlayer()
     private let equalizer = PlaybackEqualizer()
@@ -219,6 +257,7 @@ final class AudioPlayerEngine {
             Task { @MainActor in
                 guard let self, self.preparedToken == token else { return }
                 if observed.status == .readyToPlay {
+                    _ = self.correctedDuration(for: observed, expectedMs: self.standbyExpectedDurationMs)
                     if seekToMs > 0 {
                         let cm = CMTime(value: seekToMs, timescale: 1000)
                         self.standbyPlayer.seek(to: cm, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
@@ -368,8 +407,7 @@ final class AudioPlayerEngine {
             guard self.playbackRequested, self.initialSeekItem == nil,
                   self.activePlayer === player, player.currentItem === item, item.status == .readyToPlay, player.timeControlStatus == .paused else { return }
             let posSec = player.currentTime().seconds
-            let posMs = (posSec.isFinite && posSec >= 0) ? Int64(posSec * 1000.0) : 0
-            let endMs = self.effectiveDurationMs(for: item, positionMs: posMs)
+            let endMs = self.effectiveDurationMs(for: item)
             let end = endMs > 0 ? Double(endMs) / 1000.0 : item.duration.seconds
             guard !end.isFinite || end <= 0 || end - posSec > 0.15 else { return }
             self.play()
@@ -436,6 +474,32 @@ final class AudioPlayerEngine {
         }
     }
 
+    func restartFromBeginning(completion: @escaping () -> Void) {
+        let player = activePlayer
+        guard let item = player.currentItem else { completion(); return }
+        // With no catalog metadata the completed first pass is the baseline for later passes.
+        if activeExpectedDurationMs <= 0 {
+            activeExpectedDurationMs = effectiveDurationMs(for: item)
+        }
+        playbackRequested = true
+        initialSeekItem = item
+        monitorBuffering()
+        player.seek(to: .zero, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] completed in
+            Task { @MainActor in
+                defer { completion() }
+                guard let self, self.playbackRequested, self.initialSeekItem === item,
+                      self.activePlayer === player, player.currentItem === item else { return }
+                self.initialSeekItem = nil
+                guard completed else {
+                    self.reportPlaybackError("Không thể phát lại bài hát.")
+                    return
+                }
+                player.rate = self.desiredRate
+                self.syncNowPlayingTiming(force: true)
+            }
+        }
+    }
+
     func seek(toMs targetMs: Int64, completion: (() -> Void)? = nil) {
         initialSeekItem = nil
         cancelLyricsTransitionRecovery()
@@ -443,7 +507,8 @@ final class AudioPlayerEngine {
             cancelAutoMix()
             onMixInterrupted?()
         }
-        let clamped = max(targetMs, 0)
+        let duration = effectiveDurationMs(for: activePlayer.currentItem)
+        let clamped = duration > 0 ? min(max(targetMs, 0), duration) : max(targetMs, 0)
         let cm = CMTime(value: clamped, timescale: 1000)
         let player = activePlayer
         let item = player.currentItem
@@ -559,6 +624,8 @@ final class AudioPlayerEngine {
                     let msg = observed.error?.localizedDescription ?? "Không phát được luồng âm thanh này"
                     self.reportPlaybackError(msg)
                 } else if observed.status == .readyToPlay {
+                    guard self.activePlayer.currentItem === observed else { return }
+                    _ = self.effectiveDurationMs(for: observed)
                     self.updateNowPlayingMetadata(track: track)
                 }
             }
@@ -653,34 +720,52 @@ final class AudioPlayerEngine {
         let cc = MPRemoteCommandCenter.shared()
         cc.playCommand.isEnabled = true
         cc.playCommand.addTarget { [weak self] _ in
-            Task { @MainActor in self?.play() }
+            Task { @MainActor in
+                if let remote = self?.podcastRemote { remote.setPlaying?(true) }
+                else { self?.play() }
+            }
             return .success
         }
         cc.pauseCommand.isEnabled = true
         cc.pauseCommand.addTarget { [weak self] _ in
-            Task { @MainActor in self?.pause() }
+            Task { @MainActor in
+                if let remote = self?.podcastRemote { remote.setPlaying?(false) }
+                else { self?.pause() }
+            }
             return .success
         }
         cc.togglePlayPauseCommand.isEnabled = true
         cc.togglePlayPauseCommand.addTarget { [weak self] _ in
-            Task { @MainActor in self?.onRemoteToggle?() }
+            Task { @MainActor in
+                if let remote = self?.podcastRemote { remote.setPlaying?(nil) }
+                else { self?.onRemoteToggle?() }
+            }
             return .success
         }
         cc.nextTrackCommand.isEnabled = true
         cc.nextTrackCommand.addTarget { [weak self] _ in
-            Task { @MainActor in self?.onRemoteNext?() }
+            Task { @MainActor in
+                if let remote = self?.podcastRemote { remote.skip?(15) }
+                else { self?.onRemoteNext?() }
+            }
             return .success
         }
         cc.previousTrackCommand.isEnabled = true
         cc.previousTrackCommand.addTarget { [weak self] _ in
-            Task { @MainActor in self?.onRemotePrevious?() }
+            Task { @MainActor in
+                if let remote = self?.podcastRemote { remote.skip?(-15) }
+                else { self?.onRemotePrevious?() }
+            }
             return .success
         }
         cc.changePlaybackPositionCommand.isEnabled = true
         cc.changePlaybackPositionCommand.addTarget { [weak self] event in
             guard let posEvent = event as? MPChangePlaybackPositionCommandEvent else { return .commandFailed }
             let ms = Int64(posEvent.positionTime * 1000.0)
-            Task { @MainActor in self?.seek(toMs: ms) }
+            Task { @MainActor in
+                if let remote = self?.podcastRemote { remote.seek?(Double(ms) / 1_000) }
+                else { self?.seek(toMs: ms) }
+            }
             return .success
         }
     }
@@ -697,12 +782,12 @@ final class AudioPlayerEngine {
         let owner = activePlayer
         observedOwner = owner
         let interval = CMTime(seconds: 0.05, preferredTimescale: CMTimeScale(NSEC_PER_SEC))
-        timeObserver = owner.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self] time in
+        timeObserver = owner.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self] _ in
             Task { @MainActor in
                 guard let self, self.observedOwner === owner else { return }
-                let posSec = CMTimeGetSeconds(time)
+                let posSec = CMTimeGetSeconds(owner.currentTime())
                 let posMs = (posSec.isFinite && posSec >= 0) ? Int64(posSec * 1000.0) : 0
-                let durMs = self.effectiveDurationMs(for: owner.currentItem, positionMs: posMs)
+                let durMs = self.effectiveDurationMs(for: owner.currentItem)
                 let durSec = Double(durMs) / 1000.0
                 let playing = owner.timeControlStatus == .playing
                 let buffering = self.playbackRequested && !playing
@@ -717,7 +802,7 @@ final class AudioPlayerEngine {
                 guard let self, self.observedOwner === p else { return }
                 let posSec = CMTimeGetSeconds(p.currentTime())
                 let posMs = (posSec.isFinite && posSec >= 0) ? Int64(posSec * 1000.0) : 0
-                let durMs = self.effectiveDurationMs(for: p.currentItem, positionMs: posMs)
+                let durMs = self.effectiveDurationMs(for: p.currentItem)
                 let durSec = Double(durMs) / 1000.0
                 let playing = p.timeControlStatus == .playing
                 let buffering = self.playbackRequested && !playing
@@ -727,10 +812,23 @@ final class AudioPlayerEngine {
         }
     }
 
-    private func effectiveDurationMs(for item: AVPlayerItem?, positionMs: Int64) -> Int64 {
-        let rawSec = item.map { CMTimeGetSeconds($0.duration) } ?? 0
-        let rawMs = (rawSec.isFinite && rawSec > 0) ? Int64(rawSec * 1000.0) : 0
-        return PlaybackDuration.resolve(reportedMs: rawMs, expectedMs: activeExpectedDurationMs, positionMs: positionMs)
+    private func effectiveDurationMs(for item: AVPlayerItem?) -> Int64 {
+        guard let item else { return 0 }
+        return correctedDuration(for: item, expectedMs: activeExpectedDurationMs)
+    }
+
+    private func correctedDuration(for item: AVPlayerItem, expectedMs: Int64) -> Int64 {
+        let ms = item.duration.seconds * 1000
+        let rawMs = ms > 0 && ms < Double(Int64.max) ? Int64(ms) : 0
+        let duration = PlaybackDuration.resolve(reportedMs: rawMs, expectedMs: expectedMs)
+        // End the item at the same boundary as the scrubber so repeat gets a real end event.
+        if rawMs > duration {
+            let end = CMTime(value: duration, timescale: 1000)
+            if item.forwardPlaybackEndTime != end { item.forwardPlaybackEndTime = end }
+        } else if rawMs > 0 && item.forwardPlaybackEndTime.isValid {
+            item.forwardPlaybackEndTime = .invalid
+        }
+        return duration
     }
 
     private func updateNowPlayingMetadata(track: TrackItem) {
@@ -768,8 +866,7 @@ final class AudioPlayerEngine {
     private func syncNowPlayingTiming(force: Bool) {
         guard let item = activePlayer.currentItem else { return }
         let posSec = CMTimeGetSeconds(activePlayer.currentTime())
-        let posMs = (posSec.isFinite && posSec >= 0) ? Int64(posSec * 1000.0) : 0
-        let durMs = effectiveDurationMs(for: item, positionMs: posMs)
+        let durMs = effectiveDurationMs(for: item)
         updateNowPlayingPlaybackProgress(
             posSec: posSec,
             durSec: Double(durMs) / 1000.0,
@@ -779,9 +876,14 @@ final class AudioPlayerEngine {
     }
 
     private func updateNowPlayingPlaybackProgress(posSec: Double, durSec: Double, rate: Float, force: Bool = false) {
-        guard activePlayer.currentItem != nil else { return }
-        let position = posSec.isFinite ? max(posSec, 0) : 0
+        guard podcastID == nil, activePlayer.currentItem != nil else { return }
+        publishTiming(posSec: posSec, durSec: durSec, rate: rate, force: force)
+    }
+
+    private func publishTiming(posSec: Double, durSec: Double, rate: Float, force: Bool) {
+        let elapsed = posSec.isFinite ? max(posSec, 0) : 0
         let duration = durSec.isFinite ? max(durSec, 0) : 0
+        let position = duration > 0 ? min(elapsed, duration) : elapsed
         let timing = NowPlayingTiming(position: position, duration: duration, rate: rate,
                                      uptime: ProcessInfo.processInfo.systemUptime)
         if !force, let lastNowPlayingTiming, !timing.needsSync(after: lastNowPlayingTiming) { return }

@@ -7,14 +7,26 @@ struct YtmRsLosslessApp: App {
 
     var body: some Scene {
         WindowGroup {
-            RootView(store: store)
+            RootView(navigation: store.navigation, store: store)
                 .environment(\.artworkRefreshGeneration, store.artworkRefreshGeneration)
                 .preferredColorScheme(.dark)
         }
     }
 }
 
+private struct MainTabVisibleKey: EnvironmentKey {
+    static let defaultValue = true
+}
+
+extension EnvironmentValues {
+    var mainTabVisible: Bool {
+        get { self[MainTabVisibleKey.self] }
+        set { self[MainTabVisibleKey.self] = newValue }
+    }
+}
+
 struct RootView: View {
+    @ObservedObject var navigation: MainNavigation
     @ObservedObject var store: PlayerStore
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.scenePhase) private var scenePhase
@@ -28,16 +40,23 @@ struct RootView: View {
     @State private var playerTravel: CGFloat = 1
     @State private var hasAppeared = false
     @State private var keyboardVisible = false
-    @State private var visitedTabs: Set<MainTab> = [.HOME]
-    @State private var podcastEmbedAfterVideo: SpotifyPodcastEpisode?
 
     var body: some View {
         GeometryReader { bounds in
             let height = max(bounds.size.height + bounds.safeAreaInsets.bottom, 1)
             ZStack {
                 mainInterface(playerHeight: height)
-                    .allowsHitTesting(!store.nowPlayingOpen)
-                    .accessibilityHidden(store.nowPlayingOpen || store.playlistEditorTarget != nil)
+                    .allowsHitTesting(!store.nowPlayingOpen && !podcastExpanded)
+                    .accessibilityHidden(store.nowPlayingOpen || podcastExpanded || store.playlistEditorTarget != nil)
+                    .overlay(alignment: .bottom) {
+                        podcastPlayer
+                            .frame(height: store.podcastMinimized ? 56 : nil)
+                            .clipShape(RoundedRectangle(cornerRadius: store.podcastMinimized ? 10 : 0))
+                            .padding(.horizontal, store.podcastMinimized ? 10 : 0)
+                            .padding(.bottom, store.podcastMinimized ? 64 : 0)
+                            .opacity(keyboardVisible && store.podcastMinimized ? 0 : 1)
+                            .animation(reduceMotion ? nil : .easeInOut(duration: 0.24), value: store.podcastMinimized)
+                    }
 
                 if playerMounted {
                     NowPlayingView(store: store, onDismissDrag: { distance in
@@ -57,27 +76,25 @@ struct RootView: View {
                         if store.nowPlayingOpen { updatePlayerPresentation(open: true) }
                     }
                 }
-                if let target = store.playlistEditorTarget {
-                    let close = {
-                        if store.playlistEditorTarget?.id == target.id { store.playlistEditorTarget = nil }
-                    }
+                if case .track(let track) = store.playlistEditorTarget {
+                    let close = { store.playlistEditorTarget = nil }
                     PlaylistTray(close: close) {
-                        switch target {
-                        case .track(let track):
-                            PlaylistEditorSheet(store: store, library: store.library(on: track.libraryPlatform), track: track, onClose: close)
-                        case .episode(let episode):
-                            PlaylistEditorSheet(store: store, library: store.spotifyPersonalLibrary, episode: episode, onClose: close)
-                        }
+                        PlaylistEditorSheet(store: store, library: store.library(on: track.libraryPlatform), track: track, onClose: close)
                     }
-                    .id(target.id)
+                    .id(track.libraryKey)
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .coordinateSpace(name: "playerPresentation")
             .onAppear { updatePlayerPresentation(open: store.nowPlayingOpen) }
             .onChange(of: store.nowPlayingOpen) { updatePlayerPresentation(open: $0) }
-            .onChange(of: store.isPlaying) { if $0 { store.spotifyPodcasts.mutePreview() } }
-            .onChange(of: store.tab) { _ in store.spotifyPodcasts.stopPreview() }
+            .onChange(of: store.isPlaying) { playing in
+                if playing {
+                    store.closePodcastPlayer()
+                    store.spotifyPodcasts.mutePreview()
+                }
+            }
+            .onChange(of: navigation.selected) { _ in store.spotifyPodcasts.stopPreview() }
             .onChange(of: store.platform) { _ in store.spotifyPodcasts.stopPreview() }
             .onChange(of: miniGestureActive) { active in
                 if !active {
@@ -100,16 +117,15 @@ struct RootView: View {
         ), confirmTitle: "Hủy tải", cancelTitle: "Tiếp tục tải", role: .destructive) {
             store.confirmCancelDownload()
         }
-        .fullScreenCover(item: $store.podcastVideo, onDismiss: {
-            store.podcastPlaybackEpisode = podcastEmbedAfterVideo
-            podcastEmbedAfterVideo = nil
-        }) { video in
-            SpotifyPodcastVideoPlayer(store: store, episode: video.episode, startAt: video.startAt) { episode in
-                podcastEmbedAfterVideo = episode
-                store.podcastVideo = nil
-            }
+        .sheet(item: Binding<SpotifyPodcastEpisode?>(
+            get: {
+                if case .episode(let episode) = store.playlistEditorTarget { return episode }
+                return nil
+            },
+            set: { if $0 == nil, case .episode = store.playlistEditorTarget { store.playlistEditorTarget = nil } }
+        )) { episode in
+            PodcastSaveSheet(store: store, episode: episode)
         }
-        .fullScreenCover(item: $store.podcastPlaybackEpisode) { SpotifyPodcastPlayer(store: store, episode: $0) }
         .fullScreenCover(item: $store.podcastShorts) { selection in
             SpotifyPodcastShorts(store: store, selection: selection)
         }
@@ -118,6 +134,21 @@ struct RootView: View {
 
     private var shouldUnmountPlayer: Bool {
         playerMounted && !store.nowPlayingOpen && miniAxis != .vertical && playerTravel >= 1
+    }
+
+    private var podcastExpanded: Bool { store.hasPodcastPlayer && !store.podcastMinimized }
+
+    @ViewBuilder
+    private var podcastPlayer: some View {
+        if let video = store.podcastVideo {
+            SpotifyPodcastVideoPlayer(store: store, episode: video.episode, startAt: video.startAt) { episode in
+                store.podcastVideo = nil
+                store.podcastPlaybackEpisode = episode
+            }
+            .id(video.id)
+        } else if let episode = store.podcastPlaybackEpisode {
+            SpotifyPodcastPlayer(store: store, episode: episode)
+        }
     }
 
     private var playerAnimation: Animation {
@@ -136,7 +167,7 @@ struct RootView: View {
         VStack(spacing: 0) {
             VStack(spacing: 0) {
                 VStack(spacing: 0) {
-                    if !showsArtworkDetail && (store.tab != .SEARCH || !store.searchActive) {
+                    if !showsArtworkDetail && (navigation.selected != .SEARCH || !store.searchActive) {
                         TopPlatformHeader(store: store)
                             .transition(.opacity)
                     }
@@ -221,22 +252,18 @@ struct RootView: View {
         return ZStack {
             ZStack {
                 ForEach(MainTab.allCases, id: \.self) { tab in
-                    let selected = tab == store.tab
-                    if selected || visitedTabs.contains(tab) {
+                    let selected = tab == navigation.selected
+                    if selected || navigation.visited.contains(tab) {
                         tabContent(tab)
+                            .environment(\.mainTabVisible, selected)
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
                             .opacity(selected ? 1 : 0)
                             .allowsHitTesting(selected)
                             .accessibilityHidden(!selected)
-                            .transition(.opacity)
+                            .transition(.identity)
                     }
                 }
             }
-            .animation(pageAnimation, value: store.tab)
-            .onAppear { _ = visitedTabs.insert(store.tab) }
-            .onChange(of: store.tab) { _ = visitedTabs.insert($0) }
-            .id(store.platform)
-            .transition(.opacity)
             .allowsHitTesting(!showsDetail)
             .accessibilityHidden(showsDetail)
 
@@ -269,7 +296,6 @@ struct RootView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .contentShape(Rectangle())
         .clipped()
-        .animation(pageAnimation, value: store.platform)
         .animation(pageAnimation, value: showsDetail)
         .animation(pageAnimation, value: store.podcastEpisode?.id)
     }
@@ -281,6 +307,7 @@ struct RootView: View {
             HomeScreen(store: store)
         case .SEARCH:
             SearchScreen(store: store)
+                .id(store.platform)
         case .LIBRARY:
             LibraryScreen(store: store, library: store.personalLibrary)
                 .id(store.platform)
@@ -301,7 +328,9 @@ struct RootView: View {
                     .playerGlass(cornerRadius: 20)
                     .padding(.horizontal, 16)
             }
-            if let cur = store.currentTrack {
+            if store.hasPodcastPlayer {
+                Color.clear.frame(height: 56)
+            } else if let cur = store.currentTrack {
                 miniPlayerBar(track: cur, accent: accent, height: playerHeight)
                     .padding(.horizontal, 12)
                     .transition(reduceMotion ? .opacity : .offset(y: 44).combined(with: .opacity))
@@ -415,7 +444,7 @@ struct RootView: View {
                 case .horizontal:
                     switch MiniPlayerTrackSwipe(translation: drag.width, projected: projected.width) {
                     case .next: store.nextTrack()
-                    case .previous: store.prevTrack(restartCurrent: false)
+                    case .previous: store.prevTrack()
                     case nil: break
                     }
                 case nil:
@@ -440,7 +469,7 @@ struct RootView: View {
         let glassEnabled = store.settings.liquidGlass
         return HStack(spacing: 0) {
             ForEach(MainTab.allCases, id: \.self) { t in
-                let selected = store.tab == t
+                let selected = navigation.selected == t
                 Button { store.selectTab(t) } label: {
                     VStack(spacing: 4) {
                         Image(systemName: t.systemIcon)
@@ -463,7 +492,7 @@ struct RootView: View {
         }
         .padding(.top, 4)
         .navigationDock(base: store.artworkPalette.darkBase, glassEnabled: glassEnabled)
-        .animation(pageAnimation, value: store.tab)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: navigation.selected)
     }
 }
 
