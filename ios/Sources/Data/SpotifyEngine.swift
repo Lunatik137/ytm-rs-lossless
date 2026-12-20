@@ -1408,7 +1408,8 @@ final class SpotifyEngine {
                 let parts = line.components(separatedBy: "-->")
                 if parts.count >= 2,
                    let start = parseVttTimestamp(parts[0]),
-                   let end = parseVttTimestamp(parts[1].components(separatedBy: .whitespaces).first ?? "") {
+                   let endToken = parts[1].split(whereSeparator: { $0.isWhitespace }).first,
+                   let end = parseVttTimestamp(String(endToken)) {
                     i += 1
                     var body: [String] = []
                     while i < lines.count {

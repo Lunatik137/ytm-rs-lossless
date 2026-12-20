@@ -600,7 +600,7 @@ final class CoreLogicTests: XCTestCase {
         }
         """
         let cues = SpotifyEngine.parsePodcastTranscript(data: Data(json.utf8), durationMs: 12_000)
-        XCTAssertEqual(cues.count, 2)
+        guard cues.count == 2 else { return XCTFail("Expected two transcript cues") }
         XCTAssertEqual(cues[0].text, "Xin chào các bạn")
         XCTAssertEqual(cues[0].start, 0, accuracy: 0.01)
         XCTAssertEqual(cues[0].end, 4.5, accuracy: 0.01)
@@ -610,15 +610,16 @@ final class CoreLogicTests: XCTestCase {
         let vtt = """
         WEBVTT
 
-        00:00:01.000 --> 00:00:04.500
+        00:00:01.000 -->   00:00:04.500 align:start
         Câu đầu tiên
 
         00:00:05.000 --> 00:00:09.000
         Câu thứ hai
         """
         let vttCues = SpotifyEngine.parsePodcastTranscript(data: Data(vtt.utf8))
-        XCTAssertEqual(vttCues.count, 2)
+        guard vttCues.count == 2 else { return XCTFail("Expected two WebVTT cues") }
         XCTAssertEqual(vttCues[0].text, "Câu đầu tiên")
+        XCTAssertEqual(vttCues[0].end, 4.5, accuracy: 0.01)
         XCTAssertEqual(vttCues[1].start, 5.0, accuracy: 0.01)
     }
 }
