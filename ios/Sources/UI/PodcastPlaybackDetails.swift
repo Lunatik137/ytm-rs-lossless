@@ -16,7 +16,11 @@ final class PodcastPlaybackTranscript: ObservableObject {
         loading = true
         defer { loading = false }
 
-        let fetched = await podcasts.fetchTranscript(for: episode)
+        let fetched = await podcasts.fetchTranscript(for: episode) { partial in
+            guard !Task.isCancelled, self.loadedEpisodeID == episode.id else { return }
+            self.cues = partial
+            self.sourceLabel = "Nhận diện giọng nói (Xem trước)"
+        }
         guard !Task.isCancelled else { return }
         if !fetched.cues.isEmpty {
             cues = fetched.cues
