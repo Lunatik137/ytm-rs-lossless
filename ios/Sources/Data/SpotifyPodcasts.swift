@@ -166,11 +166,35 @@ struct PodcastPlaybackSnapshot {
     }
 }
 
+struct PodcastBackgroundPlayback {
+    private var deadline: TimeInterval?
+
+    mutating func prepare(_ progress: PodcastPlaybackProgress?, at time: TimeInterval) {
+        deadline = nil
+        guard let progress, !progress.paused, !progress.buffering,
+              progress.durationMs - progress.positionMs > 2_000 else { return }
+        deadline = time + 2
+    }
+
+    mutating func cancel() { deadline = nil }
+
+    mutating func shouldResume(_ progress: PodcastPlaybackProgress, at time: TimeInterval) -> Bool {
+        guard let deadline, time <= deadline, progress.paused, !progress.buffering else { return false }
+        cancel()
+        return progress.positionMs > 0 && progress.durationMs - progress.positionMs > 1_500
+    }
+}
+
 struct PodcastPlaybackProgress: Equatable {
     let positionMs: Int
     let durationMs: Int
     let paused: Bool
     let buffering: Bool
+
+    func estimatedPosition(after elapsed: TimeInterval) -> Double {
+        let delta = paused || buffering ? 0 : min(max(elapsed, 0), 1.25)
+        return min(Double(durationMs) / 1_000, Double(positionMs) / 1_000 + delta)
+    }
 
     var showsPausedVideo: Bool { paused && !buffering && durationMs > 0 }
 
@@ -183,6 +207,16 @@ struct PodcastPlaybackProgress: Equatable {
     }
 }
 
+struct PodcastPlaybackBookmark: Codable {
+    let episodeID: String
+    let audioOnly: Bool
+
+    func restoredEntry(in history: [SpotifyPodcastListeningEntry]) -> SpotifyPodcastListeningEntry? {
+        guard let last = history.first, last.id == episodeID, last.durationMs > 0 else { return nil }
+        return last
+    }
+}
+
 struct SpotifyPodcastListeningEntry: Codable, Identifiable {
     let episode: SpotifyPodcastEpisode
     let positionMs: Int
@@ -192,11 +226,11 @@ struct SpotifyPodcastListeningEntry: Codable, Identifiable {
     var fraction: Double { durationMs > 0 ? min(1, Double(positionMs) / Double(durationMs)) : 0 }
     var resumePositionMs: Int { durationMs - positionMs > 1_500 ? positionMs : 0 }
 
-    static func updating(_ entries: [Self], episode: SpotifyPodcastEpisode, progress: PodcastPlaybackProgress) -> [Self]? {
-        guard !progress.buffering, progress.durationMs > 0, progress.positionMs > 0 else { return nil }
+    static func updating(_ entries: [Self], episode: SpotifyPodcastEpisode, progress: PodcastPlaybackProgress, force: Bool = false) -> [Self]? {
+        guard !progress.buffering, progress.durationMs > 0, progress.positionMs > 0 || (force && progress.positionMs == 0 && entries.first?.id == episode.id) else { return nil }
         let position = min(progress.positionMs, progress.durationMs)
         if let latest = entries.first, latest.id == episode.id,
-           (!progress.paused && position != progress.durationMs && abs(position - latest.positionMs) < 5_000
+           (!force && !progress.paused && position != progress.durationMs && abs(position - latest.positionMs) < 5_000
             || position == latest.positionMs && latest.durationMs == progress.durationMs) { return nil }
         guard !progress.paused || entries.first?.id == episode.id else { return nil }
 

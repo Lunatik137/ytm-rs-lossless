@@ -46,9 +46,28 @@ final class SpotifyPodcastTests: XCTestCase {
         XCTAssertEqual(queue.take(id: next.id)?.id, second.id)
         queue.append([second, first], videoSession: true)
         XCTAssertEqual(queue.upcoming.map(\.id), [first.id])
+        XCTAssertEqual(queue.goBack()?.id, current.id)
+        XCTAssertNil(queue.goBack())
+        XCTAssertEqual(queue.upcoming.map(\.id), [second.id, first.id])
     }
     private let showID = "1234567890123456789012"
     private let episodeID = "abcdefghijklmnopqrstuv"
+
+    func testBookmarkRestoresOnlyLatestEpisodeWithModeAndBackgroundPosition() throws {
+        let episode = SpotifyPodcastEpisode(id: episodeID, title: "Episode", description: "", artwork: nil,
+                                            durationMs: 100_000, releaseDate: "", explicit: false, show: nil)
+        let first = PodcastPlaybackProgress(positionMs: 12_000, durationMs: 100_000, paused: false, buffering: false)
+        let history = try XCTUnwrap(SpotifyPodcastListeningEntry.updating([], episode: episode, progress: first))
+        let last = PodcastPlaybackProgress(positionMs: 13_100, durationMs: 100_000, paused: false, buffering: false)
+        XCTAssertNil(SpotifyPodcastListeningEntry.updating(history, episode: episode, progress: last))
+        let flushed = try XCTUnwrap(SpotifyPodcastListeningEntry.updating(history, episode: episode, progress: last, force: true))
+        let data = try JSONEncoder().encode(PodcastPlaybackBookmark(episodeID: episodeID, audioOnly: true))
+        let bookmark = try JSONDecoder().decode(PodcastPlaybackBookmark.self, from: data)
+        XCTAssertTrue(bookmark.audioOnly)
+        XCTAssertEqual(bookmark.restoredEntry(in: flushed)?.resumePositionMs, 13_100)
+        XCTAssertNil(bookmark.restoredEntry(in: []))
+        XCTAssertNil(PodcastPlaybackBookmark(episodeID: "other", audioOnly: false).restoredEntry(in: flushed))
+    }
 
     func testListeningHistoryKeepsRealProgressWithoutPersistingPreviewURLs() throws {
         let url = URL(string: "https://media.example.org/preview.mp4")!
@@ -88,11 +107,43 @@ final class SpotifyPodcastTests: XCTestCase {
         XCTAssertEqual(feed.recommendedShorts.map(\.id), ["chart", "home-a", "home-b"])
     }
 
+    func testBackgroundAudioRecoveryIsBriefAndNeverOverridesAnExplicitPause() {
+        let playing = PodcastPlaybackProgress(positionMs: 12_000, durationMs: 90_000, paused: false, buffering: false)
+        let paused = PodcastPlaybackProgress(positionMs: 12_100, durationMs: 90_000, paused: true, buffering: false)
+        var recovery = PodcastBackgroundPlayback()
+        recovery.prepare(paused, at: 0)
+        XCTAssertFalse(recovery.shouldResume(paused, at: 1))
+        recovery.prepare(playing, at: 2)
+        XCTAssertFalse(recovery.shouldResume(playing, at: 2.1))
+        XCTAssertTrue(recovery.shouldResume(paused, at: 2.2))
+        XCTAssertFalse(recovery.shouldResume(paused, at: 2.3))
+        recovery.prepare(playing, at: 3)
+        recovery.cancel()
+        XCTAssertFalse(recovery.shouldResume(paused, at: 3.1))
+        recovery.prepare(playing, at: 4)
+        XCTAssertFalse(recovery.shouldResume(paused, at: 7))
+        recovery.prepare(playing, at: 8)
+        XCTAssertFalse(recovery.shouldResume(.init(positionMs: 90_000, durationMs: 90_000, paused: true, buffering: false), at: 8.1))
+    }
+
+    func testTranscriptPositionAdvancesOnlyDuringPlaybackAndStopsAtDuration() {
+        let active = PodcastPlaybackProgress(positionMs: 2_000, durationMs: 3_000, paused: false, buffering: false)
+        XCTAssertEqual(active.estimatedPosition(after: 0.25), 2.25)
+        XCTAssertEqual(active.estimatedPosition(after: 2), 3)
+        for paused in [true, false] {
+            let idle = PodcastPlaybackProgress(positionMs: 2_000, durationMs: 3_000, paused: paused, buffering: !paused)
+            XCTAssertEqual(idle.estimatedPosition(after: 0.25), 2)
+        }
+    }
+
     func testTranscriptUsesLyricMillisecondsAndKeepsSeekTimeIndependentOfOffset() throws {
         let cue = PodcastPreviewCue(start: 2.125, end: 4.5, text: "  Xin chào  ")
         let line = try XCTUnwrap(cue.lyricLine)
         XCTAssertEqual(line.text, "Xin chào")
         XCTAssertEqual(line.endMs, 4500)
+        XCTAssertEqual(line.words.count, 2)
+        XCTAssertEqual(line.words.first?.startMs, 2125)
+        XCTAssertEqual(line.words.last.map { $0.startMs + $0.durMs }, 4500)
         let lyrics = LyricsResponse(lines: [line])
         XCTAssertNil(lyrics.activeLineIndex(at: 1925))
         XCTAssertEqual(lyrics.activeLineIndex(at: 1925 + 200), 0)
@@ -107,6 +158,7 @@ final class SpotifyPodcastTests: XCTestCase {
             .init(start: 0.6, end: 0.9, text: "chào"),
             .init(start: 1.8, end: 2.2, text: "bạn")
         ])
+        XCTAssertEqual(phrases.first?.lyricLine?.words.map(\.startMs), [300, 600])
         XCTAssertEqual(PodcastPreviewCue.text(at: 0.7, in: phrases), "Xin chào")
         XCTAssertEqual(PodcastPreviewCue.text(at: 1.2, in: phrases), "")
         XCTAssertEqual(PodcastPreviewCue.text(at: 1.9, in: phrases), "bạn")

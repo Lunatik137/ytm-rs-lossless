@@ -86,9 +86,7 @@ struct SpotifyAllHome: View {
                     if let video = videos.first {
                         VStack(alignment: .leading, spacing: 10) {
                             heading("Video podcast")
-                            SpotifyPodcastVideoCard(store: store, podcasts: podcasts, episode: video) {
-                                store.openPodcastShorts(videos, startingAt: video.id)
-                            }
+                            SpotifyPodcastVideoCard(store: store, podcasts: podcasts, episode: video)
                             .padding(.horizontal, 16)
                             .onDisappear {
                                 if podcasts.previewID == video.id { podcasts.stopPreview() }

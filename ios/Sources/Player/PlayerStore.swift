@@ -88,7 +88,14 @@ final class PlayerStore: ObservableObject {
     var hasPodcastPlayer: Bool { podcastVideo != nil || podcastPlaybackEpisode != nil }
     @Published var podcastVideo: PodcastVideoSelection?
     @Published var podcastShorts: PodcastShortsSelection?
-    @Published var podcastPlaybackEpisode: SpotifyPodcastEpisode?
+    @Published var podcastPlaybackEpisode: SpotifyPodcastEpisode? {
+        didSet {
+            if oldValue?.id != podcastPlaybackEpisode?.id { pendingPodcastResume = nil }
+        }
+    }
+    @Published var pendingPodcastResume: SpotifyPodcastListeningEntry?
+    @Published var podcastAudioOnly = false
+    private static let podcastBookmarkKey = "podcast_last_playback_v1"
     @Published var playlistEditorTarget: PlaylistEditorTarget?
     @Published var downloadedTracks: [TrackItem] = []
     @Published var downloadProgress: [String: Float] = [:]
@@ -270,7 +277,17 @@ final class PlayerStore: ObservableObject {
 
         restorePreferencesAndCaches()
         restorePlaybackSession()
+        if let data = defaults.data(forKey: Self.podcastBookmarkKey),
+           let bookmark = try? JSONDecoder().decode(PodcastPlaybackBookmark.self, from: data),
+           let entry = bookmark.restoredEntry(in: spotifyPodcasts.listeningHistory) {
+            podcastAudioOnly = bookmark.audioOnly
+            podcastMinimized = true
+            podcastPlaybackEpisode = entry.episode
+            pendingPodcastResume = entry
+            spotifyPodcasts.beginPlaybackQueue(entry.episode)
+        }
         wirePlayerCallbacks()
+        Task { [spotifyPodcasts] in await spotifyPodcasts.refreshFeed() }
         refreshDownloads()
         refreshAll()
     }
@@ -927,6 +944,8 @@ final class PlayerStore: ObservableObject {
     }
 
     private func clearSpotifyRecentHistory() {
+        closePodcastPlayer()
+        defaults.removeObject(forKey: Self.podcastBookmarkKey)
         recentlyPlayedSpotifyTracks = []
         defaults.removeObject(forKey: "spotify_recent_tracks")
         spotifyPodcasts.clearListeningHistory()
@@ -1290,8 +1309,18 @@ final class PlayerStore: ObservableObject {
         playerEngine.updatePodcastTime(episode, position: position, duration: duration, rate: rate)
     }
 
+    func savePodcastBookmark(_ episode: SpotifyPodcastEpisode) {
+        guard podcastPlaybackEpisode?.id == episode.id,
+              spotifyPodcasts.listeningHistory.first?.id == episode.id else { return }
+        let bookmark = PodcastPlaybackBookmark(episodeID: episode.id, audioOnly: podcastAudioOnly)
+        if let data = try? JSONEncoder().encode(bookmark) {
+            defaults.set(data, forKey: Self.podcastBookmarkKey)
+        }
+    }
+
     func closePodcastPlayer() {
         guard hasPodcastPlayer else { return }
+        defaults.removeObject(forKey: Self.podcastBookmarkKey)
         playerEngine.disconnectPodcastRemote()
         podcastPlaybackEpisode = nil
         podcastVideo = nil
@@ -1315,6 +1344,8 @@ final class PlayerStore: ObservableObject {
     }
 
     func playPodcast(_ episode: SpotifyPodcastEpisode) {
+        pendingPodcastResume = nil
+        podcastAudioOnly = false
         podcastMinimized = false
         podcastVideo = nil
         spotifyPodcasts.stopPreview()
@@ -1883,6 +1914,7 @@ final class PlayerStore: ObservableObject {
             isBuffering = false
             savePlaybackSession()
         } else {
+            closePodcastPlayer()
             playbackError = nil
             playerEngine.play()
         }

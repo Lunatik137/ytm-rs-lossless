@@ -13,7 +13,7 @@ struct SpotifyPodcastVideoCard: View {
     let store: PlayerStore
     @ObservedObject var podcasts: SpotifyPodcastStore
     let episode: SpotifyPodcastEpisode
-    let onPlay: () -> Void
+    private func onPlay() { store.playPodcast(episode) }
 
     private var active: Bool { podcasts.previewID == episode.id }
     private var audible: Bool { active && !podcasts.previewMuted }
@@ -53,6 +53,7 @@ struct SpotifyPodcastVideoCard: View {
                         .padding(.horizontal, 9).padding(.vertical, 6)
                         .background(.black.opacity(0.65), in: Capsule())
                         .padding(10)
+                        .allowsHitTesting(false)
                 }
             }
             .overlay(alignment: .bottomTrailing) {
@@ -90,46 +91,38 @@ struct SpotifyPodcastVideoCard: View {
                 .padding(10)
             }
             .overlay(alignment: .bottomLeading) {
-                if active, let player = podcasts.previewPlayer {
-                    TimelineView(.periodic(from: .now, by: 0.2)) { _ in
-                        let duration = podcastSeconds(player.currentItem?.duration)
-                        let position = podcastSeconds(player.currentTime())
-                        if duration > 0 {
-                            ProgressView(value: min(position / duration, 1))
-                                .tint(AppColors.spotifyGreen)
-                        }
-                    }
-                    .accessibilityHidden(true)
-                }
-            }
-            .overlay(alignment: .bottomLeading) {
-            if active {
-                PodcastCaptionOverlay(text: podcasts.previewCaption)
-                    .padding(.horizontal, 66)
-                    .padding(.bottom, 13)
+                if active {
+                    PodcastCaptionOverlay(text: podcasts.previewCaption)
+                        .padding(.horizontal, 66)
+                        .padding(.bottom, 13)
+                        .allowsHitTesting(false)
                 }
             }
             .foregroundStyle(.white)
             .clipShape(RoundedRectangle(cornerRadius: 16))
 
-            HStack(spacing: 10) {
-                Button { store.openPodcastEpisode(episode) } label: {
-                    HStack(spacing: 10) {
-                        AsyncArtworkView(urlString: episode.artwork, cornerRadius: 8, fallbackIcon: "mic")
+            HStack(spacing: 0) {
+                if let show = episode.show {
+                    Button { store.openPodcastShow(show) } label: {
+                        AsyncArtworkView(urlString: show.artwork, cornerRadius: 8, fallbackIcon: "mic",
+                                         fallbackURLString: episode.artwork)
                             .frame(width: 42, height: 42)
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text(episode.title).font(.headline).lineLimit(2)
-                            Text([episode.show?.title ?? "", episode.releaseDate]
-                                .filter { !$0.isEmpty }.joined(separator: " · "))
-                                .font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                        }
-                        Spacer(minLength: 0)
                     }
+                    .accessibilityLabel("Xem các tập của \(show.title)")
+                }
+                Button(action: onPlay) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(episode.title).font(.headline).lineLimit(2)
+                        Text([episode.show?.title ?? "", episode.releaseDate]
+                            .filter { !$0.isEmpty }.joined(separator: " · "))
+                            .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                    }
+                    .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                    .padding(.horizontal, 10)
                     .contentShape(Rectangle())
                 }
                 SpotifyEpisodeOptions(store: store, episode: episode,
-                                      onShow: episode.show.map { show in { store.openPodcastShow(show) } },
-                                      onDetails: { store.openPodcastEpisode(episode) })
+                                      onShow: episode.show.map { show in { store.openPodcastShow(show) } })
             }
             if podcasts.previewFailedID == episode.id, let message = podcasts.previewError {
                 Text(message).font(.caption).foregroundStyle(.secondary)
@@ -175,7 +168,7 @@ struct SpotifyPodcastVideoPlayer: View {
             _ = receiver.attach(to: item)
             captionReceiver = receiver
             player.allowsExternalPlayback = true
-            player.audiovisualBackgroundPlaybackPolicy = audioOnly ? .continuesIfPossible : .automatic
+            player.audiovisualBackgroundPlaybackPolicy = (audioOnly || !episode.hasVideo) ? .continuesIfPossible : .automatic
             player.replaceCurrentItem(with: item)
             if startAt.isFinite, startAt > 0 {
                 player.seek(to: CMTime(seconds: startAt, preferredTimescale: 600))
@@ -185,7 +178,7 @@ struct SpotifyPodcastVideoPlayer: View {
         .onChange(of: muted && !audioOnly) { player.isMuted = $0 }
         .onDisappear { player.pause() }
         .onChange(of: audioOnly) { enabled in
-            player.audiovisualBackgroundPlaybackPolicy = enabled ? .continuesIfPossible : .automatic
+            player.audiovisualBackgroundPlaybackPolicy = (enabled || !episode.hasVideo) ? .continuesIfPossible : .automatic
         }
         .onChange(of: store.podcastShorts?.id) { if $0 != nil { player.pause() } }
         .onReceive(player.publisher(for: \.timeControlStatus).receive(on: DispatchQueue.main)) { _ in
@@ -206,7 +199,7 @@ struct SpotifyPodcastVideoPlayer: View {
     }
 
     private var media: some View {
-        PodcastVideoSurface(player: player, gravity: .resizeAspect, audioOnly: audioOnly,
+        PodcastVideoSurface(player: player, gravity: .resizeAspect, audioOnly: audioOnly || !episode.hasVideo,
                             allowsPictureInPicture: episode.hasVideo && !audioOnly)
             .overlay(alignment: .bottom) {
                 PodcastCaptionOverlay(text: caption).padding(12)
@@ -214,7 +207,7 @@ struct SpotifyPodcastVideoPlayer: View {
             .clipped()
             .accessibilityHidden(true)
             .overlay {
-                if !audioOnly {
+                if !audioOnly && !store.podcastMinimized {
                     TimelineView(.periodic(from: .now, by: 0.2)) { _ in
                         if player.currentItem?.status == .readyToPlay && player.timeControlStatus == .paused {
                             PodcastPausedVideoOverlay(resume: togglePlayback)
@@ -290,16 +283,18 @@ struct PodcastSaveButton: View {
     @ObservedObject var podcasts: SpotifyPodcastStore
     let episode: SpotifyPodcastEpisode
     var savedTint: Color = AppColors.spotifyGreen
+    var compact = false
     let action: () -> Void
 
     var body: some View {
         let saved = podcasts.isSaved(episode, in: library)
         Button(action: action) {
             Image(systemName: saved ? "checkmark.circle.fill" : "plus.circle")
-                .font(.title3.weight(.semibold))
-                .foregroundStyle(saved ? savedTint : Color.white)
+                .font(compact ? .system(size: 22) : .title3.weight(.semibold))
+                .foregroundStyle(saved ? savedTint : (compact ? AppColors.textSecondary : Color.white))
                 .frame(width: 44, height: 44)
-                .background(.black.opacity(0.66), in: Circle())
+                .background(.black.opacity(compact ? 0 : 0.66), in: Circle())
+                .contentShape(Rectangle())
         }
         .accessibilityLabel("Lưu tập vào danh sách phát")
         .accessibilityValue(saved ? "Đã lưu" : "")

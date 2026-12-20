@@ -80,7 +80,24 @@ struct MiniPlayerTitle: View {
     }
 }
 
+struct MiniPlayerProgress: View {
+    let fraction: Double
+    let accent: Color
+
+    var body: some View {
+        GeometryReader { geo in
+            ZStack(alignment: .leading) {
+                Rectangle().fill(Color.white.opacity(0.14))
+                Rectangle().fill(accent).frame(width: geo.size.width * CGFloat(min(max(fraction, 0), 1)))
+            }
+        }
+        .frame(height: 2.5)
+        .allowsHitTesting(false)
+    }
+}
+
 struct MiniPlayerSurface: ViewModifier {
+    static let height: CGFloat = 64.5
     let glassEnabled: Bool
     let palette: ArtworkPalette
 

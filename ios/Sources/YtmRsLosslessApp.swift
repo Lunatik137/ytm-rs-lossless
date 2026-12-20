@@ -50,9 +50,9 @@ struct RootView: View {
                     .accessibilityHidden(store.nowPlayingOpen || podcastExpanded || store.playlistEditorTarget != nil)
                     .overlay(alignment: .bottom) {
                         podcastPlayer
-                            .frame(height: store.podcastMinimized ? 56 : nil)
-                            .clipShape(RoundedRectangle(cornerRadius: store.podcastMinimized ? 10 : 0))
-                            .padding(.horizontal, store.podcastMinimized ? 10 : 0)
+                            .frame(height: store.podcastMinimized ? MiniPlayerSurface.height : nil)
+                            .clipShape(RoundedRectangle(cornerRadius: store.podcastMinimized ? 14 : 0))
+                            .padding(.horizontal, store.podcastMinimized ? 12 : 0)
                             .padding(.bottom, store.podcastMinimized ? 64 : 0)
                             .opacity(keyboardVisible && store.podcastMinimized ? 0 : 1)
                             .animation(reduceMotion ? nil : .easeInOut(duration: 0.24), value: store.podcastMinimized)
@@ -269,6 +269,7 @@ struct RootView: View {
 
             if let show = store.podcastShow {
                 SpotifyPodcastShowScreen(store: store, show: show, podcasts: store.spotifyPodcasts)
+                    .modifier(PodcastBackSwipe(close: store.closeCollection))
                     .id(show.id)
                     .allowsHitTesting(store.podcastEpisode == nil)
                     .accessibilityHidden(store.podcastEpisode != nil)
@@ -288,6 +289,7 @@ struct RootView: View {
             }
             if let episode = store.podcastEpisode {
                 SpotifyPodcastEpisodeScreen(store: store, podcasts: store.spotifyPodcasts, episode: episode)
+                    .modifier(PodcastBackSwipe(close: store.closePodcastEpisode))
                     .id(episode.id)
                     .transition(reduceMotion ? .identity : .move(edge: .trailing))
                     .zIndex(2)
@@ -329,7 +331,7 @@ struct RootView: View {
                     .padding(.horizontal, 16)
             }
             if store.hasPodcastPlayer {
-                Color.clear.frame(height: 56)
+                Color.clear.frame(height: MiniPlayerSurface.height)
             } else if let cur = store.currentTrack {
                 miniPlayerBar(track: cur, accent: accent, height: playerHeight)
                     .padding(.horizontal, 12)
@@ -392,16 +394,8 @@ struct RootView: View {
             .padding(.vertical, 8)
 
             PlaybackTimeView(clock: store.playbackClock, active: !store.nowPlayingOpen || playerTravel > 0) { time in
-                GeometryReader { geo in
-                    let fraction = min(max(Double(time.positionMs) / Double(max(time.durationMs, 1)), 0), 1)
-                    ZStack(alignment: .leading) {
-                        Rectangle().fill(Color.white.opacity(0.14))
-                        Rectangle().fill(accent).frame(width: geo.size.width * CGFloat(fraction))
-                    }
-                }
+                MiniPlayerProgress(fraction: Double(time.positionMs) / Double(max(time.durationMs, 1)), accent: accent)
             }
-            .frame(height: 2.5)
-            .allowsHitTesting(false)
         }
         .clipShape(RoundedRectangle(cornerRadius: 14))
         .modifier(MiniPlayerSurface(glassEnabled: store.settings.liquidGlass, palette: palette))
@@ -493,6 +487,30 @@ struct RootView: View {
         .padding(.top, 4)
         .navigationDock(base: store.artworkPalette.darkBase, glassEnabled: glassEnabled)
         .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: navigation.selected)
+    }
+}
+
+private struct PodcastBackSwipe: ViewModifier {
+    let close: () -> Void
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @GestureState(resetTransaction: Transaction(animation: .spring(response: 0.28, dampingFraction: 0.94)))
+    private var drag = PodcastBackGesture()
+
+    func body(content: Content) -> some View {
+        content
+            .contentShape(Rectangle())
+            .offset(x: reduceMotion ? 0 : drag.offset)
+            .simultaneousGesture(
+                DragGesture(minimumDistance: 14, coordinateSpace: .global)
+                    .updating($drag) { swipe, state, _ in
+                        state.update(swipe.translation)
+                    }
+                    .onEnded { swipe in
+                        guard drag.shouldClose(swipe.translation, projected: swipe.predictedEndTranslation.width) else { return }
+                        close()
+                    }
+            )
+            .accessibilityAction(.escape) { close() }
     }
 }
 

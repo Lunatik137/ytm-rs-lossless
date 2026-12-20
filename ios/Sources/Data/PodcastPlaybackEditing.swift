@@ -28,9 +28,12 @@ struct SavedPodcastClip: Codable, Identifiable, Equatable {
 
 struct PodcastPlaybackQueue {
     private(set) var upcoming: [SpotifyPodcastEpisode] = []
+    private var current: SpotifyPodcastEpisode?
+    private var previous: [SpotifyPodcastEpisode] = []
     private var excluded: Set<String> = []
 
     init(current: SpotifyPodcastEpisode? = nil) {
+        self.current = current
         if let current { excluded.insert(current.id) }
     }
 
@@ -55,6 +58,15 @@ struct PodcastPlaybackQueue {
 
     mutating func take(id: String) -> SpotifyPodcastEpisode? {
         guard let index = upcoming.firstIndex(where: { $0.id == id }) else { return nil }
-        return upcoming.remove(at: index)
+        if let current { previous.append(current) }
+        current = upcoming.remove(at: index)
+        return current
+    }
+
+    mutating func goBack() -> SpotifyPodcastEpisode? {
+        guard let prior = previous.popLast() else { return nil }
+        if let current { upcoming.insert(current, at: 0) }
+        current = prior
+        return prior
     }
 }

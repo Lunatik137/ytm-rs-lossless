@@ -319,15 +319,7 @@ struct KaraokeLyricsView: View {
             let textAlign: TextAlignment = settings.lyricsCentered ? .center : .leading
 
             VStack(alignment: settings.lyricsCentered ? .center : .leading, spacing: 4) {
-                if transcript != nil && line.words.isEmpty {
-                    Text(line.text)
-                        .font(.system(size: 21 * CGFloat(settings.lyricsTextScale),
-                                      weight: settings.lyricsBold ? .bold : .semibold))
-                        .multilineTextAlignment(textAlign)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .foregroundColor(.white.opacity(isActive ? 1 : (activeIdx > idx ? 0.52 : 0.65)))
-                        .shadow(color: isActive && settings.lyricsGlow ? accent.opacity(0.55) : .clear, radius: 6)
-                } else if isActive || isJustPast {
+                if isActive || isJustPast {
                     ActiveKaraokeWordsView(
                         line: line,
                         effectivePosMs: effectivePosMs,
@@ -473,7 +465,7 @@ private struct RomanizedLyric: View, Equatable {
 
 private func buildInlineDisplayWords(_ line: LyricLine) -> [(word: LyricWord, shown: String)] {
     let allWords = line.words.isEmpty
-        ? [LyricWord(startMs: line.startMs, durMs: max(line.endMs - line.startMs, 1500), text: line.text)]
+        ? LyricWord.estimated(text: line.text, startMs: line.startMs, endMs: line.endMs)
         : line.words
     let rawMain = allWords.filter { !$0.isBg }
     let mainWords = rawMain.isEmpty ? allWords : rawMain

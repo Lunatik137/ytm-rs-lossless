@@ -538,21 +538,7 @@ enum LyricsParser {
     }
 
     static func synthesizeWords(text: String, startMs: Int64, endMs: Int64) -> [LyricWord] {
-        let tokens = text.split(separator: " ", omittingEmptySubsequences: false).enumerated().map { idx, part -> String in
-            let partsCount = text.split(separator: " ", omittingEmptySubsequences: false).count
-            return idx < partsCount - 1 ? "\(part) " : String(part)
-        }.filter { !$0.isEmpty }
-        guard !tokens.isEmpty else { return [] }
-        let activeSpan = min(max(endMs - startMs, 350), 7500)
-        let totalChars = max(tokens.reduce(0) { $0 + max($1.trimmingCharacters(in: .whitespaces).count, 1) }, 1)
-        var cursor = startMs
-        return tokens.map { tok in
-            let w = Int64(max(tok.trimmingCharacters(in: .whitespaces).count, 1))
-            let d = (activeSpan * w) / Int64(totalChars)
-            let word = LyricWord(startMs: cursor, durMs: max(d, 90), text: tok)
-            cursor += d
-            return word
-        }
+        LyricWord.estimated(text: text, startMs: startMs, endMs: endMs)
     }
 
     private static func extractXmlAttr(_ attrs: String, localName: String) -> String? {

@@ -10,9 +10,7 @@ struct NowPlayingView: View {
     @State private var showSleepSheet: Bool = false
     @State private var playerScrollAtTop = true
     @GestureState private var surfaceSwipeActive = false
-    @GestureState private var legacySwipeActive = false
     @State private var surfaceSwipeMode: PlayerSurfaceSwipe?
-    @State private var legacySwipeAxis: PlayerDragAxis?
     @State private var pageMotion = PlayerPageMotion()
     @State private var isPaging = false
     @State private var resumePageUpdatesTask: Task<Void, Never>?
@@ -65,16 +63,6 @@ struct NowPlayingView: View {
             if !active {
                 Task { @MainActor in
                     if !surfaceSwipeActive { cancelSurfaceSwipe() }
-                }
-            }
-        }
-        .onChange(of: legacySwipeActive) { active in
-            if !active {
-                Task { @MainActor in
-                    if !legacySwipeActive && legacySwipeAxis != nil {
-                        legacySwipeAxis = nil
-                        settlePageSwipe()
-                    }
                 }
             }
         }
@@ -146,43 +134,16 @@ struct NowPlayingView: View {
 
     @ViewBuilder
     private func withPageSwipe<Content: View>(width: CGFloat, @ViewBuilder content: () -> Content) -> some View {
-        let pages = content().contentShape(Rectangle())
-        if #available(iOS 18.0, *) {
-            pages.gesture(HorizontalPlayerPan(
-                excludesPoint: excludesPageSwipe,
-                changed: { updatePageSwipe($0, width: width) },
-                ended: { finishPageSwipe($0, projected: $1, width: width) },
-                cancelled: settlePageSwipe
-            ))
-        } else {
-            pages.simultaneousGesture(legacyPageSwipe(width: width))
-        }
+        content().modifier(PlayerPagePan(
+            excludesPoint: excludesPageSwipe,
+            changed: { updatePageSwipe($0, width: width) },
+            ended: { finishPageSwipe($0, projected: $1, width: width) },
+            cancelled: settlePageSwipe
+        ))
     }
 
     private func excludesPageSwipe(_ point: CGPoint) -> Bool {
         innerTab == .PLAYER && (pageMotion.scrubberFrame.contains(point) || pageMotion.artworkFrame.contains(point))
-    }
-
-    private func legacyPageSwipe(width: CGFloat) -> some Gesture {
-        DragGesture(minimumDistance: 12, coordinateSpace: .global)
-            .updating($legacySwipeActive) { _, active, _ in active = true }
-            .onChanged { swipe in
-                let drag = swipe.translation
-                if legacySwipeAxis == nil {
-                    if excludesPageSwipe(swipe.startLocation) { return }
-                    if abs(drag.width) > abs(drag.height) * 1.2 {
-                        legacySwipeAxis = .horizontal
-                    } else if abs(drag.height) > abs(drag.width) * 1.2 {
-                        legacySwipeAxis = .vertical
-                    }
-                }
-                if legacySwipeAxis == .horizontal { updatePageSwipe(drag.width, width: width) }
-            }
-            .onEnded { swipe in
-                defer { legacySwipeAxis = nil }
-                guard legacySwipeAxis == .horizontal else { return }
-                finishPageSwipe(swipe.translation.width, projected: swipe.predictedEndTranslation.width, width: width)
-            }
     }
 
     private func updatePageSwipe(_ translation: CGFloat, width: CGFloat) {
@@ -248,7 +209,7 @@ struct NowPlayingView: View {
                 if surfaceSwipeMode == .page, let artworkPageWidth {
                     finishPageSwipe(drag.width, projected: swipe.predictedEndTranslation.width, width: artworkPageWidth)
                 } else if surfaceSwipeMode == .dismiss {
-                    if drag.height > 100 || (drag.height > 25 && swipe.predictedEndTranslation.height > 145) {
+                    if PlayerSurfaceSwipe.shouldDismiss(distance: drag.height, projected: swipe.predictedEndTranslation.height) {
                         store.nowPlayingOpen = false
                     } else {
                         onDismissDrag(nil)

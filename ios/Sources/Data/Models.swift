@@ -278,6 +278,21 @@ struct LyricWord: Codable, Hashable, Identifiable {
 
     var id: String { "\(startMs):\(isBg ? 1 : 0):\(text)" }
 
+    static func estimated(text: String, startMs: Int64, endMs: Int64) -> [Self] {
+        let parts = text.split(whereSeparator: { $0.isWhitespace })
+        let total = parts.reduce(0) { $0 + $1.count }
+        guard total > 0, endMs > startMs else { return [] }
+        let span = endMs - startMs
+        var consumed = 0
+        var cursor = startMs
+        return parts.map { part in
+            consumed += part.count
+            let next = consumed == total ? endMs : startMs + Int64(Double(span) * (Double(consumed) / Double(total)))
+            defer { cursor = next }
+            return Self(startMs: cursor, durMs: max(next - cursor, 1), text: String(part))
+        }
+    }
+
     enum CodingKeys: String, CodingKey {
         case startMs = "start_ms"
         case durMs = "dur_ms"

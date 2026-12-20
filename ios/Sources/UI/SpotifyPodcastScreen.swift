@@ -28,6 +28,7 @@ struct SpotifyPodcastScreen: View {
     @State private var pickedShow: SpotifyPodcastShow?
     @State private var previewFocus: PreviewFocus?
     @State private var restoredScroll: ScrollRestoreRequest?
+    @State private var browsing = false
     @State private var snapshot = PodcastFeedSnapshot()
 
     private var displayedFeed: SpotifyPodcastFeed? {
@@ -70,6 +71,9 @@ struct SpotifyPodcastScreen: View {
                 .onPreferenceChange(PodcastCardFrames.self) { frames in
                     updateViewport(frames, height: viewport.size.height, restore: restore)
                 }
+                .simultaneousGesture(DragGesture(minimumDistance: 8).onChanged { _ in
+                    if !browsing { browsing = true }
+                })
                 .refreshable { await refresh() }
                 .task(id: restore) {
                     restoredScroll = nil
@@ -114,7 +118,16 @@ struct SpotifyPodcastScreen: View {
             if !visible { snapshot = PodcastFeedSnapshot() }
         }
         .task(id: request) {
-            if request.active { await refresh(force: false) }
+            guard request.active else { return }
+            browsing = podcasts.scrollEpisodes[source] != nil
+            if request.following {
+                await podcasts.refreshFollowing()
+            } else {
+                await podcasts.refreshFeed()
+                guard !Task.isCancelled, request.session == podcasts.sessionID, !browsing,
+                      !pickingShows, podcasts.manualPreviewID == nil else { return }
+                snapshot.capture(podcasts.feed, session: request.session)
+            }
         }
         .fullScreenCover(isPresented: $pickingShows, onDismiss: {
             if let show = pickedShow {
@@ -165,7 +178,10 @@ struct SpotifyPodcastScreen: View {
                 ScrollView(.horizontal, showsIndicators: false) {
                     LazyHStack(alignment: .top, spacing: 12) {
                         ForEach(feed.recentEpisodes) { episode in
-                            Button { store.openPodcastEpisode(episode) } label: {
+                            Button {
+                                if episode.hasVideo { store.playPodcast(episode) }
+                                else { store.openPodcastEpisode(episode) }
+                            } label: {
                                 VStack(alignment: .leading, spacing: 8) {
                                     AsyncArtworkView(urlString: episode.artwork, cornerRadius: 13, fallbackIcon: "mic")
                                         .frame(width: 132, height: 132)
@@ -278,8 +294,7 @@ struct SpotifyPodcastScreen: View {
     private func feedCard(_ episode: SpotifyPodcastEpisode) -> some View {
         Group {
             if episode.hasVideo {
-                SpotifyPodcastVideoCard(store: store, podcasts: podcasts, episode: episode,
-                                        onPlay: { store.playPodcast(episode) })
+                SpotifyPodcastVideoCard(store: store, podcasts: podcasts, episode: episode)
             } else {
                 SpotifyPodcastEpisodeCard(store: store, podcasts: podcasts, episode: episode,
                                           onPreview: { store.playPodcast(episode) },
@@ -413,6 +428,11 @@ struct SpotifyPodcastEpisodeCard: View {
     @State private var palette: ArtworkPalette?
     private var saved: Bool { podcasts.isSaved(episode, in: store.spotifyPersonalLibrary) }
 
+    private func openCard() {
+        if episode.hasVideo { store.playPodcast(episode) }
+        else { (onDetails ?? onPreview)() }
+    }
+
     private var metadata: String {
         let totalMinutes = episode.durationMs / 60_000
         let duration = totalMinutes >= 60 ? "\(totalMinutes / 60) giờ \(totalMinutes % 60) phút"
@@ -424,17 +444,26 @@ struct SpotifyPodcastEpisodeCard: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 13) {
             HStack(alignment: .top, spacing: 12) {
-                Button(action: onDetails ?? onPreview) { episodeLabel }
+                Button(action: openCard) { episodeLabel }
                     .buttonStyle(.plain)
                 if !inShow {
                     SpotifyEpisodeOptions(store: store, episode: episode, onShow: onShow, onDetails: onDetails)
                 }
             }
             if podcasts.previewID == episode.id && podcasts.previewPlaying {
-                PodcastSpokenPreview(podcasts: podcasts, fallbackDescription: episode.description)
+                Button(action: openCard) {
+                    PodcastSpokenPreview(podcasts: podcasts, fallbackDescription: episode.description)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
             } else if !episode.description.isEmpty {
-                Text(episode.description).font(.subheadline).foregroundStyle(.secondary).lineLimit(2)
-                    .frame(minHeight: 36, alignment: .topLeading)
+                Button(action: openCard) {
+                    Text(episode.description).font(.subheadline).foregroundStyle(.secondary).lineLimit(2)
+                        .multilineTextAlignment(.leading)
+                        .frame(maxWidth: .infinity, minHeight: 36, alignment: .topLeading)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
             }
             HStack(spacing: 5) {
                 PodcastPreviewControl(podcasts: podcasts, episode: episode) {

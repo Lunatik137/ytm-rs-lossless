@@ -4,13 +4,16 @@ struct PodcastPreviewCue: Equatable {
     let start: TimeInterval
     let end: TimeInterval
     let text: String
+    var timedWords: [LyricWord] = []
 
     var lyricLine: LyricLine? {
         let words = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !words.isEmpty, start.isFinite, end.isFinite, start >= 0, end > start,
               end * 1_000 < Double(Int64.max) else { return nil }
         let startMs = Int64((start * 1_000).rounded())
-        return LyricLine(startMs: startMs, endMs: max(startMs + 1, Int64((end * 1_000).rounded())), text: words)
+        let endMs = max(startMs + 1, Int64((end * 1_000).rounded()))
+        let timing = timedWords.isEmpty ? LyricWord.estimated(text: words, startMs: startMs, endMs: endMs) : timedWords
+        return LyricLine(startMs: startMs, endMs: endMs, text: words, words: timing)
     }
 
     static func phrases(from words: [Self]) -> [Self] {
@@ -19,13 +22,15 @@ struct PodcastPreviewCue: Equatable {
         for word in words where word.end > word.start && !word.text.isEmpty {
             if let first = line.first, let last = line.last,
                line.count >= 8 || word.start - last.end >= 0.7 || word.end - first.start >= 3.5 {
-                phrases.append(Self(start: first.start, end: last.end, text: line.map(\.text).joined(separator: " ")))
+                phrases.append(Self(start: first.start, end: last.end, text: line.map(\.text).joined(separator: " "),
+                                    timedWords: line.compactMap(\.lyricLine).flatMap(\.words)))
                 line.removeAll(keepingCapacity: true)
             }
             line.append(word)
         }
         if let first = line.first, let last = line.last {
-            phrases.append(Self(start: first.start, end: last.end, text: line.map(\.text).joined(separator: " ")))
+            phrases.append(Self(start: first.start, end: last.end, text: line.map(\.text).joined(separator: " "),
+                                    timedWords: line.compactMap(\.lyricLine).flatMap(\.words)))
         }
         return phrases
     }

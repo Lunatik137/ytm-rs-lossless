@@ -96,8 +96,8 @@ final class SpotifyPodcastStore: ObservableObject {
         UserDefaults.standard.removeObject(forKey: historyKey)
     }
 
-    func recordListening(_ episode: SpotifyPodcastEpisode, progress: PodcastPlaybackProgress) {
-        guard let entries = SpotifyPodcastListeningEntry.updating(listeningHistory, episode: episode, progress: progress) else { return }
+    func recordListening(_ episode: SpotifyPodcastEpisode, progress: PodcastPlaybackProgress, force: Bool = false) {
+        guard let entries = SpotifyPodcastListeningEntry.updating(listeningHistory, episode: episode, progress: progress, force: force) else { return }
         listeningHistory = entries
         if let data = try? JSONEncoder().encode(entries) { UserDefaults.standard.set(data, forKey: historyKey) }
     }
@@ -164,6 +164,10 @@ final class SpotifyPodcastStore: ObservableObject {
 
     func takePlaybackEpisode(_ id: String) -> SpotifyPodcastEpisode? {
         playbackQueue.take(id: id)
+    }
+
+    func previousPlaybackEpisode() -> SpotifyPodcastEpisode? {
+        playbackQueue.goBack()
     }
 
     func resetPreviewAvailability() {
