@@ -41,6 +41,30 @@ final class SpotifyPlaylistLoadingTests: XCTestCase {
         XCTAssertThrowsError(try PlaylistEditPlan(original: order, desired: Array(order.dropLast())))
     }
 
+    func testMixedQueueKeepsOccurrencesAndStopsAtPlaylistBoundaries() throws {
+        let song = TrackItem(id: "sp:abc", title: "Song")
+        let episode = SpotifyPodcastEpisode(id: "xyz", title: "Talk", description: "", artwork: nil,
+                                            durationMs: 4000, releaseDate: "", explicit: false, show: nil)
+        let order = ["spotify:track:abc", "spotify:episode:xyz", "spotify:track:abc"]
+        let rows = PlaylistDraftItem.items(tracks: [song, song], episodes: [episode], order: order)
+        var queue = try XCTUnwrap(MixedPlaylistQueue(rows, startingAt: rows[1].id))
+        XCTAssertEqual(queue.current.episode, episode)
+        XCTAssertTrue(queue.select(queue.index + 1))
+        XCTAssertEqual(queue.current.id, rows.last?.id)
+        XCTAssertFalse(queue.select(queue.index + 1))
+        XCTAssertEqual(queue.index, 2)
+        XCTAssertTrue(queue.select(queue.index - 1))
+        queue.append(song)
+        queue.setShuffle(true)
+        XCTAssertEqual(queue.current.episode, episode)
+        XCTAssertEqual(Set(queue.rows.map(\.id)).count, 4)
+        queue.setShuffle(false)
+        XCTAssertEqual(queue.rows.map(\.uri), order + ["spotify:track:abc"])
+        XCTAssertFalse(queue.select(-1))
+        XCTAssertNil(MixedPlaylistQueue(rows, startingAt: 999))
+        XCTAssertNil(MixedPlaylistQueue([rows[0]]))
+    }
+
     func testPlaylistEditPlanAppliesDeletesBeforeMoves() throws {
         let original = ["a", "b", "c", "d"]
         for desired in [[], ["b"], ["d", "b", "a"], ["c", "d", "b"], ["b", "c", "d", "a"], original] {

@@ -508,3 +508,68 @@ private struct PlaylistDeleteRow: ViewModifier {
             .onDisappear { if open { revealed.wrappedValue = nil } }
     }
 }
+
+struct PlaylistEpisodeRow: View {
+    let store: PlayerStore
+    let episode: SpotifyPodcastEpisode
+    var playlist: [SpotifyPodcastEpisode]?
+    var mixedSelection: (rows: [PlaylistDraftItem], id: Int)?
+    var onPlay: (() -> Void)?
+
+    var body: some View {
+        HStack(spacing: 12) {
+            Button {
+                onPlay?()
+                if let mixedSelection { store.playMixedPlaylist(mixedSelection.rows, startingAt: mixedSelection.id) }
+                else { store.playPodcast(episode, playlist: playlist) }
+            } label: {
+                HStack(spacing: 12) {
+                    AsyncArtworkView(urlString: episode.artwork ?? episode.show?.artwork, cornerRadius: 6, fallbackIcon: "mic")
+                        .frame(width: 48, height: 48)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(episode.title).font(.body).lineLimit(1)
+                        Text(episode.show?.title ?? "Podcast")
+                            .font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
+                    }
+                    Spacer(minLength: 0)
+                }
+                .multilineTextAlignment(.leading)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            SpotifyEpisodeOptions(store: store, episode: episode,
+                                  onShow: episode.show.map { show in { store.openPodcastShow(show) } },
+                                  onDetails: { store.openPodcastEpisode(episode, playlist: playlist, mixedSelection: mixedSelection) })
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 6)
+    }
+}
+
+struct MixedPlaylistRows: View {
+    @ObservedObject var store: PlayerStore
+    let rows: [PlaylistDraftItem]
+    var onInfo: ((TrackItem) -> Void)?
+    var onPlay: (() -> Void)?
+    var remove: ((PlaylistDraftItem) -> Void)?
+
+    var body: some View {
+        LazyVStack(spacing: 4) {
+            ForEach(rows) { item in
+                if let track = item.track {
+                    LibraryTrackRows(store: store, tracks: [track], onInfo: onInfo,
+                                     onRemoveFromPlaylist: remove.map { handler in { _ in handler(item) } },
+                                     playSelection: { play(item) })
+                } else if let episode = item.episode {
+                    PlaylistEpisodeRow(store: store, episode: episode, mixedSelection: (rows, item.id), onPlay: onPlay)
+                        .playlistDeleteSwipe(enabled: remove != nil) { remove?(item) }
+                }
+            }
+        }
+    }
+
+    private func play(_ item: PlaylistDraftItem) {
+        onPlay?()
+        store.playMixedPlaylist(rows, startingAt: item.id)
+    }
+}

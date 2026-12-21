@@ -42,6 +42,8 @@ final class SpotifyPodcastTests: XCTestCase {
         let last = episode("c", video: false)
         let playlist = [audio, video, last, video, audio]
         var queue = PodcastPlaybackQueue(current: video, playlist: playlist)
+        XCTAssertTrue(queue.startsInAudioMode)
+        XCTAssertFalse(PodcastPlaybackQueue(current: video).startsInAudioMode)
         XCTAssertEqual(queue.upcoming.map(\.id), ["c", "a"])
         XCTAssertEqual(queue.take(id: "c"), last)
         XCTAssertEqual(queue.goBack(), video)

@@ -52,7 +52,6 @@ struct LibraryScreen: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.mainTabVisible) private var mainTabVisible
     @Environment(\.scenePhase) private var scenePhase
-    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     private let onSearchSelection: ((SearchDestination) -> Void)?
     @AppStorage("library_sort_order") private var savedSortOrder = LibrarySortOrder.recent.rawValue
     @AppStorage("library_grid_layout") private var gridLayout = false
@@ -235,14 +234,11 @@ struct LibraryScreen: View {
 
     private var libraryGrid: some View {
         let entries = visibleEntries
-        let column = GridItem(.adaptive(minimum: dynamicTypeSize.isAccessibilitySize ? 168 : 98),
-                              spacing: 14, alignment: .topLeading)
-
         return ScrollView {
             VStack(alignment: .leading, spacing: 0) {
                 libraryLoadWarning
                 librarySections(entries) { section in
-                    LazyVGrid(columns: [column], alignment: .leading, spacing: 16) {
+                    LibraryCards(grid: true) {
                         ForEach(section, content: entryTile)
                     }
                     .padding(.horizontal, 16)
@@ -608,17 +604,8 @@ struct LibraryScreen: View {
         let pinTitle = pinned ? "Bỏ ghim" : "Ghim"
         let pinIcon = pinned ? "pin.slash" : "pin"
         return interactiveEntry(entry) {
-            HStack(spacing: 14) {
-                entryArtwork(entry, size: 56)
-                entryCaption(entry, titleLines: 1)
-                Spacer(minLength: 0)
-                Image(systemName: "chevron.right")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.secondary)
-                    .accessibilityHidden(true)
-            }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 5)
+            entryLabel(entry, grid: false)
+                .padding(.horizontal, 16)
         }
         .swipeActions(edge: .leading) {
             if filter != .playlists {
@@ -639,15 +626,14 @@ struct LibraryScreen: View {
 
     private func entryTile(_ entry: Entry) -> some View {
         interactiveEntry(entry) {
-            VStack(alignment: .leading, spacing: 8) {
-                Color.clear.aspectRatio(1, contentMode: .fit).overlay {
-                    GeometryReader { bounds in
-                        entryArtwork(entry, size: bounds.size.width)
-                    }
-                }
-                entryCaption(entry, titleLines: 2)
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
+            entryLabel(entry, grid: true)
+        }
+    }
+
+    private func entryLabel(_ entry: Entry, grid: Bool) -> some View {
+        LibraryItemLabel(grid: grid, title: entry.title, subtitle: subtitle(for: entry),
+                         pinColor: library.isPinned(entry.id) ? entryColor(entry) : nil) { size in
+            entryArtwork(entry, size: size)
         }
     }
 
@@ -667,22 +653,6 @@ struct LibraryScreen: View {
             .accessibilityAddTraits(.isButton)
             .accessibilityAction { open(entry) }
             .accessibilityAction(named: Text("Tùy chọn")) { showEntryActions(entry) }
-    }
-
-    private func entryCaption(_ entry: Entry, titleLines: Int) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text(entry.title).font(.headline).lineLimit(titleLines)
-            HStack(spacing: 6) {
-                if library.isPinned(entry.id) {
-                    Image(systemName: "pin.fill")
-                        .rotationEffect(.degrees(42))
-                        .foregroundStyle(entryColor(entry))
-                        .accessibilityLabel("Đã ghim")
-                }
-                Text(subtitle(for: entry)).foregroundStyle(.secondary).lineLimit(1)
-            }
-            .font(.subheadline)
-        }
     }
 
     private func showEntryActions(_ entry: Entry) {
@@ -869,6 +839,7 @@ struct LibraryTrackRows: View {
     var onInfo: ((TrackItem) -> Void)?
     var onPlay: (() -> Void)?
     var onRemoveFromPlaylist: ((TrackItem) -> Void)?
+    var playSelection: (() -> Void)?
 
     var body: some View {
         let downloadedKeys = Set(store.downloadedTracks.map(\.libraryKey))
@@ -893,7 +864,8 @@ struct LibraryTrackRows: View {
                 }
             ) {
                 onPlay?()
-                store.playQueue(tracks, startIndex: index)
+                if let playSelection { playSelection() }
+                else { store.playQueue(tracks, startIndex: index) }
             }
             .playlistDeleteSwipe(enabled: onRemoveFromPlaylist != nil) { onRemoveFromPlaylist?(track) }
             .contextMenu {
@@ -903,6 +875,72 @@ struct LibraryTrackRows: View {
                     }
                 }
             }
+        }
+    }
+}
+
+struct LibraryCards<Content: View>: View {
+    let grid: Bool
+    @ViewBuilder let content: () -> Content
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+
+    var body: some View {
+        if grid {
+            let column = GridItem(.adaptive(minimum: dynamicTypeSize.isAccessibilitySize ? 168 : 98),
+                                  spacing: 14, alignment: .topLeading)
+            LazyVGrid(columns: [column], alignment: .leading, spacing: 16, content: content)
+        } else {
+            LazyVStack(spacing: 0, content: content)
+        }
+    }
+}
+
+struct LibraryItemLabel<Artwork: View>: View {
+    let grid: Bool
+    let title: String
+    let subtitle: String
+    var pinColor: Color?
+    var showsChevron = true
+    @ViewBuilder let artwork: (CGFloat) -> Artwork
+
+    var body: some View {
+        if grid {
+            VStack(alignment: .leading, spacing: 8) {
+                Color.clear.aspectRatio(1, contentMode: .fit).overlay {
+                    GeometryReader { bounds in artwork(bounds.size.width) }
+                }
+                caption
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        } else {
+            HStack(spacing: 14) {
+                artwork(56)
+                caption
+                Spacer(minLength: 0)
+                if showsChevron {
+                    Image(systemName: "chevron.right")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .accessibilityHidden(true)
+                }
+            }
+            .padding(.vertical, 5)
+        }
+    }
+
+    private var caption: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(title).font(.headline).lineLimit(grid ? 2 : 1)
+            HStack(spacing: 6) {
+                if let pinColor {
+                    Image(systemName: "pin.fill")
+                        .rotationEffect(.degrees(42))
+                        .foregroundStyle(pinColor)
+                        .accessibilityLabel("Đã ghim")
+                }
+                Text(subtitle).foregroundStyle(.secondary).lineLimit(1)
+            }
+            .font(.subheadline)
         }
     }
 }

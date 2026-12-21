@@ -239,6 +239,7 @@ final class PersonalLibrary: ObservableObject {
     }
 
     func recordOpening(_ id: LibraryEntryID, at date: Date = .now) throws {
+        guard case .artist = id else { return }
         var updated = contents
         var activity = updated.activity ?? [:]
         activity[id, default: EntryActivity()].openedAt = date

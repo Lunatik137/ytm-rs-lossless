@@ -172,7 +172,7 @@ final class PersonalLibraryTests: XCTestCase {
     }
 
     @MainActor
-    func testRecentSortUsesOpeningHistoryWhileRecentlyAddedUsesCreationDate() throws {
+    func testOpeningLocalOrProviderPlaylistKeepsLibraryOrder() throws {
         let file = temporaryFile()
         defer { try? FileManager.default.removeItem(at: file.deletingLastPathComponent()) }
         let library = PersonalLibrary(file: file)
@@ -185,13 +185,16 @@ final class PersonalLibraryTests: XCTestCase {
         try library.savePlaylist(old, addedAt: Date(timeIntervalSince1970: 100))
         try library.savePlaylist(newer, addedAt: Date(timeIntervalSince1970: 200))
         try library.savePlaylist(old, addedAt: Date(timeIntervalSince1970: 300))
+        let provider = LibraryEntry.providerPlaylist(CardItem(title: "Remote", id: "remote"), .SPOTIFY)
         try library.recordOpening(oldEntry.id, at: Date(timeIntervalSince1970: 400))
+        try library.recordOpening(provider.id, at: Date(timeIntervalSince1970: 500))
         try library.togglePin(pinnedEntry.id)
 
         let reopened = PersonalLibrary(file: file)
-        let entries = [newerEntry, oldEntry, pinnedEntry]
-        XCTAssertEqual(reopened.orderedEntries(entries, by: .recent).map(\.id), [pinnedEntry.id, oldEntry.id, newerEntry.id])
-        XCTAssertEqual(reopened.orderedEntries(entries, by: .recentlyAdded).map(\.id), [pinnedEntry.id, newerEntry.id, oldEntry.id])
+        let entries = [newerEntry, oldEntry, pinnedEntry, provider]
+        let expected = [pinnedEntry.id, newerEntry.id, oldEntry.id, provider.id]
+        XCTAssertEqual(reopened.orderedEntries(entries, by: .recent).map(\.id), expected)
+        XCTAssertEqual(reopened.orderedEntries(entries, by: .recentlyAdded).map(\.id), expected)
     }
 
     @MainActor

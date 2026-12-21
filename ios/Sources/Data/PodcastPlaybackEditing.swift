@@ -27,12 +27,14 @@ struct SavedPodcastClip: Codable, Identifiable, Equatable {
 }
 
 struct PodcastPlaybackQueue {
+    let startsInAudioMode: Bool
     private(set) var upcoming: [SpotifyPodcastEpisode] = []
     private var current: SpotifyPodcastEpisode?
     private var previous: [SpotifyPodcastEpisode] = []
     private var excluded: Set<String> = []
 
     init(current: SpotifyPodcastEpisode? = nil, playlist: [SpotifyPodcastEpisode]? = nil) {
+        startsInAudioMode = playlist != nil
         self.current = current
         guard let current else { return }
         excluded.insert(current.id)

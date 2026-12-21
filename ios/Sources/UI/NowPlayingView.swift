@@ -126,7 +126,9 @@ struct NowPlayingView: View {
     private func playerPage(_ tab: NowPlayingInnerTab, track: TrackItem?, palette: ArtworkPalette, width: CGFloat) -> some View {
         switch tab {
         case .PLAYER: playerBody(track: track, palette: palette, width: width)
-        case .UP_NEXT: upNextBody(accent: palette.accent)
+        case .UP_NEXT:
+            if store.mixedPlaylist != nil { MixedQueueView(store: store, accent: palette.accent) }
+            else { upNextBody(accent: palette.accent) }
         case .LYRICS:
             KaraokeLyricsView(store: store, followsPlayback: innerTab == .LYRICS && !isPaging)
         }

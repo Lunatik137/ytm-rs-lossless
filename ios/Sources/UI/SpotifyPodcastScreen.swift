@@ -43,7 +43,7 @@ struct SpotifyPodcastScreen: View {
             PodcastFeedFocus.allowsPreview(hasPlayer: store.hasPodcastPlayer, minimized: store.podcastMinimized) &&
             store.podcastShorts == nil && store.podcastShow == nil && store.podcastEpisode == nil
     }
-    private var automaticFocus: PreviewFocus? { feedVisible ? previewFocus : nil }
+    private var automaticFocus: PreviewFocus? { feedVisible && !inLibrary ? previewFocus : nil }
 
     var body: some View {
         let request = RefreshRequest(active: mainTabVisible && scenePhase == .active,
@@ -250,10 +250,20 @@ struct SpotifyPodcastScreen: View {
             }
             if let followed = podcasts.followed, !followed.isEmpty {
                 sectionTitle("Podcast của bạn")
-                LibraryPodcastShows(shows: followed, grid: !inLibrary || libraryGrid, open: store.openPodcastShow)
+                if inLibrary {
+                    LibraryPodcastShows(shows: followed, grid: libraryGrid, open: store.openPodcastShow)
+                } else {
+                    PodcastShowShelf(shows: followed, followedIDs: Set(followed.map(\.id)), open: store.openPodcastShow)
+                }
                 if !podcasts.latest.isEmpty {
                     sectionTitle("Các tập mới nhất")
-                    ForEach(podcasts.latest) { episode in feedCard(episode) }
+                    if inLibrary {
+                        LibraryCards(grid: libraryGrid) {
+                            ForEach(podcasts.latest) { episode in feedCard(episode) }
+                        }
+                    } else {
+                        ForEach(podcasts.latest) { episode in feedCard(episode) }
+                    }
                 }
             }
         }
@@ -311,7 +321,24 @@ struct SpotifyPodcastScreen: View {
 
     private func feedCard(_ episode: SpotifyPodcastEpisode) -> some View {
         Group {
-            if episode.hasVideo {
+            if inLibrary {
+                HStack(spacing: 0) {
+                    LibraryPodcastCard(grid: libraryGrid, title: episode.title,
+                                       subtitle: episode.show?.title ?? "Podcast",
+                                       artwork: episode.artwork ?? episode.show?.artwork, showsChevron: false) {
+                        if episode.hasVideo { store.playPodcast(episode) }
+                        else { store.openPodcastEpisode(episode) }
+                    }
+                    if !libraryGrid { episodeOptions(episode) }
+                }
+                .overlay(alignment: .topTrailing) {
+                    if libraryGrid {
+                        episodeOptions(episode)
+                            .foregroundStyle(.white)
+                            .background(.black.opacity(0.55), in: Circle())
+                    }
+                }
+            } else if episode.hasVideo {
                 SpotifyPodcastVideoCard(store: store, podcasts: podcasts, episode: episode)
             } else {
                 SpotifyPodcastEpisodeCard(store: store, podcasts: podcasts, episode: episode,
@@ -327,6 +354,12 @@ struct SpotifyPodcastScreen: View {
                                        value: [episode.id: card.frame(in: .named("podcastFeed"))])
             }
         }
+    }
+
+    private func episodeOptions(_ episode: SpotifyPodcastEpisode) -> some View {
+        SpotifyEpisodeOptions(store: store, episode: episode,
+                              onShow: episode.show.map { show in { store.openPodcastShow(show) } },
+                              onDetails: { store.openPodcastEpisode(episode) })
     }
 
     private func sectionTitle(_ value: String) -> some View {
@@ -394,29 +427,33 @@ struct LibraryPodcastShows: View {
     let open: (SpotifyPodcastShow) -> Void
 
     var body: some View {
-        if grid {
-            PodcastShowShelf(shows: shows, followedIDs: Set(shows.map(\.id)), open: open)
-        } else {
-            LazyVStack(spacing: 0) {
-                ForEach(shows) { show in
-                    Button { open(show) } label: {
-                        HStack(spacing: 12) {
-                            AsyncArtworkView(urlString: show.artwork, cornerRadius: 6, fallbackIcon: "mic")
-                                .frame(width: 64, height: 64)
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text(show.title).font(.body.weight(.medium)).lineLimit(2)
-                                Text(show.librarySubtitle).font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
-                            }
-                            Spacer(minLength: 0)
-                        }
-                        .multilineTextAlignment(.leading)
-                        .padding(.vertical, 7)
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                }
+        LibraryCards(grid: grid) {
+            ForEach(shows) { show in
+                LibraryPodcastCard(grid: grid, title: show.title, subtitle: show.librarySubtitle,
+                                   artwork: show.artwork) { open(show) }
             }
         }
+    }
+}
+
+private struct LibraryPodcastCard: View {
+    let grid: Bool
+    let title: String
+    let subtitle: String
+    let artwork: String?
+    var showsChevron = true
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            LibraryItemLabel(grid: grid, title: title, subtitle: subtitle, showsChevron: showsChevron) { size in
+                AsyncArtworkView(urlString: artwork, cornerRadius: 10, fallbackIcon: "mic")
+                    .frame(width: size, height: size)
+            }
+            .multilineTextAlignment(.leading)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
     }
 }
 
