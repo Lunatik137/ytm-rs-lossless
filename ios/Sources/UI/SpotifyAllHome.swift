@@ -242,11 +242,10 @@ struct SpotifyAllHome: View {
     }
 
     private func refresh() async {
-        let home = store.refreshAll()
-        async let feed: Void = podcasts.refreshFeed()
-        async let artists: Void = store.refreshLibraryArtists()
-        await home.value
-        _ = await (feed, artists)
+        store.loadLibrary(force: false, on: .SPOTIFY)
+        Task(priority: .utility) { await podcasts.refreshFeed() }
+        Task(priority: .utility) { await store.refreshLibraryArtists(onlyIfStale: true) }
+        await store.refreshHomePage()
     }
 }
 

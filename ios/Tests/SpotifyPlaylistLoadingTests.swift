@@ -3,6 +3,24 @@ import XCTest
 @testable import YtmRsLossless
 
 final class SpotifyPlaylistLoadingTests: XCTestCase {
+    func testDeletingPlaylistRowKeepsFollowingRowsIdentifiable() {
+        let old = PlaylistRowIndex.rows(["one", "two", "two"], by: \.self)
+        let new = PlaylistRowIndex.rows(["two", "two"], by: \.self)
+        XCTAssertEqual(new.map(\.id), old.dropFirst().map(\.id))
+        XCTAssertNotEqual(new[0].id, new[1].id)
+        XCTAssertEqual(new.map(\.index), [0, 1])
+    }
+
+    func testPlaylistDeleteFollowsDragAndNeedsAnActualLongLeftSwipe() {
+        XCTAssertEqual(PlaylistDeleteSwipe.distance(wasOpen: false, translation: -155, rowWidth: 360), 155)
+        XCTAssertEqual(PlaylistDeleteSwipe.distance(wasOpen: true, translation: -400, rowWidth: 360), 360)
+        XCTAssertEqual(PlaylistDeleteSwipe.distance(wasOpen: false, translation: 90, rowWidth: 360), 0)
+        XCTAssertFalse(PlaylistDeleteSwipe.commits(wasOpen: false, translation: -155, rowWidth: 360))
+        XCTAssertTrue(PlaylistDeleteSwipe.commits(wasOpen: false, translation: -240, rowWidth: 360))
+        XCTAssertTrue(PlaylistDeleteSwipe.commits(wasOpen: true, translation: -155, rowWidth: 360))
+        XCTAssertFalse(PlaylistDeleteSwipe.commits(wasOpen: true, translation: 30, rowWidth: 360))
+    }
+
     func testPlaylistSwipeOnlyRevealsDeleteOnLeftSwipeAndClosesOnRightSwipe() {
         XCTAssertFalse(PlaylistDeleteSwipe.opens(wasOpen: false, translation: 80, projected: 120))
         XCTAssertFalse(PlaylistDeleteSwipe.opens(wasOpen: false, translation: -8, projected: -90))

@@ -32,9 +32,13 @@ struct PodcastPlaybackQueue {
     private var previous: [SpotifyPodcastEpisode] = []
     private var excluded: Set<String> = []
 
-    init(current: SpotifyPodcastEpisode? = nil) {
+    init(current: SpotifyPodcastEpisode? = nil, playlist: [SpotifyPodcastEpisode]? = nil) {
         self.current = current
-        if let current { excluded.insert(current.id) }
+        guard let current else { return }
+        excluded.insert(current.id)
+        guard let playlist else { return }
+        let start = playlist.firstIndex { $0.id == current.id }.map { $0 + 1 } ?? 0
+        append(Array(playlist.dropFirst(start) + playlist.prefix(start)), videoSession: false)
     }
 
     func relatedShorts(currentID: String, recommendations: [SpotifyPodcastEpisode]) -> [SpotifyPodcastEpisode] {

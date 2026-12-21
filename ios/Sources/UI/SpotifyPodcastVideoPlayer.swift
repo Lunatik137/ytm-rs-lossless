@@ -139,6 +139,7 @@ struct SpotifyPodcastVideoPlayer: View {
     let startAt: Double
     let onFullEpisode: (SpotifyPodcastEpisode) -> Void
     @State private var player = AVPlayer()
+    @State private var pip = PodcastPiPHandle()
     @State private var audioOnly = false
     @State private var muted = false
     @State private var speed: Float = 1
@@ -154,7 +155,7 @@ struct SpotifyPodcastVideoPlayer: View {
             return PodcastClipSource(position: podcastSeconds(player.currentTime()),
                                      duration: podcastSeconds(player.currentItem?.duration),
                                      previewURL: episode.previewURL, showsVideo: !audioOnly)
-        }, onNext: onFullEpisode, transcriptPreview: episode.previewURL, caption: caption,
+        }, onNext: onFullEpisode, enterPiP: { pip.start() }, transcriptPreview: episode.previewURL, caption: caption,
                               playback: playbackSnapshot, togglePlayback: togglePlayback, seek: seek) { _ in
             media
         } transport: {
@@ -169,7 +170,7 @@ struct SpotifyPodcastVideoPlayer: View {
             _ = receiver.attach(to: item)
             captionReceiver = receiver
             player.allowsExternalPlayback = true
-            player.audiovisualBackgroundPlaybackPolicy = (audioOnly || !episode.hasVideo) ? .continuesIfPossible : .automatic
+            player.audiovisualBackgroundPlaybackPolicy = .continuesIfPossible
             player.replaceCurrentItem(with: item)
             if startAt.isFinite, startAt > 0 {
                 player.seek(to: CMTime(seconds: startAt, preferredTimescale: 600))
@@ -178,9 +179,6 @@ struct SpotifyPodcastVideoPlayer: View {
         }
         .onChange(of: muted && !audioOnly) { player.isMuted = $0 }
         .onDisappear { player.pause() }
-        .onChange(of: audioOnly) { enabled in
-            player.audiovisualBackgroundPlaybackPolicy = (enabled || !episode.hasVideo) ? .continuesIfPossible : .automatic
-        }
         .onChange(of: store.podcastShorts?.id) { if $0 != nil { player.pause() } }
         .onReceive(player.publisher(for: \.timeControlStatus).receive(on: DispatchQueue.main)) { _ in
             syncPodcastTime()
@@ -201,21 +199,9 @@ struct SpotifyPodcastVideoPlayer: View {
 
     private var media: some View {
         PodcastVideoSurface(player: player, gravity: .resizeAspect, audioOnly: audioOnly || !episode.hasVideo,
-                            allowsPictureInPicture: episode.hasVideo && !audioOnly)
-            .overlay(alignment: .bottom) {
-                PodcastCaptionOverlay(text: caption).padding(12)
-            }
+                            allowsPictureInPicture: episode.hasVideo && !audioOnly, pipHandle: pip)
             .clipped()
             .accessibilityHidden(true)
-            .overlay {
-                if !audioOnly && !store.podcastMinimized {
-                    TimelineView(.periodic(from: .now, by: 0.2)) { _ in
-                        if player.currentItem?.status == .readyToPlay && player.timeControlStatus == .paused {
-                            PodcastPausedVideoOverlay(resume: togglePlayback)
-                        }
-                    }
-                }
-            }
     }
 
     private var transport: some View {
@@ -272,7 +258,7 @@ struct PodcastCaptionOverlay: View {
                 .lineLimit(3)
                 .padding(.horizontal, 8)
                 .padding(.vertical, 5)
-                .background(.black.opacity(0.78), in: RoundedRectangle(cornerRadius: 7))
+                .background(.black.opacity(0.60), in: RoundedRectangle(cornerRadius: 7))
                 .frame(maxWidth: .infinity)
                 .allowsHitTesting(false)
         }
@@ -302,11 +288,22 @@ struct PodcastSaveButton: View {
     }
 }
 
+@MainActor
+final class PodcastPiPHandle {
+    weak var controller: AVPictureInPictureController?
+
+    func start() {
+        guard let controller, controller.isPictureInPicturePossible, !controller.isPictureInPictureActive else { return }
+        controller.startPictureInPicture()
+    }
+}
+
 struct PodcastVideoSurface: UIViewRepresentable {
     let player: AVPlayer
     let gravity: AVLayerVideoGravity
     var audioOnly = false
     var allowsPictureInPicture = false
+    var pipHandle: PodcastPiPHandle?
 
     func makeUIView(context: Context) -> Surface { Surface() }
 
@@ -315,6 +312,7 @@ struct PodcastVideoSurface: UIViewRepresentable {
         let renderedPlayer = audioOnly ? nil : player
         if view.videoLayer.player !== renderedPlayer { view.videoLayer.player = renderedPlayer }
         view.configurePictureInPicture(enabled: allowsPictureInPicture)
+        pipHandle?.controller = view.pictureInPicture
     }
 
     static func dismantleUIView(_ view: Surface, coordinator: ()) {
@@ -323,7 +321,7 @@ struct PodcastVideoSurface: UIViewRepresentable {
     }
 
     final class Surface: UIView, AVPictureInPictureControllerDelegate {
-        private var pictureInPicture: AVPictureInPictureController?
+        fileprivate var pictureInPicture: AVPictureInPictureController?
 
         func configurePictureInPicture(enabled: Bool) {
             guard enabled else {

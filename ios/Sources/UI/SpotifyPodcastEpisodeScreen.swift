@@ -119,7 +119,7 @@ struct SpotifyPodcastEpisodeScreen: View {
                 if let playlistID = store.personalPlaylistID {
                     try? store.spotifyPersonalLibrary.recordPlaylistPlayback(playlistID)
                 }
-                store.playPodcast(episode)
+                store.playPodcast(episode, playlist: store.podcastEpisodePlaylist)
             } label: {
                 Image(systemName: "play.fill")
                     .font(.title3.weight(.bold))

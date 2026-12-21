@@ -33,6 +33,7 @@ final class PlayerStore: ObservableObject {
     private var tab: MainTab { navigation.selected }
     private var artistSyncTime: [PlatformMode: Date] = [:]
     private var libraryLoadTime: [PlatformMode: Date] = [:]
+    private var homeTasks: [PlatformMode: Task<Void, Never>] = [:]
     @Published private var homeRequests: [PlatformMode: UUID] = [:]
     @Published private var libraryRequests: [PlatformMode: UUID] = [:]
     var loadingHome: Bool { homeRequests[platform] != nil }
@@ -86,7 +87,10 @@ final class PlayerStore: ObservableObject {
     @Published var collectionDetail: CollectionDetail? = nil
     @Published private(set) var personalPlaylistID: UUID?
     @Published private(set) var podcastShow: SpotifyPodcastShow?
-    @Published private(set) var podcastEpisode: SpotifyPodcastEpisode?
+    private(set) var podcastEpisodePlaylist: [SpotifyPodcastEpisode]?
+    @Published private(set) var podcastEpisode: SpotifyPodcastEpisode? {
+        didSet { if podcastEpisode == nil { podcastEpisodePlaylist = nil } }
+    }
     @Published var podcastMinimized = false
     private(set) var podcastPlaying = false
     var hasPodcastPlayer: Bool { podcastVideo != nil || podcastPlaybackEpisode != nil }
@@ -1033,20 +1037,41 @@ final class PlayerStore: ObservableObject {
         if needsRefresh { loadHome(force: false) }
     }
 
+    func refreshHomePage() async {
+        // End pull-to-refresh on the first usable page, or when the request finishes without one.
+        let ready = AsyncStream<Void> { signal in
+            loadHome(onVisible: { signal.finish() })
+        }
+        for await _ in ready {}
+    }
+
     @discardableResult
-    func loadHome(force: Bool = true, on provider: PlatformMode? = nil) -> Task<Void, Never>? {
+    func loadHome(force: Bool = true, on provider: PlatformMode? = nil,
+                  onVisible: (() -> Void)? = nil) -> Task<Void, Never>? {
         let mode = provider ?? platform
         let mood = selectedYtmMood
         if !force && homeRequests[mode] != nil { return nil }
         let request = UUID()
+        homeTasks[mode]?.cancel()
         homeRequests[mode] = request
-        return Task {
-            defer { if homeRequests[mode] == request { homeRequests[mode] = nil } }
+        let task = Task {
+            defer {
+                onVisible?()
+                if homeRequests[mode] == request {
+                    homeRequests[mode] = nil
+                    homeTasks[mode] = nil
+                }
+            }
             if platform == mode { error = nil }
             do {
                 if mode == .YOUTUBE {
                     let previous = displayedYtmMood == mood ? ytmHome.shelves : []
-                    let res = try await ytm.home(mood: mood, previous: previous)
+                    let res = try await ytm.home(mood: mood, previous: previous) { page in
+                        guard onVisible != nil, self.homeRequests[mode] == request, !Task.isCancelled else { return }
+                        self.displayedYtmMood = mood
+                        self.ytmHome = page
+                        onVisible?()
+                    }
                     guard homeRequests[mode] == request, !Task.isCancelled else { return }
                     displayedYtmMood = mood
                     ytmHomeUpdatedAt = Date()
@@ -1055,11 +1080,18 @@ final class PlayerStore: ObservableObject {
                     }
                     ytmHome = res
                 } else {
-                    let res = try await spotify.home()
+                    let previous = spotifyHome
+                    let res = try await spotify.home { page in
+                        guard onVisible != nil, self.homeRequests[mode] == request, !Task.isCancelled else { return }
+                        var visible = page
+                        visible.recentlyPlayed = previous.recentlyPlayed
+                        self.spotifyHome = visible
+                        onVisible?()
+                    }
                     guard homeRequests[mode] == request, !Task.isCancelled else { return }
                     if let d = try? JSONEncoder().encode(res) { defaults.set(d, forKey: "cache_sp_home") }
-                    let recommendationsChanged = spotifyHome.shelves != res.shelves ||
-                        spotifyHome.recommendedTracks != res.recommendedTracks
+                    let recommendationsChanged = previous.shelves != res.shelves ||
+                        previous.recommendedTracks != res.recommendedTracks
                     spotifyHome = res
                     if recommendationsChanged && spotifySignedIn {
                         Task(priority: .utility) { [spotifyPodcasts] in await spotifyPodcasts.checkRecommendations() }
@@ -1073,6 +1105,8 @@ final class PlayerStore: ObservableObject {
                 }
             }
         }
+        homeTasks[mode] = task
+        return task
     }
 
     func refreshLibraryArtists(onlyIfStale: Bool = false) async {
@@ -1325,7 +1359,8 @@ final class PlayerStore: ObservableObject {
         podcastShow = show
     }
 
-    func openPodcastEpisode(_ episode: SpotifyPodcastEpisode) {
+    func openPodcastEpisode(_ episode: SpotifyPodcastEpisode, playlist: [SpotifyPodcastEpisode]? = nil) {
+        podcastEpisodePlaylist = playlist
         podcastEpisode = episode
     }
 

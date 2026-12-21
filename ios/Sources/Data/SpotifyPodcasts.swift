@@ -12,6 +12,11 @@ struct SpotifyPodcastShow: Codable, Identifiable, Hashable {
     var category: String?
     var followerCount: Int?
 
+    var librarySubtitle: String {
+        let author = publisher.trimmingCharacters(in: .whitespacesAndNewlines)
+        return author.isEmpty ? "Podcast" : "Podcast · \(author)"
+    }
+
     static func updatingLibrary(_ current: [Self], with selection: [Self], following: Bool) -> [Self] {
         var ids = Set<String>()
         let unique = selection.filter { ids.insert($0.id).inserted }
@@ -170,6 +175,10 @@ struct PodcastPlaybackSnapshot {
         return min(1, max(0, position / duration))
     }
 
+    func shouldToggleOnVideoTap(controlsVisible: Bool) -> Bool {
+        ready && (controlsVisible || !playing)
+    }
+
     func seekTarget(_ seconds: Double) -> Double? {
         guard ready, seconds.isFinite, duration.isFinite, duration > 0 else { return nil }
         return min(duration, max(0, seconds))
@@ -206,7 +215,7 @@ struct PodcastPlaybackProgress: Equatable {
         return min(Double(durationMs) / 1_000, Double(positionMs) / 1_000 + delta)
     }
 
-    var showsPausedVideo: Bool { paused && !buffering && durationMs > 0 }
+    var canStartAutomaticPiP: Bool { !paused && !buffering && durationMs > positionMs }
 
     func finishedEpisode(expectedDurationMs: Int, previous: Self?) -> Bool {
         guard durationMs > 0, !buffering,

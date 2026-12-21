@@ -53,9 +53,16 @@ struct PersonalPlaylistView: View {
                 }
                 if !playlist.episodes.isEmpty {
                     SectionHeaderView(title: "Tập podcast")
-                    ForEach(Array(playlist.episodes.enumerated()), id: \.offset) { index, episode in
+                    ForEach(PlaylistRowIndex.rows(playlist.episodes, by: \.id)) { row in
+                        let index = row.index
+                        let episode = playlist.episodes[index]
                         Button {
-                            store.openPodcastEpisode(episode)
+                            if episode.hasVideo {
+                                try? library.recordPlaylistPlayback(playlist.id)
+                                store.playPodcast(episode, playlist: playlist.episodes)
+                            } else {
+                                store.openPodcastEpisode(episode, playlist: playlist.episodes)
+                            }
                         } label: {
                             HStack(spacing: 12) {
                                 AsyncArtworkView(urlString: episode.artwork, cornerRadius: 8, fallbackIcon: "mic")
@@ -136,6 +143,11 @@ struct PersonalPlaylistView: View {
                 PlaylistIconButton(icon: "play.fill", title: "Phát playlist") {
                     try? library.recordPlaylistPlayback(playlist.id)
                     store.playQueue(playlist.tracks)
+                }
+            } else if let first = playlist.episodes.first {
+                PlaylistIconButton(icon: "play.fill", title: "Phát playlist") {
+                    try? library.recordPlaylistPlayback(playlist.id)
+                    store.playPodcast(first, playlist: playlist.episodes)
                 }
             }
         }

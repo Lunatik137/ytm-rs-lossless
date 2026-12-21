@@ -2,6 +2,13 @@ import XCTest
 @testable import YtmRsLossless
 
 final class SpotifyPodcastTests: XCTestCase {
+    func testLibrarySubtitleIncludesPublisherOnlyWhenAvailable() {
+        let show = SpotifyPodcastShow(id: "a", title: "Video", publisher: " Monsieur Tuna ", artwork: nil)
+        XCTAssertEqual(show.librarySubtitle, "Podcast · Monsieur Tuna")
+        let unknown = SpotifyPodcastShow(id: "b", title: "Video", publisher: "  ", artwork: nil)
+        XCTAssertEqual(unknown.librarySubtitle, "Podcast")
+    }
+
     func testFollowingFromLibraryShowsSelectionFirstAndUnfollowingKeepsOtherShows() {
         let a = SpotifyPodcastShow(id: "a", title: "A", publisher: "", artwork: nil)
         let b = SpotifyPodcastShow(id: "b", title: "B", publisher: "", artwork: nil)
@@ -23,6 +30,23 @@ final class SpotifyPodcastTests: XCTestCase {
         XCTAssertEqual(range.end, 100)
         let clip = SavedPodcastClip(episodeID: "episode", isPreview: true, range: range)
         XCTAssertEqual(try JSONDecoder().decode(SavedPodcastClip.self, from: JSONEncoder().encode(clip)), clip)
+    }
+
+    func testPlaylistQueueIncludesOnlyPlaylistEpisodesOnceFromSelectedPosition() {
+        func episode(_ id: String, video: Bool) -> SpotifyPodcastEpisode {
+            SpotifyPodcastEpisode(id: id, title: id, description: "", artwork: nil, durationMs: 0,
+                                  releaseDate: "", explicit: false, show: nil, videoAvailable: video)
+        }
+        let audio = episode("a", video: false)
+        let video = episode("b", video: true)
+        let last = episode("c", video: false)
+        let playlist = [audio, video, last, video, audio]
+        var queue = PodcastPlaybackQueue(current: video, playlist: playlist)
+        XCTAssertEqual(queue.upcoming.map(\.id), ["c", "a"])
+        XCTAssertEqual(queue.take(id: "c"), last)
+        XCTAssertEqual(queue.goBack(), video)
+        XCTAssertEqual(PodcastPlaybackQueue(current: last, playlist: [audio, video, last]).upcoming, [audio, video])
+        XCTAssertTrue(PodcastPlaybackQueue(current: audio, playlist: [audio]).upcoming.isEmpty)
     }
 
     func testRelatedShortsKeepVideoOrderWithoutConsumingPlaybackQueue() {
@@ -302,15 +326,26 @@ final class SpotifyPodcastTests: XCTestCase {
         XCTAssertNil(loading.seekTarget(5))
     }
 
-    func testPausedVideoOverlayRequiresLoadedPlaybackWithoutBuffering() {
-        func visible(paused: Bool = true, buffering: Bool = false, duration: Int = 60000) -> Bool {
+    func testVideoTapRevealsHiddenToolsWithoutInterruptingPlayback() {
+        let playing = PodcastPlaybackSnapshot(position: 5, duration: 60, playing: true, ready: true)
+        XCTAssertFalse(playing.shouldToggleOnVideoTap(controlsVisible: false))
+        XCTAssertTrue(playing.shouldToggleOnVideoTap(controlsVisible: true))
+
+        let paused = PodcastPlaybackSnapshot(position: 5, duration: 60, playing: false, ready: true)
+        XCTAssertTrue(paused.shouldToggleOnVideoTap(controlsVisible: false))
+        let loading = PodcastPlaybackSnapshot(position: 0, duration: 0, playing: false, ready: false)
+        XCTAssertFalse(loading.shouldToggleOnVideoTap(controlsVisible: true))
+    }
+
+    func testAutomaticPiPRequiresActivePlayback() {
+        func canStart(paused: Bool = false, buffering: Bool = false, duration: Int = 60000) -> Bool {
             PodcastPlaybackProgress(positionMs: 0, durationMs: duration, paused: paused, buffering: buffering)
-                .showsPausedVideo
+                .canStartAutomaticPiP
         }
-        XCTAssertTrue(visible())
-        XCTAssertFalse(visible(paused: false))
-        XCTAssertFalse(visible(buffering: true))
-        XCTAssertFalse(visible(duration: 0))
+        XCTAssertTrue(canStart())
+        XCTAssertFalse(canStart(paused: true))
+        XCTAssertFalse(canStart(buffering: true))
+        XCTAssertFalse(canStart(duration: 0))
     }
 
     func testShortsAdvanceAtTheEndOfAFullEpisodeButNotAtTheEndOfATrailer() {
