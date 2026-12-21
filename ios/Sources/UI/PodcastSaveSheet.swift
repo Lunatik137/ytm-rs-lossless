@@ -107,9 +107,8 @@ struct PodcastSaveSheet: View {
         .onChange(of: podcasts.sessionID) { _ in dismiss() }
         .task {
             guard store.isLibrarySignedIn(on: .SPOTIFY) else { return }
-            let cached = store.spotifyLibrary.playlists
-            loading = cached.isEmpty
-            let cards = cached.isEmpty ? await store.playlists(on: .SPOTIFY) : cached
+            loading = true
+            let cards = await store.editablePlaylists(on: .SPOTIFY)
             var seen = Set(remote.map(\.id))
             remote += cards.filter {
                 $0.isRegularPlaylist && !library.isHidden(.providerPlaylist($0, on: .SPOTIFY)) && seen.insert($0.id).inserted

@@ -12,6 +12,11 @@ struct PodcastFeedSnapshot {
         feed = current
     }
 
+    mutating func receive(_ current: SpotifyPodcastFeed?, session: UUID, browsing: Bool, previewing: Bool) {
+        guard !isPinned(to: session) || (!browsing && !previewing) else { return }
+        capture(current, session: session)
+    }
+
     func displayed(_ current: SpotifyPodcastFeed?, session: UUID) -> SpotifyPodcastFeed? {
         sessionID == session ? feed ?? current : current
     }
@@ -60,14 +65,14 @@ final class PodcastRefresh {
         lastSuccess = fetchedAt
     }
 
-    func load(force: Bool, operation: @escaping @MainActor () async -> Bool) async {
+    func load(force: Bool, maxAge: TimeInterval = 900, operation: @escaping @MainActor () async -> Bool) async {
         if let task {
             await task.value
             return
         }
         let started = now()
         if !force {
-            if let lastSuccess, (0..<900).contains(started.timeIntervalSince(lastSuccess)) { return }
+            if let lastSuccess, (0..<maxAge).contains(started.timeIntervalSince(lastSuccess)) { return }
             if let lastAttempt, (0..<30).contains(started.timeIntervalSince(lastAttempt)) { return }
         }
         lastAttempt = started

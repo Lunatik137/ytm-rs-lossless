@@ -127,6 +127,8 @@ struct CardItem: Codable, Hashable, Identifiable {
     var round: Bool = false
     var track: TrackItem? = nil
 
+    var spotifyOwnerID: String?
+
     var uniqueKey: String { "\(kind):\(id):\(title)" }
 }
 
@@ -155,6 +157,7 @@ struct SuggestTerm: Codable, Hashable, Identifiable {
 struct SuggestResponse: Codable, Hashable {
     var suggestions: [SuggestTerm] = []
     var hits: [CardItem] = []
+    var podcasts: SpotifyPodcastMatches?
 }
 
 struct RecentSearchEntry: Codable, Hashable, Identifiable {
@@ -174,6 +177,7 @@ struct SearchResponse: Codable, Hashable {
     var albums: [CardItem] = []
     var artists: [CardItem] = []
     var playlists: [CardItem] = []
+    var podcasts: SpotifyPodcastMatches?
 }
 
 struct ArtistSearchPage {
@@ -251,9 +255,11 @@ struct CollectionDetail: Codable, Hashable, Identifiable {
     var playlistDescription: String? = nil
     var playlistPublic: Bool?
     var playlistEpisodes: [SpotifyPodcastEpisode]?
+    var playlistOrder: [String]?
+    var spotifyOwnerID: String?
 
     var playlistCard: CardItem {
-        CardItem(title: title, subtitle: subtitle, thumb: thumb, kind: kind, id: id)
+        CardItem(title: title, subtitle: subtitle, thumb: thumb, kind: kind, id: id, spotifyOwnerID: spotifyOwnerID)
     }
 
     var playlistShareURL: URL? {
@@ -406,4 +412,17 @@ enum NowPlayingInnerTab: String, CaseIterable, Hashable {
     case PLAYER = "TRÌNH PHÁT"
     case UP_NEXT = "TIẾP THEO"
     case LYRICS = "LỜI BÀI HÁT"
+}
+
+struct SpotifyRecentDay<Item>: Identifiable {
+    let id: Date?
+    let items: [Item]
+
+    static func grouped(_ items: [Item], calendar: Calendar = .current,
+                        date: (Item) -> Date?) -> [Self] {
+        let ordered = items.sorted { (date($0) ?? .distantPast) > (date($1) ?? .distantPast) }
+        let groups = Dictionary(grouping: ordered) { date($0).map { calendar.startOfDay(for: $0) } }
+        return groups.keys.sorted { ($0 ?? .distantPast) > ($1 ?? .distantPast) }
+            .map { Self(id: $0, items: groups[$0] ?? []) }
+    }
 }

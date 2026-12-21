@@ -112,6 +112,9 @@ struct LibraryScreen: View {
                         await store.refreshDownloads()
                         if !downloadsOnly {
                             let libraryRefresh = store.refreshAll()
+                            if !isSearchPage && filter == nil && store.platform == .SPOTIFY {
+                                await store.spotifyPodcasts.refreshFollowing()
+                            }
                             await store.refreshLibraryArtists()
                             await libraryRefresh.value
                         }
@@ -163,7 +166,12 @@ struct LibraryScreen: View {
                 store.openPodcastShow(show)
             }
         }) {
-            SpotifyPodcastPicker(podcasts: store.spotifyPodcasts) { pickedPodcast = $0 }
+            SpotifyPodcastPicker(podcasts: store.spotifyPodcasts, onFollowed: {
+                if filter != nil || showingDownloads {
+                    showingDownloads = false
+                    filter = .podcasts
+                }
+            }, onOpen: { pickedPodcast = $0 })
         }
         .fullScreenCover(isPresented: $searching, onDismiss: openSearchDestination) {
             LibraryScreen(store: store, library: library, downloadsOnly: downloadsOnly) { destination in
@@ -535,7 +543,9 @@ struct LibraryScreen: View {
 
         if !isSearchPage && filter == nil && store.platform == .SPOTIFY {
             librarySectionTitle(Filter.podcasts.title)
-            AddPodcastRow { choosingPodcasts = true }
+            LibraryFollowedPodcasts(podcasts: store.spotifyPodcasts, open: store.openPodcastShow) {
+                choosingPodcasts = true
+            }
                 .padding(.horizontal, 16)
                 .padding(.vertical, 6)
                 .libraryListRow()
@@ -613,10 +623,12 @@ struct LibraryScreen: View {
             .padding(.vertical, 5)
         }
         .swipeActions(edge: .leading) {
-            Button { updateLibrary { try library.togglePin(entry.id) } } label: {
-                Label(pinTitle, systemImage: pinIcon)
+            if filter != .playlists {
+                Button { updateLibrary { try library.togglePin(entry.id) } } label: {
+                    Label(pinTitle, systemImage: pinIcon)
+                }
+                .tint(store.accentColor)
             }
-            .tint(store.accentColor)
         }
         .swipeActions(edge: .trailing) {
             Button { requestRemoval(entry) } label: {
@@ -883,6 +895,7 @@ struct LibraryTrackRows: View {
                 onPlay?()
                 store.playQueue(tracks, startIndex: index)
             }
+            .playlistDeleteSwipe(enabled: onRemoveFromPlaylist != nil) { onRemoveFromPlaylist?(track) }
             .contextMenu {
                 if let onRemoveFromPlaylist {
                     Button(role: .destructive) { onRemoveFromPlaylist(track) } label: {
@@ -890,6 +903,34 @@ struct LibraryTrackRows: View {
                     }
                 }
             }
+        }
+    }
+}
+
+private struct LibraryFollowedPodcasts: View {
+    @ObservedObject var podcasts: SpotifyPodcastStore
+    let open: (SpotifyPodcastShow) -> Void
+    let add: () -> Void
+    @Environment(\.mainTabVisible) private var visible
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if podcasts.signedIn {
+                if let shows = podcasts.followed, !shows.isEmpty {
+                    PodcastShowShelf(shows: shows, followedIDs: Set(shows.map(\.id)), open: open)
+                } else if podcasts.followingFailed {
+                    ErrorBannerView(message: "Chưa tải được podcast đang theo dõi.") {
+                        Task { await podcasts.refreshFollowing() }
+                    }
+                } else if podcasts.loadingFollowing {
+                    ProgressView().frame(maxWidth: .infinity)
+                }
+            }
+            AddPodcastRow(action: add)
+        }
+        .task(id: visible && podcasts.signedIn ? podcasts.sessionID : nil) {
+            guard visible, podcasts.signedIn else { return }
+            await podcasts.refreshFollowing(force: false)
         }
     }
 }

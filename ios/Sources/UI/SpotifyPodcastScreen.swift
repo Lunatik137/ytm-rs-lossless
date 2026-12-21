@@ -38,8 +38,9 @@ struct SpotifyPodcastScreen: View {
     private var following: Bool { inLibrary || store.selectedSpotifyFilter == "Đang theo dõi" }
     private var feedVisible: Bool {
         mainTabVisible && store.platform == .SPOTIFY && scenePhase == .active &&
-            !store.nowPlayingOpen && !pickingShows && store.podcastPlaybackEpisode == nil &&
-            store.podcastVideo == nil && store.podcastShorts == nil && store.podcastShow == nil && store.podcastEpisode == nil
+            !store.nowPlayingOpen && !pickingShows &&
+            PodcastFeedFocus.allowsPreview(hasPlayer: store.hasPodcastPlayer, minimized: store.podcastMinimized) &&
+            store.podcastShorts == nil && store.podcastShow == nil && store.podcastEpisode == nil
     }
     private var automaticFocus: PreviewFocus? { feedVisible ? previewFocus : nil }
 
@@ -102,12 +103,13 @@ struct SpotifyPodcastScreen: View {
             let episodes = following ? podcasts.latest : displayedFeed?.episodes ?? []
             guard let focus = automaticFocus,
                   let episode = episodes.first(where: { $0.id == focus.id }),
-                  podcasts.previewID != episode.id, podcasts.previewFailedID != episode.id else { return }
+                  podcasts.previewID != episode.id else { return }
             try? await Task.sleep(nanoseconds: 750_000_000)
             guard !Task.isCancelled, automaticFocus == focus, podcasts.previewID == nil else { return }
             guard await podcasts.resolveFeedPreview(episode), !Task.isCancelled,
                   automaticFocus == focus, podcasts.previewID == nil else { return }
-            podcasts.startPreview(episode, muted: store.isPlaying || episode.needsEmbeddedPreview, videoCard: episode.hasVideo)
+            podcasts.startPreview(episode, muted: store.isPlaying || store.podcastPlaying || episode.needsEmbeddedPreview,
+                                  videoCard: episode.hasVideo)
         }
         .onDisappear { podcasts.stopPreview() }
         .onChange(of: following) { _ in
@@ -117,6 +119,13 @@ struct SpotifyPodcastScreen: View {
         .onChange(of: mainTabVisible) { visible in
             if !visible { snapshot = PodcastFeedSnapshot() }
         }
+        .onChange(of: podcasts.feed) { _ in receiveRecommendations() }
+        .onChange(of: podcasts.previewID) { id in
+            if id == nil { receiveRecommendations() }
+        }
+        .onChange(of: browsing) { active in
+            if !active { receiveRecommendations() }
+        }
         .task(id: request) {
             guard request.active else { return }
             browsing = podcasts.scrollEpisodes[source] != nil
@@ -124,9 +133,8 @@ struct SpotifyPodcastScreen: View {
                 await podcasts.refreshFollowing()
             } else {
                 await podcasts.refreshFeed()
-                guard !Task.isCancelled, request.session == podcasts.sessionID, !browsing,
-                      !pickingShows, podcasts.manualPreviewID == nil else { return }
-                snapshot.capture(podcasts.feed, session: request.session)
+                guard !Task.isCancelled, request.session == podcasts.sessionID else { return }
+                receiveRecommendations()
             }
         }
         .fullScreenCover(isPresented: $pickingShows, onDismiss: {
@@ -135,13 +143,20 @@ struct SpotifyPodcastScreen: View {
                 store.openPodcastShow(show)
             }
         }) {
-            SpotifyPodcastPicker(podcasts: podcasts) { pickedShow = $0 }
+            SpotifyPodcastPicker(podcasts: podcasts, onOpen: { pickedShow = $0 })
         }
         .onChange(of: podcasts.sessionID) { _ in
             pickedShow = nil
             pickingShows = false
         }
         .tint(AppColors.spotifyGreen)
+    }
+
+    private func receiveRecommendations() {
+        guard mainTabVisible, scenePhase == .active, !following, !pickingShows else { return }
+        snapshot.receive(podcasts.feed, session: podcasts.sessionID,
+                         browsing: browsing || podcasts.scrollEpisodes[.discovery] != nil,
+                         previewing: podcasts.previewID != nil || podcasts.manualPreviewID != nil)
     }
 
     private func updateViewport(_ frames: [String: CGRect], height: CGFloat, restore: ScrollRestoreRequest) {
@@ -159,6 +174,7 @@ struct SpotifyPodcastScreen: View {
         }
         guard restoredScroll == restore, let contentTop = frames[PodcastCardFrames.top]?.minY else { return }
         if contentTop >= -8 {
+            if browsing { browsing = false }
             podcasts.scrollEpisodes[restore.source] = nil
         } else if let anchor = PodcastFeedFocus.scrollAnchor(in: episodeFrames, viewportHeight: height) {
             podcasts.scrollEpisodes[restore.source] = anchor
@@ -206,7 +222,8 @@ struct SpotifyPodcastScreen: View {
             }
             if !feed.shows.isEmpty {
                 sectionTitle("Khám phá chương trình")
-                showShelf(feed.shows)
+                PodcastShowShelf(shows: feed.shows, followedIDs: Set((podcasts.followed ?? []).map(\.id)),
+                                 open: store.openPodcastShow)
             }
         } else if podcasts.feedFailed {
             failure("Không thể tải nội dung podcast từ Spotify.")
@@ -232,7 +249,7 @@ struct SpotifyPodcastScreen: View {
             }
             if let followed = podcasts.followed, !followed.isEmpty {
                 sectionTitle("Podcast của bạn")
-                showShelf(followed)
+                PodcastShowShelf(shows: followed, followedIDs: Set(followed.map(\.id)), open: store.openPodcastShow)
                 if !podcasts.latest.isEmpty {
                     sectionTitle("Các tập mới nhất")
                     ForEach(podcasts.latest) { episode in feedCard(episode) }
@@ -311,21 +328,6 @@ struct SpotifyPodcastScreen: View {
         }
     }
 
-    private func showShelf(_ shows: [SpotifyPodcastShow]) -> some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            LazyHStack(alignment: .top, spacing: 12) {
-                ForEach(shows) { show in
-                    Button { store.openPodcastShow(show) } label: {
-                        SpotifyPodcastShowTile(show: show, checked: podcasts.isFollowing(show))
-                            .frame(width: 128, alignment: .leading)
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
-            .padding(.vertical, 4)
-        }
-    }
-
     private func sectionTitle(_ value: String) -> some View {
         Text(value)
             .font(.system(.title2, design: .rounded, weight: .bold))
@@ -383,6 +385,27 @@ struct AddPodcastRow: View {
         .buttonStyle(.plain)
     }
 
+}
+
+struct PodcastShowShelf: View {
+    let shows: [SpotifyPodcastShow]
+    let followedIDs: Set<String>
+    let open: (SpotifyPodcastShow) -> Void
+
+    var body: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            LazyHStack(alignment: .top, spacing: 12) {
+                ForEach(shows) { show in
+                    Button { open(show) } label: {
+                        SpotifyPodcastShowTile(show: show, checked: followedIDs.contains(show.id))
+                            .frame(width: 128, alignment: .leading)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.vertical, 4)
+        }
+    }
 }
 
 struct SpotifyPodcastShowTile: View {
@@ -467,7 +490,7 @@ struct SpotifyPodcastEpisodeCard: View {
             }
             HStack(spacing: 5) {
                 PodcastPreviewControl(podcasts: podcasts, episode: episode) {
-                    if store.isPlaying { store.togglePlayPause() }
+                    store.pauseForPodcastPreview()
                 }
                 Spacer(minLength: 0)
                 if inShow {

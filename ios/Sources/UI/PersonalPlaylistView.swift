@@ -10,6 +10,9 @@ struct PersonalPlaylistView: View {
     @ObservedObject var library: PersonalLibrary
     let playlistID: UUID
 
+    @State private var editExpanded = false
+    @State private var pendingRemoval: PlaylistDraftItem?
+    @State private var itemDraft: PersonalPlaylist?
     @State private var panel: Panel?
     @State private var afterActions: (() -> Void)?
     @State private var editingCover = false
@@ -28,17 +31,29 @@ struct PersonalPlaylistView: View {
             }, onEdit: { panel = .edit }, onCover: { editingCover = true }) { size in
                 PlaylistCover(playlist: playlist, size: size, platform: store.platform)
             } controls: {
-                playlistControls(playlist)
+                VStack(spacing: 10) {
+                    playlistControls(playlist)
+                    if editExpanded {
+                        PlaylistEditChoices(expanded: $editExpanded, profile: { panel = .edit },
+                                            contents: { itemDraft = playlist })
+                    }
+                }
+                .animation(.easeInOut(duration: 0.18), value: editExpanded)
             } content: {
                 if !playlist.tracks.isEmpty {
                     LazyVStack(spacing: 4) {
                         LibraryTrackRows(store: store, tracks: playlist.tracks, onInfo: { details = $0 },
-                                         onPlay: { try? library.recordPlaylistPlayback(playlist.id) })
+                                         onPlay: { try? library.recordPlaylistPlayback(playlist.id) },
+                                         onRemoveFromPlaylist: { track in
+                            if let index = playlist.tracks.firstIndex(of: track) {
+                                pendingRemoval = PlaylistDraftItem(id: index, track: track, episode: nil)
+                            }
+                        })
                     }
                 }
                 if !playlist.episodes.isEmpty {
                     SectionHeaderView(title: "Tập podcast")
-                    ForEach(playlist.episodes) { episode in
+                    ForEach(Array(playlist.episodes.enumerated()), id: \.offset) { index, episode in
                         Button {
                             store.openPodcastEpisode(episode)
                         } label: {
@@ -55,6 +70,9 @@ struct PersonalPlaylistView: View {
                             .padding(.horizontal, 16)
                         }
                         .buttonStyle(.plain)
+                        .playlistDeleteSwipe {
+                            pendingRemoval = PlaylistDraftItem(id: playlist.tracks.count + index, track: nil, episode: episode)
+                        }
                     }
                 }
 
@@ -68,6 +86,12 @@ struct PersonalPlaylistView: View {
                 })
             }
             .tint(store.accentColor)
+            .sheet(item: $itemDraft) { draft in
+                PlaylistItemsEditor(store: store, tracks: draft.tracks, episodes: draft.episodes, separateEpisodes: true) {
+                    try library.saveItems($0, original: draft)
+                    refresh += 1
+                }
+            }
             .sheet(item: $details) { TrackActionsSheet(store: store, track: $0) }
             .sheet(item: $panel, onDismiss: advancePanel) { destination in
                 switch destination {
@@ -82,6 +106,18 @@ struct PersonalPlaylistView: View {
             .fullScreenCover(isPresented: $editingCover) {
                 editor(playlist, coverOnly: true)
             }
+            .appDialog("Xóa khỏi danh sách phát?", message: pendingRemoval?.track?.title ?? pendingRemoval?.episode?.title,
+                       isPresented: Binding(get: { pendingRemoval != nil }, set: { if !$0 { pendingRemoval = nil } }),
+                       confirmTitle: "Xóa", cancelTitle: "Hủy", role: .destructive) {
+                guard let item = pendingRemoval else { return }
+                var rows = PlaylistDraftItem.items(tracks: playlist.tracks, episodes: playlist.episodes)
+                guard rows.indices.contains(item.id), rows[item.id].uri == item.uri else { return }
+                rows.remove(at: item.id)
+                do {
+                    try library.saveItems(rows, original: playlist)
+                    refresh += 1
+                } catch { self.error = error.localizedDescription }
+            }
             .libraryError($error)
         } else {
             Button("Quay lại", action: store.closeCollection)
@@ -95,16 +131,7 @@ struct PersonalPlaylistView: View {
             PlaylistIconButton(icon: "square.and.arrow.up", title: "Chia sẻ playlist") { panel = .share }
             PlaylistIconButton(icon: "ellipsis", title: "Tùy chọn playlist") { panel = .actions }
             Spacer(minLength: 2)
-            Button {
-                panel = .edit
-            } label: {
-                Text("Chỉnh sửa")
-                    .font(.subheadline.weight(.semibold))
-                    .padding(.horizontal, 13)
-                    .frame(minHeight: 44)
-                    .playerGlass(cornerRadius: 15, interactive: true)
-            }
-            .buttonStyle(.plain)
+            PlaylistEditButton(expanded: $editExpanded)
             if !playlist.tracks.isEmpty {
                 PlaylistIconButton(icon: "play.fill", title: "Phát playlist") {
                     try? library.recordPlaylistPlayback(playlist.id)

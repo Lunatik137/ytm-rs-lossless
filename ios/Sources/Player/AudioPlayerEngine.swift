@@ -31,6 +31,10 @@ final class AudioPlayerEngine {
         ]
     }
 
+    func pausePodcast() {
+        podcastRemote?.setPlaying?(false)
+    }
+
     func disconnectPodcastRemote() {
         podcastRemote = nil
         podcastID = nil

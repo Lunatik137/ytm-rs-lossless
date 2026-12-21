@@ -8,8 +8,8 @@ options:
 settings:
   base:
     SWIFT_VERSION: "5.0"
-    MARKETING_VERSION: "0.5.2"
-    CURRENT_PROJECT_VERSION: "53"
+    MARKETING_VERSION: "0.5.3"
+    CURRENT_PROJECT_VERSION: "54"
     TARGETED_DEVICE_FAMILY: "1,2"
     SUPPORTS_MACCATALYST: "NO"
     CODE_SIGNING_ALLOWED: "NO"
@@ -44,8 +44,8 @@ targets:
       path: Resources/Info.plist
       properties:
         CFBundleDisplayName: Spotube
-        CFBundleShortVersionString: "0.5.2"
-        CFBundleVersion: "53"
+        CFBundleShortVersionString: "0.5.3"
+        CFBundleVersion: "54"
         NSSpeechRecognitionUsageDescription: Spotube nhận dạng lời trong đoạn nghe thử trên thiết bị để hiển thị phụ đề.
         UTExportedTypeDeclarations:
           - UTTypeIdentifier: com.ytmrs.lossless.playlist

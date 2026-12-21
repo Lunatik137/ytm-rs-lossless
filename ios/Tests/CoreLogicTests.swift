@@ -51,6 +51,16 @@ final class CoreLogicTests: XCTestCase {
         XCTAssertFalse(PlayerSurfaceSwipe.shouldDismiss(distance: -150, projected: -200))
     }
 
+    func testMusicAndPodcastDismissDirectionStaysLockedDuringScrollBounce() {
+        let start = CGSize(width: 1, height: 15)
+        let drift = CGSize(width: 90, height: 105)
+        let pull = PlayerSurfaceSwipe.podcastDirection(locked: nil, translation: start, atTop: true)
+        XCTAssertEqual(pull, .dismiss)
+        XCTAssertEqual(PlayerSurfaceSwipe.podcastDirection(locked: pull, translation: drift, atTop: false), .dismiss)
+        let scroll = PlayerSurfaceSwipe.podcastDirection(locked: nil, translation: start, atTop: false)
+        XCTAssertEqual(PlayerSurfaceSwipe.podcastDirection(locked: scroll, translation: start, atTop: true), .scroll)
+    }
+
     func testArtworkSwipePagesHorizontallyAndPreservesVerticalGestures() {
         XCTAssertEqual(PlayerSurfaceSwipe(translation: CGSize(width: -72, height: 12),
                                           allowsPaging: true, allowsDismissal: false), .page)
@@ -84,6 +94,16 @@ final class CoreLogicTests: XCTestCase {
         XCTAssertEqual(motion.dragOffset, -133)
         motion.reset()
         XCTAssertEqual(motion.dragOffset, 0)
+    }
+
+    func testPlayerPageSwipeMinimizesOnlyFromFirstPodcastTab() {
+        for index in 0...2 {
+            XCTAssertEqual(NowPlayingPageSwipe.minimizesPodcast(from: index, width: 400,
+                                                               translation: 120, projected: 140), index == 0)
+        }
+        XCTAssertTrue(NowPlayingPageSwipe.minimizesPodcast(from: 0, width: 400, translation: 32, projected: 190))
+        XCTAssertFalse(NowPlayingPageSwipe.minimizesPodcast(from: 0, width: 400, translation: 20, projected: 35))
+        XCTAssertFalse(NowPlayingPageSwipe.minimizesPodcast(from: 0, width: 400, translation: -120, projected: -145))
     }
 
     func testPlayerPageSwipeMovesBetweenQueueAndLyricsInBothDirections() {

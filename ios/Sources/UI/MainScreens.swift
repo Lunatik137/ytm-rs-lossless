@@ -347,7 +347,14 @@ struct HomeScreen: View {
     }
 }
 
+private enum SpotifySearchScope: String, CaseIterable {
+    case all = "Tất cả"
+    case shows = "Podcast"
+    case episodes = "Tập podcast"
+}
+
 struct SearchScreen: View {
+    @State private var scope = SpotifySearchScope.all
     @ObservedObject var store: PlayerStore
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @FocusState private var searchFieldFocused: Bool
@@ -388,6 +395,24 @@ struct SearchScreen: View {
                     .transition(.opacity)
             }
             searchBar
+            if store.searchActive && !isYouTube {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(SpotifySearchScope.allCases, id: \.self) { choice in
+                            Button { scope = choice } label: {
+                                Text(choice.rawValue).font(.subheadline.weight(.medium))
+                                    .padding(.horizontal, 14).frame(minHeight: 34)
+                                    .foregroundColor(scope == choice ? .black : .white)
+                                    .background(scope == choice ? AppColors.spotifyGreen : Color.white.opacity(0.09),
+                                                in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityAddTraits(scope == choice ? .isSelected : [])
+                        }
+                    }
+                    .padding(.horizontal, 16).padding(.vertical, 6)
+                }
+            }
             ZStack {
                 if store.searchActive {
                     searchResults
@@ -402,6 +427,7 @@ struct SearchScreen: View {
         .onChange(of: store.searchActive) { active in
             if !active {
                 dismissKeyboard()
+                scope = .all
                 showsAllHistory = false
             }
         }
@@ -420,7 +446,7 @@ struct SearchScreen: View {
                     .foregroundStyle(store.searchActive ? AppColors.textSecondary : store.accentColor)
                     .accessibilityHidden(true)
                 TextField(
-                    isYouTube ? "Nhập để tìm trên YouTube Music" : "Tìm bài hát, nghệ sĩ, album",
+                    isYouTube ? "Nhập để tìm trên YouTube Music" : "Tìm nhạc, nghệ sĩ, podcast",
                     text: Binding(get: { store.searchQuery }, set: { query in
                         if editingQuery { store.onSearchQueryChanged(query) }
                     })
@@ -443,7 +469,7 @@ struct SearchScreen: View {
                             Rectangle().fill(.clear).contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
-                        .accessibilityLabel(store.searchQuery.isEmpty ? "Tìm bài hát, nghệ sĩ, album" : store.searchQuery)
+                        .accessibilityLabel(store.searchQuery.isEmpty ? "Tìm nhạc, nghệ sĩ, podcast" : store.searchQuery)
                     }
                 }
 
@@ -471,7 +497,7 @@ struct SearchScreen: View {
                         Rectangle().fill(.clear).contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    .accessibilityLabel("Tìm bài hát, nghệ sĩ, album")
+                    .accessibilityLabel("Tìm nhạc, nghệ sĩ, podcast")
                 }
             }
 
@@ -498,28 +524,35 @@ struct SearchScreen: View {
             ScrollView {
                 Color.clear.frame(height: 0).id("searchTop")
                 LazyVStack(alignment: .leading, spacing: 6) {
-                    if let error = store.searchError {
-                        ErrorBannerView(message: error) {
-                            dismissKeyboard()
-                            store.retrySearch()
+                    if !isYouTube && (scope != .all || !store.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) {
+                        SpotifyPodcastSearchResults(store: store, podcasts: store.spotifyPodcasts,
+                                                    scope: $scope, dismissKeyboard: dismissKeyboard)
+                    }
+                    if isYouTube || scope == .all {
+                        if let error = store.searchError {
+                            ErrorBannerView(message: error) {
+                                dismissKeyboard()
+                                store.retrySearch()
+                            }
+                            .padding(.horizontal, 16)
+                            .padding(.top, 4)
                         }
-                        .padding(.horizontal, 16)
-                        .padding(.top, 4)
-                    }
-                    if store.loadingSearch || store.loadingSuggestions {
-                        ProgressView()
-                            .tint(store.accentColor)
-                            .frame(maxWidth: .infinity)
-                            .padding(20)
-                    }
-                    if let results = store.searchResults {
-                        submittedResults(results)
-                    } else if !store.searchSubmitted {
-                        liveResults
+                        if store.loadingSearch || store.loadingSuggestions {
+                            ProgressView()
+                                .tint(store.accentColor)
+                                .frame(maxWidth: .infinity)
+                                .padding(20)
+                        }
+                        if let results = store.searchResults {
+                            submittedResults(results)
+                        } else if !store.searchSubmitted {
+                            liveResults
+                        }
                     }
                 }
                 .padding(.bottom, 12)
             }
+            .onChange(of: scope) { _ in proxy.scrollTo("searchTop", anchor: .top) }
             .onChange(of: store.searchSubmitted) { submitted in
                 if submitted { proxy.scrollTo("searchTop", anchor: .top) }
             }
@@ -533,7 +566,7 @@ struct SearchScreen: View {
         let startsWithQuery: (TrackItem) -> Bool = { $0.title.range(of: res.query, options: options) != nil }
         let preferVideo = res.videos.contains(where: startsWithQuery) && !res.tracks.contains(where: startsWithQuery)
         if res.tracks.isEmpty && res.videos.isEmpty && res.artists.isEmpty && res.albums.isEmpty && res.playlists.isEmpty {
-            searchHint("Không tìm thấy kết quả")
+            searchHint(isYouTube ? "Không tìm thấy kết quả" : "Không tìm thấy nhạc phù hợp")
         }
         if preferVideo {
             resultTracks("Video nhạc", tracks: res.videos)
@@ -597,9 +630,10 @@ struct SearchScreen: View {
         let hasQuery = !store.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let artists = isYouTube ? store.recentlyPlayedYouTubeArtists : []
         if !hasQuery && store.recentSearchEntries.isEmpty && artists.isEmpty {
-            searchHint("Nhập tên bài hát, nghệ sĩ, album hoặc danh sách phát.")
+            searchHint(isYouTube ? "Nhập tên bài hát, nghệ sĩ, album hoặc danh sách phát." : "Nhập tên bài hát, nghệ sĩ, chương trình hoặc tập podcast.")
         } else if hasQuery && !store.loadingSearch && !store.loadingSuggestions
-                    && store.searchError == nil && store.suggest.suggestions.isEmpty && store.suggest.hits.isEmpty {
+                    && store.searchError == nil && store.suggest.suggestions.isEmpty && store.suggest.hits.isEmpty
+                    && store.suggest.podcasts?.isEmpty != false {
             searchHint("Chưa có gợi ý. Bấm Tìm trên bàn phím để xem kết quả.")
         }
         if !hasQuery && !store.recentSearchEntries.isEmpty {
@@ -810,8 +844,11 @@ struct CollectionDetailView: View {
     @State private var editingCover = false
     @State private var customCover: Data?
     @State private var editingPlaylist = false
+    @State private var editExpanded = false
+    @State private var itemDraft: CollectionDetail?
     @State private var writingPlaylist = false
     @State private var trackToRemove: TrackItem?
+    @State private var episodeToRemove: SpotifyPodcastEpisode?
     @State private var playlistToRemove: PlayerStore.PlaylistRemoval?
     @State private var playlistError: String?
 
@@ -828,14 +865,52 @@ struct CollectionDetailView: View {
                 PlaylistShareSheet(content: PlaylistShareContent(detail: detail, link: link))
             }
         }
+        .sheet(item: $itemDraft) { draft in
+            PlaylistItemsEditor(store: store, tracks: draft.tracks, episodes: draft.playlistEpisodes ?? [],
+                                order: draft.playlistOrder) {
+                try await store.savePlaylistItems($0, original: draft)
+                refresh += 1
+            }
+        }
         .sheet(isPresented: $editingPlaylist) { playlistEditor(coverOnly: false) }
         .fullScreenCover(isPresented: $editingCover) { playlistEditor(coverOnly: true) }
         .onChange(of: detail.id) { _ in customCover = nil }
+        .task(id: store.spotifyPodcasts.sessionID) {
+            guard detail.kind == "playlist", detail.platform == .SPOTIFY else { return }
+            await store.resolveSpotifyUser()
+        }
+        .onChange(of: canManagePlaylist) { allowed in
+            if !allowed {
+                itemDraft = nil
+                editExpanded = false
+                editingPlaylist = false
+                editingCover = false
+                trackToRemove = nil
+                episodeToRemove = nil
+            }
+        }
         .appDialog("Bỏ bài hát?", message: trackToRemove.map { "Bỏ “\($0.title)” khỏi danh sách phát này?" },
                    isPresented: Binding(get: { trackToRemove != nil }, set: { if !$0 { trackToRemove = nil } }),
                    confirmTitle: "Bỏ bài hát", cancelTitle: "Hủy", role: .destructive) {
             guard let track = trackToRemove else { return }
-            writePlaylist { try await store.removePlaylistTrack(track, from: detail) }
+            writePlaylist {
+                guard detail.tracks.filter({ $0.libraryKey == track.libraryKey }).count == 1 else {
+                    throw PlaylistEditError.ambiguous
+                }
+                try await store.removePlaylistTrack(track, from: detail)
+            }
+        }
+        .appDialog("Xóa tập khỏi danh sách phát?", message: episodeToRemove?.title,
+                   isPresented: Binding(get: { episodeToRemove != nil }, set: { if !$0 { episodeToRemove = nil } }),
+                   confirmTitle: "Xóa", cancelTitle: "Hủy", role: .destructive) {
+            guard let episode = episodeToRemove, canManagePlaylist else { return }
+            writePlaylist {
+                let rows = PlaylistDraftItem.items(tracks: detail.tracks, episodes: detail.playlistEpisodes ?? [],
+                                                   order: detail.playlistOrder)
+                guard rows.filter({ $0.episode?.id == episode.id }).count == 1 else { throw PlaylistEditError.ambiguous }
+                try await store.savePlaylistItems(rows.filter { $0.episode?.id != episode.id }, original: detail)
+                refresh += 1
+            }
         }
         .appDialog("Bỏ playlist?", message: playlistToRemove?.confirmationMessage,
                    isPresented: Binding(get: { playlistToRemove != nil }, set: { if !$0 { playlistToRemove = nil } }),
@@ -851,6 +926,10 @@ struct CollectionDetailView: View {
     }
 
     private var canManagePlaylist: Bool {
+        canUsePlaylist && (detail.platform != .SPOTIFY || store.ownsSpotifyPlaylist(detail.playlistCard))
+    }
+
+    private var canUsePlaylist: Bool {
         store.isLibrarySignedIn(on: detail.platform) && detail.playlistShareURL != nil
             && !store.loadingCollection && store.error == nil
     }
@@ -878,55 +957,84 @@ struct CollectionDetailView: View {
                     .frame(width: size, height: size)
             }
         } controls: {
-            HStack {
-                if let link = detail.playlistShareURL, detail.platform == .SPOTIFY {
-                    SpotifyShareButton(url: link) {
-                        Image(systemName: "square.and.arrow.up")
-                            .frame(width: 44, height: 44)
-                            .playerGlass(cornerRadius: 15, interactive: true)
-                    }
-                    .disabled(store.loadingCollection)
-                } else if detail.playlistShareURL != nil {
-                    PlaylistIconButton(icon: "square.and.arrow.up", title: "Chia sẻ playlist") { sharing = true }
-                        .disabled(store.loadingCollection)
-                }
-                if canManagePlaylist {
-                    Menu {
-                        Button {
-                            editingPlaylist = true
-                        } label: {
-                            Label("Tên và mô tả", systemImage: "pencil")
+            VStack(spacing: 10) {
+                HStack {
+                    if let link = detail.playlistShareURL, detail.platform == .SPOTIFY {
+                        SpotifyShareButton(url: link) {
+                            Image(systemName: "square.and.arrow.up")
+                                .frame(width: 44, height: 44)
+                                .playerGlass(cornerRadius: 15, interactive: true)
                         }
-                        if isInLibrary {
-                            Button(role: .destructive) {
-                                writePlaylist {
-                                    playlistToRemove = try await store.preparePlaylistRemoval(detail.playlistCard, on: detail.platform)
+                        .disabled(store.loadingCollection)
+                    } else if detail.playlistShareURL != nil {
+                        PlaylistIconButton(icon: "square.and.arrow.up", title: "Chia sẻ playlist") { sharing = true }
+                            .disabled(store.loadingCollection)
+                    }
+                    if canUsePlaylist {
+                        Menu {
+                            if canManagePlaylist {
+                                Button {
+                                    editingPlaylist = true
+                                } label: {
+                                    Label("Tên và mô tả", systemImage: "pencil")
                                 }
-                            } label: {
-                                Label("Bỏ khỏi thư viện", systemImage: "trash")
+                            }
+                            if detail.platform == .SPOTIFY, let link = detail.playlistShareURL {
+                                Button {
+                                    UIPasteboard.general.string = link.absoluteString
+                                } label: {
+                                    Label("Sao chép liên kết", systemImage: "link")
+                                }
+                            }
+                            if isInLibrary {
+                                Button(role: .destructive) {
+                                    writePlaylist {
+                                        playlistToRemove = try await store.preparePlaylistRemoval(detail.playlistCard, on: detail.platform)
+                                    }
+                                } label: {
+                                    Label("Bỏ khỏi thư viện", systemImage: "trash")
+                                }
+                            }
+                        } label: {
+                            Image(systemName: "ellipsis")
+                                .frame(width: 44, height: 44)
+                                .playerGlass(cornerRadius: 15, interactive: true)
+                        }
+                        .accessibilityLabel("Tùy chọn playlist")
+                        .disabled(writingPlaylist)
+                    }
+                    Spacer()
+                    if canManagePlaylist {
+                        PlaylistEditButton(expanded: $editExpanded)
+                            .disabled(writingPlaylist)
+                    }
+                    if detail.platform == .SPOTIFY && canUsePlaylist && !canManagePlaylist {
+                        PlaylistIconButton(icon: isInLibrary ? "checkmark.circle.fill" : "plus.circle",
+                                           title: isInLibrary ? "Bỏ khỏi thư viện" : "Lưu vào thư viện") {
+                            writePlaylist {
+                                if isInLibrary {
+                                    playlistToRemove = try await store.preparePlaylistRemoval(detail.playlistCard, on: .SPOTIFY)
+                                } else {
+                                    try await store.saveSpotifyPlaylist(detail.playlistCard)
+                                }
                             }
                         }
-                    } label: {
-                        Image(systemName: "ellipsis")
-                            .frame(width: 44, height: 44)
-                            .playerGlass(cornerRadius: 15, interactive: true)
+                        .disabled(writingPlaylist)
                     }
-                    .accessibilityLabel("Tùy chọn playlist")
-                    .disabled(writingPlaylist)
+                    if !detail.tracks.isEmpty {
+                        PlaylistIconButton(icon: "play.fill", title: "Phát playlist") { store.playQueue(detail.tracks) }
+                    } else if let episodes = detail.playlistEpisodes, let first = episodes.first {
+                        PlaylistIconButton(icon: "play.fill", title: "Phát playlist") {
+                            store.playPodcast(first, playlist: episodes)
+                        }
+                    }
                 }
-                Spacer()
-                if canManagePlaylist {
-                    Button("Chỉnh sửa") { editingPlaylist = true }
-                        .font(.subheadline.weight(.semibold))
-                        .padding(.horizontal, 13)
-                        .frame(minHeight: 44)
-                        .playerGlass(cornerRadius: 15, interactive: true)
-                        .buttonStyle(.plain)
-                }
-                if !detail.tracks.isEmpty {
-                    PlaylistIconButton(icon: "play.fill", title: "Phát playlist") { store.playQueue(detail.tracks) }
+                if editExpanded && canManagePlaylist {
+                    PlaylistEditChoices(expanded: $editExpanded, profile: { editingPlaylist = true },
+                                        contents: { itemDraft = detail })
                 }
             }
+            .animation(.easeInOut(duration: 0.18), value: editExpanded)
         } content: {
             if store.loadingCollection && detail.tracks.isEmpty {
                 ProgressView().frame(maxWidth: .infinity)
@@ -949,14 +1057,28 @@ struct CollectionDetailView: View {
                                      onRemoveFromPlaylist: canManagePlaylist && !writingPlaylist ? { trackToRemove = $0 } : nil)
                 }
             }
-            ForEach(detail.playlistEpisodes ?? []) { episode in
-                Button { store.openPodcastEpisode(episode) } label: {
-                    HStack {
-                        AsyncArtworkView(urlString: episode.artwork, cornerRadius: 6).frame(width: 48, height: 48)
-                        Text(episode.title).lineLimit(2)
-                        Spacer()
-                    }.padding(.horizontal, 16)
-                }.buttonStyle(.plain)
+            if let episodes = detail.playlistEpisodes, !episodes.isEmpty {
+                LazyVStack(spacing: 18) {
+                    ForEach(Array(episodes.enumerated()), id: \.offset) { _, episode in
+                        Group {
+                            if episode.hasVideo {
+                                SpotifyPodcastVideoCard(store: store, podcasts: store.spotifyPodcasts,
+                                                        episode: episode, playlist: episodes)
+                            } else {
+                                SpotifyPodcastEpisodeCard(store: store, podcasts: store.spotifyPodcasts, episode: episode,
+                                                          onPreview: { store.playPodcast(episode, playlist: episodes) },
+                                                          onShow: episode.show.map { show in { store.openPodcastShow(show) } },
+                                                          onDetails: { store.openPodcastEpisode(episode) })
+                            }
+                        }
+                        .playlistDeleteSwipe(enabled: canManagePlaylist && !writingPlaylist) {
+                            episodeToRemove = episode
+                        }
+                    }
+                }
+                .padding(.horizontal, 16)
+                .task(id: detail.id) { await store.spotifyPodcasts.refreshSavedEpisodes(episodes) }
+                .onDisappear { store.spotifyPodcasts.stopPreview() }
             }
             if canManagePlaylist {
                 PlaylistAddSection(store: store, mode: detail.platform, tracks: detail.tracks,
@@ -1311,5 +1433,143 @@ struct CardShelfRow: View {
             }
             .padding(.horizontal, 16)
         }
+    }
+}
+
+private struct SpotifyPodcastSearchResults: View {
+    @ObservedObject var store: PlayerStore
+    @ObservedObject var podcasts: SpotifyPodcastStore
+    @Binding var scope: SpotifySearchScope
+    let dismissKeyboard: () -> Void
+    @Environment(\.mainTabVisible) private var visible
+    @State private var fallback = SpotifyPodcastMatches()
+    @State private var completed: Request?
+    @State private var ranked = SpotifyPodcastMatches()
+    @State private var rankedQuery = ""
+
+    private struct Input: Equatable {
+        let query: String
+        let local: SpotifyPodcastMatches
+        let remote: SpotifyPodcastMatches
+        let scope: SpotifySearchScope
+
+        func results() async -> SpotifyPodcastMatches {
+            remote.ranked(for: query, local: local, includeRelated: scope != .all)
+        }
+    }
+    @State private var failed = false
+    @State private var loading = false
+    @State private var retry = 0
+
+    private struct Request: Equatable {
+        let query: String
+        let scope: SpotifySearchScope
+        let session: UUID
+        let retry: Int
+    }
+
+    var body: some View {
+        let query = store.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        let primary = (store.searchSubmitted ? store.searchResults?.podcasts : store.suggest.podcasts) ?? SpotifyPodcastMatches()
+        let waiting = store.loadingSearch || store.loadingSuggestions
+        let missing = scope == .shows ? primary.shows.isEmpty : primary.episodes.isEmpty
+        let needsLookup = visible && !waiting && !query.isEmpty && scope != .all && missing
+        let request = needsLookup ? Request(query: query, scope: scope, session: podcasts.sessionID, retry: retry) : nil
+        let input = Input(query: query, local: podcasts.searchablePodcasts,
+                          remote: needsLookup && completed == request ? fallback : primary, scope: scope)
+        let matches = rankedQuery == query ? ranked : SpotifyPodcastMatches()
+        let empty = scope == .shows ? matches.shows.isEmpty : matches.episodes.isEmpty
+        return VStack(alignment: .leading, spacing: 4) {
+            if scope != .episodes && !matches.shows.isEmpty {
+                heading("Chương trình podcast", target: .shows)
+                ForEach(matches.shows.prefix(scope == .all ? 2 : 30)) { show in
+                    result(title: show.title, subtitle: show.publisher.isEmpty ? "Podcast" : show.publisher,
+                           artwork: show.artwork, icon: "chevron.right") {
+                        store.openPodcastShow(show)
+                    }
+                }
+            }
+            if scope != .shows && !matches.episodes.isEmpty {
+                heading("Tập podcast", target: .episodes)
+                ForEach(matches.episodes.prefix(scope == .all ? 2 : 40)) { episode in
+                    let kind = episode.hasVideo ? "Video" : "Âm thanh"
+                    let detail = [kind, episode.show?.title ?? "", episode.releaseDate]
+                        .filter { !$0.isEmpty }.joined(separator: " · ")
+                    result(title: episode.title, subtitle: detail, artwork: episode.artwork ?? episode.show?.artwork,
+                           icon: episode.hasVideo ? "play.circle.fill" : "chevron.right") {
+                        if episode.hasVideo { store.playPodcast(episode) }
+                        else { store.openPodcastEpisode(episode) }
+                    }
+                }
+            }
+            if scope != .all {
+                if waiting || loading {
+                    ProgressView().tint(AppColors.spotifyGreen).frame(maxWidth: .infinity).padding()
+                } else if failed {
+                    ErrorBannerView(message: "Không thể tải thêm kết quả podcast.") { retry += 1 }
+                } else if empty {
+                    Text(query.isEmpty ? "Nhập từ khóa để tìm podcast" : "Không tìm thấy podcast phù hợp")
+                        .foregroundStyle(.secondary).frame(maxWidth: .infinity).padding()
+                }
+            }
+        }
+        .padding(.horizontal, 16)
+        .task(id: input) {
+            let result = await input.results()
+            guard !Task.isCancelled else { return }
+            ranked = result
+            rankedQuery = input.query
+        }
+        .task(id: request) {
+            completed = nil
+            fallback = SpotifyPodcastMatches()
+            failed = false
+            loading = request != nil
+            guard let request else { return }
+            do {
+                let result: SpotifyPodcastMatches
+                if request.scope == .shows {
+                    let page = try await podcasts.search(request.query, offset: 0)
+                    result = SpotifyPodcastMatches(shows: page.items)
+                } else {
+                    result = SpotifyPodcastMatches(episodes: try await podcasts.searchEpisodes(request.query))
+                }
+                guard !Task.isCancelled else { return }
+                fallback = result
+                completed = request
+            } catch {
+                guard !Task.isCancelled else { return }
+                failed = true
+            }
+            loading = false
+        }
+    }
+
+    private func heading(_ title: String, target: SpotifySearchScope) -> some View {
+        HStack {
+            Text(title).font(.headline).accessibilityAddTraits(.isHeader)
+            Spacer()
+            if scope == .all {
+                Button("Xem tất cả") { scope = target }.font(.subheadline).foregroundStyle(AppColors.spotifyGreen)
+            }
+        }.padding(.vertical, 8)
+    }
+
+    private func result(title: String, subtitle: String, artwork: String?, icon: String,
+                        action: @escaping () -> Void) -> some View {
+        Button {
+            dismissKeyboard()
+            action()
+        } label: {
+            HStack(spacing: 12) {
+                AsyncArtworkView(urlString: artwork, cornerRadius: 7, fallbackIcon: "mic").frame(width: 54, height: 54)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(title).font(.subheadline.weight(.semibold)).lineLimit(2)
+                    Text(subtitle).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                }
+                Spacer(minLength: 0)
+                Image(systemName: icon).foregroundStyle(.secondary)
+            }.padding(.vertical, 4).contentShape(Rectangle())
+        }.buttonStyle(.plain)
     }
 }

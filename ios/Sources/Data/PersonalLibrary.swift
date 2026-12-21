@@ -156,6 +156,7 @@ final class PersonalLibrary: ObservableObject {
     private struct EntryActivity: Codable {
         var addedAt: Date?
         var openedAt: Date?
+        var playedAt: Date?
         var playCount: Int?
 
         var recentAt: Date { max(addedAt ?? .distantPast, openedAt ?? .distantPast) }
@@ -250,11 +251,17 @@ final class PersonalLibrary: ObservableObject {
         var activity = updated.activity ?? [:]
         let id = LibraryEntryID.playlist(playlistID)
         var entry = activity[id] ?? EntryActivity()
+        entry.playedAt = date
         entry.playCount = (entry.playCount ?? 0) + 1
         entry.openedAt = date
         activity[id] = entry
         updated.activity = activity
         try save(updated)
+    }
+
+    func playlistDates(_ id: UUID) -> (added: Date?, played: Date?) {
+        let activity = contents.activity?[.playlist(id)]
+        return (activity?.addedAt, activity?.playedAt)
     }
 
     func frequentPlaylists() -> [PersonalPlaylist] {
@@ -310,6 +317,16 @@ final class PersonalLibrary: ObservableObject {
         let data = try Data(contentsOf: file)
         contents = try JSONDecoder().decode(Contents.self, from: data)
         loadError = nil
+    }
+
+    func saveItems(_ items: [PlaylistDraftItem], original: PersonalPlaylist) throws {
+        var updated = contents
+        guard let index = updated.playlists.firstIndex(where: { $0.id == original.id }),
+              updated.playlists[index].tracks == original.tracks,
+              updated.playlists[index].episodes == original.episodes else { throw PlaylistEditError.changed }
+        updated.playlists[index].tracks = items.compactMap(\.track)
+        updated.playlists[index].podcastEpisodes = items.compactMap(\.episode)
+        try save(updated)
     }
 
     func savePlaylist(_ draft: PersonalPlaylist, addedAt date: Date = .now) throws {

@@ -3,6 +3,63 @@ import XCTest
 @testable import YtmRsLossless
 
 final class SpotifyPlaylistLoadingTests: XCTestCase {
+    func testPlaylistSwipeOnlyRevealsDeleteOnLeftSwipeAndClosesOnRightSwipe() {
+        XCTAssertFalse(PlaylistDeleteSwipe.opens(wasOpen: false, translation: 80, projected: 120))
+        XCTAssertFalse(PlaylistDeleteSwipe.opens(wasOpen: false, translation: -8, projected: -90))
+        XCTAssertTrue(PlaylistDeleteSwipe.opens(wasOpen: false, translation: -45, projected: -45))
+        XCTAssertTrue(PlaylistDeleteSwipe.opens(wasOpen: false, translation: -18, projected: -70))
+        XCTAssertFalse(PlaylistDeleteSwipe.opens(wasOpen: true, translation: 50, projected: 60))
+        XCTAssertTrue(PlaylistDeleteSwipe.opens(wasOpen: true, translation: 6, projected: 8))
+    }
+
+    func testPlaylistDraftPreservesMixedOrderAndDistinctOccurrences() {
+        let track = TrackItem(id: "sp:abc", title: "Track")
+        let episode = SpotifyPodcastEpisode(id: "xyz", title: "Episode", description: "", artwork: nil,
+                                            durationMs: 1, releaseDate: "", explicit: false, show: nil)
+        let order = ["spotify:track:abc", "spotify:episode:xyz", "spotify:track:abc"]
+        let rows = PlaylistDraftItem.items(tracks: [track, track], episodes: [episode], order: order)
+        XCTAssertEqual(rows.map(\.uri), order)
+        XCTAssertEqual(Set(rows.map(\.id)).count, 3)
+        XCTAssertThrowsError(try PlaylistEditPlan(original: order, desired: Array(order.dropLast())))
+    }
+
+    func testPlaylistEditPlanAppliesDeletesBeforeMoves() throws {
+        let original = ["a", "b", "c", "d"]
+        for desired in [[], ["b"], ["d", "b", "a"], ["c", "d", "b"], ["b", "c", "d", "a"], original] {
+            let plan = try PlaylistEditPlan(original: original, desired: desired)
+            var result = original.filter { !plan.removed.contains($0) }
+            for move in plan.moves {
+                let item = result.remove(at: move.from)
+                result.insert(item, at: move.before > move.from ? move.before - 1 : move.before)
+            }
+            XCTAssertEqual(result, desired)
+        }
+        XCTAssertThrowsError(try PlaylistEditPlan(original: original, desired: ["other"]))
+    }
+
+    func testSpotifyEditingUsesAccountIDAndNeverDisplayNameOrLibraryMembership() {
+        let profile = SpotifyPlaylistPayload.userID(["id": "listener", "display_name": "Mingg"])
+        let other = SpotifyPlaylistPayload(["owner": ["id": "creator", "display_name": "Mingg"]])
+        let missing = SpotifyPlaylistPayload(["ownerV2": ["data": ["name": "Mingg"]]])
+        XCTAssertFalse(SpotifyPlaylistPayload.owns(other.ownerID, accountID: profile))
+        XCTAssertFalse(SpotifyPlaylistPayload.owns(missing.ownerID, accountID: profile))
+        XCTAssertFalse(SpotifyPlaylistPayload.owns(nil, accountID: nil))
+        XCTAssertFalse(SpotifyPlaylistPayload.owns("", accountID: ""))
+        XCTAssertNil(SpotifyPlaylistPayload.userID(["uri": "spotify:playlist:listener"]))
+    }
+
+    func testSpotifyOwnerSurvivesDetailAndCardConversionAndAccountSwitch() throws {
+        let web = SpotifyPlaylistPayload(["ownerV2": ["data": ["uri": "spotify:user:creator"]]])
+        let rest = SpotifyPlaylistPayload(["owner": ["id": "creator"]])
+        XCTAssertEqual(web.ownerID, rest.ownerID)
+        let playlist = CollectionDetail(kind: "playlist", platform: .SPOTIFY, spotifyOwnerID: web.ownerID)
+        let data = try JSONEncoder().encode(playlist.playlistCard)
+        let cached = try JSONDecoder().decode(CardItem.self, from: data)
+        XCTAssertTrue(SpotifyPlaylistPayload.owns(cached.spotifyOwnerID, accountID: "creator"))
+        XCTAssertFalse(SpotifyPlaylistPayload.owns(cached.spotifyOwnerID, accountID: "another"))
+        XCTAssertFalse(SpotifyPlaylistPayload.owns(cached.spotifyOwnerID, accountID: nil))
+    }
+
     func testPlaylistSuggestionsExcludeExistingDuplicatesAndOtherProviders() {
         let existing = TrackItem(id: "sp:one", title: "One")
         let next = TrackItem(id: "sp:two", title: "Two")

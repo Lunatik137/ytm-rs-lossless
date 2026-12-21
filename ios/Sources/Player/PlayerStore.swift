@@ -57,6 +57,7 @@ final class PlayerStore: ObservableObject {
     private var displayedYtmMood = "Tất cả"
     private var ytmHomeUpdatedAt: Date?
     @Published var ytmHome: YtmHomeResponse = YtmHomeResponse()
+    @Published private(set) var spotifyUserID: String?
     @Published var spotifyHome: SpotifyHomeResponse = SpotifyHomeResponse()
     @Published var ytmLibrary: YtmLibraryResponse = YtmLibraryResponse()
     @Published var spotifyLibrary: SpotifyLibraryResponse = SpotifyLibraryResponse()
@@ -77,6 +78,8 @@ final class PlayerStore: ObservableObject {
     @Published var recentSearchEntriesSp: [RecentSearchEntry] = []
     @Published private(set) var recentlyPlayedYouTubeTracks: [TrackItem] = []
     @Published private(set) var recentlyPlayedYouTubeArtists: [String] = []
+    @Published var showingSpotifyHistory = false
+    private(set) var spotifyPlayDates: [String: Date] = [:]
     @Published private(set) var recentlyPlayedSpotifyTracks: [TrackItem] = []
     @Published private(set) var discoveryVideos: [TrackItem] = []
 
@@ -85,6 +88,7 @@ final class PlayerStore: ObservableObject {
     @Published private(set) var podcastShow: SpotifyPodcastShow?
     @Published private(set) var podcastEpisode: SpotifyPodcastEpisode?
     @Published var podcastMinimized = false
+    private(set) var podcastPlaying = false
     var hasPodcastPlayer: Bool { podcastVideo != nil || podcastPlaybackEpisode != nil }
     @Published var podcastVideo: PodcastVideoSelection?
     @Published var podcastShorts: PodcastShortsSelection?
@@ -287,7 +291,6 @@ final class PlayerStore: ObservableObject {
             spotifyPodcasts.beginPlaybackQueue(entry.episode)
         }
         wirePlayerCallbacks()
-        Task { [spotifyPodcasts] in await spotifyPodcasts.refreshFeed() }
         refreshDownloads()
         refreshAll()
     }
@@ -300,6 +303,7 @@ final class PlayerStore: ObservableObject {
         if let history = defaults.data(forKey: "spotify_recent_tracks"),
            let tracks = try? JSONDecoder().decode([TrackItem].self, from: history) {
             recentlyPlayedSpotifyTracks = tracks
+            spotifyPlayDates = defaults.dictionary(forKey: "spotify_play_dates") as? [String: Date] ?? [:]
         }
         let ytmCookie = defaults.string(forKey: "ytm_cookie")?.trimmingCharacters(in: .whitespacesAndNewlines)
         let spDc = defaults.string(forKey: "spotify_sp_dc")?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -427,6 +431,10 @@ final class PlayerStore: ObservableObject {
                 if track.isSpotify {
                     let history = [track] + self.recentlyPlayedSpotifyTracks.filter { $0.libraryKey != track.libraryKey }
                     self.recentlyPlayedSpotifyTracks = Array(history.prefix(36))
+                    let keys = Set(self.recentlyPlayedSpotifyTracks.map(\.libraryKey))
+                    self.spotifyPlayDates = self.spotifyPlayDates.filter { keys.contains($0.key) }
+                    self.spotifyPlayDates[track.libraryKey] = .now
+                    self.defaults.set(self.spotifyPlayDates, forKey: "spotify_play_dates")
                     self.defaults.set(try? JSONEncoder().encode(self.recentlyPlayedSpotifyTracks), forKey: "spotify_recent_tracks")
                 } else if track.youtubeVideoID != nil {
                     let history = [track] + self.recentlyPlayedYouTubeTracks.filter { $0.libraryKey != track.libraryKey }
@@ -946,6 +954,9 @@ final class PlayerStore: ObservableObject {
     private func clearSpotifyRecentHistory() {
         closePodcastPlayer()
         defaults.removeObject(forKey: Self.podcastBookmarkKey)
+        showingSpotifyHistory = false
+        spotifyPlayDates = [:]
+        defaults.removeObject(forKey: "spotify_play_dates")
         recentlyPlayedSpotifyTracks = []
         defaults.removeObject(forKey: "spotify_recent_tracks")
         spotifyPodcasts.clearListeningHistory()
@@ -1047,7 +1058,12 @@ final class PlayerStore: ObservableObject {
                     let res = try await spotify.home()
                     guard homeRequests[mode] == request, !Task.isCancelled else { return }
                     if let d = try? JSONEncoder().encode(res) { defaults.set(d, forKey: "cache_sp_home") }
+                    let recommendationsChanged = spotifyHome.shelves != res.shelves ||
+                        spotifyHome.recommendedTracks != res.recommendedTracks
                     spotifyHome = res
+                    if recommendationsChanged && spotifySignedIn {
+                        Task(priority: .utility) { [spotifyPodcasts] in await spotifyPodcasts.checkRecommendations() }
+                    }
                 }
             } catch {
                 guard homeRequests[mode] == request, !Task.isCancelled else { return }
@@ -1089,6 +1105,7 @@ final class PlayerStore: ObservableObject {
         artistSyncTime[mode] = nil
         libraryLoadTime[mode] = nil
         libraryAccountRevisions[mode] = UUID()
+        if mode == .SPOTIFY { spotifyUserID = nil }
         artistSyncTasks.removeValue(forKey: mode)?.cancel()
         providerArtists[mode] = nil
         artistSyncFailures.remove(mode)
@@ -1147,6 +1164,17 @@ final class PlayerStore: ObservableObject {
         }
     }
 
+    func saveSpotifyPlaylist(_ card: CardItem) async throws {
+        let revision = libraryAccountRevisions[.SPOTIFY]
+        let key = LibraryEntryID.providerPlaylist(card, on: .SPOTIFY)
+        guard libraryWrites.insert(key).inserted else { throw CancellationError() }
+        defer { libraryWrites.remove(key) }
+        try await spotify.setPlaylistSaved(card.id, saved: true)
+        guard libraryAccountRevisions[.SPOTIFY] == revision else { throw CancellationError() }
+        try spotifyPersonalLibrary.clearRemovedProviderPlaylist(key)
+        rememberPlaylist(card, on: .SPOTIFY)
+    }
+
     func preparePlaylistRemoval(_ card: CardItem, on mode: PlatformMode) async throws -> PlaylistRemoval {
         guard isLibrarySignedIn(on: mode) else { throw URLError(.userAuthenticationRequired) }
         let revision = libraryAccountRevisions[mode]
@@ -1164,7 +1192,7 @@ final class PlayerStore: ObservableObject {
         guard libraryWrites.insert(key).inserted else { throw CancellationError() }
         defer { libraryWrites.remove(key) }
         if mode == .SPOTIFY {
-            try await spotify.removeLibraryPlaylist(removal.card.id)
+            try await spotify.setPlaylistSaved(removal.card.id, saved: false)
         } else {
             try await ytm.removeLibraryPlaylist(removal.card.id, deleteOwned: removal.deletesOwnedPlaylist)
         }
@@ -1306,7 +1334,17 @@ final class PlayerStore: ObservableObject {
     }
 
     func updatePodcastTime(_ episode: SpotifyPodcastEpisode, position: Double, duration: Double, rate: Float) {
+        guard (podcastPlaybackEpisode?.id ?? podcastVideo?.id) == episode.id else { return }
+        if podcastPlaying != (rate > 0) {
+            podcastPlaying = rate > 0
+            if podcastPlaying { spotifyPodcasts.mutePreview() }
+        }
         playerEngine.updatePodcastTime(episode, position: position, duration: duration, rate: rate)
+    }
+
+    func pauseForPodcastPreview() {
+        if isPlaying { togglePlayPause() }
+        if podcastMinimized { playerEngine.pausePodcast() }
     }
 
     func savePodcastBookmark(_ episode: SpotifyPodcastEpisode) {
@@ -1321,6 +1359,7 @@ final class PlayerStore: ObservableObject {
     func closePodcastPlayer() {
         guard hasPodcastPlayer else { return }
         defaults.removeObject(forKey: Self.podcastBookmarkKey)
+        podcastPlaying = false
         playerEngine.disconnectPodcastRemote()
         podcastPlaybackEpisode = nil
         podcastVideo = nil
@@ -1344,13 +1383,17 @@ final class PlayerStore: ObservableObject {
     }
 
     func playPodcast(_ episode: SpotifyPodcastEpisode) {
+        playPodcast(episode, playlist: nil)
+    }
+
+    func playPodcast(_ episode: SpotifyPodcastEpisode, playlist: [SpotifyPodcastEpisode]?) {
         pendingPodcastResume = nil
         podcastAudioOnly = false
         podcastMinimized = false
         podcastVideo = nil
         spotifyPodcasts.stopPreview()
         pauseMusicForPodcast()
-        spotifyPodcasts.beginPlaybackQueue(episode)
+        spotifyPodcasts.beginPlaybackQueue(episode, playlist: playlist)
         podcastPlaybackEpisode = episode
     }
 
@@ -1462,12 +1505,14 @@ final class PlayerStore: ObservableObject {
         searchQuery = q
         loadingSuggestions = false
         loadingSearch = true
-        searchResults = instantHits.isEmpty ? nil : SearchResponse(
+        let instantPodcasts = sameQuery ? suggest.podcasts : nil
+        searchResults = instantHits.isEmpty && instantPodcasts?.isEmpty != false ? nil : SearchResponse(
             query: q,
             tracks: instantHits.compactMap(\.track),
             albums: instantHits.filter { $0.kind == "album" },
             artists: instantHits.filter { $0.kind == "artist" },
-            playlists: instantHits.filter { $0.kind == "playlist" }
+            playlists: instantHits.filter { $0.kind == "playlist" },
+            podcasts: instantPodcasts
         )
         suggest = SuggestResponse()
         searchError = nil
@@ -2018,6 +2063,31 @@ final class PlayerStore: ObservableObject {
 
     // MARK: - Offline Downloads + Cancel Dialog
 
+    func resolveSpotifyUser() async {
+        guard spotifySignedIn, spotifyUserID == nil else { return }
+        let revision = libraryAccountRevisions[.SPOTIFY]
+        guard let id = try? await spotify.currentSpotifyUserID(), !Task.isCancelled,
+              revision == libraryAccountRevisions[.SPOTIFY] else { return }
+        spotifyUserID = id
+    }
+
+    func ownsSpotifyPlaylist(_ card: CardItem) -> Bool {
+        spotifySignedIn && SpotifyPlaylistPayload.owns(card.spotifyOwnerID, accountID: spotifyUserID)
+    }
+
+    private func requireSpotifyOwner(_ card: CardItem) throws {
+        guard ownsSpotifyPlaylist(card) else { throw CocoaError(.fileWriteNoPermission) }
+    }
+
+    func editablePlaylists(on mode: PlatformMode) async -> [CardItem] {
+        if mode == .SPOTIFY { await resolveSpotifyUser() }
+        var cards = mode == .SPOTIFY ? spotifyLibrary.playlists : ytmLibrary.playlists
+        if cards.isEmpty || (mode == .SPOTIFY && cards.allSatisfy({ $0.spotifyOwnerID == nil })) {
+            cards = await playlists(on: mode)
+        }
+        return cards.filter { $0.isRegularPlaylist && (mode != .SPOTIFY || ownsSpotifyPlaylist($0)) }
+    }
+
     func playlists(on mode: PlatformMode) async -> [CardItem] {
         if mode == .SPOTIFY { return (await spotify.library()).playlists }
         return (await ytm.library()).playlists
@@ -2038,10 +2108,16 @@ final class PlayerStore: ObservableObject {
         guard !title.isEmpty else { throw URLError(.badURL) }
         guard isLibrarySignedIn(on: mode) else { throw URLError(.userAuthenticationRequired) }
         let revision = libraryAccountRevisions[mode]
+        if mode == .SPOTIFY {
+            await resolveSpotifyUser()
+            guard spotifyUserID != nil, revision == libraryAccountRevisions[mode] else {
+                throw URLError(.userAuthenticationRequired)
+            }
+        }
         let id = mode == .SPOTIFY ? try await spotify.createPlaylist(title: title)
             : try await ytm.createPlaylist(title: title)
         guard libraryAccountRevisions[mode] == revision else { throw CancellationError() }
-        let card = CardItem(title: title, kind: "playlist", id: id)
+        let card = CardItem(title: title, kind: "playlist", id: id, spotifyOwnerID: mode == .SPOTIFY ? spotifyUserID : nil)
         rememberPlaylist(card, on: mode)
         statusMessage = "Đã tạo playlist"
         return card
@@ -2051,6 +2127,7 @@ final class PlayerStore: ObservableObject {
         let mode = track.libraryPlatform
         let revision = libraryAccountRevisions[mode]
         if mode == .SPOTIFY {
+            try requireSpotifyOwner(playlist)
             try await spotify.addToPlaylist(playlist.id, track: track)
         } else {
             try await ytm.addToPlaylist(playlist, track: track)
@@ -2058,18 +2135,21 @@ final class PlayerStore: ObservableObject {
         guard libraryAccountRevisions[mode] == revision else { throw CancellationError() }
         if collectionDetail?.kind == "playlist", collectionDetail?.platform == mode, collectionDetail?.id == playlist.id {
             collectionDetail?.tracks.append(track)
+            if mode == .SPOTIFY { collectionDetail?.playlistOrder?.append("spotify:track:\(track.spotifyTrackId)") }
         }
         statusMessage = "Đã thêm bài hát vào playlist"
     }
 
     func addToPlaylist(_ playlist: CardItem, episode: SpotifyPodcastEpisode) async throws {
         let revision = libraryAccountRevisions[.SPOTIFY]
+        try requireSpotifyOwner(playlist)
         try await spotify.addToPlaylist(playlist.id, episode: episode)
         guard libraryAccountRevisions[.SPOTIFY] == revision else { throw CancellationError() }
         spotifyPodcasts.recordPlaylistAddition(playlist.id, episodeID: episode.id)
         if collectionDetail?.kind == "playlist", collectionDetail?.platform == .SPOTIFY, collectionDetail?.id == playlist.id {
             let episodes = collectionDetail?.playlistEpisodes ?? []
             collectionDetail?.playlistEpisodes = episodes + [episode]
+            collectionDetail?.playlistOrder?.append("spotify:episode:\(episode.id)")
         }
         statusMessage = "Đã thêm tập vào playlist"
     }
@@ -2139,6 +2219,7 @@ final class PlayerStore: ObservableObject {
 
     func uploadCover(_ data: Data, for detail: CollectionDetail) async throws {
         let revision = libraryAccountRevisions[.SPOTIFY]
+        try requireSpotifyOwner(detail.playlistCard)
         try await spotify.uploadPlaylistCover(detail.id, jpeg: data)
         guard libraryAccountRevisions[.SPOTIFY] == revision else { throw CancellationError() }
     }
@@ -2150,6 +2231,7 @@ final class PlayerStore: ObservableObject {
         guard libraryWrites.insert(key).inserted else { throw CancellationError() }
         defer { libraryWrites.remove(key) }
         if mode == .SPOTIFY {
+            try requireSpotifyOwner(detail.playlistCard)
             try await spotify.updatePlaylist(detail.id, title: title, description: description, isPublic: isPublic)
         } else {
             try await ytm.updatePlaylist(detail.id, title: title, description: description)
@@ -2166,6 +2248,33 @@ final class PlayerStore: ObservableObject {
         statusMessage = "Đã lưu thay đổi trên \(mode == .SPOTIFY ? "Spotify" : "YouTube Music")"
     }
 
+    func savePlaylistItems(_ items: [PlaylistDraftItem], original: CollectionDetail) async throws {
+        let mode = original.platform
+        let revision = libraryAccountRevisions[mode]
+        let key = LibraryEntryID.providerPlaylist(original.playlistCard, on: mode)
+        guard collectionDetail == original, isLibrarySignedIn(on: mode),
+              libraryWrites.insert(key).inserted else { throw PlaylistEditError.changed }
+        defer { libraryWrites.remove(key) }
+        let tracks = items.compactMap(\.track)
+        if mode == .SPOTIFY {
+            try requireSpotifyOwner(original.playlistCard)
+            let loaded = PlaylistDraftItem.items(tracks: original.tracks, episodes: original.playlistEpisodes ?? [],
+                                                 order: original.playlistOrder)
+            guard loaded.map(\.uri) == original.playlistOrder else { throw PlaylistEditError.changed }
+            try await spotify.editPlaylistItems(original, desired: items.map(\.uri))
+        } else {
+            try await ytm.editPlaylistItems(original, tracks: tracks)
+        }
+        guard revision == libraryAccountRevisions[mode], collectionDetail == original else { return }
+        var updated = original
+        updated.tracks = tracks
+        if mode == .SPOTIFY {
+            updated.playlistEpisodes = items.compactMap(\.episode)
+            updated.playlistOrder = items.map(\.uri)
+        }
+        collectionDetail = updated
+    }
+
     func removePlaylistTrack(_ track: TrackItem, from detail: CollectionDetail) async throws {
         let mode = detail.platform
         let revision = libraryAccountRevisions[mode]
@@ -2173,6 +2282,7 @@ final class PlayerStore: ObservableObject {
         guard libraryWrites.insert(key).inserted else { throw CancellationError() }
         defer { libraryWrites.remove(key) }
         if mode == .SPOTIFY {
+            try requireSpotifyOwner(detail.playlistCard)
             try await spotify.removePlaylistTrack(track, from: detail.id)
         } else {
             try await ytm.removePlaylistTrack(track, from: detail.id)
@@ -2180,6 +2290,7 @@ final class PlayerStore: ObservableObject {
         guard libraryAccountRevisions[mode] == revision else { throw CancellationError() }
         if collectionDetail?.id == detail.id, collectionDetail?.platform == mode {
             collectionDetail?.tracks.removeAll { $0.libraryKey == track.libraryKey }
+            if mode == .SPOTIFY { collectionDetail?.playlistOrder?.removeAll { $0 == "spotify:track:\(track.spotifyTrackId)" } }
         }
         statusMessage = "Đã bỏ bài hát khỏi playlist"
     }

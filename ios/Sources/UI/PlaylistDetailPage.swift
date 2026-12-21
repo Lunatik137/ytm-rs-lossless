@@ -48,6 +48,7 @@ struct PlaylistDetailPage<Artwork: View, Controls: View, Content: View>: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.artworkRefreshGeneration) private var refreshGeneration
     @State private var armed = false
+    @State private var revealedRow: UUID?
     @State private var artworkPalette: ArtworkPalette?
 
     private struct PaletteRequest: Equatable {
@@ -71,6 +72,7 @@ struct PlaylistDetailPage<Artwork: View, Controls: View, Content: View>: View {
                     controls()
                         .padding(.horizontal, 18)
                     content()
+                        .environment(\.playlistSwipeRow, $revealedRow)
                 }
                 .padding(.top, 8)
                 .padding(.bottom, 20)
@@ -209,5 +211,278 @@ struct PlaylistIconButton: View {
         }
         .buttonStyle(.plain)
         .accessibilityLabel(title)
+    }
+}
+
+struct PlaylistEditButton: View {
+    @Binding var expanded: Bool
+
+    var body: some View {
+        Button { expanded.toggle() } label: {
+            HStack(spacing: 6) {
+                Text("Chỉnh sửa").lineLimit(1).minimumScaleFactor(0.8)
+                Image(systemName: expanded ? "chevron.up" : "chevron.down").font(.caption2.bold())
+            }
+            .font(.subheadline.weight(.semibold))
+            .padding(.horizontal, 12)
+            .frame(minHeight: 44)
+            .playerGlass(cornerRadius: 15, interactive: true)
+        }
+        .buttonStyle(.plain)
+        .accessibilityValue(expanded ? "Đang mở" : "Đã thu gọn")
+    }
+}
+
+struct PlaylistEditChoices: View {
+    @Binding var expanded: Bool
+    let profile: () -> Void
+    let contents: () -> Void
+
+    var body: some View {
+        VStack(spacing: 0) {
+            PlaylistActionRow(title: "Sửa hồ sơ", icon: "pencil") {
+                expanded = false
+                profile()
+            }
+            Divider()
+            PlaylistActionRow(title: "Chỉnh sửa danh sách phát", icon: "list.bullet.indent") {
+                expanded = false
+                contents()
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 6)
+        .playerGlass(cornerRadius: 18)
+        .transition(.opacity.combined(with: .move(edge: .top)))
+    }
+}
+
+struct PlaylistItemsEditor: View {
+    let store: PlayerStore
+    let original: [PlaylistDraftItem]
+    let separateEpisodes: Bool
+    let save: ([PlaylistDraftItem]) async throws -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var items: [PlaylistDraftItem]
+    @State private var selecting = false
+    @State private var revealedRow: UUID?
+    @State private var selected = Set<Int>()
+    @State private var confirming = false
+    @State private var saving = false
+    @State private var error: String?
+
+    init(store: PlayerStore, tracks: [TrackItem], episodes: [SpotifyPodcastEpisode],
+         order: [String]? = nil, separateEpisodes: Bool = false,
+         save: @escaping ([PlaylistDraftItem]) async throws -> Void) {
+        self.store = store
+        self.separateEpisodes = separateEpisodes
+        self.save = save
+        let rows = PlaylistDraftItem.items(tracks: tracks, episodes: episodes, order: order)
+        original = rows
+        _items = State(initialValue: rows)
+    }
+
+    var body: some View {
+        VStack(spacing: 10) {
+            HStack(spacing: 8) {
+                Button("Hủy") { confirming = true }
+                    .frame(minWidth: 60, minHeight: 44).playerGlass(cornerRadius: 22, interactive: true)
+                Text("Chỉnh sửa danh sách phát")
+                    .font(.subheadline.bold()).multilineTextAlignment(.center)
+                    .frame(maxWidth: .infinity).accessibilityAddTraits(.isHeader)
+                Button(action: commit) {
+                    Group {
+                        if saving { ProgressView() } else { Text("Lưu") }
+                    }
+                    .foregroundStyle(AppColors.spotifyGreen)
+                    .frame(minWidth: 60, minHeight: 44).playerGlass(cornerRadius: 22, interactive: true)
+                }
+                .disabled(items.map(\.id) == original.map(\.id))
+            }
+            .font(.subheadline.bold()).padding(.horizontal, 16).padding(.top, 16)
+
+            List {
+                if separateEpisodes {
+                    rows(items.filter { $0.track != nil }, offset: 0)
+                    if items.contains(where: { $0.episode != nil }) {
+                        Section("Tập podcast") {
+                            rows(items.filter { $0.episode != nil }, offset: items.filter { $0.track != nil }.count)
+                        }
+                    }
+                } else {
+                    rows(items, offset: 0)
+                }
+            }
+            .environment(\.playlistSwipeRow, $revealedRow)
+            .listStyle(.plain)
+            .scrollContentBackground(.hidden)
+            .environment(\.editMode, .constant(selecting ? .inactive : .active))
+            .overlay {
+                if items.isEmpty { Text("Danh sách phát trống").foregroundStyle(.secondary) }
+            }
+            HStack {
+                Button(selecting ? "Xong" : "Chọn") {
+                    selected.removeAll()
+                    selecting.toggle()
+                }
+                .frame(maxWidth: .infinity, minHeight: 42)
+                .background(.white.opacity(0.13), in: Capsule())
+                if selecting {
+                    Button("Xóa (\(selected.count))") {
+                        items.removeAll { selected.contains($0.id) }
+                        selected.removeAll()
+                        selecting = false
+                    }
+                    .frame(maxWidth: .infinity, minHeight: 42)
+                    .background(Color.red.opacity(0.22), in: Capsule())
+                    .disabled(selected.isEmpty)
+                }
+            }
+            .font(.subheadline.bold()).padding(.horizontal, 16).padding(.bottom, 8)
+        }
+        .buttonStyle(.plain)
+        .disabled(saving)
+        .background(Color(hex: 0x202020).ignoresSafeArea())
+        .preferredColorScheme(.dark)
+        .interactiveDismissDisabled()
+        .appDialog("Hủy chỉnh sửa?", message: "Các thay đổi chưa lưu sẽ bị bỏ.",
+                   isPresented: $confirming, confirmTitle: "Bỏ thay đổi", cancelTitle: "Tiếp tục sửa",
+                   role: .destructive) { dismiss() }
+        .libraryError($error)
+    }
+
+    private func rows(_ group: [PlaylistDraftItem], offset: Int) -> some View {
+        ForEach(group) { item in
+            HStack(spacing: 10) {
+                Button {
+                    if selecting { toggle(item.id) }
+                    else { items.removeAll { $0.id == item.id } }
+                } label: {
+                    Image(systemName: selecting ? (selected.contains(item.id) ? "checkmark.circle.fill" : "circle") : "minus.circle")
+                        .foregroundColor(selected.contains(item.id) ? AppColors.spotifyGreen : .secondary)
+                        .frame(width: 36, height: 44)
+                }
+                .accessibilityLabel(selecting ? (selected.contains(item.id) ? "Bỏ chọn" : "Chọn") : "Xóa khỏi danh sách")
+                Button {
+                    if selecting { toggle(item.id) }
+                    else if let track = item.track { store.playTrack(track) }
+                    else if let episode = item.episode { store.playPodcast(episode) }
+                } label: {
+                    HStack(spacing: 12) {
+                        AsyncArtworkView(urlString: item.track?.artworkURL ?? item.episode?.artwork, cornerRadius: 4)
+                            .frame(width: 48, height: 48)
+                            .overlay {
+                                if !selecting {
+                                    Image(systemName: "play.fill").font(.caption).foregroundStyle(.white).shadow(radius: 4)
+                                }
+                            }
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(item.track?.title ?? item.episode?.title ?? "").font(.body).lineLimit(1)
+                            Text(item.track?.artist ?? item.episode?.show?.title ?? "Podcast")
+                                .font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
+                        }
+                        Spacer(minLength: 0)
+                    }.contentShape(Rectangle())
+                }
+            }
+            .buttonStyle(.plain)
+            .playlistDeleteSwipe(enabled: !selecting) { items.removeAll { $0.id == item.id } }
+            .listRowSeparator(.hidden)
+            .listRowBackground(Color.clear)
+            .listRowInsets(EdgeInsets(top: 8, leading: 8, bottom: 8, trailing: 16))
+        }
+        .onMove { source, destination in
+            items.move(fromOffsets: IndexSet(source.map { $0 + offset }), toOffset: destination + offset)
+        }
+    }
+
+    private func toggle(_ id: Int) {
+        if !selected.insert(id).inserted { selected.remove(id) }
+    }
+
+    private func commit() {
+        guard !saving else { return }
+        saving = true
+        Task { @MainActor in
+            defer { saving = false }
+            do {
+                try await save(items)
+                dismiss()
+            } catch { self.error = error.localizedDescription }
+        }
+    }
+}
+
+private enum PlaylistSwipeRowKey: EnvironmentKey {
+    static let defaultValue: Binding<UUID?> = .constant(nil)
+}
+
+private extension EnvironmentValues {
+    var playlistSwipeRow: Binding<UUID?> {
+        get { self[PlaylistSwipeRowKey.self] }
+        set { self[PlaylistSwipeRowKey.self] = newValue }
+    }
+}
+
+extension View {
+    @ViewBuilder
+    func playlistDeleteSwipe(enabled: Bool = true, remove: @escaping () -> Void) -> some View {
+        if enabled { modifier(PlaylistDeleteRow(remove: remove)) }
+        else { self }
+    }
+}
+
+private struct PlaylistDeleteRow: ViewModifier {
+    let remove: () -> Void
+    @Environment(\.playlistSwipeRow) private var revealed
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var id = UUID()
+    @State private var translation: CGFloat = 0
+
+    private var open: Bool { revealed.wrappedValue == id }
+
+    private func settle(_ show: Bool) {
+        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.16)) {
+            translation = 0
+            if show { revealed.wrappedValue = id }
+            else if open { revealed.wrappedValue = nil }
+        }
+    }
+
+    func body(content: Content) -> some View {
+        let width = PlaylistDeleteSwipe.width
+        let distance = min(width, max(0, (open ? width : 0) - translation))
+        return content
+            .overlay {
+                if open { Color.clear.contentShape(Rectangle()).onTapGesture { settle(false) } }
+            }
+            .offset(x: -distance)
+            .overlay(alignment: .trailing) {
+                Button {
+                    settle(false)
+                    remove()
+                } label: {
+                    VStack(spacing: 4) {
+                        Image(systemName: "trash")
+                        Text("Xóa").font(.caption.bold())
+                    }
+                    .foregroundStyle(.white)
+                    .frame(width: width).frame(maxHeight: .infinity)
+                    .background(Color.red, in: RoundedRectangle(cornerRadius: 12))
+                }
+                .buttonStyle(.plain)
+                .offset(x: width - distance)
+                .allowsHitTesting(open)
+                .accessibilityHidden(!open)
+            }
+            .clipped()
+            .modifier(PlayerPagePan(excludesPoint: { _ in false }, changed: { x in
+                if !open && revealed.wrappedValue != nil { revealed.wrappedValue = nil }
+                translation = x
+            }, ended: { x, projected in
+                settle(PlaylistDeleteSwipe.opens(wasOpen: open, translation: x, projected: projected))
+            }, cancelled: { settle(open) }))
+            .accessibilityAction(named: Text("Xóa khỏi danh sách phát"), remove)
+            .onDisappear { if open { revealed.wrappedValue = nil } }
     }
 }

@@ -14,6 +14,7 @@ final class SpotifyPodcastStore: ObservableObject {
     private let discoveryCache: SpotifyPodcastCache
     private let historyKey = "spotify_podcast_listening_history"
     private let feedRefresh = PodcastRefresh()
+    private var publicSnapshot: SpotifyPodcastCache.Snapshot?
     private let followingRefresh = PodcastRefresh()
     private var followingRevision = 0
     private var pendingFollowChanges: [String: FollowChange] = [:]
@@ -107,6 +108,7 @@ final class SpotifyPodcastStore: ObservableObject {
         beginPlaybackQueue(nil)
         self.signedIn = signedIn
         let cached = discoveryCache.read()
+        publicSnapshot = cached
         feedRefresh.invalidate(fetchedAt: signedIn ? nil : cached?.fetchedAt)
         followingRefresh.invalidate()
         feed = cached?.feed
@@ -127,14 +129,17 @@ final class SpotifyPodcastStore: ObservableObject {
         sessionID = UUID()
     }
 
-    func beginPlaybackQueue(_ episode: SpotifyPodcastEpisode?) {
+    func beginPlaybackQueue(_ episode: SpotifyPodcastEpisode?, playlist: [SpotifyPodcastEpisode]? = nil) {
         playbackQueueSession = UUID()
         playbackQueueSeed = episode
         playbackQueue = PodcastPlaybackQueue(current: episode)
         playbackQueueOffset = episode?.show == nil ? nil : 0
         loadingPlaybackQueue = false
         playbackQueueFailed = false
-        if let episode, episode.show == nil {
+        if let playlist, let episode, let index = playlist.firstIndex(where: { $0.id == episode.id }) {
+            playbackQueueOffset = nil
+            playbackQueue.append(Array(playlist.dropFirst(index + 1)), videoSession: false)
+        } else if let episode, episode.show == nil {
             playbackQueue.append(feed?.videos ?? [], videoSession: episode.hasVideo)
         }
     }
@@ -260,7 +265,8 @@ final class SpotifyPodcastStore: ObservableObject {
 
     func updateEmbeddedPreview(_ progress: PodcastPlaybackProgress, session: UUID) {
         guard embeddedPreview == session else { return }
-        if progress.positionMs >= min(progress.durationMs, SpotifyPodcastEpisode.feedPreviewLimitMs) {
+        let limit = SpotifyPodcastEpisode.feedPreviewLimitMs
+        if progress.positionMs >= limit || (progress.durationMs > 0 && progress.positionMs >= progress.durationMs) {
             stopPreview()
             return
         }
@@ -474,33 +480,57 @@ final class SpotifyPodcastStore: ObservableObject {
         }
     }
 
-    func refreshFeed(force: Bool = true) async {
-        await feedRefresh.load(force: force) { [weak self] in
-            guard let self else { return false }
-            return await self.loadFeed()
+    func monitorRecommendations() async {
+        while !Task.isCancelled {
+            await checkRecommendations()
+            do {
+                try await Task.sleep(for: .seconds(signedIn ? 120 : 300))
+            } catch { return }
         }
     }
 
-    private func loadFeed() async -> Bool {
+    func checkRecommendations() async {
+        await feedRefresh.load(force: false, maxAge: 0) { [weak self] in
+            guard let self else { return false }
+            return await self.loadFeed(automatic: true)
+        }
+    }
+
+    func refreshFeed(force: Bool = true) async {
+        await feedRefresh.load(force: force) { [weak self] in
+            guard let self else { return false }
+            return await self.loadFeed(automatic: false)
+        }
+    }
+
+    private func loadFeed(automatic: Bool) async -> Bool {
         let session = sessionID
-        loadingFeed = true
-        defer { if session == sessionID { loadingFeed = false } }
+        let silent = automatic && feed != nil
+        if !silent { loadingFeed = true }
+        defer { if !silent && session == sessionID { loadingFeed = false } }
         do {
-            let result = try await engine.podcastDiscovery()
+            // Only poll the personalized shelf between full discovery refreshes.
+            let cached = automatic && signedIn && feed?.fromHome == true ? publicSnapshot : nil
+            let reusable = cached.flatMap { (0..<900).contains(Date.now.timeIntervalSince($0.fetchedAt)) ? $0.feed : nil }
+            let result = try await engine.podcastDiscovery(reusing: reusable, previous: automatic ? feed : nil)
             guard session == sessionID, !Task.isCancelled else { return false }
             guard !result.feed.shows.isEmpty || !result.feed.episodes.isEmpty else { throw URLError(.resourceUnavailable) }
             if let feed, !feed.episodes.isEmpty, result.feed.episodes.isEmpty {
                 throw URLError(.resourceUnavailable)
             }
-            feed = result.feed
-            feedFailed = false
-            if let publicFeed = result.publicFeed {
-                discoveryCache.write(.init(feed: publicFeed, fetchedAt: .now))
+            if let publicFeed = result.publicFeed,
+               !publicFeed.episodes.isEmpty || publicSnapshot?.feed.episodes.isEmpty != false {
+                let snapshot = SpotifyPodcastCache.Snapshot(feed: publicFeed, fetchedAt: .now)
+                publicSnapshot = snapshot
+                discoveryCache.write(snapshot)
             }
-            await refreshSavedEpisodes(result.feed.episodes)
+            if feedFailed { feedFailed = false }
+            let changed = result.feed != feed
+            if changed { feed = result.feed }
+            if changed || !automatic { await refreshSavedEpisodes(result.feed.episodes) }
             return true
         } catch {
-            if session == sessionID, !Task.isCancelled { feedFailed = true }
+            if !silent, session == sessionID, !Task.isCancelled { feedFailed = true }
             return false
         }
     }
@@ -543,6 +573,16 @@ final class SpotifyPodcastStore: ObservableObject {
             if session == sessionID, revision == followingRevision, !Task.isCancelled { followingFailed = true }
             return false
         }
+    }
+
+    func searchEpisodes(_ query: String) async throws -> [SpotifyPodcastEpisode] {
+        try await engine.searchPodcastEpisodes(query)
+    }
+
+    var searchablePodcasts: SpotifyPodcastMatches {
+        let episodes = listeningHistory.map(\.episode) + latest + (feed?.episodes ?? []) + (feed?.recentEpisodes ?? [])
+        let shows = (followed ?? []) + (feed?.shows ?? []) + episodes.compactMap(\.show)
+        return SpotifyPodcastMatches(shows: shows, episodes: episodes)
     }
 
     func search(_ query: String, offset: Int) async throws -> SpotifyPodcastPage<SpotifyPodcastShow> {
@@ -618,10 +658,9 @@ final class SpotifyPodcastStore: ObservableObject {
             for show in batch {
                 pendingFollowChanges[show.id] = FollowChange(show: show, following: following, expiresAt: expiresAt)
             }
-            let ids = Set(batch.map(\.id))
-            let otherShows = (followed ?? []).filter { !ids.contains($0.id) }
-            followed = following ? Array(batch) + otherShows : otherShows
+            followed = SpotifyPodcastShow.updatingLibrary(followed ?? [], with: Array(batch), following: following)
             if !following {
+                let ids = Set(batch.map(\.id))
                 latest = latest.filter { episode in episode.show.map { !ids.contains($0.id) } ?? false }
             }
         }

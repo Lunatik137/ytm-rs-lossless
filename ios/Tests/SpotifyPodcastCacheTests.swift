@@ -15,8 +15,32 @@ final class SpotifyPodcastCacheTests: XCTestCase {
         snapshot.capture(cached, session: session)
         XCTAssertEqual(snapshot.displayed(fresh, session: session)?.fromHome, false)
         XCTAssertNil(snapshot.displayed(nil, session: UUID()))
-        snapshot.capture(fresh, session: session)
+        snapshot.receive(fresh, session: session, browsing: true, previewing: false)
+        XCTAssertEqual(snapshot.displayed(fresh, session: session), cached)
+        snapshot.receive(fresh, session: session, browsing: false, previewing: true)
+        XCTAssertEqual(snapshot.displayed(fresh, session: session), cached)
+        snapshot.receive(fresh, session: session, browsing: false, previewing: false)
         XCTAssertEqual(snapshot.displayed(cached, session: session)?.fromHome, true)
+    }
+
+    @MainActor
+    func testRecommendationChecksBypassFreshCacheAndThrottleRapidEvents() async {
+        var date = Date.now
+        let refresh = PodcastRefresh(now: { date })
+        refresh.invalidate(fetchedAt: date)
+        var attempts = 0
+        let check: @MainActor () async -> Bool = {
+            attempts += 1
+            return true
+        }
+        await refresh.load(force: false, maxAge: 0, operation: check)
+        XCTAssertEqual(attempts, 1)
+        date.addTimeInterval(29)
+        await refresh.load(force: false, maxAge: 0, operation: check)
+        XCTAssertEqual(attempts, 1)
+        date.addTimeInterval(1)
+        await refresh.load(force: false, maxAge: 0, operation: check)
+        XCTAssertEqual(attempts, 2)
     }
 
     func testCacheKeepsPublicEpisodesWhenRefreshOnlyHasShows() throws {
