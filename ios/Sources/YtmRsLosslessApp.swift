@@ -3,14 +3,29 @@ import UIKit
 
 @main
 struct YtmRsLosslessApp: App {
-    @StateObject private var store = PlayerStore()
-
     var body: some Scene {
         WindowGroup {
-            RootView(navigation: store.navigation, store: store)
-                .environment(\.artworkRefreshGeneration, store.artworkRefreshGeneration)
-                .preferredColorScheme(.dark)
+            #if DEBUG
+            // Hosted unit tests drive their own players and must not start the live feed.
+            if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil {
+                Color.clear
+            } else {
+                AppRoot()
+            }
+            #else
+            AppRoot()
+            #endif
         }
+    }
+}
+
+private struct AppRoot: View {
+    @StateObject private var store = PlayerStore()
+
+    var body: some View {
+        RootView(navigation: store.navigation, store: store)
+            .environment(\.artworkRefreshGeneration, store.artworkRefreshGeneration)
+            .preferredColorScheme(.dark)
     }
 }
 
