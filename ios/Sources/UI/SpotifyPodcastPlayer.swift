@@ -90,7 +90,10 @@ private struct PodcastEpisodePlayback: View {
                                         playingAllowed: !shortsVisible && store.podcastShorts == nil,
                                         startPositionMs: start, allowsPictureInPicture: showsVideo,
                                         automaticPictureInPicture: showsVideo, backgroundAudioEnabled: !showsVideo,
-                                        muted: showsVideo && muted, controls: controls) { update in
+                                        muted: showsVideo && muted, controls: controls,
+                                        onCaptions: { cues in
+                        store.spotifyPodcasts.cacheTranscript(cues, for: episode.id)
+                    }) { update in
                         guard store.podcastPlaybackEpisode?.id == episode.id else { return }
                         if !showsVideo, scenePhase == .background, !shortsVisible, store.podcastShorts == nil,
                            controls.backgroundAudio.shouldResume(update, at: ProcessInfo.processInfo.systemUptime) {
@@ -163,13 +166,14 @@ private struct PodcastEpisodePlayback: View {
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.willResignActiveNotification)) { _ in
-            guard showsVideo, store.podcastShorts == nil, store.pendingPodcastResume == nil,
-                  store.podcastPlaybackEpisode?.id == episode.id, progress?.canStartAutomaticPiP != false else { return }
+            guard showsVideo, progress?.canStartAutomaticPiP != false,
+                  store.podcastShorts == nil, store.pendingPodcastResume == nil,
+                  store.podcastPlaybackEpisode?.id == episode.id else { return }
             controls.requestPictureInPicture()
         }
         .onChange(of: scenePhase) { phase in
             // WebKit may suspend the embed before the background phase arrives.
-            if phase != .active, showsVideo, progress?.canStartAutomaticPiP != false, store.podcastShorts == nil,
+            if phase != .active, showsVideo, store.podcastShorts == nil,
                store.pendingPodcastResume == nil, store.podcastPlaybackEpisode?.id == episode.id {
                 controls.requestPictureInPicture()
             }
@@ -722,6 +726,11 @@ struct PodcastPlaybackLayout<Media: View, Transport: View>: View {
             do { try await Task.sleep(for: .milliseconds(450)) } catch { return }
             feedback = nil
         }
+        .onReceive(store.spotifyPodcasts.transcriptUpdates) { update in
+            guard hasEmbeddedPlayer, update.id == episode.id else { return }
+            subtitleNotice = ""
+            subtitleCues = update.cues
+        }
         .task(id: subtitlesEnabled) {
             subtitleNotice = ""
             guard subtitlesEnabled, hasEmbeddedPlayer, subtitleCues.isEmpty else { return }
@@ -731,10 +740,9 @@ struct PodcastPlaybackLayout<Media: View, Transport: View>: View {
             subtitleCues = cues
             subtitleNotice = ""
             if cues.isEmpty {
-                subtitleNotice = store.spotifyPodcasts.signedIn
-                    ? "Không tải được phụ đề cho tập này" : "Đăng nhập Spotify để xem phụ đề"
+                subtitleNotice = "Chưa có phụ đề cho tập này"
                 do { try await Task.sleep(for: .seconds(2)) } catch { return }
-                subtitlesEnabled = false
+                if subtitleCues.isEmpty { subtitlesEnabled = false }
             }
         }
     }

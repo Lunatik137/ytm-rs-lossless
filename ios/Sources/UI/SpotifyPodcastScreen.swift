@@ -373,7 +373,7 @@ struct SpotifyPodcastScreen: View {
     }
 
     private var addPodcastRow: some View {
-        AddPodcastRow { pickingShows = true }
+        LibraryAddRow(title: "Thêm podcast") { pickingShows = true }
     }
 
     private func refresh(force: Bool = true) async {
@@ -398,7 +398,8 @@ private struct PodcastCardFrames: PreferenceKey {
     }
 }
 
-struct AddPodcastRow: View {
+struct LibraryAddRow: View {
+    let title: String
     let action: () -> Void
 
     var body: some View {
@@ -410,7 +411,7 @@ struct AddPodcastRow: View {
                     .frame(width: 56, height: 56)
                     .playerGlass(cornerRadius: 8, interactive: true)
                     .accessibilityHidden(true)
-                Text("Thêm podcast")
+                Text(title)
                     .font(.subheadline.weight(.medium))
             }
             .frame(maxWidth: .infinity, alignment: .leading)

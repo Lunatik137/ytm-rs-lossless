@@ -126,14 +126,19 @@ struct SpotifyPodcastShorts: View {
                                     shortPage(page, chromeWidth: chromeWidth, stageHeight: stageHeight,
                                               centerOffset: centerOffset)
                                         .frame(width: geometry.size.width, height: pageHeight)
+                                        .clipped()
                                         .id(page)
                                 }
                             }
                             .scrollTargetLayout()
                         }
                         .scrollIndicators(.hidden)
+                        .contentMargins(.vertical, 0, for: .scrollContent)
                         .scrollTargetBehavior(.paging)
                         .scrollPosition(id: $pageID, anchor: .center)
+                        // ScrollView can draw neighboring pages behind the status bar and home indicator.
+                        .frame(width: geometry.size.width, height: pageHeight)
+                        .clipped()
                         .onChange(of: pageID) { _, page in
                             guard let page, page != index, selection.episodes.indices.contains(page) else { return }
                             activate(page)
@@ -143,9 +148,12 @@ struct SpotifyPodcastShorts: View {
                             ForEach(max(0, index - 1)..<min(selection.episodes.count, index + 2), id: \.self) { page in
                                 shortPage(page, chromeWidth: chromeWidth, stageHeight: stageHeight,
                                           centerOffset: centerOffset)
+                                    .frame(width: geometry.size.width, height: pageHeight)
+                                    .clipped()
                                     .offset(y: CGFloat(page - index) * pageHeight + dragOffset)
                             }
                         }
+                        .frame(width: geometry.size.width, height: pageHeight)
                         .clipped()
                         .contentShape(Rectangle())
                         .simultaneousGesture(verticalSwipe(pageHeight: pageHeight))

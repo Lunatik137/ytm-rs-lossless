@@ -60,6 +60,7 @@ struct SpotifyPodcastEmbed: UIViewRepresentable {
     var muted = false
     var previewLimitMs: Int? = nil
     var controls: PodcastEmbedControls?
+    var onCaptions: (([PodcastPreviewCue]) -> Void)?
     var onProgress: (PodcastPlaybackProgress) -> Void = { _ in }
 
     func makeCoordinator() -> Coordinator { Coordinator() }
@@ -80,6 +81,7 @@ struct SpotifyPodcastEmbed: UIViewRepresentable {
 
     func updateUIView(_ webView: WKWebView, context: Context) {
         let coordinator = context.coordinator
+        coordinator.onCaptions = onCaptions
         coordinator.onProgress = onProgress
         coordinator.controls = controls
         guard SpotifyPodcastPayload.id(episode.id, type: "episode") == episode.id else { return }
@@ -151,8 +153,38 @@ struct SpotifyPodcastEmbed: UIViewRepresentable {
           };
           install();
           new MutationObserver(install).observe(document, {childList:true, subtree:true});
+          const captionSources = new WeakSet();
+          const watchCaptions = media => {
+            if (!media.textTracks || captionSources.has(media)) return;
+            captionSources.add(media);
+            let selected, sent = 0;
+            const report = () => {
+              if (!selected?.cues?.length || selected.cues.length === sent || !media.isConnected) return;
+              sent = selected.cues.length;
+              if (sent > 20000) return;
+              const lines = Array.from(selected.cues, cue => ({
+                startMs: Math.round(cue.startTime * 1000), endMs: Math.round(cue.endTime * 1000),
+                text: cue.getCueAsHTML?.().textContent || cue.text
+              }));
+              window.webkit.messageHandlers.podcastPlayback.postMessage({captionID:'\(episode.id)', lines});
+            };
+            const select = () => {
+              if (selected) return;
+              const tracks = Array.from(media.textTracks).filter(t => ['captions','subtitles'].includes(t.kind));
+              selected = tracks.find(t => t.mode === 'showing') ||
+                tracks.find(t => t.language === navigator.language) || tracks[0];
+              if (!selected) return;
+              selected.addEventListener('cuechange', report);
+              selected.mode = 'hidden';
+              report();
+            };
+            media.textTracks.addEventListener('addtrack', select);
+            media.addEventListener('timeupdate', report);
+            select();
+          };
           const configure = media => {
             if (!(media instanceof HTMLMediaElement)) return;
+            if (videoOnly && \(onCaptions != nil)) watchCaptions(media);
             if (media.muted !== muted) media.muted = muted;
             if (!(media instanceof HTMLVideoElement)) return;
             if (videoOnly && media.controls) media.controls = false;
@@ -180,22 +212,38 @@ struct SpotifyPodcastEmbed: UIViewRepresentable {
           document.addEventListener('enterpictureinpicture', onPresentationChange, true);
           const enter = (manual = false) => {
             if (!pipAllowed || (!manual && !automaticPiP) || requesting) return;
-            const video = current?.isConnected ? current : document.querySelector('video');
+            const video = Array.from(document.querySelectorAll('video')).find(v =>
+              v.isConnected && !v.paused && !v.ended && v.readyState >= 2 && v.videoWidth > 0) ||
+              (current?.isConnected ? current : document.querySelector('video'));
             if (!video || inPiP(video) || video.disablePictureInPicture || video.ended ||
                 video.readyState < 2 || (!manual && video.paused)) return;
             current = video;
             resumeUntil = video.paused ? 0 : performance.now() + 1800;
-            try {
-              if (video.webkitSupportsPresentationMode?.('picture-in-picture')) {
+            prepareAudio();
+            const standard = () => {
+              if (inPiP(video) || !video.requestPictureInPicture || video.ended ||
+                  (!manual && (!automaticPiP || video.paused))) return;
+              requesting = true;
+              video.requestPictureInPicture().catch(() => {}).finally(() => { requesting = false; });
+            };
+            if (typeof video.webkitSetPresentationMode === 'function' &&
+                video.webkitSupportsPresentationMode?.('picture-in-picture') !== false) {
+              try {
                 requesting = true;
-                setTimeout(() => { requesting = false; }, 350);
                 video.webkitSetPresentationMode('picture-in-picture');
-              } else if (video.requestPictureInPicture) {
-                requesting = true;
-                video.requestPictureInPicture().catch(() => {}).finally(() => { requesting = false; });
-              }
-            } catch (_) { requesting = false; }
+                setTimeout(() => {
+                  if (!requesting) return;
+                  requesting = false;
+                  standard();
+                }, 450);
+                return;
+              } catch (_) { requesting = false; }
+            }
+            standard();
           };
+          if (automaticPiP) {
+            try { navigator.mediaSession?.setActionHandler('enterpictureinpicture', () => enter()); } catch (_) {}
+          }
           window.requestPodcastPiP = enter;
           document.addEventListener('visibilitychange', () => { if (document.hidden) enter(); });
           for (const event of ['loadedmetadata','play','playing']) {
@@ -305,6 +353,12 @@ struct SpotifyPodcastEmbed: UIViewRepresentable {
             if (position > 0) options.startAt = position;
             api.createController(document.getElementById('embed'), options, (player) => {
               window.podcast = player;
+              if (\(allowsPictureInPicture)) {
+                const frame = document.querySelector?.('iframe');
+                if (frame && !(frame.allow || '').includes('picture-in-picture')) {
+                  frame.allow += '; picture-in-picture';
+                }
+              }
               let clipEnd = null;
               let clipStart = null;
               window.playPodcastClip = (start, end) => {
@@ -392,6 +446,7 @@ struct SpotifyPodcastEmbed: UIViewRepresentable {
         var positionMs = 0
         var paused = true
         weak var controls: PodcastEmbedControls?
+        var onCaptions: (([PodcastPreviewCue]) -> Void)?
         var onProgress: (PodcastPlaybackProgress) -> Void = { _ in }
 
         func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
@@ -400,6 +455,12 @@ struct SpotifyPodcastEmbed: UIViewRepresentable {
                 if preferVideo, message.frameInfo.securityOrigin.host == "open.spotify.com",
                    let id = body["videoFrame"] as? String, uri == "spotify:episode:" + id {
                     controls?.videoFrame = message.frameInfo
+                } else if preferVideo, message.frameInfo.securityOrigin.host == "open.spotify.com",
+                          let id = body["captionID"] as? String, uri == "spotify:episode:" + id,
+                          let onCaptions, JSONSerialization.isValidJSONObject(body),
+                          let data = try? JSONSerialization.data(withJSONObject: body) {
+                    let cues = SpotifyEngine.parsePodcastTranscript(data: data)
+                    if !cues.isEmpty { onCaptions(cues) }
                 }
                 return
             }

@@ -527,10 +527,11 @@ struct LibraryScreen: View {
             if !playlists.isEmpty {
                 rows(playlists)
             } else if !isSearchPage {
-                Button { beginPlaylistCreation(on: store.platform) } label: {
-                    Label("Tạo playlist đầu tiên", systemImage: "plus").padding(16)
+                LibraryAddRow(title: "Tạo playlist đầu tiên") {
+                    beginPlaylistCreation(on: store.platform)
                 }
-                .buttonStyle(.plain)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 6)
                 .libraryListRow()
             }
         }
@@ -965,7 +966,7 @@ private struct LibraryFollowedPodcasts: View {
                     ProgressView().frame(maxWidth: .infinity)
                 }
             }
-            AddPodcastRow(action: add)
+            LibraryAddRow(title: "Thêm podcast", action: add)
         }
         .task(id: visible && podcasts.signedIn ? podcasts.sessionID : nil) {
             guard visible, podcasts.signedIn else { return }

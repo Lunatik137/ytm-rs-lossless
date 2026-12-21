@@ -2,6 +2,7 @@ import AVFoundation
 import Foundation
 import SwiftUI
 import UIKit
+import WebKit
 
 @MainActor
 final class MainNavigation: ObservableObject {
@@ -178,6 +179,10 @@ final class PlayerStore: ObservableObject {
 
     // MARK: - Services
     private let defaults = UserDefaults.standard
+    private let loginCredentials = LoginCredentials(defaults: .standard, storage: KeychainLoginStorage())
+    private var pendingRestores = Set<LoginProvider>()
+    private var loginChecks: [PlatformMode: Date] = [:]
+    private var websiteCleanup: [LoginProvider: Task<Void, Never>] = [:]
     private var lastRecordedListeningTrackID: String?
     private let session: URLSession
     private let ytm: YtmEngine
@@ -316,10 +321,8 @@ final class PlayerStore: ObservableObject {
             recentlyPlayedSpotifyTracks = tracks
             spotifyPlayDates = defaults.dictionary(forKey: "spotify_play_dates") as? [String: Date] ?? [:]
         }
-        let ytmCookie = defaults.string(forKey: "ytm_cookie")?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let spDc = defaults.string(forKey: "spotify_sp_dc")?.trimmingCharacters(in: .whitespacesAndNewlines)
-        ytm.cookie = (ytmCookie?.isEmpty == false) ? ytmCookie : nil
-        spotify.spDc = (spDc?.isEmpty == false) ? spDc : nil
+        ytm.cookie = restoredLogin(.youtube)
+        spotify.spDc = restoredLogin(.spotify)
 
         let loadedSettings = AppSettings.load(defaults: defaults)
         settings = loadedSettings
@@ -888,8 +891,99 @@ final class PlayerStore: ObservableObject {
         discoveryVideos = Array(videos.prefix(8))
     }
 
+    private func restoredLogin(_ provider: LoginProvider) -> String? {
+        do {
+            let value = try loginCredentials.restore(provider)
+            pendingRestores.remove(provider)
+            return value
+        } catch {
+            pendingRestores.insert(provider)
+            self.error = "Chưa thể đọc phiên đăng nhập. Ứng dụng sẽ thử lại khi mở khóa."
+            return nil
+        }
+    }
+
+    private func saveLogin(_ value: String, for provider: LoginProvider) -> Bool {
+        do {
+            try loginCredentials.save(value, for: provider)
+            pendingRestores.remove(provider)
+            return true
+        } catch {
+            activeLogin = nil
+            self.error = "Không lưu được phiên vào Keychain. Vui lòng thử đăng nhập lại."
+            return false
+        }
+    }
+
+    private func removeLogin(_ provider: LoginProvider) {
+        pendingRestores.remove(provider)
+        do {
+            try loginCredentials.remove(provider)
+        } catch {
+            pendingRestores.insert(provider)
+            self.error = "Đã đăng xuất. Ứng dụng sẽ thử xóa lại phiên trong Keychain khi mở khóa."
+        }
+        websiteCleanup[provider] = Task {
+            let store = WKWebsiteDataStore.default()
+            let types = WKWebsiteDataStore.allWebsiteDataTypes()
+            let records = await store.dataRecords(ofTypes: types)
+            await store.removeData(ofTypes: types, for: records.filter { provider.owns($0.displayName) })
+            let cookies = store.httpCookieStore
+            for cookie in await cookies.allCookies() where provider.owns(cookie.domain) {
+                await cookies.deleteCookie(cookie)
+            }
+        }
+    }
+
+    func checkLogins() async {
+        for provider in Array(pendingRestores) {
+            guard let value = restoredLogin(provider) else { continue }
+            if provider == .spotify {
+                spotify.spDc = value
+                spotifySignedIn = spotify.isSignedIn
+                spotifyPodcasts.reset(signedIn: spotifySignedIn)
+            } else {
+                ytm.cookie = value
+                ytmSignedIn = ytm.isSignedIn
+            }
+            refreshAll()
+        }
+        async let spotifyCheck: Void = validateLogin(.SPOTIFY)
+        async let youtubeCheck: Void = validateLogin(.YOUTUBE)
+        _ = await (spotifyCheck, youtubeCheck)
+    }
+
+    private func validateLogin(_ mode: PlatformMode) async {
+        guard isLibrarySignedIn(on: mode),
+              Date().timeIntervalSince(loginChecks[mode] ?? .distantPast) >= 300 else { return }
+        let revision = libraryAccountRevisions[mode]
+        do {
+            if mode == .SPOTIFY { try await spotify.validateLogin() }
+            else { try await ytm.validateLogin() }
+            guard !Task.isCancelled, revision == libraryAccountRevisions[mode] else { return }
+            loginChecks[mode] = Date()
+        } catch LoginFailure.expired {
+            guard !Task.isCancelled, revision == libraryAccountRevisions[mode] else { return }
+            if mode == .SPOTIFY { signOutSpotify() }
+            else { signOutGoogle() }
+            let name = mode == .SPOTIFY ? "Spotify" : "YouTube Music"
+            self.error = "Phiên \(name) đã hết hạn. Vui lòng đăng nhập lại."
+        } catch {
+            // A failed request does not establish that the account has expired.
+        }
+    }
+
     func openLogin(_ mode: PlatformMode) {
-        activeLogin = mode
+        let provider: LoginProvider = mode == .SPOTIFY ? .spotify : .youtube
+        if let cleanup = websiteCleanup[provider] {
+            Task {
+                await cleanup.value
+                guard activeLogin == nil else { return }
+                activeLogin = mode
+            }
+        } else {
+            activeLogin = mode
+        }
     }
 
     func dismissLogin() {
@@ -906,10 +1000,11 @@ final class PlayerStore: ObservableObject {
     }
 
     func onGoogleSignedIn(cookie: String) {
+        guard saveLogin(cookie, for: .youtube) else { return }
+        loginChecks[.YOUTUBE] = nil
         resetYtmHome()
         resetArtistSync(on: .YOUTUBE)
         ytm.cookie = cookie
-        defaults.set(cookie, forKey: "ytm_cookie")
         ytmSignedIn = ytm.isSignedIn
         activeLogin = nil
         error = nil
@@ -923,7 +1018,7 @@ final class PlayerStore: ObservableObject {
         resetYtmHome()
         libraryRequests[.YOUTUBE] = nil
         ytm.cookie = nil
-        defaults.removeObject(forKey: "ytm_cookie")
+        removeLogin(.youtube)
         ytmSignedIn = false
         let localOnly = localLikedYt.filter { !localUnlikedIds.contains($0.id) }
         ytmLibrary = YtmLibraryResponse(liked: localOnly)
@@ -932,12 +1027,13 @@ final class PlayerStore: ObservableObject {
     }
 
     func onSpotifySignedIn(spDc: String) {
+        guard saveLogin(spDc, for: .spotify) else { return }
+        loginChecks[.SPOTIFY] = nil
         resetArtistSync(on: .SPOTIFY)
         if spotify.spDc != spDc { clearSpotifyRecentHistory() }
         spotifyHome = SpotifyHomeResponse()
         defaults.removeObject(forKey: "cache_sp_home")
         spotify.spDc = spDc
-        defaults.set(spDc, forKey: "spotify_sp_dc")
         spotifySignedIn = true
         spotifyPodcasts.reset(signedIn: true)
         podcastShow = nil
@@ -957,7 +1053,7 @@ final class PlayerStore: ObservableObject {
         defaults.removeObject(forKey: "cache_sp_home")
         libraryRequests[.SPOTIFY] = nil
         spotify.spDc = nil
-        defaults.removeObject(forKey: "spotify_sp_dc")
+        removeLogin(.spotify)
         spotifySignedIn = false
         spotifyPodcasts.reset(signedIn: false)
         podcastShow = nil

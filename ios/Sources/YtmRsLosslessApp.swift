@@ -197,6 +197,9 @@ struct RootView: View {
         .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardDidHideNotification)) { _ in
             keyboardVisible = false
         }
+        .task(id: scenePhase, priority: .utility) {
+            if scenePhase == .active { await store.checkLogins() }
+        }
         .task(id: scenePhase == .active ? store.spotifySignedIn : nil, priority: .utility) {
             guard scenePhase == .active else { return }
             await store.spotifyPodcasts.monitorRecommendations()

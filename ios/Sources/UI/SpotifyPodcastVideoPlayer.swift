@@ -29,7 +29,11 @@ struct SpotifyPodcastVideoCard: View {
                         if active, let session = podcasts.embeddedPreview {
                             SpotifyPodcastEmbed(episode: episode, preferVideo: true,
                                                 muted: podcasts.previewMuted || !podcasts.previewPlaying,
-                                                previewLimitMs: SpotifyPodcastEpisode.feedPreviewLimitMs) { progress in
+                                                previewLimitMs: SpotifyPodcastEpisode.feedPreviewLimitMs,
+                                                onCaptions: { cues in
+                                guard podcasts.embeddedPreview == session else { return }
+                                podcasts.cacheTranscript(cues, for: episode.id)
+                            }) { progress in
                                 podcasts.updateEmbeddedPreview(progress, session: session)
                             }
                             .id(session)
@@ -92,7 +96,13 @@ struct SpotifyPodcastVideoCard: View {
             }
             .overlay(alignment: .bottomLeading) {
                 if active {
-                    PodcastCaptionOverlay(text: podcasts.previewCaption)
+                    TimelineView(.periodic(from: .now, by: 0.15)) { _ in
+                        let time = podcasts.embeddedPreview != nil ? podcasts.embeddedPreviewSeconds
+                            : podcastSeconds(podcasts.previewPlayer?.currentTime())
+                        PodcastCaptionOverlay(text: podcasts.previewCaption.isEmpty
+                            ? PodcastPreviewCue.text(at: time, in: podcasts.previewSpeechCues)
+                            : podcasts.previewCaption)
+                    }
                         .padding(.horizontal, 66)
                         .padding(.bottom, 13)
                         .allowsHitTesting(false)
