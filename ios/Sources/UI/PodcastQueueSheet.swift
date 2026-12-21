@@ -18,7 +18,7 @@ struct PodcastQueueSheet: View {
 }
 
 struct PodcastQueueContent: View {
-    let store: PlayerStore
+    @ObservedObject var store: PlayerStore
     @ObservedObject var podcasts: SpotifyPodcastStore
     let current: SpotifyPodcastEpisode
     let palette: ArtworkPalette
@@ -30,6 +30,14 @@ struct PodcastQueueContent: View {
     private let stride: CGFloat = 68
 
     var body: some View {
+        if store.mixedPlaylist != nil {
+            MixedQueueView(store: store, accent: palette.accent)
+        } else {
+            episodeQueue
+        }
+    }
+
+    private var episodeQueue: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text("Hàng chờ")
                 .font(.title2.bold())
@@ -175,5 +183,63 @@ private struct PodcastQueueRow<Label: View, Options: View>: View {
                 .accessibilityHidden(true)
         }
         .onChange(of: dragging) { if !$0 { reorder.cancel() } }
+    }
+}
+
+struct MixedQueueView: View {
+    @ObservedObject var store: PlayerStore
+    let accent: Color
+
+    var body: some View {
+        if let session = store.mixedPlaylist {
+            VStack(spacing: 0) {
+                HStack {
+                    Text("Hàng chờ").font(.headline)
+                    Spacer()
+                    Button { store.toggleShuffle() } label: {
+                        Image(systemName: "shuffle")
+                            .foregroundStyle(store.shuffleEnabled ? accent : Color.white)
+                            .frame(width: 44, height: 44)
+                    }
+                    .accessibilityLabel(store.shuffleEnabled ? "Tắt phát ngẫu nhiên" : "Phát ngẫu nhiên")
+                }
+                .padding(.horizontal, 16)
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        LazyVStack(spacing: 4) {
+                            ForEach(Array(session.rows.enumerated()), id: \.element.id) { index, item in
+                                Button { store.playMixedItem(at: index) } label: {
+                                    row(item, selected: index == session.index)
+                                }
+                                .buttonStyle(.plain)
+                                .id(item.id)
+                            }
+                        }
+                        .padding(.horizontal, 16)
+                    }
+                    .onAppear { proxy.scrollTo(session.current.id, anchor: .top) }
+                    .onChange(of: session.index) { _ in proxy.scrollTo(session.current.id, anchor: .top) }
+                }
+            }
+        }
+    }
+
+    private func row(_ item: PlaylistDraftItem, selected: Bool) -> some View {
+        HStack(spacing: 12) {
+            AsyncArtworkView(urlString: item.track?.artworkURL ?? item.episode?.artwork ?? item.episode?.show?.artwork,
+                             cornerRadius: 6, fallbackIcon: item.track == nil ? "mic" : "music.note")
+                .frame(width: 48, height: 48)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(item.track?.title ?? item.episode?.title ?? "")
+                    .lineLimit(1).foregroundStyle(selected ? accent : Color.white)
+                Label(item.track?.artist ?? item.episode?.show?.title ?? "Podcast",
+                      systemImage: item.track == nil ? "mic" : "music.note")
+                    .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+            }
+            Spacer(minLength: 0)
+            if selected { Image(systemName: "waveform").foregroundStyle(accent).accessibilityLabel("Mục hiện tại") }
+        }
+        .padding(.vertical, 6)
+        .contentShape(Rectangle())
     }
 }

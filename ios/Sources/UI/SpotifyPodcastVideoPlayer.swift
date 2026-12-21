@@ -13,8 +13,7 @@ struct SpotifyPodcastVideoCard: View {
     let store: PlayerStore
     @ObservedObject var podcasts: SpotifyPodcastStore
     let episode: SpotifyPodcastEpisode
-    var playlist: [SpotifyPodcastEpisode]?
-    private func onPlay() { store.playPodcast(episode, playlist: playlist) }
+    private func onPlay() { store.playPodcast(episode) }
 
     private var active: Bool { podcasts.previewID == episode.id }
     private var audible: Bool { active && !podcasts.previewMuted }

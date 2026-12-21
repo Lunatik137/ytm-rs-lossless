@@ -87,9 +87,15 @@ final class PlayerStore: ObservableObject {
     @Published var collectionDetail: CollectionDetail? = nil
     @Published private(set) var personalPlaylistID: UUID?
     @Published private(set) var podcastShow: SpotifyPodcastShow?
-    private(set) var podcastEpisodePlaylist: [SpotifyPodcastEpisode]?
+    private var podcastEpisodePlaylist: [SpotifyPodcastEpisode]?
+    private var episodeMixedSelection: (rows: [PlaylistDraftItem], id: Int)?
     @Published private(set) var podcastEpisode: SpotifyPodcastEpisode? {
-        didSet { if podcastEpisode == nil { podcastEpisodePlaylist = nil } }
+        didSet {
+            if podcastEpisode == nil {
+                podcastEpisodePlaylist = nil
+                episodeMixedSelection = nil
+            }
+        }
     }
     @Published var podcastMinimized = false
     private(set) var podcastPlaying = false
@@ -109,6 +115,7 @@ final class PlayerStore: ObservableObject {
     @Published var downloadProgress: [String: Float] = [:]
     @Published var cancelDownloadCandidate: TrackItem? = nil
 
+    @Published private(set) var mixedPlaylist: MixedPlaylistQueue?
     @Published var queue: [TrackItem] = []
     @Published var queueIndex: Int = 0
     @Published var queueVersion: UInt64 = 0
@@ -724,6 +731,7 @@ final class PlayerStore: ObservableObject {
     }
 
     private func handleTrackEnded() {
+        guard mixedPlaylist?.current.episode == nil else { return }
         if sleepAfterCurrentTrack {
             sleepAfterCurrentTrack = false
             isPlaying = false
@@ -740,6 +748,11 @@ final class PlayerStore: ObservableObject {
                 guard let self, self.activeSeek == request else { return }
                 self.activeSeek = nil
             }
+            return
+        }
+        if let mixedPlaylist {
+            if mixedPlaylist.index + 1 < mixedPlaylist.rows.count { nextTrack() }
+            else { isPlaying = false }
             return
         }
         if shuffleEnabled && queue.count > 1 {
@@ -1359,7 +1372,17 @@ final class PlayerStore: ObservableObject {
         podcastShow = show
     }
 
-    func openPodcastEpisode(_ episode: SpotifyPodcastEpisode, playlist: [SpotifyPodcastEpisode]? = nil) {
+    func playEpisodeFromDetails(_ episode: SpotifyPodcastEpisode) {
+        if let selection = episodeMixedSelection, episode.id == podcastEpisode?.id {
+            playMixedPlaylist(selection.rows, startingAt: selection.id)
+        } else {
+            playPodcast(episode, playlist: podcastEpisodePlaylist)
+        }
+    }
+
+    func openPodcastEpisode(_ episode: SpotifyPodcastEpisode, playlist: [SpotifyPodcastEpisode]? = nil,
+                            mixedSelection: (rows: [PlaylistDraftItem], id: Int)? = nil) {
+        episodeMixedSelection = mixedSelection
         podcastEpisodePlaylist = playlist
         podcastEpisode = episode
     }
@@ -1393,6 +1416,12 @@ final class PlayerStore: ObservableObject {
 
     func closePodcastPlayer() {
         guard hasPodcastPlayer else { return }
+        mixedPlaylist = nil
+        dismissPodcastPlayer()
+    }
+
+    private func dismissPodcastPlayer() {
+        guard hasPodcastPlayer else { return }
         defaults.removeObject(forKey: Self.podcastBookmarkKey)
         podcastPlaying = false
         playerEngine.disconnectPodcastRemote()
@@ -1422,18 +1451,24 @@ final class PlayerStore: ObservableObject {
     }
 
     func playPodcast(_ episode: SpotifyPodcastEpisode, playlist: [SpotifyPodcastEpisode]?) {
+        mixedPlaylist = nil
+        startPodcast(episode, playlist: playlist)
+    }
+
+    private func startPodcast(_ episode: SpotifyPodcastEpisode, playlist: [SpotifyPodcastEpisode]?) {
         pendingPodcastResume = nil
-        podcastAudioOnly = false
         podcastMinimized = false
         podcastVideo = nil
         spotifyPodcasts.stopPreview()
         pauseMusicForPodcast()
         spotifyPodcasts.beginPlaybackQueue(episode, playlist: playlist)
+        podcastAudioOnly = spotifyPodcasts.playbackQueue.startsInAudioMode
         podcastPlaybackEpisode = episode
     }
 
     func openPodcastVideoPreview(_ episode: SpotifyPodcastEpisode) {
         guard episode.videoPreview, episode.previewURL != nil else { return }
+        mixedPlaylist = nil
         podcastMinimized = false
         podcastPlaybackEpisode = nil
         let time = spotifyPodcasts.previewID == episode.id
@@ -1600,8 +1635,35 @@ final class PlayerStore: ObservableObject {
 
     // MARK: - Playback, Source Switching & Track Controls
 
+    func playMixedPlaylist(_ rows: [PlaylistDraftItem], startingAt id: Int? = nil) {
+        guard let session = MixedPlaylistQueue(rows, startingAt: id, shuffle: shuffleEnabled) else { return }
+        mixedPlaylist = session
+        playMixedItem(at: session.index, expanded: session.current.episode != nil)
+    }
+
+    func playMixedItem(at index: Int, expanded: Bool? = nil) {
+        guard var session = mixedPlaylist, session.select(index) else { return }
+        let open = expanded ?? (hasPodcastPlayer ? !podcastMinimized : nowPlayingOpen)
+        cancelQueueMix()
+        cancelMixState()
+        mixedPlaylist = session
+        queueVersion &+= 1
+        if let track = session.current.track {
+            dismissPodcastPlayer()
+            queue = [track]
+            queueIndex = 0
+            nowPlayingOpen = open
+            playCurrent()
+        } else if let episode = session.current.episode {
+            nowPlayingOpen = false
+            startPodcast(episode, playlist: [episode])
+            podcastMinimized = !open
+        }
+    }
+
     func playQueue(_ tracks: [TrackItem], startIndex: Int = 0) {
         guard !tracks.isEmpty else { return }
+        mixedPlaylist = nil
         cancelQueueMix()
         cancelMixState()
         queue = tracks
@@ -1611,6 +1673,11 @@ final class PlayerStore: ObservableObject {
     }
 
     func appendToQueue(_ track: TrackItem) {
+        if mixedPlaylist != nil {
+            mixedPlaylist?.append(track)
+            queueVersion &+= 1
+            return
+        }
         guard currentTrack != nil else { return }
         cancelQueueMix()
         cancelMixState()
@@ -1924,6 +1991,7 @@ final class PlayerStore: ObservableObject {
     }
 
     func stopPlayback() {
+        mixedPlaylist = nil
         activePlaySeq &+= 1
         resolvingRecovery = false
         playbackError = nil
@@ -2026,6 +2094,10 @@ final class PlayerStore: ObservableObject {
     }
 
     func nextTrack() {
+        if let mixedPlaylist {
+            playMixedItem(at: mixedPlaylist.index + 1)
+            return
+        }
         guard queueIndex + 1 < queue.count else { return }
         cancelQueueMix()
         cancelMixState()
@@ -2035,6 +2107,10 @@ final class PlayerStore: ObservableObject {
     }
 
     func prevTrack() {
+        if let mixedPlaylist {
+            playMixedItem(at: mixedPlaylist.index - 1)
+            return
+        }
         guard queueIndex > 0 else { return }
         cancelQueueMix()
         cancelMixState()
@@ -2046,6 +2122,7 @@ final class PlayerStore: ObservableObject {
     func toggleShuffle() {
         cancelMixState()
         shuffleEnabled.toggle()
+        mixedPlaylist?.setShuffle(shuffleEnabled)
         queueVersion &+= 1
     }
     func toggleRepeatOne() {

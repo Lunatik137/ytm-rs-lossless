@@ -40,7 +40,11 @@ struct PersonalPlaylistView: View {
                 }
                 .animation(.easeInOut(duration: 0.18), value: editExpanded)
             } content: {
-                if !playlist.tracks.isEmpty {
+                if !playlist.tracks.isEmpty && !playlist.episodes.isEmpty {
+                    MixedPlaylistRows(store: store, rows: PlaylistDraftItem.items(tracks: playlist.tracks, episodes: playlist.episodes),
+                                      onInfo: { details = $0 }, onPlay: { try? library.recordPlaylistPlayback(playlist.id) },
+                                      remove: { pendingRemoval = $0 })
+                } else if !playlist.tracks.isEmpty {
                     LazyVStack(spacing: 4) {
                         LibraryTrackRows(store: store, tracks: playlist.tracks, onInfo: { details = $0 },
                                          onPlay: { try? library.recordPlaylistPlayback(playlist.id) },
@@ -51,32 +55,13 @@ struct PersonalPlaylistView: View {
                         })
                     }
                 }
-                if !playlist.episodes.isEmpty {
+                if playlist.tracks.isEmpty && !playlist.episodes.isEmpty {
                     SectionHeaderView(title: "Tập podcast")
                     ForEach(PlaylistRowIndex.rows(playlist.episodes, by: \.id)) { row in
                         let index = row.index
                         let episode = playlist.episodes[index]
-                        Button {
-                            if episode.hasVideo {
-                                try? library.recordPlaylistPlayback(playlist.id)
-                                store.playPodcast(episode, playlist: playlist.episodes)
-                            } else {
-                                store.openPodcastEpisode(episode, playlist: playlist.episodes)
-                            }
-                        } label: {
-                            HStack(spacing: 12) {
-                                AsyncArtworkView(urlString: episode.artwork, cornerRadius: 8, fallbackIcon: "mic")
-                                    .frame(width: 48, height: 48)
-                                VStack(alignment: .leading, spacing: 4) {
-                                    Text(episode.title).lineLimit(2)
-                                    if let show = episode.show { Text(show.title).font(.caption).foregroundStyle(.secondary) }
-                                }
-                                Spacer()
-                                Image(systemName: "chevron.right").foregroundStyle(.secondary)
-                            }
-                            .padding(.horizontal, 16)
-                        }
-                        .buttonStyle(.plain)
+                        PlaylistEpisodeRow(store: store, episode: episode, playlist: playlist.episodes,
+                                           onPlay: { try? library.recordPlaylistPlayback(playlist.id) })
                         .playlistDeleteSwipe {
                             pendingRemoval = PlaylistDraftItem(id: playlist.tracks.count + index, track: nil, episode: episode)
                         }
@@ -142,7 +127,8 @@ struct PersonalPlaylistView: View {
             if !playlist.tracks.isEmpty {
                 PlaylistIconButton(icon: "play.fill", title: "Phát playlist") {
                     try? library.recordPlaylistPlayback(playlist.id)
-                    store.playQueue(playlist.tracks)
+                    if playlist.episodes.isEmpty { store.playQueue(playlist.tracks) }
+                    else { store.playMixedPlaylist(PlaylistDraftItem.items(tracks: playlist.tracks, episodes: playlist.episodes)) }
                 }
             } else if let first = playlist.episodes.first {
                 PlaylistIconButton(icon: "play.fill", title: "Phát playlist") {

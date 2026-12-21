@@ -12,6 +12,7 @@ struct SpotifyPodcastPlayer: View {
             store.podcastPlaybackEpisode = $0
         }
         .id(episode.id)
+        .id(store.mixedPlaylist?.current.id)
     }
 }
 
@@ -107,11 +108,15 @@ private struct PodcastEpisodePlayback: View {
                         if !wasLatest || previous?.paused != false || update.paused || previous?.buffering == true {
                             store.savePodcastBookmark(episode)
                         }
-                        if (scenePhase == .active || !showsVideo), !shortsVisible, store.podcastShorts == nil, previous?.paused == false, episode.durationMs > 0,
-                           update.finishedEpisode(expectedDurationMs: episode.durationMs, previous: previous),
-                           let next = store.spotifyPodcasts.playbackQueue.upcoming.first,
-                           let selected = store.spotifyPodcasts.takePlaybackEpisode(next.id) {
-                            onNext(selected)
+                        if (scenePhase == .active || !showsVideo), !shortsVisible, store.podcastShorts == nil,
+                           previous?.paused == false, (episode.durationMs > 0 || store.mixedPlaylist != nil),
+                           update.finishedEpisode(expectedDurationMs: episode.durationMs, previous: previous) {
+                            if store.mixedPlaylist != nil {
+                                store.nextTrack()
+                            } else if let next = store.spotifyPodcasts.playbackQueue.upcoming.first,
+                                      let selected = store.spotifyPodcasts.takePlaybackEpisode(next.id) {
+                                onNext(selected)
+                            }
                         }
                     }
                     .opacity(!showsVideo || controls.readyVideoMode == true ? 1 : 0)
@@ -337,7 +342,12 @@ struct PodcastPlaybackLayout<Media: View, Transport: View>: View {
             remote.seek = { [playback, seek] seconds in
                 if let target = playback().seekTarget(seconds) { seek(target) }
             }
-            remote.skip = { [playback, seek] offset in
+            remote.skip = { [weak store, playback, seek] offset in
+                if let store, store.mixedPlaylist != nil {
+                    if offset > 0 { store.nextTrack() }
+                    else { store.prevTrack() }
+                    return
+                }
                 let state = playback()
                 if let target = state.seekTarget(state.position + offset) { seek(target) }
             }
@@ -834,9 +844,11 @@ struct PodcastPlaybackLayout<Media: View, Transport: View>: View {
             } else {
                 switch MiniPlayerTrackSwipe(translation: drag.width, projected: projected.width) {
                 case .next:
+                    if store.mixedPlaylist != nil { store.nextTrack(); return }
                     if let next = store.spotifyPodcasts.playbackQueue.upcoming.first,
                        let item = store.spotifyPodcasts.takePlaybackEpisode(next.id) { onNext(item) }
                 case .previous:
+                    if store.mixedPlaylist != nil { store.prevTrack(); return }
                     if let item = store.spotifyPodcasts.previousPlaybackEpisode() { onNext(item) }
                 case nil: break
                 }

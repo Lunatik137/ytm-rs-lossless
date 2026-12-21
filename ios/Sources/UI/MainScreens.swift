@@ -935,6 +935,9 @@ struct CollectionDetailView: View {
     }
 
     private var playlistDetail: some View {
+        let episodes = detail.playlistEpisodes ?? []
+        let mixed = !detail.tracks.isEmpty && !episodes.isEmpty
+        let rows = mixed ? PlaylistDraftItem.items(tracks: detail.tracks, episodes: episodes, order: detail.playlistOrder) : []
         let service = detail.platform == .SPOTIFY ? "Spotify" : "YouTube Music"
         let subtitle = detail.subtitle.trimmingCharacters(in: .whitespacesAndNewlines)
         return PlaylistDetailPage(title: detail.title, subtitle: subtitle.isEmpty ? service : subtitle,
@@ -1022,7 +1025,10 @@ struct CollectionDetailView: View {
                         .disabled(writingPlaylist)
                     }
                     if !detail.tracks.isEmpty {
-                        PlaylistIconButton(icon: "play.fill", title: "Phát playlist") { store.playQueue(detail.tracks) }
+                        PlaylistIconButton(icon: "play.fill", title: "Phát playlist") {
+                            if mixed { store.playMixedPlaylist(rows) }
+                            else { store.playQueue(detail.tracks) }
+                        }
                     } else if let episodes = detail.playlistEpisodes, let first = episodes.first {
                         PlaylistIconButton(icon: "play.fill", title: "Phát playlist") {
                             store.playPodcast(first, playlist: episodes)
@@ -1051,33 +1057,28 @@ struct CollectionDetailView: View {
                         .foregroundStyle(.secondary)
                         .padding(.horizontal, 18)
                 }
+            } else if mixed {
+                MixedPlaylistRows(store: store, rows: rows, remove: canManagePlaylist && !writingPlaylist ? { item in
+                    if let track = item.track { trackToRemove = track }
+                    else { episodeToRemove = item.episode }
+                } : nil)
+                .task(id: detail.id) { await store.spotifyPodcasts.refreshSavedEpisodes(episodes) }
             } else {
                 LazyVStack(spacing: 4) {
                     LibraryTrackRows(store: store, tracks: detail.tracks,
                                      onRemoveFromPlaylist: canManagePlaylist && !writingPlaylist ? { trackToRemove = $0 } : nil)
                 }
             }
-            if let episodes = detail.playlistEpisodes, !episodes.isEmpty {
-                LazyVStack(spacing: 18) {
+            if !mixed && !episodes.isEmpty {
+                LazyVStack(spacing: 4) {
                     ForEach(PlaylistRowIndex.rows(episodes, by: \.id)) { row in
                         let episode = episodes[row.index]
-                        Group {
-                            if episode.hasVideo {
-                                SpotifyPodcastVideoCard(store: store, podcasts: store.spotifyPodcasts,
-                                                        episode: episode, playlist: episodes)
-                            } else {
-                                SpotifyPodcastEpisodeCard(store: store, podcasts: store.spotifyPodcasts, episode: episode,
-                                                          onPreview: { store.playPodcast(episode, playlist: episodes) },
-                                                          onShow: episode.show.map { show in { store.openPodcastShow(show) } },
-                                                          onDetails: { store.openPodcastEpisode(episode, playlist: episodes) })
+                        PlaylistEpisodeRow(store: store, episode: episode, playlist: episodes)
+                            .playlistDeleteSwipe(enabled: canManagePlaylist && !writingPlaylist) {
+                                episodeToRemove = episode
                             }
-                        }
-                        .playlistDeleteSwipe(enabled: canManagePlaylist && !writingPlaylist) {
-                            episodeToRemove = episode
-                        }
                     }
                 }
-                .padding(.horizontal, 16)
                 .task(id: detail.id) { await store.spotifyPodcasts.refreshSavedEpisodes(episodes) }
                 .onDisappear { store.spotifyPodcasts.stopPreview() }
             }

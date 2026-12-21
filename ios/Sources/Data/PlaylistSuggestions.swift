@@ -120,3 +120,44 @@ enum PlaylistDeleteSwipe {
         return translation <= -12 && movement <= -width / 2
     }
 }
+
+struct MixedPlaylistQueue {
+    private(set) var rows: [PlaylistDraftItem]
+    private(set) var index: Int
+    private var original: [PlaylistDraftItem]
+    var current: PlaylistDraftItem { rows[index] }
+
+    init?(_ items: [PlaylistDraftItem], startingAt id: Int? = nil, shuffle: Bool = false) {
+        guard items.contains(where: { $0.track != nil }), items.contains(where: { $0.episode != nil }),
+              let first = id ?? items.first?.id, let position = items.firstIndex(where: { $0.id == first }) else { return nil }
+        original = items
+        rows = items
+        index = position
+        if shuffle {
+            if id == nil { rows.shuffle() }
+            else { setShuffle(true) }
+        }
+    }
+
+    mutating func setShuffle(_ enabled: Bool) {
+        if enabled {
+            rows[(index + 1)...].shuffle()
+        } else {
+            let id = current.id
+            rows = original
+            index = rows.firstIndex { $0.id == id } ?? 0
+        }
+    }
+
+    mutating func select(_ position: Int) -> Bool {
+        guard rows.indices.contains(position) else { return false }
+        index = position
+        return true
+    }
+
+    mutating func append(_ track: TrackItem) {
+        let row = PlaylistDraftItem(id: original.count, track: track, episode: nil)
+        original.append(row)
+        rows.append(row)
+    }
+}
