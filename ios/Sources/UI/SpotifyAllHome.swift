@@ -4,9 +4,6 @@ struct SpotifyAllHome: View {
     @ObservedObject var store: PlayerStore
     @ObservedObject var podcasts: SpotifyPodcastStore
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
-    @State private var showingHistory = false
-    @State private var pickedHistoryItem: Shortcut?
-
     private enum Shortcut: Identifiable {
         case track(TrackItem), playlist(CardItem), show(SpotifyPodcastShow), episode(SpotifyPodcastListeningEntry)
 
@@ -116,41 +113,6 @@ struct SpotifyAllHome: View {
         }
         .onDisappear { podcasts.stopPreview() }
         .refreshable { await refresh() }
-        .sheet(isPresented: $showingHistory, onDismiss: {
-            if let item = pickedHistoryItem {
-                pickedHistoryItem = nil
-                open(item)
-            }
-        }) {
-            NavigationStack {
-                ScrollView {
-                    LazyVStack(spacing: 5) {
-                        ForEach(listeningHistory(store.spotifyHome.recentlyPlayed)) { item in
-                            Button {
-                                pickedHistoryItem = item
-                                showingHistory = false
-                            } label: {
-                                HStack(spacing: 12) {
-                                    AsyncArtworkView(urlString: item.artwork, cornerRadius: 8)
-                                        .frame(width: 46, height: 46)
-                                    Text(item.title).font(.subheadline).lineLimit(2)
-                                    Spacer(minLength: 0)
-                                }
-                                .padding(.horizontal, 16)
-                                .padding(.vertical, 4)
-                                .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
-                }
-                .navigationTitle("Nghe gần đây")
-                .navigationBarTitleDisplayMode(.inline)
-                .toolbar {
-                    ToolbarItem(placement: .cancellationAction) { Button("Đóng") { showingHistory = false } }
-                }
-            }
-        }
     }
 
     private func listeningHistory(_ providerTracks: [TrackItem]) -> [Shortcut] {
@@ -206,7 +168,10 @@ struct SpotifyAllHome: View {
             HStack {
                 Text("Nghe gần đây").font(.title3.bold()).accessibilityAddTraits(.isHeader)
                 Spacer()
-                Button("Xem tất cả") { showingHistory = true }
+                Button("Xem tất cả") {
+                    podcasts.stopPreview()
+                    store.showingSpotifyHistory = true
+                }
                     .font(.subheadline.weight(.semibold)).foregroundStyle(.secondary)
                     .frame(minHeight: 44)
             }
@@ -316,6 +281,213 @@ private struct SpotifyHomeFeaturedPlaylist: View {
         .task(id: playlist.thumb) {
             let result = await PlaylistArtworkSource(url: playlist.thumb).palette()
             if !Task.isCancelled { palette = result }
+        }
+    }
+}
+
+struct SpotifyRecentScreen: View {
+    @ObservedObject var store: PlayerStore
+    @ObservedObject var podcasts: SpotifyPodcastStore
+    @ObservedObject var library: PersonalLibrary
+    @State private var musicOnly = true
+    @State private var filter: Activity?
+    @State private var expanded = Set<String>()
+
+    private enum Activity: String, CaseIterable {
+        case saved = "Đã lưu"
+        case played = "Đã nghe"
+    }
+
+    private struct Row: Identifiable {
+        let id: String
+        let date: Date?
+        let title: String
+        let subtitle: String
+        let artwork: String?
+        let saved: Bool
+        var playlist: PersonalPlaylist?
+        var tracks: [TrackItem] = []
+        let open: () -> Void
+    }
+
+    private var rows: [Row] {
+        var result: [Row] = []
+        let liked = store.spotifyLibrary.likedTracks
+        let savedKeys = Set(liked.map(\.libraryKey))
+        let history = store.recentlyPlayedSpotifyTracks + store.spotifyHome.recentlyPlayed
+        let tracks = filter == .saved ? liked : history
+        var seen = Set<String>()
+        var albums: [String: Int] = [:]
+        for track in tracks where seen.insert(track.libraryKey).inserted {
+            let date = filter == .saved ? nil : store.spotifyPlayDates[track.libraryKey]
+            if let date, let album = track.album, !album.isEmpty {
+                let key = "\(Calendar.current.startOfDay(for: date)):\(track.artist):\(album)"
+                if let index = albums[key] {
+                    result[index].tracks.append(track)
+                } else {
+                    albums[key] = result.count
+                    result.append(Row(id: "album:\(key)", date: date, title: album,
+                                      subtitle: "Album · \(track.artist)", artwork: track.artworkURL,
+                                      saved: false, tracks: [track], open: { store.playTrack(track) }))
+                }
+            } else {
+                result.append(Row(id: track.libraryKey, date: date, title: track.title,
+                                  subtitle: "Bài hát · \(track.artist)", artwork: track.artworkURL,
+                                  saved: savedKeys.contains(track.libraryKey), open: { store.playTrack(track) }))
+            }
+        }
+        if !musicOnly {
+            for entry in podcasts.listeningHistory {
+                let episode = entry.episode
+                let saved = podcasts.isSaved(episode, in: library)
+                if filter == .saved && !saved { continue }
+                result.append(Row(id: "episode:\(entry.id)", date: entry.playedAt, title: episode.title,
+                                  subtitle: episode.show?.title ?? "Podcast", artwork: episode.artwork ?? episode.show?.artwork,
+                                  saved: saved, open: { store.playPodcast(episode) }))
+            }
+        }
+        for list in library.playlists {
+            if musicOnly && list.tracks.isEmpty && !list.episodes.isEmpty { continue }
+            let dates = library.playlistDates(list.id)
+            for action in Activity.allCases where filter == nil || filter == action {
+                if action == .played && dates.played == nil { continue }
+                let played = action == .played
+                result.append(Row(id: "\(action):\(list.id)", date: played ? dates.played : dates.added,
+                                  title: list.title, subtitle: played ? "Đã phát · Danh sách phát" : "Danh sách phát · \(list.itemSummary)",
+                                  artwork: nil, saved: !played, playlist: list, tracks: list.tracks,
+                                  open: { store.openPersonalPlaylist(list.id) }))
+            }
+        }
+        if filter == .saved {
+            for card in store.spotifyLibrary.playlists where card.isRegularPlaylist &&
+                !library.isHidden(.providerPlaylist(card, on: .SPOTIFY)) {
+                result.append(Row(id: "playlist:\(card.id)", date: nil, title: card.title,
+                                  subtitle: card.subtitle.isEmpty ? "Danh sách phát" : card.subtitle,
+                                  artwork: card.thumb, saved: true, open: { store.openCard(card) }))
+            }
+        }
+        return result
+    }
+
+    var body: some View {
+        let days = SpotifyRecentDay.grouped(rows) { $0.date }
+        VStack(spacing: 0) {
+            Text("Gần đây").font(.subheadline.bold())
+                .frame(maxWidth: .infinity).frame(height: 48)
+                .overlay(alignment: .leading) {
+                    Button { store.showingSpotifyHistory = false } label: {
+                        Image(systemName: "chevron.left").font(.headline)
+                            .frame(width: 44, height: 44).background(Color.white.opacity(0.08), in: Circle())
+                    }
+                    .accessibilityLabel("Quay lại")
+                }
+                .padding(.horizontal, 16)
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    if musicOnly || filter != nil {
+                        Button { musicOnly = false; filter = nil } label: {
+                            Image(systemName: "xmark").frame(width: 32, height: 32)
+                                .background(Color.white.opacity(0.09), in: Circle())
+                        }
+                        .accessibilityLabel("Bỏ bộ lọc")
+                    }
+                    chip("Nhạc", selected: musicOnly) { musicOnly.toggle() }
+                    ForEach(Activity.allCases, id: \.self) { action in
+                        chip(action.rawValue, selected: filter == action) { filter = filter == action ? nil : action }
+                    }
+                }
+                .padding(.horizontal, 16)
+            }
+            .padding(.vertical, 16)
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 16) {
+                    if days.isEmpty {
+                        Text("Chưa có hoạt động phù hợp").foregroundStyle(.secondary)
+                    }
+                    ForEach(days) { day in
+                        Text(heading(day.id)).font(.title3.bold()).accessibilityAddTraits(.isHeader)
+                        ForEach(day.items) { row in
+                            recentRow(row)
+                        }
+                    }
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 10)
+            }
+            .id("\(musicOnly)-\(filter?.rawValue ?? "")")
+        }
+        .buttonStyle(.plain)
+        .foregroundColor(.white)
+        .background(Color(hex: 0x121212).ignoresSafeArea())
+        .onAppear {
+            if store.recentlyPlayedSpotifyTracks.isEmpty && store.spotifyHome.recentlyPlayed.isEmpty {
+                musicOnly = false
+            }
+        }
+    }
+
+    private func chip(_ title: String, selected: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title).font(.subheadline).padding(.horizontal, 12).frame(minHeight: 32)
+                .foregroundColor(selected ? .black : .white)
+                .background(selected ? AppColors.spotifyGreen : Color.white.opacity(0.09), in: Capsule())
+        }
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+
+    private func heading(_ date: Date?) -> String {
+        guard let date else { return "Chưa rõ ngày" }
+        let calendar = Calendar.current
+        if calendar.isDateInToday(date) { return "Hôm nay" }
+        if calendar.isDateInYesterday(date) { return "Hôm qua" }
+        return "Ngày \(calendar.component(.day, from: date)) Thg \(calendar.component(.month, from: date)), \(calendar.component(.year, from: date))"
+    }
+
+    private func recentRow(_ row: Row) -> some View {
+        let isExpanded = expanded.contains(row.id)
+        return VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 8) {
+                Button {
+                    if row.playlist != nil || row.tracks.isEmpty { row.open() } else { store.playQueue(row.tracks) }
+                } label: {
+                    HStack(spacing: 12) {
+                        if let playlist = row.playlist {
+                            PlaylistCover(playlist: playlist, size: 64, platform: .SPOTIFY)
+                        } else {
+                            AsyncArtworkView(urlString: row.artwork, cornerRadius: 4).frame(width: 64, height: 64)
+                        }
+                        VStack(alignment: .leading, spacing: 5) {
+                            Text(row.title).font(.body).lineLimit(2)
+                            HStack(alignment: .firstTextBaseline, spacing: 4) {
+                                if row.saved {
+                                    Image(systemName: "checkmark.circle.fill").foregroundColor(AppColors.spotifyGreen)
+                                }
+                                Text(row.playlist != nil || row.tracks.isEmpty ? row.subtitle : "\(row.subtitle) · Đã phát \(row.tracks.count) bài hát")
+                                    .foregroundStyle(.secondary).lineLimit(2)
+                            }.font(.subheadline)
+                        }
+                        Spacer(minLength: 0)
+                        if row.tracks.isEmpty { Image(systemName: "chevron.right").foregroundStyle(.secondary) }
+                    }.contentShape(Rectangle())
+                }
+                if !row.tracks.isEmpty {
+                    Button {
+                        if isExpanded { expanded.remove(row.id) } else { expanded.insert(row.id) }
+                    } label: {
+                        Image(systemName: isExpanded ? "chevron.up.circle" : "chevron.down.circle")
+                            .font(.title3).foregroundStyle(.secondary).frame(width: 44, height: 44)
+                    }
+                    .accessibilityLabel(isExpanded ? "Thu gọn" : "Xem danh sách bài hát")
+                }
+            }
+            if isExpanded {
+                ForEach(row.tracks, id: \.libraryKey) { track in
+                    Button { store.playTrack(track) } label: {
+                        Label(track.title, systemImage: "music.note").font(.subheadline)
+                            .frame(maxWidth: .infinity, alignment: .leading).frame(minHeight: 44)
+                    }.padding(.leading, 36)
+                }
+            }
         }
     }
 }

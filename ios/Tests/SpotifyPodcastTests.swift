@@ -2,6 +2,17 @@ import XCTest
 @testable import YtmRsLossless
 
 final class SpotifyPodcastTests: XCTestCase {
+    func testFollowingFromLibraryShowsSelectionFirstAndUnfollowingKeepsOtherShows() {
+        let a = SpotifyPodcastShow(id: "a", title: "A", publisher: "", artwork: nil)
+        let b = SpotifyPodcastShow(id: "b", title: "B", publisher: "", artwork: nil)
+        let c = SpotifyPodcastShow(id: "c", title: "C", publisher: "", artwork: nil)
+        let initial = SpotifyPodcastShow.updatingLibrary([], with: [a], following: true)
+        XCTAssertEqual(initial, [a])
+        let shows = SpotifyPodcastShow.updatingLibrary(initial, with: [b, c, b], following: true)
+        XCTAssertEqual(shows, [b, c, a])
+        XCTAssertEqual(SpotifyPodcastShow.updatingLibrary(shows, with: [c], following: false), [b, a])
+    }
+
     func testClipStartsNearPlayheadAndHandlesCannotCross() throws {
         var range = PodcastClipRange(position: 98, duration: 100)
         XCTAssertEqual(range.start, 85)
@@ -69,6 +80,16 @@ final class SpotifyPodcastTests: XCTestCase {
         XCTAssertNil(PodcastPlaybackBookmark(episodeID: "other", audioOnly: false).restoredEntry(in: flushed))
     }
 
+    func testRecentDaysSortLocalDatesAndKeepUndatedItemsLast() {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(secondsFromGMT: 7 * 3600)!
+        let midnight = Date(timeIntervalSince1970: 17 * 3600)
+        let dates: [Date?] = [nil, midnight.addingTimeInterval(-1), midnight, midnight.addingTimeInterval(4)]
+        let days = SpotifyRecentDay.grouped(Array(dates.indices), calendar: calendar) { dates[$0] }
+        XCTAssertEqual(days.map { $0.items }, [[3, 2], [1], [0]])
+        XCTAssertNil(days.last?.id)
+    }
+
     func testListeningHistoryKeepsRealProgressWithoutPersistingPreviewURLs() throws {
         let url = URL(string: "https://media.example.org/preview.mp4")!
         let episode = SpotifyPodcastEpisode(id: episodeID, title: "Episode", description: "", artwork: nil,
@@ -80,6 +101,13 @@ final class SpotifyPodcastTests: XCTestCase {
         let playing = PodcastPlaybackProgress(positionMs: 12_000, durationMs: 100_000, paused: false, buffering: false)
         let history = try XCTUnwrap(SpotifyPodcastListeningEntry.updating([], episode: episode, progress: playing))
         let entry = try XCTUnwrap(history.first)
+        XCTAssertNotNil(entry.playedAt)
+        var legacy = entry
+        legacy.playedAt = nil
+        let data = try JSONEncoder().encode(legacy)
+        let restored = try JSONDecoder().decode(SpotifyPodcastListeningEntry.self, from: data)
+        XCTAssertNil(restored.playedAt)
+        XCTAssertEqual(restored.resumePositionMs, entry.resumePositionMs)
         XCTAssertEqual(entry.resumePositionMs, 12_000)
         XCTAssertEqual(entry.fraction, 0.12, accuracy: 0.001)
         XCTAssertTrue(entry.episode.hasVideo)
@@ -305,6 +333,12 @@ final class SpotifyPodcastTests: XCTestCase {
         XCTAssertNil(PodcastFeedFocus.episode(in: [:], viewportHeight: 500, manualID: "selected"))
     }
 
+    func testFeedAutoplayIsAvailableWithAMinimizedPlayer() {
+        XCTAssertTrue(PodcastFeedFocus.allowsPreview(hasPlayer: false, minimized: false))
+        XCTAssertFalse(PodcastFeedFocus.allowsPreview(hasPlayer: true, minimized: false))
+        XCTAssertTrue(PodcastFeedFocus.allowsPreview(hasPlayer: true, minimized: true))
+    }
+
     func testAutoplayChoosesTheMostlyVisibleCardClosestToTheCenter() {
         let frames: [String: CGRect] = [
             "above": CGRect(x: 0, y: -160, width: 300, height: 200),
@@ -421,6 +455,33 @@ final class SpotifyPodcastTests: XCTestCase {
         XCTAssertEqual(page.items.map(\.id), [showID])
         XCTAssertEqual(page.nextOffset, 20)
         XCTAssertThrowsError(try SpotifyPodcastPayload.page(response, offset: 20) { SpotifyPodcastPayload.show($0) })
+    }
+
+    func testPodcastSearchMergesDesktopAndLocalWithoutDuplicates() {
+        let show = ["uri": "spotify:show:\(showID)", "name": "Đêm Hà Nội", "__typename": "Podcast"]
+        let episode = ["uri": "spotify:episode:\(episodeID)", "name": "Đường về", "__typename": "Episode"]
+        let search: [String: Any] = [
+            "podcasts": ["items": [["data": show]]],
+            "episodes": ["items": [["item": ["data": episode]]]],
+            "topResultsV2": ["itemsV2": [["item": ["data": show]]]]
+        ]
+        let remote = SpotifyPodcastMatches.parse(search)
+        let results = remote.ranked(for: "dem ha noi", local: remote)
+        XCTAssertEqual(results.shows.map(\.id), [showID])
+        XCTAssertEqual(results.episodes.map(\.id), [episodeID])
+        let mixed = remote.ranked(for: "dem ha noi", local: remote, includeRelated: false)
+        XCTAssertTrue(mixed.episodes.isEmpty)
+        let local = SpotifyPodcastMatches().ranked(for: "duong ve", local: remote)
+        XCTAssertTrue(local.shows.isEmpty)
+        XCTAssertEqual(local.episodes.map(\.id), [episodeID])
+    }
+
+    func testPodcastSearchRanksExactThenPrefixThenPublisher() {
+        let shows = ["Chuyện", "Tuna Radio", "Tuna"].map {
+            SpotifyPodcastShow(id: $0, title: $0, publisher: "Tuna", artwork: nil)
+        }
+        let results = SpotifyPodcastMatches().ranked(for: "TUNA", local: .init(shows: shows))
+        XCTAssertEqual(results.shows.map(\.title), ["Tuna", "Tuna Radio", "Chuyện"])
     }
 
     func testDesktopSearchUsesTheRawRowsToAdvancePastAnUnavailableShow() throws {

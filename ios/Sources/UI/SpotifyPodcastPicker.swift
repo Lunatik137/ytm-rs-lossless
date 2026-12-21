@@ -9,6 +9,7 @@ struct SpotifyPodcastPicker: View {
     }
 
     @ObservedObject var podcasts: SpotifyPodcastStore
+    var onFollowed: () -> Void = {}
     let onOpen: (SpotifyPodcastShow) -> Void
     @Environment(\.dismiss) private var dismiss
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
@@ -217,6 +218,7 @@ struct SpotifyPodcastPicker: View {
         guard !podcasts.saving else { return }
         do {
             try await podcasts.setFollowing(selected, following: true)
+            onFollowed()
             dismiss()
         } catch is CancellationError {
             return

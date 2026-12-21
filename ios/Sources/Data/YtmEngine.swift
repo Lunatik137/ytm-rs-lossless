@@ -447,6 +447,39 @@ final class YtmEngine {
         try await editPlaylist(id, actions: actions, account: account)
     }
 
+    func editPlaylistItems(_ detail: CollectionDetail, tracks: [TrackItem]) async throws {
+        guard let account = cookie, isSignedIn else { throw URLError(.userAuthenticationRequired) }
+        let id = try YtmLibraryPlaylist.id(detail.id)
+        let response = try await callWebRemix("browse", body: ["browseId": "VL" + id], forAccount: account)
+        guard try YtmLibraryPlaylist.isOwned(response, id: id) else { throw PlaylistEditError.changed }
+        let original = detail.tracks.compactMap(\.youtubeVideoID)
+        let desired = tracks.compactMap(\.youtubeVideoID)
+        guard original.count == detail.tracks.count, desired.count == tracks.count,
+              Set(original).count == original.count else { throw PlaylistEditError.ambiguous }
+        let plan = try PlaylistEditPlan(original: original, desired: desired)
+        var actions: [[String: String]] = []
+        var cache: [String: String] = [:]
+        func itemID(_ video: String) throws -> String {
+            if let value = cache[video] { return value }
+            let matches = YtmLibraryPlaylist.removalActions(in: response, videoID: video)
+            guard matches.count == 1, let value = matches[0]["setVideoId"] else { throw PlaylistEditError.ambiguous }
+            cache[video] = value
+            return value
+        }
+        for video in plan.removed {
+            actions.append(["action": "ACTION_REMOVE_VIDEO", "removedVideoId": video, "setVideoId": try itemID(video)])
+        }
+        var current = original.filter { desired.contains($0) }
+        for move in plan.moves {
+            var action = ["action": "ACTION_MOVE_VIDEO_BEFORE", "setVideoId": try itemID(current[move.from])]
+            if move.before < current.count { action["movedSetVideoIdSuccessor"] = try itemID(current[move.before]) }
+            actions.append(action)
+            let video = current.remove(at: move.from)
+            current.insert(video, at: move.before > move.from ? move.before - 1 : move.before)
+        }
+        if !actions.isEmpty { try await editPlaylist(id, actions: actions, account: account) }
+    }
+
     private func editPlaylist(_ playlistID: String, actions: [[String: String]], account: String) async throws {
         let id = try YtmLibraryPlaylist.id(playlistID)
         let response = try await callWebRemix("browse/edit_playlist", body: ["playlistId": id, "actions": actions], forAccount: account)

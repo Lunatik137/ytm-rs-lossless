@@ -13,7 +13,8 @@ struct SpotifyPodcastVideoCard: View {
     let store: PlayerStore
     @ObservedObject var podcasts: SpotifyPodcastStore
     let episode: SpotifyPodcastEpisode
-    private func onPlay() { store.playPodcast(episode) }
+    var playlist: [SpotifyPodcastEpisode]?
+    private func onPlay() { store.playPodcast(episode, playlist: playlist) }
 
     private var active: Bool { podcasts.previewID == episode.id }
     private var audible: Bool { active && !podcasts.previewMuted }
@@ -63,7 +64,7 @@ struct SpotifyPodcastVideoCard: View {
                     }
                     Button {
                         podcasts.togglePreviewSound(episode, videoCard: true) {
-                            if store.isPlaying { store.togglePlayPause() }
+                            store.pauseForPodcastPreview()
                         }
                     } label: {
                         Group {

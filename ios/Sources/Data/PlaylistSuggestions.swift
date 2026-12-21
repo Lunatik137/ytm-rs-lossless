@@ -13,3 +13,79 @@ enum PlaylistSuggestions {
         return (0..<min(5, candidates.count)).map { candidates[(offset + $0) % candidates.count] }
     }
 }
+
+enum PlaylistEditError: LocalizedError {
+    case changed, ambiguous, partial
+
+    var errorDescription: String? {
+        switch self {
+        case .changed: return "Danh sách đã thay đổi hoặc chưa tải đủ. Hãy tải lại trước khi chỉnh sửa."
+        case .ambiguous: return "Không thể xác định riêng từng bản trùng lặp. Hãy kiểm tra lại các mục đã chọn."
+        case .partial: return "Chưa thể xác nhận toàn bộ thay đổi. Hãy tải lại danh sách để kiểm tra trước khi sửa tiếp."
+        }
+    }
+}
+
+struct PlaylistEditPlan {
+    struct Move: Equatable {
+        let from: Int
+        let before: Int
+    }
+
+    let removed: [String]
+    let moves: [Move]
+
+    init(original: [String], desired: [String]) throws {
+        let counts = Dictionary(grouping: original, by: { $0 }).mapValues(\.count)
+        let remaining = Dictionary(grouping: desired, by: { $0 }).mapValues(\.count)
+        for (id, count) in remaining {
+            guard counts[id] == count else { throw PlaylistEditError.ambiguous }
+        }
+        var seen = Set<String>()
+        removed = original.filter { remaining[$0] == nil && seen.insert($0).inserted }
+        var current = original.filter { remaining[$0] != nil }
+        var steps: [Move] = []
+        for i in desired.indices where current[i] != desired[i] {
+            guard let j = current[i...].firstIndex(of: desired[i]) else { throw PlaylistEditError.changed }
+            if let destination = desired[i...].firstIndex(of: current[i]), destination > i + 1,
+               current[(i + 1)...destination].elementsEqual(desired[i..<destination]) {
+                steps.append(Move(from: i, before: destination + 1))
+                current.insert(current.remove(at: i), at: destination)
+            } else {
+                steps.append(Move(from: j, before: i))
+                current.insert(current.remove(at: j), at: i)
+            }
+        }
+        moves = steps
+    }
+}
+
+struct PlaylistDraftItem: Identifiable {
+    let id: Int
+    let track: TrackItem?
+    let episode: SpotifyPodcastEpisode?
+
+    var uri: String {
+        if let track { return track.isSpotify ? "spotify:track:\(track.spotifyTrackId)" : track.id }
+        return "spotify:episode:\(episode?.id ?? "")"
+    }
+
+    static func items(tracks: [TrackItem], episodes: [SpotifyPodcastEpisode], order: [String]? = nil) -> [Self] {
+        let rows = tracks.enumerated().map { Self(id: $0.offset, track: $0.element, episode: nil) }
+            + episodes.enumerated().map { Self(id: tracks.count + $0.offset, track: nil, episode: $0.element) }
+        guard let order, order.count == rows.count else { return rows }
+        var groups = Dictionary(grouping: rows.reversed(), by: \.uri)
+        let sorted = order.compactMap { groups[$0]?.popLast() }
+        return sorted.count == rows.count ? sorted : rows
+    }
+}
+
+enum PlaylistDeleteSwipe {
+    static let width: CGFloat = 82
+
+    static func opens(wasOpen: Bool, translation: CGFloat, projected: CGFloat) -> Bool {
+        let movement = translation < 0 ? min(translation, projected) : max(translation, projected)
+        if wasOpen { return translation < 12 || movement < width / 2 }
+        return translation <= -12 && movement <= -width / 2
+    }
+}

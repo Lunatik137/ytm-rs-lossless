@@ -55,7 +55,7 @@ struct RootView: View {
                             .padding(.horizontal, store.podcastMinimized ? 12 : 0)
                             .padding(.bottom, store.podcastMinimized ? 64 : 0)
                             .opacity(keyboardVisible && store.podcastMinimized ? 0 : 1)
-                            .animation(reduceMotion ? nil : .easeInOut(duration: 0.24), value: store.podcastMinimized)
+                            .animation(reduceMotion ? nil : PodcastDismissOffset.animation, value: store.podcastMinimized)
                     }
 
                 if playerMounted {
@@ -94,8 +94,14 @@ struct RootView: View {
                     store.spotifyPodcasts.mutePreview()
                 }
             }
-            .onChange(of: navigation.selected) { _ in store.spotifyPodcasts.stopPreview() }
-            .onChange(of: store.platform) { _ in store.spotifyPodcasts.stopPreview() }
+            .onChange(of: navigation.selected) { _ in
+                store.showingSpotifyHistory = false
+                store.spotifyPodcasts.stopPreview()
+            }
+            .onChange(of: store.platform) { _ in
+                store.showingSpotifyHistory = false
+                store.spotifyPodcasts.stopPreview()
+            }
             .onChange(of: miniGestureActive) { active in
                 if !active {
                     Task { @MainActor in
@@ -191,6 +197,10 @@ struct RootView: View {
         .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardDidHideNotification)) { _ in
             keyboardVisible = false
         }
+        .task(id: scenePhase == .active ? store.spotifySignedIn : nil, priority: .utility) {
+            guard scenePhase == .active else { return }
+            await store.spotifyPodcasts.monitorRecommendations()
+        }
         .onChange(of: scenePhase) { phase in
             if phase != .active { store.savePlaybackSession() }
         }
@@ -244,7 +254,7 @@ struct RootView: View {
 
     private var showsArtworkDetail: Bool {
         store.personalPlaylistID != nil || store.collectionDetail?.kind == "playlist"
-            || store.podcastShow != nil || store.podcastEpisode != nil
+            || store.podcastShow != nil || store.podcastEpisode != nil || store.showingSpotifyHistory
     }
 
     private var screenContent: some View {
@@ -267,6 +277,12 @@ struct RootView: View {
             .allowsHitTesting(!showsDetail)
             .accessibilityHidden(showsDetail)
 
+            if store.showingSpotifyHistory {
+                SpotifyRecentScreen(store: store, podcasts: store.spotifyPodcasts, library: store.spotifyPersonalLibrary)
+                    .modifier(PodcastBackSwipe { store.showingSpotifyHistory = false })
+                    .transition(reduceMotion ? .identity : .move(edge: .trailing))
+                    .zIndex(0.5)
+            }
             if let show = store.podcastShow {
                 SpotifyPodcastShowScreen(store: store, show: show, podcasts: store.spotifyPodcasts)
                     .modifier(PodcastBackSwipe(close: store.closeCollection))

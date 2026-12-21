@@ -128,12 +128,8 @@ struct PlaylistEditorSheet: View {
         .task {
             selected = Set(library.playlists.filter { $0.contains(track) }.map(\.id))
             guard store.isLibrarySignedIn(on: mode) else { return }
-            let cached = mode == .SPOTIFY ? store.spotifyLibrary.playlists : store.ytmLibrary.playlists
-            remotePlaylists = cached.filter(\.isRegularPlaylist)
-            guard remotePlaylists.isEmpty else { return }
             loading = true
-            let playlists = await store.playlists(on: mode)
-            remotePlaylists = playlists.filter(\.isRegularPlaylist)
+            remotePlaylists = await store.editablePlaylists(on: mode)
             loading = false
         }
     }

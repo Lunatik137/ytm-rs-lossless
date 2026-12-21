@@ -158,6 +158,11 @@ private struct PodcastEpisodePlayback: View {
             }
         }
         .onChange(of: scenePhase) { phase in
+            // WebKit may suspend the embed before the background phase arrives.
+            if phase != .active, showsVideo, store.podcastShorts == nil,
+               store.pendingPodcastResume == nil, store.podcastPlaybackEpisode?.id == episode.id {
+                controls.requestBackgroundVideo()
+            }
             let now = ProcessInfo.processInfo.systemUptime
             if phase == .active || showsVideo || store.podcastShorts != nil {
                 controls.backgroundAudio.cancel()
@@ -171,9 +176,6 @@ private struct PodcastEpisodePlayback: View {
                 } else if !progress.paused {
                     controls.continueAudio()
                 }
-            }
-            if phase == .background, showsVideo, store.podcastShorts == nil, progress?.paused == false {
-                controls.requestBackgroundVideo()
             }
             guard phase != .active, let update = liveProgress, update.positionMs > 0,
                   store.podcastPlaybackEpisode?.id == episode.id else { return }
@@ -251,8 +253,10 @@ struct PodcastPlaybackLayout<Media: View, Transport: View>: View {
     @State private var clipUnavailable = false
     @State private var pageMotion = PlayerPageMotion()
     @State private var playerAtTop = true
-    @State private var excludedFrames = PodcastSwipeExclusions.defaultValue
-    @GestureState(resetTransaction: Transaction(animation: .spring(response: 0.29, dampingFraction: 0.96))) private var dismissDrag: CGFloat = 0
+    @State private var exclusions = PodcastSwipeExclusions.Storage()
+    @State private var dismissMotion = PlayerPageMotion()
+    @GestureState private var dismissActive = false
+    @State private var swipeMode: PlayerSurfaceSwipe?
     @State private var selectedTab = PodcastPlaybackTab.player
     @State private var showCompactPlayer = false
     @State private var showEmbedControls = false
@@ -307,7 +311,7 @@ struct PodcastPlaybackLayout<Media: View, Transport: View>: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .modifier(pageSwipe(width: bounds.size.width))
             .onPreferenceChange(PodcastSwipeExclusions.self) {
-                excludedFrames = $0
+                exclusions.frames = $0
             }
         }
         .background {
@@ -320,7 +324,13 @@ struct PodcastPlaybackLayout<Media: View, Transport: View>: View {
                     .ignoresSafeArea()
             }
         }
-        .offset(y: reduceMotion || minimized ? 0 : dismissDrag)
+        .modifier(PodcastDismissOffset(motion: dismissMotion))
+        .onChange(of: dismissActive) { active in
+            if !active && swipeMode != nil {
+                swipeMode = nil
+                withAnimation(PodcastDismissOffset.animation) { dismissMotion.reset() }
+            }
+        }
         .task(id: store.settings.dynamicColor ? coverURL : nil) {
             coverPalette = nil
             guard store.settings.dynamicColor else { return }
@@ -434,7 +444,7 @@ struct PodcastPlaybackLayout<Media: View, Transport: View>: View {
 
     private func pageSwipe(width: CGFloat) -> PlayerPagePan {
         PlayerPagePan(excludesPoint: { point in
-            minimized || videoFullscreen || (selectedTab == .player && excludedFrames.contains(point))
+            minimized || videoFullscreen || (selectedTab == .player && exclusions.frames.contains(point))
         }, changed: { translation in
             guard !reduceMotion, !minimized, !videoFullscreen else { return }
             let edge = (selectedTab == .player && translation > 0) || (selectedTab == .transcript && translation < 0)
@@ -443,6 +453,12 @@ struct PodcastPlaybackLayout<Media: View, Transport: View>: View {
             let tabs = PodcastPlaybackTab.allCases
             guard !minimized, !videoFullscreen, let index = tabs.firstIndex(of: selectedTab) else {
                 pageMotion.reset()
+                return
+            }
+            if NowPlayingPageSwipe.minimizesPodcast(from: index, width: width,
+                                                     translation: translation, projected: projected) {
+                pageMotion.reset()
+                store.podcastMinimized = true
                 return
             }
             let target = NowPlayingPageSwipe.targetIndex(from: index, count: tabs.count, width: width,
@@ -462,18 +478,29 @@ struct PodcastPlaybackLayout<Media: View, Transport: View>: View {
 
     private func dismissSwipe(allowed: Bool) -> some Gesture {
         DragGesture(minimumDistance: 10, coordinateSpace: .global)
-            .updating($dismissDrag) { value, offset, _ in
-                guard allowed, !minimized, !videoFullscreen,
-                      PlayerSurfaceSwipe(translation: value.translation, allowsPaging: true, allowsDismissal: allowed) == .dismiss
-                else { return }
-                offset = value.translation.height
+            .updating($dismissActive) { _, active, _ in active = true }
+            .onChanged { value in
+                guard !minimized, !videoFullscreen else { return }
+                let direction = PlayerSurfaceSwipe.podcastDirection(locked: swipeMode, translation: value.translation,
+                                                                    atTop: allowed)
+                if direction != swipeMode { swipeMode = direction }
+                if direction == .dismiss && !reduceMotion {
+                    dismissMotion.track(max(0, value.translation.height))
+                }
             }
             .onEnded { value in
-                guard allowed, !minimized, !videoFullscreen,
-                      PlayerSurfaceSwipe(translation: value.translation, allowsPaging: true, allowsDismissal: allowed) == .dismiss,
-                      PlayerSurfaceSwipe.shouldDismiss(distance: value.translation.height,
-                                                       projected: value.predictedEndTranslation.height) else { return }
-                store.podcastMinimized = true
+                defer { swipeMode = nil }
+                guard swipeMode == .dismiss else { return }
+                let collapse = !minimized && !videoFullscreen &&
+                    PlayerSurfaceSwipe.shouldDismiss(distance: value.translation.height,
+                                                     projected: value.predictedEndTranslation.height)
+                if collapse {
+                    // The container animates both changes in the same transaction.
+                    store.podcastMinimized = true
+                    dismissMotion.reset()
+                } else {
+                    withAnimation(PodcastDismissOffset.animation) { dismissMotion.reset() }
+                }
             }
     }
 
@@ -521,7 +548,7 @@ struct PodcastPlaybackLayout<Media: View, Transport: View>: View {
             .coordinateSpace(name: "podcastPlayerScroll")
             .onPreferenceChange(PodcastAtTopKey.self) { playerAtTop = $0 }
             .onChange(of: minimized) { small in
-                if small { reader.scrollTo("podcastPlayerTop", anchor: .top) }
+                if small && !playerAtTop { reader.scrollTo("podcastPlayerTop", anchor: .top) }
             }
             .onPreferenceChange(PodcastCompactPlayerKey.self) { hidden in
                 withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) {
@@ -853,6 +880,15 @@ struct PodcastPlaybackLayout<Media: View, Transport: View>: View {
     }
 }
 
+struct PodcastDismissOffset: ViewModifier {
+    static let animation = Animation.easeOut(duration: 0.24)
+    @ObservedObject var motion: PlayerPageMotion
+
+    func body(content: Content) -> some View {
+        content.offset(y: motion.dragOffset)
+    }
+}
+
 private struct PodcastPagePosition: ViewModifier {
     let motion: PlayerPageMotion
     let offset: CGFloat
@@ -870,6 +906,11 @@ private struct PodcastPagePosition: ViewModifier {
 }
 
 struct PodcastSwipeExclusions: PreferenceKey {
+    // Global frames move with the drag. Only the next gesture needs to read them.
+    final class Storage {
+        var frames = Frames()
+    }
+
     struct Frames: Equatable {
         var scrubber = CGRect.null
         var shelf = CGRect.null

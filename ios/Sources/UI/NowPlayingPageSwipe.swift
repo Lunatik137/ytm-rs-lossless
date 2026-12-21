@@ -20,6 +20,11 @@ struct PodcastBackGesture {
 }
 
 enum NowPlayingPageSwipe {
+    static func minimizesPodcast(from index: Int, width: CGFloat, translation: CGFloat, projected: CGFloat) -> Bool {
+        // Treat the mini player as the page before the first tab.
+        index == 0 && targetIndex(from: 1, count: 2, width: width, translation: translation, projected: projected) == 0
+    }
+
     static func offset(_ translation: CGFloat, width: CGFloat, atBoundary: Bool) -> CGFloat {
         guard width > 0 else { return 0 }
         if atBoundary {
@@ -43,6 +48,10 @@ enum PlayerSurfaceSwipe: Equatable {
     case page
     case dismiss
     case scroll
+
+    static func podcastDirection(locked: Self?, translation: CGSize, atTop: Bool) -> Self? {
+        locked ?? Self(translation: translation, allowsPaging: true, allowsDismissal: atTop)
+    }
 
     static func shouldDismiss(distance: CGFloat, projected: CGFloat) -> Bool {
         distance > 100 || (distance > 25 && projected > 145)
