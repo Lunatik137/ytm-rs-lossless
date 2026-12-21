@@ -4,14 +4,13 @@ import Speech
 
 @MainActor
 enum PodcastPreviewTranscription {
-    static func cues(for asset: AVAsset, episodeTitle: String, sampleStart: Double? = nil,
+    static func cues(for asset: AVAsset, episodeTitle: String, sampleStart: Double? = nil, sampleDuration: Double = 8,
                      onPartial: ([PodcastPreviewCue]) -> Void) async throws -> [PodcastPreviewCue] {
-        if sampleStart == nil, let group = try? await asset.loadMediaSelectionGroup(for: .legible), !group.options.isEmpty { return [] }
         let language = NLLanguageRecognizer.dominantLanguage(for: episodeTitle)?.rawValue ?? Locale.current.identifier
         let code = Locale(identifier: language).language.languageCode
         let locales = SFSpeechRecognizer.supportedLocales().filter { $0.language.languageCode == code }
         let preferred = Locale.current.language.languageCode == code ? Locale.current : Locale(identifier: language)
-        guard let recognizer = ([preferred] + locales.sorted { $0.identifier < $1.identifier })
+        guard let recognizer = ([preferred] + locales.sorted { $0.identifier < $1.identifier } + [Locale.current, Locale(identifier: "en-US")])
             .lazy.compactMap({ SFSpeechRecognizer(locale: $0) })
             .first(where: { $0.supportsOnDeviceRecognition && $0.isAvailable }) else { return [] }
 
@@ -24,24 +23,40 @@ enum PodcastPreviewTranscription {
             status = SFSpeechRecognizer.authorizationStatus()
         }
         try Task.checkCancellation()
-        guard status == .authorized,
-              let export = AVAssetExportSession(asset: asset, presetName: AVAssetExportPresetAppleM4A) else { return [] }
-
+        guard status == .authorized else { return [] }
+        let export = AVAssetExportSession(asset: asset, presetName: AVAssetExportPresetAppleM4A)
         let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".m4a")
         defer { try? FileManager.default.removeItem(at: url) }
-        if let start = sampleStart {
-            export.timeRange = CMTimeRange(start: CMTime(seconds: start, preferredTimescale: 600),
-                                           duration: CMTime(seconds: 8, preferredTimescale: 600))
-        }
-        export.outputURL = url
-        export.outputFileType = .m4a
-        await withTaskCancellationHandler {
-            await export.export()
-        } onCancel: {
-            export.cancelExport()
+        if let export {
+            if let start = sampleStart {
+                export.timeRange = CMTimeRange(start: CMTime(seconds: start, preferredTimescale: 600),
+                                               duration: CMTime(seconds: sampleDuration, preferredTimescale: 600))
+            }
+            export.outputURL = url
+            export.outputFileType = .m4a
+            await withTaskCancellationHandler {
+                await export.export()
+            } onCancel: {
+                export.cancelExport()
+            }
         }
         try Task.checkCancellation()
-        guard export.status == .completed else { return [] }
+        // A remote clip may be playable but not exportable. Never download a full episode here.
+        if export?.status != .completed {
+            guard sampleStart == nil, let source = (asset as? AVURLAsset)?.url, source.scheme == "https",
+                  let duration = try? await asset.load(.duration), duration.seconds > 0, duration.seconds <= 120 else { return [] }
+            var request = URLRequest(url: source, timeoutInterval: 12)
+            request.setValue("bytes=0-15999999", forHTTPHeaderField: "Range")
+            let (file, response) = try await URLSession.shared.download(for: request)
+            defer { try? FileManager.default.removeItem(at: file) }
+            guard let http = response as? HTTPURLResponse, [200, 206].contains(http.statusCode),
+                  let size = try file.resourceValues(forKeys: [.fileSizeKey]).fileSize, size < 16_000_000 else { return [] }
+            let ext = response.mimeType == "audio/mpeg" ? "mp3" : (response.mimeType == "video/mp4" ? "mp4" : "m4a")
+            let local = file.appendingPathExtension(ext)
+            try FileManager.default.moveItem(at: file, to: local)
+            defer { try? FileManager.default.removeItem(at: local) }
+            return try await cues(for: AVURLAsset(url: local), episodeTitle: episodeTitle, onPartial: onPartial)
+        }
 
         let request = SFSpeechURLRecognitionRequest(url: url)
         request.requiresOnDeviceRecognition = true
@@ -62,11 +77,13 @@ enum PodcastPreviewTranscription {
             }
             continuation.onTermination = { _ in task.cancel() }
         }
+        var latest: [PodcastPreviewCue] = []
         for try await result in results {
             try Task.checkCancellation()
-            if result.final { return result.cues }
+            if !result.cues.isEmpty { latest = result.cues }
+            if result.final { return latest }
             if !result.cues.isEmpty { onPartial(result.cues) }
         }
-        return []
+        return latest
     }
 }

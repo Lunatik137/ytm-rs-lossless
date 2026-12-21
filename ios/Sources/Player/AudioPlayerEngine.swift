@@ -15,20 +15,50 @@ final class PodcastRemoteSession: ObservableObject {
 final class AudioPlayerEngine {
     private weak var podcastRemote: PodcastRemoteSession?
     private var podcastID: String?
+    private var lifecycle = Set<AnyCancellable>()
+    private var inBackground = UIApplication.shared.applicationState == .background
+    private var nowPlayingInfo: [String: Any]? {
+        didSet {
+            if inBackground { MPNowPlayingInfoCenter.default().nowPlayingInfo = nowPlayingInfo }
+        }
+    }
+
+    private func observeNowPlayingVisibility() {
+        let center = NotificationCenter.default
+        for event in [UIApplication.didEnterBackgroundNotification, UIApplication.willEnterForegroundNotification,
+                      UIApplication.didBecomeActiveNotification] {
+            center.publisher(for: event).sink { [weak self] _ in
+                guard let self else { return }
+                self.inBackground = event == UIApplication.didEnterBackgroundNotification
+                if self.inBackground, let timing = self.lastNowPlayingTiming {
+                    self.nowPlayingInfo?[MPNowPlayingInfoPropertyElapsedPlaybackTime] =
+                        timing.projectedPosition(at: ProcessInfo.processInfo.systemUptime)
+                } else {
+                    MPNowPlayingInfoCenter.default().nowPlayingInfo = self.inBackground ? self.nowPlayingInfo : nil
+                }
+            }.store(in: &lifecycle)
+        }
+    }
 
     func connectPodcastRemote(_ remote: PodcastRemoteSession, episode: SpotifyPodcastEpisode) {
-        guard podcastRemote !== remote else { return }
+        guard podcastRemote !== remote || podcastID != episode.id else { return }
         configureAudioSession()
         artworkTask?.cancel()
         podcastRemote = remote
         podcastID = episode.id
         lastNowPlayingTiming = nil
-        MPNowPlayingInfoCenter.default().nowPlayingInfo = [
+        nowPlayingInfo = [
             MPMediaItemPropertyTitle: episode.title,
             MPMediaItemPropertyArtist: episode.show?.title ?? "Podcast",
             MPMediaItemPropertyPlaybackDuration: Double(episode.durationMs) / 1_000,
             MPNowPlayingInfoPropertyPlaybackRate: 0
         ]
+        let urls = ArtworkURL.candidates(primary: episode.artwork, fallback: episode.show?.artwork)
+        artworkTask = Task { [weak self] in
+            guard let image = await ArtworkLoader.shared.image(from: urls, maximumPixels: 720),
+                  !Task.isCancelled, let self, self.podcastID == episode.id else { return }
+            self.nowPlayingInfo?[MPMediaItemPropertyArtwork] = MPMediaItemArtwork(boundsSize: image.size) { _ in image }
+        }
     }
 
     func pausePodcast() {
@@ -39,7 +69,7 @@ final class AudioPlayerEngine {
         podcastRemote = nil
         podcastID = nil
         lastNowPlayingTiming = nil
-        MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+        nowPlayingInfo = nil
     }
 
     func updatePodcastTime(_ episode: SpotifyPodcastEpisode, position: Double, duration: Double, rate: Float) {
@@ -110,6 +140,7 @@ final class AudioPlayerEngine {
         deckA.automaticallyWaitsToMinimizeStalling = true
         deckB.automaticallyWaitsToMinimizeStalling = true
         configureAudioSession()
+        observeNowPlayingVisibility()
         observeAudioInterruptions()
         observeAudioRouteChanges()
         configureRemoteCommands()
@@ -158,7 +189,7 @@ final class AudioPlayerEngine {
         if clearNowPlaying {
             artworkTask?.cancel()
             lastNowPlayingTiming = nil
-            MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+            nowPlayingInfo = nil
         }
     }
 
@@ -836,7 +867,10 @@ final class AudioPlayerEngine {
     }
 
     private func updateNowPlayingMetadata(track: TrackItem) {
-        var info = MPNowPlayingInfoCenter.default().nowPlayingInfo ?? [:]
+        guard podcastID == nil else { return }
+        artworkTask?.cancel()
+        var info = nowPlayingInfo ?? [:]
+        info.removeValue(forKey: MPMediaItemPropertyArtwork)
         info[MPMediaItemPropertyTitle] = track.title
         info[MPMediaItemPropertyArtist] = track.artist
         if let album = track.album, !album.isEmpty {
@@ -846,11 +880,10 @@ final class AudioPlayerEngine {
            thumbStr == lastLoadedArtworkUrl, let cached = lastLoadedArtwork {
             info[MPMediaItemPropertyArtwork] = cached
         }
-        MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+        nowPlayingInfo = info
 
         if let thumbStr = YtmEngine.upscaleThumb(track.thumb, px: 720),
            thumbStr != lastLoadedArtworkUrl, let url = URL(string: thumbStr) {
-            artworkTask?.cancel()
             artworkTask = Task {
                 guard let (data, _) = try? await URLSession.shared.data(from: url),
                       let img = UIImage(data: data) else { return }
@@ -859,9 +892,9 @@ final class AudioPlayerEngine {
                     guard !Task.isCancelled, self.activePlayer.currentItem != nil else { return }
                     self.lastLoadedArtworkUrl = thumbStr
                     self.lastLoadedArtwork = artwork
-                    var latest = MPNowPlayingInfoCenter.default().nowPlayingInfo ?? [:]
+                    var latest = self.nowPlayingInfo ?? [:]
                     latest[MPMediaItemPropertyArtwork] = artwork
-                    MPNowPlayingInfoCenter.default().nowPlayingInfo = latest
+                    self.nowPlayingInfo = latest
                 }
             }
         }
@@ -893,11 +926,11 @@ final class AudioPlayerEngine {
         if !force, let lastNowPlayingTiming, !timing.needsSync(after: lastNowPlayingTiming) { return }
         lastNowPlayingTiming = timing
 
-        var info = MPNowPlayingInfoCenter.default().nowPlayingInfo ?? [:]
+        var info = nowPlayingInfo ?? [:]
         info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = position
         info[MPMediaItemPropertyPlaybackDuration] = duration > 0 ? duration : nil
         info[MPNowPlayingInfoPropertyPlaybackRate] = rate
-        MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+        nowPlayingInfo = info
     }
 }
 
@@ -907,11 +940,13 @@ struct NowPlayingTiming {
     let rate: Float
     let uptime: TimeInterval
 
+    func projectedPosition(at now: TimeInterval) -> Double {
+        let projected = position + max(0, now - uptime) * Double(rate)
+        return duration > 0 ? min(projected, duration) : projected
+    }
+
     func needsSync(after previous: NowPlayingTiming) -> Bool {
         if rate != previous.rate || duration != previous.duration { return true }
-        let elapsed = max(uptime - previous.uptime, 0)
-        let projected = previous.position + elapsed * Double(previous.rate)
-        let expected = duration > 0 ? min(projected, duration) : projected
-        return abs(position - expected) > 0.75
+        return abs(position - previous.projectedPosition(at: uptime)) > 0.75
     }
 }

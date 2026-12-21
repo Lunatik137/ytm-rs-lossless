@@ -31,6 +31,29 @@ final class PodcastPlaybackTranscript: ObservableObject {
     @Published private(set) var failure: String?
     @Published private(set) var alignment = TranscriptAlignment()
     private var loadedEpisodeID: String?
+    private(set) var usingSpeech = false
+
+    func canSync(_ id: String) -> Bool {
+        loadedEpisodeID == id && !loading
+    }
+
+    func recognize(_ episode: SpotifyPodcastEpisode, at position: Double, controls: PodcastEmbedControls?) async {
+        let request = generation
+        guard let (start, words) = await controls?.sample(at: position, title: episode.title, seconds: 30),
+              !words.isEmpty else {
+            if !Task.isCancelled, request == generation { checkAfter = position + 60 }
+            return
+        }
+        guard !Task.isCancelled, request == generation, loadedEpisodeID == episode.id else { return }
+        let lines = words.map { PodcastPreviewCue(start: start + $0.start, end: start + $0.end, text: $0.text) }
+        guard let end = lines.last?.end else { return }
+        let previous = usingSpeech ? cues.filter { $0.end <= start || $0.start >= end } : []
+        usingSpeech = true
+        failure = nil
+        checkAfter = max(position + 5, end - 2)
+        cues = (previous + lines).sorted { $0.start < $1.start }
+    }
+
     private var key = ""
     private var generation = 0
     private var policy = TranscriptSyncPolicy()
@@ -44,10 +67,11 @@ final class PodcastPlaybackTranscript: ObservableObject {
 
     func receive(_ lines: [PodcastPreviewCue], for episode: SpotifyPodcastEpisode, preview: Bool) {
         guard let first = lines.first, let last = lines.last else { return }
-        if !cues.isEmpty && !preview && !loading && loadedEpisodeID == episode.id {
+        if !usingSpeech && !cues.isEmpty && !preview && !loading && loadedEpisodeID == episode.id {
             let selected = TranscriptQuality.choose(lines, over: cues, duration: Double(episode.durationMs) / 1000)
             if selected != lines { return }
         }
+        usingSpeech = false
         generation += 1
         loading = false
         failure = nil
@@ -69,6 +93,8 @@ final class PodcastPlaybackTranscript: ObservableObject {
         generation += 1
         let request = generation
         if loadedEpisodeID != episode.id {
+            usingSpeech = false
+            recheck()
             cues = []
             alignment = TranscriptAlignment()
             key = ""

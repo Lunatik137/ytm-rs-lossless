@@ -145,7 +145,7 @@ struct PodcastSpokenPreview: View {
 
     var body: some View {
         TimelineView(.periodic(from: .now, by: 0.12)) { _ in
-            let time = podcastSeconds(podcasts.previewPlayer?.currentTime())
+            let time = podcasts.previewSeconds
             if !podcasts.previewCaption.isEmpty {
                 captionPill(spoken: podcasts.previewCaption, upcoming: "")
             } else if let cue = activeCue(at: time) {

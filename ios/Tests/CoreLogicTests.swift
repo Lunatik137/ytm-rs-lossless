@@ -136,6 +136,14 @@ final class CoreLogicTests: XCTestCase {
         subscription.cancel()
     }
 
+    func testNowPlayingTimingRestoresPositionOnBackgroundEntry() {
+        let playing = NowPlayingTiming(position: 10, duration: 30, rate: 1.5, uptime: 100)
+        XCTAssertEqual(playing.projectedPosition(at: 104), 16)
+        XCTAssertEqual(playing.projectedPosition(at: 120), 30)
+        let paused = NowPlayingTiming(position: 10, duration: 30, rate: 0, uptime: 100)
+        XCTAssertEqual(paused.projectedPosition(at: 120), 10)
+    }
+
     func testNowPlayingTimingSyncsWhenRateDurationOrPositionChangesUnexpectedly() {
         let last = NowPlayingTiming(position: 10, duration: 180, rate: 1.5, uptime: 100)
         XCTAssertFalse(NowPlayingTiming(position: 13, duration: 180, rate: 1.5, uptime: 102).needsSync(after: last))
@@ -709,6 +717,14 @@ final class CoreLogicTests: XCTestCase {
         XCTAssertEqual(merged[1].cards.map(\.id), ["pl2", "pl3", "pl4"])
         XCTAssertEqual(merged[2].cards.map(\.id), ["pl5", "pl6"])
         XCTAssertEqual(merged[3].cards.first?.subtitle, "Nghệ sĩ")
+    }
+
+    func testSpotifyPodcastTranscriptReadsWrappedSentenceAndPublisherSegments() {
+        let wrapped = Data(#"{"transcript":{"sections":[{"text":{"sentence":{"startTimeMs":1250,"endTimeMs":3000,"text":"Hello"}}}]}}"#.utf8)
+        let sentences = SpotifyEngine.parsePodcastTranscript(data: wrapped)
+        XCTAssertEqual(sentences, [PodcastPreviewCue(start: 1.25, end: 3, text: "Hello")])
+        let segments = Data(#"{"segments":[{"start":2,"end":3,"text":"Welcome"},{"start":7,"end":2,"text":"Invalid"}]}"#.utf8)
+        XCTAssertEqual(SpotifyEngine.parsePodcastTranscript(data: segments), [PodcastPreviewCue(start: 2, end: 3, text: "Welcome")])
     }
 
     func testSpotifyPodcastTranscriptReadsPublisherSeconds() {

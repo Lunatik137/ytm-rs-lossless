@@ -78,14 +78,17 @@ enum PublicPodcastTranscript {
             if !text.isEmpty { rows.append((seconds, text)) }
         }
         let duration = Double(durationMs) / 1000
-        guard let last = rows.last, duration > 0, last.start < duration,
+        // Distribution cuts can have different endings even when the episode identity matches.
+        guard let last = rows.last, duration > 0,
+              last.start - duration <= min(180, duration * 0.05),
               duration - last.start <= max(120, duration * 0.08) else { return [] }
         // Keep each source timestamp and estimate only the line breaks inside its paragraph.
         var cues: [PodcastPreviewCue] = []
         for (index, row) in rows.enumerated() {
+            guard row.start < duration else { break }
             let words = row.text.split(whereSeparator: { $0.isWhitespace })
             guard !words.isEmpty else { continue }
-            let end = index + 1 < rows.count ? rows[index + 1].start
+            let end = index + 1 < rows.count ? min(duration, rows[index + 1].start)
                 : min(duration, row.start + max(6, Double(words.count) * 0.55))
             let count = (words.count + 13) / 14
             var weights = [0.0]

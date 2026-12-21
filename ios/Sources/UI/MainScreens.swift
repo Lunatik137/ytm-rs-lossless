@@ -349,8 +349,13 @@ struct HomeScreen: View {
 
 private enum SpotifySearchScope: String, CaseIterable {
     case all = "Tất cả"
+    case music = "Nhạc"
     case shows = "Podcast"
     case episodes = "Tập podcast"
+    case tracks = "Bài hát"
+    case artists = "Nghệ sĩ"
+    case albums = "Album"
+    case playlists = "Playlist"
 }
 
 struct SearchScreen: View {
@@ -519,16 +524,20 @@ struct SearchScreen: View {
         .padding(.vertical, 6)
     }
 
+    private var podcastResults: some View {
+        SpotifyPodcastSearchResults(store: store, podcasts: store.spotifyPodcasts,
+                                    scope: $scope, dismissKeyboard: dismissKeyboard)
+    }
+
     private var searchResults: some View {
         ScrollViewReader { proxy in
             ScrollView {
                 Color.clear.frame(height: 0).id("searchTop")
                 LazyVStack(alignment: .leading, spacing: 6) {
-                    if !isYouTube && (scope != .all || !store.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) {
-                        SpotifyPodcastSearchResults(store: store, podcasts: store.spotifyPodcasts,
-                                                    scope: $scope, dismissKeyboard: dismissKeyboard)
-                    }
-                    if isYouTube || scope == .all {
+                    let allSpotify = !isYouTube && scope == .all && !store.searchQuery.isEmpty
+                    let podcastsOnly = !isYouTube && (scope == .shows || scope == .episodes)
+                    if podcastsOnly { podcastResults }
+                    if !podcastsOnly {
                         if let error = store.searchError {
                             ErrorBannerView(message: error) {
                                 dismissKeyboard()
@@ -543,12 +552,23 @@ struct SearchScreen: View {
                                 .frame(maxWidth: .infinity)
                                 .padding(20)
                         }
-                        if let results = store.searchResults {
+                        if !isYouTube && scope != .all {
+                            if let results = store.searchResults ?? store.suggest.catalog {
+                                if scope == .music {
+                                    submittedResults(results.musicOnly)
+                                } else {
+                                    filteredMusic(results)
+                                }
+                            } else if store.searchQuery.isEmpty {
+                                searchHint("Nhập từ khóa để tìm kiếm")
+                            }
+                        } else if let results = store.searchResults ?? (isYouTube ? nil : store.suggest.catalog) {
                             submittedResults(results)
                         } else if !store.searchSubmitted {
                             liveResults
                         }
                     }
+                    if allSpotify { podcastResults }
                 }
                 .padding(.bottom, 12)
             }
@@ -561,18 +581,60 @@ struct SearchScreen: View {
     }
 
     @ViewBuilder
+    private func filteredMusic(_ results: SearchResponse) -> some View {
+        if scope == .tracks && !results.tracks.isEmpty {
+            resultTracks(scope.rawValue, tracks: results.tracks)
+        } else {
+            let cards = scope == .artists ? results.artists : scope == .albums ? results.albums :
+                scope == .playlists ? results.playlists : []
+            if cards.isEmpty {
+                if !store.loadingSearch && !store.loadingSuggestions { searchHint("Không tìm thấy kết quả phù hợp") }
+            } else {
+                SectionHeaderView(title: scope.rawValue)
+                CardShelfRow(cards: cards) {
+                    dismissKeyboard()
+                    store.openCard($0)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func topResult(_ hit: SpotifySearchHit) -> some View {
+        switch hit {
+        case .music(let card):
+            searchHitRow(card) { store.openSearchHit(card) }
+        case .show(let show):
+            searchHitRow(CardItem(title: show.title, subtitle: "Podcast · " + show.publisher,
+                                  thumb: show.artwork, kind: "show", id: show.id)) {
+                store.openPodcastShow(show)
+            }
+        case .episode(let episode):
+            searchHitRow(CardItem(title: episode.title, subtitle: episode.show?.title ?? "Tập podcast",
+                                  thumb: episode.artwork ?? episode.show?.artwork, kind: "episode", id: episode.id)) {
+                if episode.hasVideo { store.playPodcast(episode) }
+                else { store.openPodcastEpisode(episode) }
+            }
+        }
+    }
+
+    @ViewBuilder
     private func submittedResults(_ res: SearchResponse) -> some View {
         let options: String.CompareOptions = [.anchored, .caseInsensitive, .diacriticInsensitive]
         let startsWithQuery: (TrackItem) -> Bool = { $0.title.range(of: res.query, options: options) != nil }
         let preferVideo = res.videos.contains(where: startsWithQuery) && !res.tracks.contains(where: startsWithQuery)
-        if res.tracks.isEmpty && res.videos.isEmpty && res.artists.isEmpty && res.albums.isEmpty && res.playlists.isEmpty {
-            searchHint(isYouTube ? "Không tìm thấy kết quả" : "Không tìm thấy nhạc phù hợp")
+        if let top = res.spotifyTop, !top.isEmpty {
+            SectionHeaderView(title: "Kết quả hàng đầu")
+            ForEach(Array(top.enumerated()), id: \.offset) { _, hit in topResult(hit) }
+        }
+        if res.spotifyTop?.isEmpty != false && res.tracks.isEmpty && res.videos.isEmpty && res.artists.isEmpty && res.albums.isEmpty && res.playlists.isEmpty {
+            if res.podcasts?.isEmpty != false { searchHint("Không tìm thấy kết quả") }
         }
         if preferVideo {
             resultTracks("Video nhạc", tracks: res.videos)
         }
         if !res.tracks.isEmpty {
-            resultTracks("Bài hát", tracks: res.tracks)
+            resultTracks("Bài hát", tracks: res.tracks, limit: isYouTube ? nil : 5)
         }
         if !preferVideo && !res.videos.isEmpty {
             resultTracks("Video nhạc", tracks: res.videos)
@@ -601,9 +663,16 @@ struct SearchScreen: View {
     }
 
     @ViewBuilder
-    private func resultTracks(_ title: String, tracks: [TrackItem]) -> some View {
-        SectionHeaderView(title: title)
-        ForEach(Array(tracks.enumerated()), id: \.offset) { idx, t in
+    private func resultTracks(_ title: String, tracks: [TrackItem], limit: Int? = nil) -> some View {
+        HStack {
+            SectionHeaderView(title: title)
+            if let limit, tracks.count > limit {
+                Spacer()
+                Button("Xem tất cả") { scope = .tracks }
+                    .font(.subheadline).foregroundStyle(AppColors.spotifyGreen).padding(.trailing, 16)
+            }
+        }
+        ForEach(Array(tracks.prefix(limit ?? tracks.count).enumerated()), id: \.offset) { idx, t in
             TrackRowView(
                 track: t,
                 highlight: store.currentTrack?.id == t.id,
@@ -632,8 +701,7 @@ struct SearchScreen: View {
         if !hasQuery && store.recentSearchEntries.isEmpty && artists.isEmpty {
             searchHint(isYouTube ? "Nhập tên bài hát, nghệ sĩ, album hoặc danh sách phát." : "Nhập tên bài hát, nghệ sĩ, chương trình hoặc tập podcast.")
         } else if hasQuery && !store.loadingSearch && !store.loadingSuggestions
-                    && store.searchError == nil && store.suggest.suggestions.isEmpty && store.suggest.hits.isEmpty
-                    && store.suggest.podcasts?.isEmpty != false {
+                    && store.searchError == nil && store.suggest.suggestions.isEmpty && store.suggest.hits.isEmpty {
             searchHint("Chưa có gợi ý. Bấm Tìm trên bàn phím để xem kết quả.")
         }
         if !hasQuery && !store.recentSearchEntries.isEmpty {
@@ -686,6 +754,43 @@ struct SearchScreen: View {
                 }
             }
         }
+        completionTerms
+        if !store.suggest.hits.isEmpty {
+            SectionHeaderView(title: "Kết quả hàng đầu")
+            ForEach(store.suggest.hits, id: \.uniqueKey) { hit in
+                searchHitRow(hit) { store.openSearchHit(hit) }
+            }
+        }
+    }
+
+    private func searchHitRow(_ hit: CardItem, action: @escaping () -> Void) -> some View {
+        Button {
+            dismissKeyboard()
+            action()
+        } label: {
+            HStack(spacing: 12) {
+                AsyncArtworkView(urlString: hit.track?.artworkURL ?? hit.thumb, cornerRadius: hit.round ? 24 : 8, fallbackURLString: hit.track?.youtubeThumbnailURL)
+                    .frame(width: 48, height: 48)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(hit.title)
+                        .font(.system(size: 14.5, weight: .semibold))
+                        .foregroundColor(.white)
+                        .lineLimit(1)
+                    Text(hit.track.map { "Bài hát · \($0.artist)" } ?? hit.subtitle)
+                        .font(.system(size: 12.5))
+                        .foregroundColor(AppColors.textSecondary)
+                        .lineLimit(1)
+                }
+                Spacer()
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 6)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private var completionTerms: some View {
         ForEach(store.suggest.suggestions) { term in
             suggestionRow(
                 text: term.text,
@@ -693,35 +798,6 @@ struct SearchScreen: View {
                 isCompletion: true
             ) {
                 submitQuery(term.text)
-            }
-        }
-        if !store.suggest.hits.isEmpty {
-            SectionHeaderView(title: "Kết quả hàng đầu")
-            ForEach(store.suggest.hits, id: \.uniqueKey) { hit in
-                Button {
-                    dismissKeyboard()
-                    store.openSearchHit(hit)
-                } label: {
-                    HStack(spacing: 12) {
-                        AsyncArtworkView(urlString: hit.track?.artworkURL ?? hit.thumb, cornerRadius: hit.round ? 24 : 8, fallbackURLString: hit.track?.youtubeThumbnailURL)
-                            .frame(width: 48, height: 48)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(hit.title)
-                                .font(.system(size: 14.5, weight: .semibold))
-                                .foregroundColor(.white)
-                                .lineLimit(1)
-                            Text(hit.track.map { "Bài hát · \($0.artist)" } ?? hit.subtitle)
-                                .font(.system(size: 12.5))
-                                .foregroundColor(AppColors.textSecondary)
-                                .lineLimit(1)
-                        }
-                        Spacer()
-                    }
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 6)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
             }
         }
     }
@@ -1380,10 +1456,9 @@ struct TrackRowView: View {
 
     @ViewBuilder
     private func playbackGestures<Content: View>(_ content: Content) -> some View {
-        if let queueReorder {
-            content.gesture(queueGesture(queueReorder).exclusively(before: TapGesture()).onEnded { gesture in
-                if case .second = gesture { onTap() }
-            })
+        if queueReorder != nil {
+            Button(action: onTap) { content }
+                .buttonStyle(.plain)
         } else {
             content.gesture(
                 LongPressGesture(minimumDuration: 0.5, maximumDistance: 10)
@@ -1446,19 +1521,6 @@ private struct SpotifyPodcastSearchResults: View {
     @Environment(\.mainTabVisible) private var visible
     @State private var fallback = SpotifyPodcastMatches()
     @State private var completed: Request?
-    @State private var ranked = SpotifyPodcastMatches()
-    @State private var rankedQuery = ""
-
-    private struct Input: Equatable {
-        let query: String
-        let local: SpotifyPodcastMatches
-        let remote: SpotifyPodcastMatches
-        let scope: SpotifySearchScope
-
-        func results() async -> SpotifyPodcastMatches {
-            remote.ranked(for: query, local: local, includeRelated: scope != .all)
-        }
-    }
     @State private var failed = false
     @State private var loading = false
     @State private var retry = 0
@@ -1472,14 +1534,12 @@ private struct SpotifyPodcastSearchResults: View {
 
     var body: some View {
         let query = store.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-        let primary = (store.searchSubmitted ? store.searchResults?.podcasts : store.suggest.podcasts) ?? SpotifyPodcastMatches()
+        let primary = (store.searchResults ?? store.suggest.catalog)?.podcasts ?? SpotifyPodcastMatches()
         let waiting = store.loadingSearch || store.loadingSuggestions
         let missing = scope == .shows ? primary.shows.isEmpty : primary.episodes.isEmpty
         let needsLookup = visible && !waiting && !query.isEmpty && scope != .all && missing
         let request = needsLookup ? Request(query: query, scope: scope, session: podcasts.sessionID, retry: retry) : nil
-        let input = Input(query: query, local: podcasts.searchablePodcasts,
-                          remote: needsLookup && completed == request ? fallback : primary, scope: scope)
-        let matches = rankedQuery == query ? ranked : SpotifyPodcastMatches()
+        let matches = needsLookup && completed == request ? fallback : primary
         let empty = scope == .shows ? matches.shows.isEmpty : matches.episodes.isEmpty
         return VStack(alignment: .leading, spacing: 4) {
             if scope != .episodes && !matches.shows.isEmpty {
@@ -1516,12 +1576,6 @@ private struct SpotifyPodcastSearchResults: View {
             }
         }
         .padding(.horizontal, 16)
-        .task(id: input) {
-            let result = await input.results()
-            guard !Task.isCancelled else { return }
-            ranked = result
-            rankedQuery = input.query
-        }
         .task(id: request) {
             completed = nil
             fallback = SpotifyPodcastMatches()

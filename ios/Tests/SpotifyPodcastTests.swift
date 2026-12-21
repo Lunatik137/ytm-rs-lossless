@@ -199,6 +199,19 @@ final class SpotifyPodcastTests: XCTestCase {
         XCTAssertEqual(url?.path, "/pardon-my-take/nfl-week-15-picks-and-preview-brandon-walker-talking-cfb-playoffs-fyre-fest-of")
     }
 
+    func testPublicTranscriptKeepsMatchingEpisodeWithLongerDistributionCut() {
+        let html = """
+        <script type="application/ld+json">{"@type":"PodcastEpisode","name":"Test","partOfSeries":{"name":"Talk"},"datePublished":"2026-12-17"}</script>
+        <p data-sec="0"><a>0:00</a>Introduction</p>
+        <p data-sec="9248"><a>154:08</a>End</p>
+        <p data-sec="9353"><a>155:53</a>Extra</p>
+        """
+        let lines = PublicPodcastTranscript.parse(html, show: "Talk", title: "Test", date: "2026-12-17", durationMs: 9_263_000)
+        XCTAssertEqual(lines.map(\.text), ["Introduction", "End"])
+        XCTAssertEqual(lines.last?.end, 9263)
+        XCTAssertTrue(PublicPodcastTranscript.parse(html, show: "Talk", title: "Test", date: "2026-12-17", durationMs: 600_000).isEmpty)
+    }
+
     func testPublicTranscriptRejectsOtherEpisodesAndPartialText() {
         let html = """
         <script type="application/ld+json">{"@type":"PodcastEpisode","name":"Test","partOfSeries":{"name":"Talk"},"datePublished":"2026-12-18"}</script>
@@ -589,6 +602,37 @@ final class SpotifyPodcastTests: XCTestCase {
         XCTAssertNil(PodcastFeedFocus.episode(in: [:], viewportHeight: 500, manualID: "selected"))
     }
 
+    func testPodcastCaptionLanguagePrefersExactThenRegionalMatch() {
+        let url = "https://subtitles.spotifycdn.com/subtitles/test.vtt"
+        let manifest = PodcastVideoManifest(subtitles: ["en": url, "vi": url, "vi-VN": url])
+        XCTAssertEqual(manifest.preferredSubtitle(languages: ["vi_VN"]), "vi-VN")
+        XCTAssertEqual(manifest.preferredSubtitle(languages: ["vi-US"]), "vi")
+        XCTAssertEqual(manifest.preferredSubtitle(languages: ["de"]), "en")
+        XCTAssertNil(PodcastVideoManifest().preferredSubtitle())
+    }
+
+    #if os(iOS)
+    @MainActor
+    func testSilentFeedPreviewNeverCreatesAnAudioOrEmbedPlayer() async {
+        let store = SpotifyPodcastStore(engine: SpotifyEngine(session: .shared))
+        let episode = SpotifyPodcastEpisode(id: "sample", title: "Episode", description: "", artwork: nil,
+                                            durationMs: 45000, releaseDate: "", explicit: false, show: nil,
+                                            videoAvailable: true)
+        store.startSilentPreview(episode)
+        XCTAssertNil(store.previewPlayer)
+        XCTAssertNil(store.embeddedPreview)
+        XCTAssertTrue(store.previewMuted)
+        let lines = [PodcastPreviewCue(start: 0, end: 3, text: "Opening")]
+        store.cacheTranscript(lines, for: "another")
+        XCTAssertTrue(store.previewSpeechCues.isEmpty)
+        store.cacheTranscript(lines, for: episode.id)
+        XCTAssertEqual(store.previewSpeechCues, lines)
+        store.stopPreview()
+        XCTAssertTrue(store.previewSpeechCues.isEmpty)
+        XCTAssertNil(store.previewID)
+    }
+    #endif
+
     func testFeedAutoplayIsAvailableWithAMinimizedPlayer() {
         XCTAssertTrue(PodcastFeedFocus.allowsPreview(hasPlayer: false, minimized: false))
         XCTAssertFalse(PodcastFeedFocus.allowsPreview(hasPlayer: true, minimized: false))
@@ -713,7 +757,7 @@ final class SpotifyPodcastTests: XCTestCase {
         XCTAssertThrowsError(try SpotifyPodcastPayload.page(response, offset: 20) { SpotifyPodcastPayload.show($0) })
     }
 
-    func testPodcastSearchMergesDesktopAndLocalWithoutDuplicates() {
+    func testPodcastSearchKeepsCategoryResultsSeparateFromTopHits() {
         let show = ["uri": "spotify:show:\(showID)", "name": "Đêm Hà Nội", "__typename": "Podcast"]
         let episode = ["uri": "spotify:episode:\(episodeID)", "name": "Đường về", "__typename": "Episode"]
         let search: [String: Any] = [
@@ -722,22 +766,49 @@ final class SpotifyPodcastTests: XCTestCase {
             "topResultsV2": ["itemsV2": [["item": ["data": show]]]]
         ]
         let remote = SpotifyPodcastMatches.parse(search)
-        let results = remote.ranked(for: "dem ha noi", local: remote)
-        XCTAssertEqual(results.shows.map(\.id), [showID])
-        XCTAssertEqual(results.episodes.map(\.id), [episodeID])
-        let mixed = remote.ranked(for: "dem ha noi", local: remote, includeRelated: false)
-        XCTAssertTrue(mixed.episodes.isEmpty)
-        let local = SpotifyPodcastMatches().ranked(for: "duong ve", local: remote)
-        XCTAssertTrue(local.shows.isEmpty)
-        XCTAssertEqual(local.episodes.map(\.id), [episodeID])
+        XCTAssertEqual(remote.shows.map(\.id), [showID])
+        XCTAssertEqual(remote.episodes.map(\.id), [episodeID])
     }
 
-    func testPodcastSearchRanksExactThenPrefixThenPublisher() {
-        let shows = ["Chuyện", "Tuna Radio", "Tuna"].map {
-            SpotifyPodcastShow(id: $0, title: $0, publisher: "Tuna", artwork: nil)
-        }
-        let results = SpotifyPodcastMatches().ranked(for: "TUNA", local: .init(shows: shows))
-        XCTAssertEqual(results.shows.map(\.title), ["Tuna", "Tuna Radio", "Chuyện"])
+    func testMusicFilterKeepsSpotifyOrderAndLeavesAllResultsIntact() {
+        let show = SpotifyPodcastShow(id: "a", title: "Show", publisher: "", artwork: nil)
+        let song = CardItem(title: "Você", kind: "song", id: "1")
+        let artist = CardItem(title: "Artist", kind: "artist", id: "2")
+        let results = SearchResponse(spotifyTop: [.music(song), .show(show), .music(artist)],
+                                     query: "voce", artists: [artist], podcasts: SpotifyPodcastMatches(shows: [show]))
+        let music = results.musicOnly
+        XCTAssertEqual(music.spotifyTop, [.music(song), .music(artist)])
+        XCTAssertEqual(music.artists, [artist])
+        XCTAssertNil(music.podcasts)
+        XCTAssertEqual(results.podcasts?.shows, [show])
+        XCTAssertEqual(results.spotifyTop?.count, 3)
+    }
+
+    func testWebAPIBestMatchDoesNotChangeTrackOrder() {
+        let best = ["type": "track", "id": "2", "name": "DANÇAR COM VOCÊ"]
+        let payload: [String: Any] = [
+            "best_match": ["items": [best]],
+            "tracks": ["items": [["id": "1"], best]]
+        ]
+        XCTAssertEqual(SpotifySearchItems.items(payload["best_match"]).first?["id"] as? String, "2")
+        XCTAssertEqual(SpotifySearchItems.items(payload["tracks"]).compactMap { $0["id"] as? String }, ["1", "2"])
+    }
+
+    func testDesktopSearchPreservesMixedTopResults() {
+        let group: [String: Any] = ["itemsV2": [
+            ["itemV2": ["uri": "spotify:track:abc"]],
+            ["item": ["uri": "spotify:show:xyz"]],
+            ["entity": ["uri": "spotify:episode:def"]]
+        ]]
+        XCTAssertEqual(SpotifySearchItems.items(group).compactMap { $0["uri"] as? String },
+                       ["spotify:track:abc", "spotify:show:xyz", "spotify:episode:def"])
+    }
+
+    func testWebAPIPodcastCategoryPreservesOrderEvenWhenSecondShowIsBestMatch() {
+        let first = ["id": showID, "name": "Tuna Radio", "type": "show"]
+        let second = ["id": episodeID, "name": "Tuna", "type": "show"]
+        let result = SpotifyPodcastMatches.parse(["shows": ["items": [first, second]], "best_match": ["items": [second]]])
+        XCTAssertEqual(result.shows.map(\.title), ["Tuna Radio", "Tuna"])
     }
 
     func testDesktopSearchUsesTheRawRowsToAdvancePastAnUnavailableShow() throws {

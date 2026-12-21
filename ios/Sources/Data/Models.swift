@@ -155,9 +155,9 @@ struct SuggestTerm: Codable, Hashable, Identifiable {
 }
 
 struct SuggestResponse: Codable, Hashable {
+    var catalog: SearchResponse? = nil
     var suggestions: [SuggestTerm] = []
     var hits: [CardItem] = []
-    var podcasts: SpotifyPodcastMatches?
 }
 
 struct RecentSearchEntry: Codable, Hashable, Identifiable {
@@ -170,7 +170,18 @@ struct RecentSearchEntry: Codable, Hashable, Identifiable {
     }
 }
 
+enum SpotifySearchHit: Codable, Hashable {
+    case music(CardItem)
+    case show(SpotifyPodcastShow)
+    case episode(SpotifyPodcastEpisode)
+
+    static func song(_ track: TrackItem) -> Self {
+        .music(CardItem(title: track.title, subtitle: track.artist, thumb: track.thumb, kind: "song", id: track.id, track: track))
+    }
+}
+
 struct SearchResponse: Codable, Hashable {
+    var spotifyTop: [SpotifySearchHit]?
     var query: String = ""
     var tracks: [TrackItem] = []
     var videos: [TrackItem] = []
@@ -178,6 +189,16 @@ struct SearchResponse: Codable, Hashable {
     var artists: [CardItem] = []
     var playlists: [CardItem] = []
     var podcasts: SpotifyPodcastMatches?
+
+    var musicOnly: SearchResponse {
+        var result = self
+        result.spotifyTop = spotifyTop?.filter { hit in
+            if case .music = hit { return true }
+            return false
+        }
+        result.podcasts = nil
+        return result
+    }
 }
 
 struct ArtistSearchPage {

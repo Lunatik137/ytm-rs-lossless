@@ -39,6 +39,18 @@ struct PodcastVideoManifest: Equatable {
         return URLSession(configuration: config)
     }()
 
+    func preferredSubtitle(languages: [String] = Locale.preferredLanguages) -> String? {
+        let available = subtitles.keys.sorted()
+        for language in languages {
+            let target = language.lowercased().replacingOccurrences(of: "_", with: "-")
+            if let match = available.first(where: { $0.lowercased() == target })
+                ?? available.first(where: { $0.lowercased().split(separator: "-").first == target.split(separator: "-").first }) {
+                return match
+            }
+        }
+        return available.first
+    }
+
     func cues(for code: String) async throws -> [PodcastPreviewCue] {
         guard let url = subtitles[code] else { throw URLError(.badURL) }
         let (data, response) = try await Self.session.data(from: url)
