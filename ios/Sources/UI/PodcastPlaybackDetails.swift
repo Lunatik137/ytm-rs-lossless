@@ -96,6 +96,7 @@ struct PodcastPlaybackDetails: View {
     let canGenerateTranscript: Bool
     let onSave: () -> Void
     let onTranscript: () -> Void
+    let onShow: (SpotifyPodcastShow) -> Void
     let onShorts: (PodcastShortsSelection) -> Void
 
     @State private var showDetails: SpotifyPodcastShow?
@@ -104,7 +105,6 @@ struct PodcastPlaybackDetails: View {
 
     var body: some View {
         VStack(spacing: 14) {
-            PodcastCommentsCard(episode: episode, cardColor: cardColor)
             if let show = showDetails ?? episode.show { aboutShow(show) }
             aboutEpisode
             if !related.isEmpty { relatedEpisodes }
@@ -135,7 +135,7 @@ struct PodcastPlaybackDetails: View {
     private func aboutShow(_ show: SpotifyPodcastShow) -> some View {
         PodcastDetailCard(cardColor: cardColor, title: "Giới thiệu về podcast") {
             HStack(spacing: 10) {
-                Link(destination: show.url) {
+                Button { onShow(show) } label: {
                     HStack(spacing: 10) {
                         AsyncArtworkView(urlString: show.artwork, cornerRadius: 10, fallbackIcon: "mic")
                             .frame(width: 46, height: 46)
@@ -144,6 +144,7 @@ struct PodcastPlaybackDetails: View {
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
+                .buttonStyle(.plain)
                 if podcasts.signedIn {
                     let followed = podcasts.isFollowing(show)
                     Button {
@@ -156,11 +157,6 @@ struct PodcastPlaybackDetails: View {
                         followLabel(followed ? "Đang theo dõi" : "Theo dõi", followed: followed)
                     }
                     .disabled(podcasts.saving)
-                } else {
-                    Link(destination: show.url) {
-                        followLabel("Theo dõi", followed: false)
-                    }
-                    .accessibilityHint("Mở trên Spotify")
                 }
             }
             let summary = show.description.isEmpty ? show.publisher : show.description
@@ -238,7 +234,7 @@ struct PodcastPlaybackDetails: View {
                         Text(transcript.cues.prefix(2).map(\.text).joined(separator: "\n"))
                             .font(.body.weight(.semibold)).lineLimit(3)
                     } else {
-                        Text(canGenerateTranscript ? "Mở lời podcast của bản xem trước" : "Xem bản chép lời trên Spotify")
+                        Text(canGenerateTranscript ? "Mở lời podcast của bản xem trước" : "Mở lời podcast")
                             .font(.subheadline).foregroundStyle(.secondary)
                     }
                     Spacer(minLength: 0)
@@ -360,25 +356,15 @@ struct PodcastTranscriptPage: View {
                         Text("Chưa có lời cho tập podcast này")
                             .font(.system(size: 15))
                             .foregroundColor(AppColors.textSecondary)
-                        HStack(spacing: 12) {
-                            Button {
-                                Task { await state.load(for: episode, podcasts: podcasts, previewURL: previewURL, force: true) }
-                            } label: {
-                                Label("Thử lại", systemImage: "arrow.clockwise")
-                                    .font(.system(size: 13.5, weight: .semibold))
-                                    .foregroundColor(.white)
-                                    .padding(.horizontal, 14)
-                                    .padding(.vertical, 9)
-                                    .background(Color.white.opacity(0.12), in: Capsule())
-                            }
-                            Link(destination: episode.url) {
-                                Label("Mở trên Spotify", systemImage: "arrow.up.right")
-                                    .font(.system(size: 13.5, weight: .semibold))
-                                    .foregroundColor(.white)
-                                    .padding(.horizontal, 14)
-                                    .padding(.vertical, 9)
-                                    .background(Color.white.opacity(0.12), in: Capsule())
-                            }
+                        Button {
+                            Task { await state.load(for: episode, podcasts: podcasts, previewURL: previewURL, force: true) }
+                        } label: {
+                            Label("Thử lại", systemImage: "arrow.clockwise")
+                                .font(.system(size: 13.5, weight: .semibold))
+                                .foregroundColor(.white)
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 9)
+                                .background(Color.white.opacity(0.12), in: Capsule())
                         }
                         .padding(.top, 4)
                     }

@@ -80,8 +80,39 @@ struct PlaylistDraftItem: Identifiable {
     }
 }
 
+// Keep the identity of later rows when an earlier item is removed, including repeated tracks.
+struct PlaylistRowIndex: Identifiable {
+    struct ID: Hashable {
+        let key: String
+        let occurrence: Int
+    }
+
+    let id: ID
+    let index: Int
+
+    static func rows<Item>(_ items: [Item], by key: KeyPath<Item, String>) -> [Self] {
+        var counts: [String: Int] = [:]
+        return items.enumerated().map { index, item in
+            let value = item[keyPath: key]
+            let occurrence = counts[value, default: 0]
+            counts[value] = occurrence + 1
+            return Self(id: ID(key: value, occurrence: occurrence), index: index)
+        }
+    }
+}
+
 enum PlaylistDeleteSwipe {
     static let width: CGFloat = 82
+
+    static func distance(wasOpen: Bool, translation: CGFloat, rowWidth: CGFloat) -> CGFloat {
+        min(max(0, rowWidth), max(0, (wasOpen ? width : 0) - translation))
+    }
+
+    static func commits(wasOpen: Bool, translation: CGFloat, rowWidth: CGFloat) -> Bool {
+        guard rowWidth > width, translation < 0 else { return false }
+        let drag = distance(wasOpen: wasOpen, translation: translation, rowWidth: rowWidth)
+        return drag >= max(width + 32, rowWidth * 0.62)
+    }
 
     static func opens(wasOpen: Bool, translation: CGFloat, projected: CGFloat) -> Bool {
         let movement = translation < 0 ? min(translation, projected) : max(translation, projected)

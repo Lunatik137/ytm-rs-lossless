@@ -732,7 +732,7 @@ final class SpotifyEngine {
         )
     }
 
-    func home() async throws -> SpotifyHomeResponse {
+    func home(firstPage: (@MainActor (SpotifyHomeResponse) -> Void)? = nil) async throws -> SpotifyHomeResponse {
         _ = try await ensureSession()
         async let recentlyPlayed = homeRecentlyPlayed()
         let homeJson = try? await homePayload(facet: "")
@@ -805,9 +805,11 @@ final class SpotifyEngine {
         }
 
         if shelves.isEmpty && recTracks.isEmpty {
-            let top = try? await search("Today's Top Hits")
-            let chill = try? await search("Chill Pop Hits")
-            let vpop = try? await search("V-Pop Trending")
+            try Task.checkCancellation()
+            async let topHits = try? search("Today's Top Hits")
+            async let chillHits = try? search("Chill Pop Hits")
+            async let trending = try? search("V-Pop Trending")
+            let (top, chill, vpop) = await (topHits, chillHits, trending)
             if let top = top {
                 recTracks.append(contentsOf: top.tracks.prefix(10))
                 if !top.playlists.isEmpty { shelves.append(ShelfItem(title: "Playlist thịnh hành", cards: Array(top.playlists.prefix(8)))) }
@@ -829,12 +831,14 @@ final class SpotifyEngine {
 
         var seen = Set<String>()
         let uniqRec = recTracks.filter { seen.insert($0.id).inserted }.prefix(12)
-        return SpotifyHomeResponse(
+        var page = SpotifyHomeResponse(
             greeting: greeting.isEmpty ? fallbackGreeting : greeting,
             recommendedTracks: Array(uniqRec),
-            recentlyPlayed: await recentlyPlayed,
             shelves: Self.mergeHomeShelves(shelves)
         )
+        if !page.shelves.isEmpty || !page.recommendedTracks.isEmpty { await firstPage?(page) }
+        page.recentlyPlayed = await recentlyPlayed
+        return page
     }
 
     private func homeRecentlyPlayed() async -> [TrackItem] {
@@ -1084,23 +1088,32 @@ final class SpotifyEngine {
         return (SearchResponse(query: q, tracks: tracks, albums: albums, artists: artists, playlists: playlists, podcasts: SpotifyPodcastMatches.parse(v)), [])
     }
 
-    func podcastDiscovery(reusing cached: SpotifyPodcastFeed? = nil, previous: SpotifyPodcastFeed? = nil) async throws
+    var podcastCacheScope: String? {
+        guard let spDc, !spDc.isEmpty else { return nil }
+        return Data(SHA256.hash(data: Data(spDc.utf8))).base64EncodedString()
+    }
+
+    func podcastDiscovery(reusing cached: SpotifyPodcastFeed? = nil, previous: SpotifyPodcastFeed? = nil,
+                          onHome: @MainActor @Sendable (SpotifyPodcastFeed) -> Void) async throws
         -> (feed: SpotifyPodcastFeed, publicFeed: SpotifyPodcastFeed?) {
         let publicClient = SpotifyPublicPodcasts(session: http)
         async let publicFeed: SpotifyPodcastFeed? = cached == nil ? (try? await publicClient.discovery()) : nil
         var home: SpotifyPodcastFeed?
-        if isSignedIn, let response = try? await homePayload(facet: "podcasts-chip") {
-            home = try? SpotifyPodcastPayload.home(response)
+        if isSignedIn {
+            let response = try await homePayload(facet: "podcasts-chip")
+            let recommendations = try SpotifyPodcastPayload.home(response)
+            try Task.checkCancellation()
+            guard !recommendations.episodes.isEmpty else { throw URLError(.resourceUnavailable) }
+            // Publish before waiting for charts or individual preview requests.
+            await onHome(recommendations)
+            home = recommendations
         }
         let fetched = await publicFeed
         let publicResult = fetched ?? cached
         try Task.checkCancellation()
-        if previous?.fromHome == true, home?.episodes.isEmpty != false {
-            throw URLError(.resourceUnavailable)
-        }
-        if var home, !home.episodes.isEmpty {
+        if var home {
             let publicEpisodes = publicResult?.episodes ?? []
-            let byID = Dictionary(uniqueKeysWithValues: publicEpisodes.map { ($0.id, $0) })
+            let byID = Dictionary(publicEpisodes.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
             let reusable = cached == nil ? [] : (previous?.episodes ?? [])
             let prior = Dictionary(reusable.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
             let episodes = home.episodes
@@ -1134,7 +1147,6 @@ final class SpotifyEngine {
             return (home, fetched)
         }
         if let publicResult { return (publicResult, fetched) }
-        if let home, !home.shows.isEmpty { return (home, nil) }
         try Task.checkCancellation()
         do {
             let response = try await podcastSearch("podcast", types: "show,episode", offset: 0)

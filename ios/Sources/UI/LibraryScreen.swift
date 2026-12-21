@@ -101,7 +101,7 @@ struct LibraryScreen: View {
             }
 
             if showingPodcasts {
-                SpotifyPodcastScreen(store: store, podcasts: store.spotifyPodcasts, inLibrary: true)
+                SpotifyPodcastScreen(store: store, podcasts: store.spotifyPodcasts, inLibrary: true, libraryGrid: gridLayout)
             } else if isSearchPage && term.isEmpty {
                 empty(showingDownloads ? "Tìm bài hát đã tải" : "Tìm playlist, nghệ sĩ hoặc bài hát đã lưu")
                     .multilineTextAlignment(.center)
@@ -363,8 +363,8 @@ struct LibraryScreen: View {
                 .padding(.vertical, 4)
             }
 
-            if filter != .podcasts {
-                HStack {
+            HStack {
+                if filter != .podcasts {
                     Button {
                         panel = .sorting
                     } label: {
@@ -376,21 +376,19 @@ struct LibraryScreen: View {
                     }
                     .accessibilityLabel("Sắp xếp theo")
                     .accessibilityValue(sortOrder.title)
-
-                    Spacer()
-
-                    Button {
-                        gridLayout.toggle()
-                    } label: {
-                        Image(systemName: gridLayout ? "list.bullet" : "square.grid.2x2")
-                            .font(.body.weight(.semibold))
-                            .frame(width: 44, height: 44)
-                            .playerGlass(cornerRadius: 16, interactive: true)
-                    }
-                    .accessibilityLabel(gridLayout ? "Chuyển sang danh sách" : "Chuyển sang lưới")
                 }
-                .padding(.horizontal, 16)
+                Spacer()
+                Button {
+                    gridLayout.toggle()
+                } label: {
+                    Image(systemName: gridLayout ? "list.bullet" : "square.grid.2x2")
+                        .font(.body.weight(.semibold))
+                        .frame(width: 44, height: 44)
+                        .playerGlass(cornerRadius: 16, interactive: true)
+                }
+                .accessibilityLabel(gridLayout ? "Chuyển sang danh sách" : "Chuyển sang lưới")
             }
+            .padding(.horizontal, 16)
         }
         .buttonStyle(.plain)
     }
@@ -543,7 +541,7 @@ struct LibraryScreen: View {
 
         if !isSearchPage && filter == nil && store.platform == .SPOTIFY {
             librarySectionTitle(Filter.podcasts.title)
-            LibraryFollowedPodcasts(podcasts: store.spotifyPodcasts, open: store.openPodcastShow) {
+            LibraryFollowedPodcasts(podcasts: store.spotifyPodcasts, grid: gridLayout, open: store.openPodcastShow) {
                 choosingPodcasts = true
             }
                 .padding(.horizontal, 16)
@@ -874,7 +872,9 @@ struct LibraryTrackRows: View {
 
     var body: some View {
         let downloadedKeys = Set(store.downloadedTracks.map(\.libraryKey))
-        ForEach(Array(tracks.enumerated()), id: \.offset) { index, track in
+        ForEach(PlaylistRowIndex.rows(tracks, by: \.libraryKey)) { row in
+            let index = row.index
+            let track = tracks[index]
             let downloaded = downloadedKeys.contains(track.libraryKey)
             TrackRowView(
                 track: track,
@@ -909,6 +909,7 @@ struct LibraryTrackRows: View {
 
 private struct LibraryFollowedPodcasts: View {
     @ObservedObject var podcasts: SpotifyPodcastStore
+    let grid: Bool
     let open: (SpotifyPodcastShow) -> Void
     let add: () -> Void
     @Environment(\.mainTabVisible) private var visible
@@ -917,7 +918,7 @@ private struct LibraryFollowedPodcasts: View {
         VStack(alignment: .leading, spacing: 8) {
             if podcasts.signedIn {
                 if let shows = podcasts.followed, !shows.isEmpty {
-                    PodcastShowShelf(shows: shows, followedIDs: Set(shows.map(\.id)), open: open)
+                    LibraryPodcastShows(shows: shows, grid: grid, open: open)
                 } else if podcasts.followingFailed {
                     ErrorBannerView(message: "Chưa tải được podcast đang theo dõi.") {
                         Task { await podcasts.refreshFollowing() }

@@ -43,6 +43,30 @@ final class SpotifyPodcastCacheTests: XCTestCase {
         XCTAssertEqual(attempts, 2)
     }
 
+    func testPersonalFeedRestoresOnlyForMatchingSessionAndSurvivesPublicRefresh() throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let file = folder.appendingPathComponent("Discovery.json")
+        let cache = SpotifyPodcastCache(file: file)
+        let episode = SpotifyPodcastEpisode(id: "personal", title: "Personal", description: "",
+                                            artwork: nil, durationMs: 500, releaseDate: "", explicit: false, show: nil)
+        let home = SpotifyPodcastFeed(episodes: [episode], fromHome: true)
+        let charts = SpotifyPodcastFeed(shows: [SpotifyPodcastShow(id: "public", title: "Public", publisher: "", artwork: nil)])
+        cache.write(.init(feed: charts, fetchedAt: .now))
+        XCTAssertNil(cache.personalizedFeed(for: "first"))
+        cache.savePersonalized(home, for: "first")
+        cache.savePersonalized(charts, for: "first")
+        cache.savePersonalized(SpotifyPodcastFeed(fromHome: true), for: "first")
+
+        let restored = SpotifyPodcastCache(file: file)
+        XCTAssertEqual(restored.personalizedFeed(for: "first"), home)
+        XCTAssertNil(restored.personalizedFeed(for: "second"))
+        XCTAssertEqual(restored.read()?.feed, charts)
+        restored.clearPersonalized()
+        XCTAssertNil(restored.personalizedFeed(for: "first"))
+        XCTAssertEqual(restored.read()?.feed, charts)
+    }
+
     func testCacheKeepsPublicEpisodesWhenRefreshOnlyHasShows() throws {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: folder) }

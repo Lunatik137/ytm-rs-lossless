@@ -74,6 +74,7 @@ struct PlaylistDetailPage<Artwork: View, Controls: View, Content: View>: View {
                     content()
                         .environment(\.playlistSwipeRow, $revealedRow)
                 }
+                .animation(reduceMotion ? nil : .easeOut(duration: 0.2), value: tracks.count + episodesCount)
                 .padding(.top, 8)
                 .padding(.bottom, 20)
                 .frame(maxWidth: 760)
@@ -263,6 +264,7 @@ struct PlaylistItemsEditor: View {
     let separateEpisodes: Bool
     let save: ([PlaylistDraftItem]) async throws -> Void
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var items: [PlaylistDraftItem]
     @State private var selecting = false
     @State private var revealedRow: UUID?
@@ -314,6 +316,7 @@ struct PlaylistItemsEditor: View {
                 }
             }
             .environment(\.playlistSwipeRow, $revealedRow)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.2), value: items.count)
             .listStyle(.plain)
             .scrollContentBackground(.hidden)
             .environment(\.editMode, .constant(selecting ? .inactive : .active))
@@ -366,7 +369,9 @@ struct PlaylistItemsEditor: View {
                 Button {
                     if selecting { toggle(item.id) }
                     else if let track = item.track { store.playTrack(track) }
-                    else if let episode = item.episode { store.playPodcast(episode) }
+                    else if let episode = item.episode {
+                        store.playPodcast(episode, playlist: items.compactMap(\.episode))
+                    }
                 } label: {
                     HStack(spacing: 12) {
                         AsyncArtworkView(urlString: item.track?.artworkURL ?? item.episode?.artwork, cornerRadius: 4)
@@ -438,6 +443,7 @@ private struct PlaylistDeleteRow: ViewModifier {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var id = UUID()
     @State private var translation: CGFloat = 0
+    @State private var rowWidth: CGFloat = 0
 
     private var open: Bool { revealed.wrappedValue == id }
 
@@ -451,7 +457,8 @@ private struct PlaylistDeleteRow: ViewModifier {
 
     func body(content: Content) -> some View {
         let width = PlaylistDeleteSwipe.width
-        let distance = min(width, max(0, (open ? width : 0) - translation))
+        let distance = PlaylistDeleteSwipe.distance(wasOpen: open, translation: translation, rowWidth: rowWidth)
+        let armed = PlaylistDeleteSwipe.commits(wasOpen: open, translation: translation, rowWidth: rowWidth)
         return content
             .overlay {
                 if open { Color.clear.contentShape(Rectangle()).onTapGesture { settle(false) } }
@@ -462,26 +469,41 @@ private struct PlaylistDeleteRow: ViewModifier {
                     settle(false)
                     remove()
                 } label: {
-                    VStack(spacing: 4) {
-                        Image(systemName: "trash")
-                        Text("Xóa").font(.caption.bold())
-                    }
-                    .foregroundStyle(.white)
-                    .frame(width: width).frame(maxHeight: .infinity)
-                    .background(Color.red, in: RoundedRectangle(cornerRadius: 12))
+                    Image(systemName: "trash.fill")
+                        .font(.title3)
+                        .foregroundStyle(.white)
+                        .frame(width: width)
+                        .frame(width: distance, alignment: armed ? .leading : .trailing)
+                        .frame(maxHeight: .infinity)
+                        .background(Color.red)
+                        .clipped()
+                        .contentShape(Rectangle())
                 }
+                .accessibilityLabel("Xóa khỏi danh sách phát")
                 .buttonStyle(.plain)
-                .offset(x: width - distance)
                 .allowsHitTesting(open)
                 .accessibilityHidden(!open)
             }
             .clipped()
+            .background {
+                GeometryReader { bounds in
+                    Color.clear
+                        .onAppear { rowWidth = bounds.size.width }
+                        .onChange(of: bounds.size.width) { rowWidth = $0 }
+                }
+            }
             .modifier(PlayerPagePan(excludesPoint: { _ in false }, changed: { x in
                 if !open && revealed.wrappedValue != nil { revealed.wrappedValue = nil }
                 translation = x
             }, ended: { x, projected in
-                settle(PlaylistDeleteSwipe.opens(wasOpen: open, translation: x, projected: projected))
+                if PlaylistDeleteSwipe.commits(wasOpen: open, translation: x, rowWidth: rowWidth) {
+                    settle(false)
+                    remove()
+                } else {
+                    settle(PlaylistDeleteSwipe.opens(wasOpen: open, translation: x, projected: projected))
+                }
             }, cancelled: { settle(open) }))
+            .transition(.asymmetric(insertion: .identity, removal: .move(edge: .leading).combined(with: .opacity)))
             .accessibilityAction(named: Text("Xóa khỏi danh sách phát"), remove)
             .onDisappear { if open { revealed.wrappedValue = nil } }
     }

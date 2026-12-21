@@ -30,6 +30,31 @@ struct SpotifyPodcastCache {
 
     let file: URL
 
+    private struct PersonalSnapshot: Codable {
+        let scope: String
+        let feed: SpotifyPodcastFeed
+    }
+
+    private var personalFile: URL { file.appendingPathExtension("personal") }
+
+    func personalizedFeed(for scope: String) -> SpotifyPodcastFeed? {
+        guard !scope.isEmpty, let data = try? Data(contentsOf: personalFile),
+              let saved = try? JSONDecoder().decode(PersonalSnapshot.self, from: data),
+              saved.scope == scope, saved.feed.fromHome, !saved.feed.episodes.isEmpty else { return nil }
+        return saved.feed
+    }
+
+    func savePersonalized(_ feed: SpotifyPodcastFeed, for scope: String) {
+        guard !scope.isEmpty, feed.fromHome, !feed.episodes.isEmpty,
+              let data = try? JSONEncoder().encode(PersonalSnapshot(scope: scope, feed: feed)) else { return }
+        try? FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try? data.write(to: personalFile, options: .atomic)
+    }
+
+    func clearPersonalized() {
+        try? FileManager.default.removeItem(at: personalFile)
+    }
+
     func read() -> Snapshot? {
         guard let data = try? Data(contentsOf: file),
               let snapshot = try? JSONDecoder().decode(Snapshot.self, from: data),

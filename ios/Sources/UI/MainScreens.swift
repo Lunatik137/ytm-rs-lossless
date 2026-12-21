@@ -255,7 +255,7 @@ struct HomeScreen: View {
             .padding(.bottom, 12)
         }
         .refreshable {
-            await store.refreshAll().value
+            await store.refreshHomePage()
         }
     }
 
@@ -1059,7 +1059,8 @@ struct CollectionDetailView: View {
             }
             if let episodes = detail.playlistEpisodes, !episodes.isEmpty {
                 LazyVStack(spacing: 18) {
-                    ForEach(Array(episodes.enumerated()), id: \.offset) { _, episode in
+                    ForEach(PlaylistRowIndex.rows(episodes, by: \.id)) { row in
+                        let episode = episodes[row.index]
                         Group {
                             if episode.hasVideo {
                                 SpotifyPodcastVideoCard(store: store, podcasts: store.spotifyPodcasts,
@@ -1068,7 +1069,7 @@ struct CollectionDetailView: View {
                                 SpotifyPodcastEpisodeCard(store: store, podcasts: store.spotifyPodcasts, episode: episode,
                                                           onPreview: { store.playPodcast(episode, playlist: episodes) },
                                                           onShow: episode.show.map { show in { store.openPodcastShow(show) } },
-                                                          onDetails: { store.openPodcastEpisode(episode) })
+                                                          onDetails: { store.openPodcastEpisode(episode, playlist: episodes) })
                             }
                         }
                         .playlistDeleteSwipe(enabled: canManagePlaylist && !writingPlaylist) {

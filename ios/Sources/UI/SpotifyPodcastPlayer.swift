@@ -49,6 +49,8 @@ private struct PodcastEpisodePlayback: View {
     private func togglePlayback() {
         if store.pendingPodcastResume != nil {
             store.pendingPodcastResume = nil
+        } else if controls.videoFailed {
+            controls.retryVideo()
         } else {
             controls.setPlaying(progress?.paused ?? true)
         }
@@ -65,6 +67,7 @@ private struct PodcastEpisodePlayback: View {
                                          previewURL: nil, showsVideo: showsVideo)
             },
             onNext: onNext, hasEmbeddedPlayer: true,
+            enterPiP: { controls.requestPictureInPicture(manual: true) },
             transcriptPosition: {
                 progress?.estimatedPosition(after: Date.now.timeIntervalSince(reportedAt)) ?? 0
             },
@@ -72,7 +75,7 @@ private struct PodcastEpisodePlayback: View {
                 PodcastPlaybackSnapshot(position: Double(progress?.positionMs ?? 0) / 1_000,
                                         duration: Double(progress?.durationMs ?? episode.durationMs) / 1_000,
                                         playing: progress?.paused == false,
-                                        ready: store.pendingPodcastResume != nil || controls.readyVideoMode == showsVideo)
+                                        ready: store.pendingPodcastResume != nil || controls.videoFailed || controls.readyVideoMode == showsVideo)
             },
             togglePlayback: togglePlayback,
             seek: seekPlayback
@@ -81,13 +84,12 @@ private struct PodcastEpisodePlayback: View {
             ZStack {
                 if store.pendingPodcastResume != nil {
                     AsyncArtworkView(urlString: episode.videoArtwork ?? episode.artwork, cornerRadius: 0, fallbackIcon: "mic")
-                    if showsVideo && !store.podcastMinimized { PodcastPausedVideoOverlay(resume: togglePlayback) }
                 } else {
                     SpotifyPodcastEmbed(episode: episode, preferVideo: showsVideo,
                                         playingAllowed: !shortsVisible && store.podcastShorts == nil,
                                         startPositionMs: start, allowsPictureInPicture: showsVideo,
                                         automaticPictureInPicture: showsVideo, backgroundAudioEnabled: !showsVideo,
-                                        muted: showsVideo && muted, compact: store.podcastMinimized, controls: controls) { update in
+                                        muted: showsVideo && muted, controls: controls) { update in
                         guard store.podcastPlaybackEpisode?.id == episode.id else { return }
                         if !showsVideo, scenePhase == .background, !shortsVisible, store.podcastShorts == nil,
                            controls.backgroundAudio.shouldResume(update, at: ProcessInfo.processInfo.systemUptime) {
@@ -115,21 +117,19 @@ private struct PodcastEpisodePlayback: View {
                     .opacity(!showsVideo || controls.readyVideoMode == true ? 1 : 0)
                 }
 
-                if !store.podcastMinimized && showsVideo && controls.readyVideoMode == true && progress?.showsPausedVideo == true {
-                    PodcastPausedVideoOverlay { controls.setPlaying(true) }
-                }
-
                 if store.pendingPodcastResume == nil && showsVideo && controls.readyVideoMode != true {
                     ZStack {
                         if let art = episode.videoArtwork ?? episode.artwork {
                             AsyncArtworkView(urlString: art, cornerRadius: 0, fallbackIcon: "video")
-                                .opacity(0.35)
                         } else {
                             Color.black
                         }
-                        ProgressView()
-                            .tint(.white)
-                            .accessibilityLabel("Đang tải video")
+                        if controls.videoFailed {
+                            Label("Chạm để thử lại", systemImage: "arrow.clockwise")
+                                .padding(10).background(.black.opacity(0.7), in: Capsule())
+                        } else {
+                            ProgressView().tint(.white).accessibilityLabel("Đang tải video")
+                        }
                     }
                     .allowsHitTesting(false)
                 }
@@ -157,11 +157,16 @@ private struct PodcastEpisodePlayback: View {
                 controls.backgroundAudio.cancel()
             }
         }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.willResignActiveNotification)) { _ in
+            guard showsVideo, store.podcastShorts == nil, store.pendingPodcastResume == nil,
+                  store.podcastPlaybackEpisode?.id == episode.id, progress?.canStartAutomaticPiP != false else { return }
+            controls.requestPictureInPicture()
+        }
         .onChange(of: scenePhase) { phase in
             // WebKit may suspend the embed before the background phase arrives.
-            if phase != .active, showsVideo, store.podcastShorts == nil,
+            if phase != .active, showsVideo, progress?.canStartAutomaticPiP != false, store.podcastShorts == nil,
                store.pendingPodcastResume == nil, store.podcastPlaybackEpisode?.id == episode.id {
-                controls.requestBackgroundVideo()
+                controls.requestPictureInPicture()
             }
             let now = ProcessInfo.processInfo.systemUptime
             if phase == .active || showsVideo || store.podcastShorts != nil {
@@ -194,28 +199,6 @@ private struct PodcastEpisodePlayback: View {
     }
 }
 
-struct PodcastPausedVideoOverlay: View {
-    let resume: () -> Void
-
-    var body: some View {
-        ZStack {
-            Color.black.opacity(0.42).allowsHitTesting(false)
-            Button(action: resume) {
-                Image(systemName: "play.fill")
-                    .font(.system(size: 26, weight: .bold))
-                    .foregroundStyle(.black)
-                    .offset(x: 2)
-                    .frame(width: 64, height: 64)
-                    .background(.white, in: Circle())
-                    .shadow(color: .black.opacity(0.3), radius: 8, y: 3)
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Phát tiếp video")
-        }
-        .transition(.identity)
-    }
-}
-
 private enum PodcastPlaybackTab: String, CaseIterable {
     case player = "TRÌNH PHÁT"
     case next = "TIẾP THEO"
@@ -232,6 +215,7 @@ struct PodcastPlaybackLayout<Media: View, Transport: View>: View {
     let clipSource: () -> PodcastClipSource
     let onNext: (SpotifyPodcastEpisode) -> Void
     var hasEmbeddedPlayer = false
+    var enterPiP: (() -> Void)?
     var transcriptPosition: (() -> Double)?
     var transcriptPreview: URL?
     var caption = ""
@@ -261,6 +245,13 @@ struct PodcastPlaybackLayout<Media: View, Transport: View>: View {
     @State private var showCompactPlayer = false
     @State private var showEmbedControls = false
     @State private var videoFullscreen = false
+    @State private var subtitlesEnabled = false
+    @State private var subtitleCues: [PodcastPreviewCue] = []
+    @State private var subtitleNotice = ""
+    @State private var toolsVisible = false
+    @State private var interaction = 0
+    @State private var feedback: String?
+    private var voiceOver: Bool { UIAccessibility.isVoiceOverRunning }
     @StateObject private var transcript = PodcastPlaybackTranscript()
     @StateObject private var remote = PodcastRemoteSession()
 
@@ -530,6 +521,10 @@ struct PodcastPlaybackLayout<Media: View, Transport: View>: View {
                                 podcasts: store.spotifyPodcasts, episode: episode, transcript: transcript,
                                 caption: caption, cardColor: cardColor, canGenerateTranscript: transcriptPreview != nil,
                                 onSave: { choosingPlaylist = true }, onTranscript: { selectTab(.transcript) },
+                                onShow: { show in
+                                    store.podcastMinimized = true
+                                    store.openPodcastShow(show)
+                                },
                                 onShorts: { selection in
                                     if playback().playing { togglePlayback() }
                                     relatedShorts = selection
@@ -583,8 +578,8 @@ struct PodcastPlaybackLayout<Media: View, Transport: View>: View {
             media(relatedShorts != nil)
                 .frame(width: minimized ? 400 : nil, height: minimized ? (showCover ? 400 : 224) : nil)
                 .scaleEffect(minimized ? (showCover ? 0.115 : 0.205) : 1)
-                .allowsHitTesting(!showCover || showEmbedControls)
-                .accessibilityHidden(showCover && !showEmbedControls)
+                .allowsHitTesting(showCover && showEmbedControls)
+                .accessibilityHidden(!showCover || !showEmbedControls)
             if showCover && (!showEmbedControls || minimized) {
                 AsyncArtworkView(urlString: coverURL,
                                  cornerRadius: minimized ? 8 : 17, fallbackIcon: "headphones", fallbackURLString: episode.artwork)
@@ -602,39 +597,136 @@ struct PodcastPlaybackLayout<Media: View, Transport: View>: View {
                 .accessibilityLabel(showEmbedControls ? "Hiện ảnh bìa" : "Mở điều khiển Spotify")
                 .padding(10)
             } else if !minimized && !showCover {
-                HStack(spacing: 4) {
-                    Button { muted.toggle() } label: {
-                        videoIcon(muted ? "speaker.slash.fill" : "speaker.wave.2.fill")
-                    }
-                    .accessibilityLabel(muted ? "Bật tiếng video" : "Tắt tiếng video")
-                    Button {
-                        withAnimation(.easeInOut(duration: 0.22)) {
-                            videoFullscreen.toggle()
-                        }
-                    } label: {
-                        videoIcon(videoFullscreen
-                                  ? "arrow.down.right.and.arrow.up.left"
-                                  : "arrow.up.left.and.arrow.down.right")
-                    }
-                    .accessibilityLabel(videoFullscreen ? "Thu nhỏ video" : "Phóng to video")
-                }
-                .padding(.trailing, 8)
-                .padding(.bottom, videoFullscreen ? 24 : 6)
-            }
-        }
-        .background {
-            if !showCover && !minimized && hasEmbeddedPlayer {
-                GeometryReader { proxy in
-                    let frame = proxy.frame(in: .global)
-                    Color.clear.preference(key: PodcastSwipeExclusions.self,
-                                           value: .init(videoControls: CGRect(x: frame.minX, y: frame.maxY - 64,
-                                                                              width: frame.width, height: 64)))
-                }
+                videoOverlay
             }
         }
         .clipShape(RoundedRectangle(cornerRadius: showCover ? (minimized ? 8 : 17) : 0))
         .padding(.horizontal, showCover ? (minimized ? 0 : 20) : 0)
         .padding(.top, showCover ? (minimized ? 0 : 16) : 0)
+    }
+
+    private var videoFade: Animation? {
+        reduceMotion ? nil : .easeInOut(duration: 0.2)
+    }
+
+    private func revealTools() {
+        withAnimation(videoFade) { toolsVisible = true }
+        interaction &+= 1
+    }
+
+    private var videoOverlay: some View {
+        let visible = toolsVisible || voiceOver
+        return ZStack {
+            if toolsVisible {
+                Color.black.opacity(0.14)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+                    .transition(.opacity)
+            }
+            Button {
+                let state = playback()
+                revealTools()
+                guard state.shouldToggleOnVideoTap(controlsVisible: visible) else { return }
+                feedback = state.playing ? "pause.fill" : "play.fill"
+                togglePlayback()
+            } label: {
+                Color.clear.contentShape(Rectangle())
+            }
+            .accessibilityLabel(playback().playing ? (visible ? "Tạm dừng video" : "Hiện điều khiển video") : "Phát video")
+
+            if let feedback {
+                Image(systemName: feedback)
+                    .font(.title.bold()).foregroundStyle(.white)
+                    .shadow(radius: 4).allowsHitTesting(false).accessibilityHidden(true)
+                    .transition(.opacity)
+            }
+
+            if subtitlesEnabled {
+                VStack {
+                    Spacer()
+                    if !subtitleNotice.isEmpty {
+                        PodcastCaptionOverlay(text: subtitleNotice)
+                    } else if hasEmbeddedPlayer {
+                        TimelineView(.periodic(from: .now, by: 0.15)) { _ in
+                            let position = transcriptPosition?() ?? playback().position
+                            PodcastCaptionOverlay(text: PodcastPreviewCue.text(at: position, in: subtitleCues))
+                        }
+                    } else {
+                        PodcastCaptionOverlay(text: caption)
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.bottom, visible ? 54 : 10)
+                .allowsHitTesting(false)
+            }
+
+            if visible {
+                VStack {
+                    HStack(spacing: 4) {
+                        Spacer()
+                        Button {
+                            revealTools()
+                            subtitlesEnabled.toggle()
+                        } label: {
+                            videoIcon(subtitlesEnabled ? "captions.bubble.fill" : "captions.bubble")
+                        }
+                        .accessibilityLabel(subtitlesEnabled ? "Tắt phụ đề" : "Bật phụ đề")
+                        if let enterPiP, AVPictureInPictureController.isPictureInPictureSupported() {
+                            Button { revealTools(); enterPiP() } label: { videoIcon("pip.enter") }
+                                .accessibilityLabel("Hình trong hình")
+                        }
+                    }
+                    Spacer()
+                    HStack(spacing: 4) {
+                        Spacer()
+                        Button { revealTools(); muted.toggle() } label: {
+                            videoIcon(muted ? "speaker.slash.fill" : "speaker.wave.2.fill")
+                        }
+                        .accessibilityLabel(muted ? "Bật tiếng video" : "Tắt tiếng video")
+                        Button {
+                            revealTools()
+                            withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.22)) { videoFullscreen.toggle() }
+                        } label: {
+                            videoIcon(videoFullscreen ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
+                        }
+                        .accessibilityLabel(videoFullscreen ? "Thu nhỏ video" : "Phóng to video")
+                    }
+                }
+                .padding(.trailing, 8)
+                .padding(.top, 6)
+                .padding(.bottom, videoFullscreen ? 24 : 6)
+                .transition(.opacity)
+            }
+        }
+        .onDisappear {
+            toolsVisible = false
+            feedback = nil
+        }
+        .task(id: interaction) {
+            guard toolsVisible else { return }
+            do { try await Task.sleep(for: .seconds(3)) } catch { return }
+            withAnimation(videoFade) { toolsVisible = false }
+        }
+        .task(id: feedback) {
+            guard feedback != nil else { return }
+            do { try await Task.sleep(for: .milliseconds(450)) } catch { return }
+            feedback = nil
+        }
+        .task(id: subtitlesEnabled) {
+            subtitleNotice = ""
+            guard subtitlesEnabled, hasEmbeddedPlayer, subtitleCues.isEmpty else { return }
+            subtitleNotice = "Đang tải phụ đề…"
+            let cues = await store.spotifyPodcasts.spotifySubtitles(for: episode)
+            guard !Task.isCancelled else { return }
+            subtitleCues = cues
+            subtitleNotice = ""
+            if cues.isEmpty {
+                subtitleNotice = store.spotifyPodcasts.signedIn
+                    ? "Không tải được phụ đề cho tập này" : "Đăng nhập Spotify để xem phụ đề"
+                do { try await Task.sleep(for: .seconds(2)) } catch { return }
+                subtitlesEnabled = false
+            }
+        }
     }
 
     private func videoIcon(_ symbol: String) -> some View {
@@ -914,10 +1006,9 @@ struct PodcastSwipeExclusions: PreferenceKey {
     struct Frames: Equatable {
         var scrubber = CGRect.null
         var shelf = CGRect.null
-        var videoControls = CGRect.null
 
         func contains(_ point: CGPoint) -> Bool {
-            scrubber.contains(point) || shelf.contains(point) || videoControls.contains(point)
+            scrubber.contains(point) || shelf.contains(point)
         }
     }
     static let defaultValue = Frames()
@@ -925,7 +1016,6 @@ struct PodcastSwipeExclusions: PreferenceKey {
         let next = nextValue()
         value.scrubber = value.scrubber.union(next.scrubber)
         value.shelf = value.shelf.union(next.shelf)
-        value.videoControls = value.videoControls.union(next.videoControls)
     }
 }
 
@@ -1064,29 +1154,4 @@ private struct PodcastRoutePicker: UIViewRepresentable {
     }
 
     func updateUIView(_ uiView: AVRoutePickerView, context: Context) {}
-}
-
-struct PodcastCommentsCard: View {
-    let episode: SpotifyPodcastEpisode
-    let cardColor: Color
-
-    var body: some View {
-        Link(destination: episode.url) {
-            HStack(spacing: 12) {
-                Image(systemName: "bubble.left.and.bubble.right")
-                    .font(.body.weight(.medium))
-                    .foregroundStyle(.white)
-                VStack(alignment: .leading, spacing: 5) {
-                    Text("Bình luận").font(.headline)
-                    Text("Xem, thả cảm xúc và phản hồi trên Spotify")
-                        .font(.subheadline).foregroundStyle(.secondary)
-                }
-                Spacer(minLength: 0)
-                Image(systemName: "arrow.up.right").font(.subheadline).foregroundStyle(.white)
-            }
-            .padding(16)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(cardColor, in: RoundedRectangle(cornerRadius: 18))
-        }
-    }
 }

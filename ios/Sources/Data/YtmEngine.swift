@@ -80,7 +80,8 @@ final class YtmEngine {
         self.session = session
     }
 
-    func home(mood: String = "Tất cả", previous: [ShelfItem] = []) async throws -> YtmHomeResponse {
+    func home(mood: String = "Tất cả", previous: [ShelfItem] = [],
+              firstPage: (@MainActor (YtmHomeResponse) -> Void)? = nil) async throws -> YtmHomeResponse {
         let account = cookie
         let body = ["browseId": "FEmusic_home"]
         var page = try await callWebRemix("browse", body: body, forAccount: account, homePage: true)
@@ -98,6 +99,9 @@ final class YtmEngine {
         collectShelves(page, into: &shelves)
         var seen = Set<String>()
         var partial = false
+        if let firstPage, !shelves.isEmpty, YtmHomeFeed.continuation(page) != nil {
+            await firstPage(homeResponse(shelves, previous: previous, partial: true))
+        }
         // Bound the number of round trips and keep usable pages on partial failure.
         for _ in 0..<3 {
             guard let cursor = YtmHomeFeed.continuation(page), !cursor.isEmpty,
@@ -118,6 +122,10 @@ final class YtmEngine {
                 NSLocalizedDescriptionKey: "Chưa tải được đề xuất từ YouTube Music. Hãy thử lại."
             ])
         }
+        return homeResponse(shelves, previous: previous, partial: partial)
+    }
+
+    private func homeResponse(_ shelves: [ShelfItem], previous: [ShelfItem], partial: Bool) -> YtmHomeResponse {
         let merged = YtmHomeFeed.merge(shelves, previous: previous, partial: partial)
         let picks = merged.first { $0.title == "Phát nhanh" }?.tracks ?? []
         let tracks = picks.isEmpty ? merged.flatMap(\.tracks) : picks

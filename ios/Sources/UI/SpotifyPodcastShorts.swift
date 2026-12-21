@@ -1,4 +1,5 @@
 import AVFoundation
+import AVKit
 import Combine
 import SwiftUI
 import UIKit
@@ -284,11 +285,6 @@ struct SpotifyPodcastShorts: View {
             }
 
             VStack(spacing: 2) {
-                Link(destination: episode.url) {
-                    Image(systemName: "bubble.left").frame(width: 44, height: 44)
-                }
-                .accessibilityLabel("Xem bình luận")
-
                 ShareLink(item: episode.url) {
                     Image(systemName: "square.and.arrow.up").frame(width: 44, height: 44)
                 }
@@ -618,6 +614,9 @@ private struct PodcastShortVideo: View {
     @State private var paused = false
     @State private var finished = false
     @State private var playbackPermitted = false
+    @State private var interaction = 0
+    @State private var showPiP = true
+    @State private var feedback: String?
 
     var body: some View {
         Color.black
@@ -628,17 +627,6 @@ private struct PodcastShortVideo: View {
                     .onReceive(item.publisher(for: \.status).receive(on: DispatchQueue.main)) { status in
                         if status == .failed, self.item === item { fallbackToEmbedOrFail() }
                     }
-                Button { togglePlayback() } label: {
-                    Color.clear.overlay {
-                        if paused || finished {
-                            Image(systemName: finished ? "arrow.counterclockwise" : "play.fill")
-                                .font(.title2).frame(width: 52, height: 52)
-                                .background(.black.opacity(0.7), in: Circle())
-                        }
-                    }
-                    .contentShape(Rectangle())
-                }
-                .accessibilityLabel(finished ? "Phát lại video" : paused ? "Phát video" : "Tạm dừng video")
             } else if useVideoEmbed {
                 ZStack {
                     SpotifyPodcastEmbed(episode: episode, preferVideo: true,
@@ -649,14 +637,20 @@ private struct PodcastShortVideo: View {
                         onEnd(update)
                     }
                     .opacity(embedControls.readyVideoMode == true ? 1 : 0)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
 
                     if embedControls.readyVideoMode != true {
                         ZStack {
                             if let art = episode.videoArtwork ?? episode.artwork {
                                 AsyncArtworkView(urlString: art, cornerRadius: 0, fallbackIcon: "video")
-                                    .opacity(0.35)
                             }
-                            ProgressView().tint(.white).accessibilityLabel("Đang tải video")
+                            if embedControls.videoFailed {
+                                Label("Chạm để thử lại", systemImage: "arrow.clockwise")
+                                    .padding(10).background(.black.opacity(0.7), in: Capsule())
+                            } else {
+                                ProgressView().tint(.white).accessibilityLabel("Đang tải video")
+                            }
                         }
                         .allowsHitTesting(false)
                     }
@@ -670,6 +664,44 @@ private struct PodcastShortVideo: View {
                 AsyncArtworkView(urlString: episode.videoArtwork ?? episode.artwork ?? episode.show?.artwork,
                                  cornerRadius: 0, fallbackIcon: "video")
                     .overlay { ProgressView().tint(.white).accessibilityLabel("Đang tải video") }
+            }
+        }
+        .overlay {
+            if item != nil || useVideoEmbed {
+                let resume = useVideoEmbed ? (embedProgress?.paused ?? true) : paused || finished
+                Button {
+                    guard playbackPermitted else { return }
+                    if useVideoEmbed && embedControls.videoFailed { embedControls.retryVideo(); return }
+                    guard !useVideoEmbed || embedControls.readyVideoMode == true else { return }
+                    interaction &+= 1
+                    showPiP = true
+                    feedback = resume ? "play.fill" : "pause.fill"
+                    if useVideoEmbed { embedControls.setPlaying(resume) }
+                    else { togglePlayback() }
+                } label: {
+                    Color.clear.contentShape(Rectangle()).overlay {
+                        if let feedback {
+                            Image(systemName: feedback).font(.title.bold()).foregroundStyle(.white).shadow(radius: 4)
+                        }
+                    }
+                }
+                .accessibilityLabel(embedControls.videoFailed ? "Thử lại" : resume ? "Phát video" : "Tạm dừng video")
+                .task(id: interaction) {
+                    do {
+                        try await Task.sleep(for: .milliseconds(450))
+                        feedback = nil
+                        try await Task.sleep(for: .milliseconds(2550))
+                        showPiP = false
+                    } catch {}
+                }
+            }
+        }
+        .overlay(alignment: .topTrailing) {
+            if useVideoEmbed && showPiP && AVPictureInPictureController.isPictureInPictureSupported() {
+                Button { embedControls.requestPictureInPicture(manual: true) } label: {
+                    Image(systemName: "pip.enter").frame(width: 44, height: 44).foregroundStyle(.white).shadow(radius: 3)
+                }
+                .accessibilityLabel("Hình trong hình")
             }
         }
         .overlay(alignment: .bottom) {

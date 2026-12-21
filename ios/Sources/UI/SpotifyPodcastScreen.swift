@@ -22,6 +22,7 @@ struct SpotifyPodcastScreen: View {
     @ObservedObject var store: PlayerStore
     @ObservedObject var podcasts: SpotifyPodcastStore
     var inLibrary = false
+    var libraryGrid = false
     @Environment(\.mainTabVisible) private var mainTabVisible
     @Environment(\.scenePhase) private var scenePhase
     @State private var pickingShows = false
@@ -249,7 +250,7 @@ struct SpotifyPodcastScreen: View {
             }
             if let followed = podcasts.followed, !followed.isEmpty {
                 sectionTitle("Podcast của bạn")
-                PodcastShowShelf(shows: followed, followedIDs: Set(followed.map(\.id)), open: store.openPodcastShow)
+                LibraryPodcastShows(shows: followed, grid: !inLibrary || libraryGrid, open: store.openPodcastShow)
                 if !podcasts.latest.isEmpty {
                     sectionTitle("Các tập mới nhất")
                     ForEach(podcasts.latest) { episode in feedCard(episode) }
@@ -273,12 +274,12 @@ struct SpotifyPodcastScreen: View {
                     HStack(alignment: .bottom, spacing: 10) {
                         ForEach(Array(covers.enumerated()), id: \.offset) { index, show in
                             let size: CGFloat = index == covers.count / 2 ? 82 : 68
-                            Link(destination: show.url) {
+                            Button { store.openPodcastShow(show) } label: {
                                 AsyncArtworkView(urlString: show.artwork, cornerRadius: 12, fallbackIcon: "mic")
                                     .frame(width: size, height: size)
                             }
                             .buttonStyle(.plain)
-                            .accessibilityLabel("Xem \(show.title) trên Spotify")
+                            .accessibilityLabel("Xem \(show.title)")
                         }
                     }
                 }
@@ -385,6 +386,38 @@ struct AddPodcastRow: View {
         .buttonStyle(.plain)
     }
 
+}
+
+struct LibraryPodcastShows: View {
+    let shows: [SpotifyPodcastShow]
+    let grid: Bool
+    let open: (SpotifyPodcastShow) -> Void
+
+    var body: some View {
+        if grid {
+            PodcastShowShelf(shows: shows, followedIDs: Set(shows.map(\.id)), open: open)
+        } else {
+            LazyVStack(spacing: 0) {
+                ForEach(shows) { show in
+                    Button { open(show) } label: {
+                        HStack(spacing: 12) {
+                            AsyncArtworkView(urlString: show.artwork, cornerRadius: 6, fallbackIcon: "mic")
+                                .frame(width: 64, height: 64)
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(show.title).font(.body.weight(.medium)).lineLimit(2)
+                                Text(show.librarySubtitle).font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
+                            }
+                            Spacer(minLength: 0)
+                        }
+                        .multilineTextAlignment(.leading)
+                        .padding(.vertical, 7)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+    }
 }
 
 struct PodcastShowShelf: View {
