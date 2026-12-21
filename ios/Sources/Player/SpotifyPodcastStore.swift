@@ -34,11 +34,10 @@ final class SpotifyPodcastStore: ObservableObject {
     private var previewItemStatus: AnyCancellable?
     private var captionOutput: AVPlayerItemLegibleOutput?
     private var captionReceiver: PodcastPreviewCaptionReceiver?
-    private var previewTranscriptTask: Task<Void, Never>?
     private var previewSpeechTask: Task<Void, Never>?
-    private var previewSpeechTitle: String?
     private var previewSpeechEpisode: SpotifyPodcastEpisode?
     let transcriptUpdates = PassthroughSubject<(id: String, cues: [PodcastPreviewCue]), Never>()
+    private var apiTranscripts = Set<String>()
     private var transcriptCache: [String: [PodcastPreviewCue]] = [:]
     @Published private(set) var embeddedPreviewSeconds: Double = 0
     private var previewSpeechCache: [URL: [PodcastPreviewCue]] = [:]
@@ -137,6 +136,7 @@ final class SpotifyPodcastStore: ObservableObject {
         scrollEpisodes.removeAll()
         resetPreviewAvailability()
         previewSpeechCache.removeAll()
+        apiTranscripts.removeAll()
         transcriptCache.removeAll()
         sessionID = UUID()
     }
@@ -314,17 +314,23 @@ final class SpotifyPodcastStore: ObservableObject {
     }
 
     func spotifySubtitles(for episode: SpotifyPodcastEpisode) async -> [PodcastPreviewCue] {
-        if let cached = transcriptCache[episode.id] { return cached }
+        (try? await loadSpotifyTranscript(for: episode)) ?? transcriptCache[episode.id] ?? []
+    }
+
+    private func loadSpotifyTranscript(for episode: SpotifyPodcastEpisode) async throws -> [PodcastPreviewCue] {
+        if apiTranscripts.contains(episode.id), let cached = transcriptCache[episode.id] { return cached }
         let session = sessionID
-        let cues = await engine.podcastTranscript(for: episode.id, durationMs: episode.durationMs)
+        let cues = try await engine.podcastTranscript(for: episode.id, durationMs: episode.durationMs)
         guard sessionID == session, !Task.isCancelled else { return [] }
-        cacheTranscript(cues, for: episode.id)
+        cacheTranscript(cues, for: episode.id, fromAPI: true)
         return transcriptCache[episode.id] ?? []
     }
 
-    func cacheTranscript(_ cues: [PodcastPreviewCue], for id: String) {
-        guard !cues.isEmpty else { return }
+    func cacheTranscript(_ cues: [PodcastPreviewCue], for id: String, fromAPI: Bool = false) {
+        guard !cues.isEmpty, fromAPI || !apiTranscripts.contains(id) else { return }
+        if fromAPI { apiTranscripts.insert(id) }
         if transcriptCache[id] == nil, transcriptCache.count >= 8, let old = transcriptCache.keys.first {
+            apiTranscripts.remove(old)
             transcriptCache.removeValue(forKey: old)
         }
         transcriptCache[id] = cues
@@ -332,31 +338,61 @@ final class SpotifyPodcastStore: ObservableObject {
         if previewID == id, embeddedPreview != nil { previewSpeechCues = cues }
     }
 
-    func fetchTranscript(for episode: SpotifyPodcastEpisode,
-                         onPartial: ([PodcastPreviewCue]) -> Void) async -> (cues: [PodcastPreviewCue], source: String) {
-        let official = await spotifySubtitles(for: episode)
-        if !official.isEmpty {
-            return (official, "Lời podcast")
+    func fetchTranscript(for episode: SpotifyPodcastEpisode, playingPreview: URL?, asset: AVURLAsset? = nil,
+                         onPartial: ([PodcastPreviewCue]) -> Void) async -> (cues: [PodcastPreviewCue], failure: String?) {
+        let session = sessionID
+        var failure: String?
+        // A highlight may start anywhere in the episode. Its own timeline is authoritative.
+        guard let previewURL = playingPreview else {
+            let duration = Double(episode.durationMs) / 1000
+            var best = transcriptCache[episode.id] ?? []
+            func consider(_ lines: [PodcastPreviewCue]) {
+                best = TranscriptQuality.choose(best, over: lines, duration: duration)
+            }
+            do {
+                let official = try await loadSpotifyTranscript(for: episode)
+                best = TranscriptQuality.choose(official, over: best, duration: duration)
+            } catch let error as NSError where error.domain == "SpotifyEngine" && [401, 403].contains(error.code) {
+                failure = "Không thể truy cập lời của tập này."
+            } catch {
+                failure = "Không tải được lời podcast. Hãy thử lại."
+            }
+            for source in 0..<2 {
+                guard !Task.isCancelled, sessionID == session else { return ([], nil) }
+                consider(transcriptCache[episode.id] ?? [])
+                if !best.isEmpty {
+                    if duration <= 0 || TranscriptQuality.coverage(best, duration: duration) >= 0.8 { break }
+                    onPartial(best)
+                }
+                do {
+                    if source == 0 {
+                        consider(try await PublisherTranscript(episode).load())
+                    } else {
+                        consider(try await PublicPodcastTranscript.load(for: episode))
+                    }
+                } catch {
+                    failure = failure ?? "Không tải được lời podcast. Hãy thử lại."
+                }
+            }
+            guard !Task.isCancelled, sessionID == session else { return ([], nil) }
+            consider(transcriptCache[episode.id] ?? [])
+            return (best, best.isEmpty ? failure : nil)
         }
-        let previewURL: URL?
-        if let existing = refreshedPreviews[episode.id]?.previewURL ?? episode.previewURL {
-            previewURL = existing
-        } else {
-            previewURL = try? await engine.podcastPreview(episode).previewURL
-        }
-        guard let previewURL else { return ([], "") }
-        if let cached = previewSpeechCache[previewURL], !cached.isEmpty {
-            return (cached, "Nhận diện giọng nói (Xem trước)")
-        }
+        guard !Task.isCancelled, sessionID == session else { return ([], nil) }
+        if let cached = previewSpeechCache[previewURL], !cached.isEmpty { return (cached, nil) }
         if let generated = try? await PodcastPreviewTranscription.cues(
-            for: AVURLAsset(url: previewURL),
-            episodeTitle: episode.title,
-            onPartial: onPartial
-        ), !generated.isEmpty {
-            previewSpeechCache[previewURL] = generated
-            return (generated, "Nhận diện giọng nói (Xem trước)")
+            for: asset ?? AVURLAsset(url: previewURL), episodeTitle: episode.title, onPartial: onPartial
+        ), !generated.isEmpty, sessionID == session, !Task.isCancelled {
+            if previewSpeechCache.count >= 8, let old = previewSpeechCache.keys.first { previewSpeechCache.removeValue(forKey: old) }
+            let full = transcriptCache[episode.id] ?? []
+            let resolved = await Task.detached(priority: .utility) {
+                TranscriptAlignment.clip(generated, episode: full)
+            }.value
+            guard !Task.isCancelled, sessionID == session else { return ([], nil) }
+            previewSpeechCache[previewURL] = resolved
+            return (resolved, nil)
         }
-        return ([], "")
+        return ([], failure)
     }
 
     private func setPreviewMuted(_ muted: Bool) {
@@ -385,11 +421,8 @@ final class SpotifyPodcastStore: ObservableObject {
         previewItemStatus = nil
         captionOutput = nil
         captionReceiver = nil
-        previewTranscriptTask?.cancel()
-        previewTranscriptTask = nil
         previewSpeechTask?.cancel()
         previewSpeechTask = nil
-        previewSpeechTitle = nil
         previewSpeechEpisode = nil
         previewSpeechCues = []
         previewPlayer?.pause()
@@ -406,7 +439,6 @@ final class SpotifyPodcastStore: ObservableObject {
         previewHasVideo = episode.shortVideoURL == url
         player.isMuted = previewMuted || beforePreviewSound != nil
         previewPlayer = player
-        previewSpeechTitle = episode.title
         previewSpeechEpisode = episode
         let receiver = PodcastPreviewCaptionReceiver { [weak self, weak item] text in
             guard let item, self?.previewPlayer?.currentItem === item else { return }
@@ -445,33 +477,16 @@ final class SpotifyPodcastStore: ObservableObject {
     }
 
     private func preparePreviewSpeech() {
-        guard previewSpeechTask == nil, let title = previewSpeechTitle,
+        guard previewSpeechTask == nil, let episode = previewSpeechEpisode,
               let item = previewPlayer?.currentItem, let asset = item.asset as? AVURLAsset else { return }
-        if let cached = previewSpeechCache[asset.url] {
-            previewSpeechCues = cached
-            return
-        }
-        if let episode = previewSpeechEpisode {
-            previewTranscriptTask = Task { [weak self, weak item] in
-                let official = await self?.spotifySubtitles(for: episode) ?? []
-                guard !Task.isCancelled, let self, let item, previewPlayer?.currentItem === item,
-                      previewSpeechCues.isEmpty else { return }
-                previewSpeechCues = official
-            }
-        }
         previewSpeechTask = Task { [weak self, weak item] in
-            // A highlight clip may start mid-episode. Prefer its own speech timings when available.
-            let resolved = (try? await PodcastPreviewTranscription.cues(for: asset, episodeTitle: title) { cues in
+            let result = await self?.fetchTranscript(for: episode, playingPreview: asset.url, asset: asset) { cues in
                 guard let item, self?.previewPlayer?.currentItem === item else { return }
                 self?.previewSpeechCues = cues
-            }) ?? []
-            guard !Task.isCancelled, let self, let item, self.previewPlayer?.currentItem === item else { return }
-            guard !resolved.isEmpty else { return }
-            if previewSpeechCache.count >= 8, let old = previewSpeechCache.keys.first {
-                previewSpeechCache.removeValue(forKey: old)
             }
-            previewSpeechCache[asset.url] = resolved
-            previewSpeechCues = resolved
+            guard !Task.isCancelled, let self, let item, previewPlayer?.currentItem === item,
+                  let result, !result.cues.isEmpty else { return }
+            previewSpeechCues = result.cues
         }
     }
 

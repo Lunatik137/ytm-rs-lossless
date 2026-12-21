@@ -3,7 +3,6 @@ import SwiftUI
 
 @MainActor
 final class PodcastPlaybackTranscript: ObservableObject {
-    @Published var requested = false
     @Published private(set) var loading = false
     @Published private(set) var cues: [PodcastPreviewCue] = [] {
         didSet {
@@ -29,61 +28,115 @@ final class PodcastPlaybackTranscript: ObservableObject {
         }
     }
 
-    @Published private(set) var sourceLabel = ""
+    @Published private(set) var failure: String?
+    @Published private(set) var alignment = TranscriptAlignment()
     private var loadedEpisodeID: String?
+    private var key = ""
+    private var generation = 0
+    private var policy = TranscriptSyncPolicy()
+    private var stored = TranscriptAlignment()
+    @Published private(set) var checkAfter = 0.0
+
+    func recheck() {
+        policy = TranscriptSyncPolicy()
+        checkAfter = 0
+    }
+
+    func receive(_ lines: [PodcastPreviewCue], for episode: SpotifyPodcastEpisode, preview: Bool) {
+        guard let first = lines.first, let last = lines.last else { return }
+        if !cues.isEmpty && !preview && !loading && loadedEpisodeID == episode.id {
+            let selected = TranscriptQuality.choose(lines, over: cues, duration: Double(episode.durationMs) / 1000)
+            if selected != lines { return }
+        }
+        generation += 1
+        loading = false
+        failure = nil
+        loadedEpisodeID = episode.id
+        let version = "\(episode.id):\(episode.durationMs):\(preview):\(lines.count):\(first.start):\(last.start)"
+        if key != version {
+            key = version
+            stored = TranscriptAlignment.restore(key)
+            alignment = TranscriptAlignment()
+            alignment.manualMs = stored.manualMs
+            recheck()
+        }
+        if cues != lines { cues = lines }
+    }
 
     func load(for episode: SpotifyPodcastEpisode, podcasts: SpotifyPodcastStore,
               previewURL: URL? = nil, force: Bool = false) async {
-        if !force && loadedEpisodeID == episode.id && (!cues.isEmpty || loading) { return }
+        if !force && loadedEpisodeID == episode.id && !cues.isEmpty && !loading { return }
+        generation += 1
+        let request = generation
+        if loadedEpisodeID != episode.id {
+            cues = []
+            alignment = TranscriptAlignment()
+            key = ""
+        }
+        failure = nil
         loadedEpisodeID = episode.id
         loading = true
-        defer { loading = false }
-
-        let fetched = await podcasts.fetchTranscript(for: episode) { partial in
-            guard !Task.isCancelled, self.loadedEpisodeID == episode.id else { return }
+        defer { if generation == request { loading = false } }
+        let fetched = await podcasts.fetchTranscript(for: episode, playingPreview: previewURL) { partial in
+            guard !Task.isCancelled, self.generation == request else { return }
             self.cues = partial
-            self.sourceLabel = "Nhận diện giọng nói (Xem trước)"
         }
-        guard !Task.isCancelled else { return }
-        if !fetched.cues.isEmpty {
-            cues = fetched.cues
-            sourceLabel = fetched.source
-            return
-        }
-        if let previewURL {
-            do {
-                let result = try await PodcastPreviewTranscription.cues(for: AVURLAsset(url: previewURL), episodeTitle: episode.title) {
-                    self.cues = $0
-                    self.sourceLabel = "Nhận diện giọng nói"
-                }
-                if !Task.isCancelled {
-                    cues = result
-                    sourceLabel = result.isEmpty ? "" : "Nhận diện giọng nói"
-                }
-            } catch {
-                if !Task.isCancelled { cues = []; sourceLabel = "" }
-            }
+        guard !Task.isCancelled, generation == request else { return }
+        if fetched.cues.isEmpty {
+            failure = fetched.failure
         } else {
-            cues = []
-            sourceLabel = ""
+            receive(fetched.cues, for: episode, preview: previewURL != nil)
         }
     }
 
-    func generate(for url: URL, title: String) async {
-        loading = true
-        defer { loading = false }
-        do {
-            let result = try await PodcastPreviewTranscription.cues(for: AVURLAsset(url: url), episodeTitle: title) {
-                self.cues = $0
-                self.sourceLabel = "Nhận diện giọng nói"
-            }
-            if !Task.isCancelled {
-                cues = result
-                sourceLabel = result.isEmpty ? "" : "Nhận diện giọng nói"
-            }
-        } catch {
-            if !Task.isCancelled { cues = []; sourceLabel = "" }
+    func adjustOffset(_ step: Int) {
+        alignment.manualMs = min(120000, max(-120000, alignment.manualMs + step))
+        stored.manualMs = alignment.manualMs
+        if !key.isEmpty { stored.save(key) }
+    }
+
+    func correctedTime(_ position: Double) -> Double {
+        position + alignment.offset(at: position) + Double(alignment.manualMs) / 1000
+    }
+
+    func align(at position: Double, controls: PodcastEmbedControls?, now: () -> Double) async {
+        guard !loading, !key.isEmpty, !cues.isEmpty, position.isFinite, position >= 0 else { return }
+        let current = revision
+        var retry = 60.0
+        defer {
+            if !Task.isCancelled, current == revision { checkAfter = max(position, now()) + retry }
         }
+        let title = cues.prefix(4).map(\.text).joined(separator: " ")
+        guard let (start, sample) = await controls?.sample(at: position, title: title),
+              !Task.isCancelled, current == revision, !sample.isEmpty else { return }
+        let lines = cues
+        let shift = await Task.detached(priority: .utility) {
+            TranscriptAlignment.match(lines, sample: sample, start: start)
+        }.value
+        guard !Task.isCancelled, current == revision else { return }
+        let playhead = max(start, now())
+        let previous = alignment.offset(at: playhead)
+        let accepted = policy.confirm(shift, at: start, current: previous)
+        retry = policy.interval
+        guard let shift else { return }
+        // Only reuse a saved section when a fresh sample agrees with that section.
+        if alignment.points.isEmpty, let saved = stored.points.last(where: { $0.position <= start }),
+           abs(saved.offset - shift) < 0.3 {
+            alignment.record(position: saved.position, offset: saved.offset)
+            retry = 240
+            return
+        }
+        guard accepted || abs(shift - previous) < 0.3 else { return }
+        if accepted {
+            if let gap = controls?.interruptedRange, start >= gap.upperBound, start - gap.upperBound < 60,
+               alignment.compensate(gap, confirmedShift: shift) {
+                retry = 240
+            } else {
+                alignment.transition(at: playhead, to: shift)
+            }
+        }
+        stored.record(position: start, offset: shift)
+        stored.save(key)
     }
 }
 
@@ -93,7 +146,6 @@ struct PodcastPlaybackDetails: View {
     @ObservedObject var transcript: PodcastPlaybackTranscript
     let caption: String
     let cardColor: Color
-    let canGenerateTranscript: Bool
     let onSave: () -> Void
     let onTranscript: () -> Void
     let onShow: (SpotifyPodcastShow) -> Void
@@ -234,7 +286,7 @@ struct PodcastPlaybackDetails: View {
                         Text(transcript.cues.prefix(2).map(\.text).joined(separator: "\n"))
                             .font(.body.weight(.semibold)).lineLimit(3)
                     } else {
-                        Text(canGenerateTranscript ? "Mở lời podcast của bản xem trước" : "Mở lời podcast")
+                        Text("Mở lời podcast")
                             .font(.subheadline).foregroundStyle(.secondary)
                     }
                     Spacer(minLength: 0)
@@ -275,6 +327,7 @@ struct PodcastTranscriptPage: View {
     let position: Double
     let seek: (Double) -> Void
     var previewURL: URL? = nil
+    let isSelected: Bool
     private struct TranslationRequest: Equatable {
         let revision: Int
         let block: Int
@@ -282,14 +335,14 @@ struct PodcastTranscriptPage: View {
 
     var body: some View {
         let settings = store.settings
-        let positionMs = position.isFinite ? Int64(max(0, position) * 1000) : 0
+        let positionMs = position.isFinite ? Int64((position + state.alignment.offset(at: position)) * 1000) : 0
         let textScale = CGFloat(settings.lyricsTextScale)
         let alignment: Alignment = settings.lyricsCentered ? .center : .leading
         let textAlign: TextAlignment = settings.lyricsCentered ? .center : .leading
 
         VStack(spacing: 0) {
             HStack {
-                Text(state.sourceLabel.isEmpty ? "Lời podcast" : state.sourceLabel)
+                Text("Lời podcast")
                     .font(.system(size: 13.5, weight: .semibold))
                     .foregroundColor(.white.opacity(0.88))
                     .lineLimit(1)
@@ -320,12 +373,14 @@ struct PodcastTranscriptPage: View {
             .padding(.bottom, 4)
 
             if !state.lyrics.lines.isEmpty {
-                let effective = max(0, positionMs + Int64(settings.lyricsOffsetMs))
+                let effective = max(0, positionMs + Int64(state.alignment.manualMs))
                 let block = (state.lyrics.activeLineIndex(at: effective) ?? 0) / 6
                 let request = settings.lyricsTranslateLang == "vi" && !state.loading
                     ? TranslationRequest(revision: state.revision, block: block) : nil
                 KaraokeLyricsView(store: store, transcript: .init(
-                    lyrics: state.lyrics, positionMs: positionMs, accent: accent, seek: seek
+                    lyrics: state.lyrics, positionMs: positionMs, accent: accent,
+                    seek: { seek(state.alignment.seekTime(for: $0, from: position)) },
+                    offsetMs: state.alignment.manualMs, adjustOffset: state.adjustOffset
                 ))
                 .task(id: request) {
                     if let request { await state.translate(block: request.block, using: store.lyricsEngine) }
@@ -353,7 +408,8 @@ struct PodcastTranscriptPage: View {
                         Image(systemName: "text.quote")
                             .font(.system(size: 40))
                             .foregroundColor(AppColors.textSecondary.opacity(0.6))
-                        Text("Chưa có lời cho tập podcast này")
+                        Text(state.failure ?? "Chưa có lời cho tập podcast này")
+                            .multilineTextAlignment(.center)
                             .font(.system(size: 15))
                             .foregroundColor(AppColors.textSecondary)
                         Button {
@@ -374,7 +430,8 @@ struct PodcastTranscriptPage: View {
                 }
             }
         }
-        .task(id: episode.id) {
+        .task(id: isSelected ? episode.id : nil) {
+            guard isSelected else { return }
             await state.load(for: episode, podcasts: podcasts, previewURL: previewURL)
         }
     }

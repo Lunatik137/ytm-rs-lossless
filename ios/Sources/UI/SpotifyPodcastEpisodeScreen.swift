@@ -106,7 +106,7 @@ struct SpotifyPodcastEpisodeScreen: View {
             PlaylistIconButton(icon: saved ? "checkmark.circle.fill" : "plus.circle", title: "Lưu tập vào danh sách phát") {
                 store.playlistEditorTarget = .episode(episode)
             }
-            SpotifyShareButton(url: episode.url) {
+            SpotifyShareButton(url: episode.url, title: episode.title) {
                 Image(systemName: "square.and.arrow.up")
                     .frame(width: 44, height: 44)
                     .playerGlass(cornerRadius: 14, interactive: true)

@@ -71,6 +71,8 @@ struct KaraokeLyricsView: View {
         let positionMs: Int64
         let accent: Color
         let seek: (Double) -> Void
+        let offsetMs: Int
+        let adjustOffset: (Int) -> Void
     }
 
     var transcript: Transcript?
@@ -95,7 +97,7 @@ struct KaraokeLyricsView: View {
     private func lyricsContent(positionMs: Int64) -> some View {
         let lyrics = transcript?.lyrics ?? store.lyrics
         let settings = store.settings
-        let effectivePosMs = max(positionMs + Int64(settings.lyricsOffsetMs), 0)
+        let effectivePosMs = max(positionMs + Int64((transcript?.offsetMs ?? settings.lyricsOffsetMs)), 0)
 
         return VStack(spacing: 0) {
             if !compact && transcript == nil {
@@ -206,7 +208,7 @@ struct KaraokeLyricsView: View {
                     .padding(.vertical, 8)
             }
         }
-        .task(id: settings.lyricsOffsetMs) {
+        .task(id: (transcript?.offsetMs ?? settings.lyricsOffsetMs)) {
             guard adjustingOffset else { return }
             do { try await Task.sleep(nanoseconds: 250_000_000) }
             catch { return }
@@ -370,7 +372,7 @@ struct KaraokeLyricsView: View {
 
     private func controls(dense: Bool) -> some View {
         let settings = store.settings
-        let offset = settings.lyricsOffsetMs
+        let offset = (transcript?.offsetMs ?? settings.lyricsOffsetMs)
         let value = String(format: "%.2fs", Double(offset) / 1000)
         let translated = settings.lyricsTranslateLang == "vi"
         return HStack(spacing: dense ? 4 : 7) {
@@ -435,7 +437,11 @@ struct KaraokeLyricsView: View {
             transaction.disablesAnimations = true
             withTransaction(transaction) {
                 adjustingOffset = true
-                store.updateSettings { $0.lyricsOffsetMs = min(2000, max(-2000, $0.lyricsOffsetMs + step)) }
+                if let transcript {
+                    transcript.adjustOffset(step)
+                } else {
+                    store.updateSettings { $0.lyricsOffsetMs = min(2000, max(-2000, $0.lyricsOffsetMs + step)) }
+                }
             }
         } label: {
             Image(systemName: symbol)
