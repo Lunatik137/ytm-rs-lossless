@@ -183,7 +183,8 @@ struct SpotifyPodcastVideoPlayer: View {
             player.audiovisualBackgroundPlaybackPolicy = .continuesIfPossible
             player.replaceCurrentItem(with: item)
             if startAt.isFinite, startAt > 0 {
-                player.seek(to: CMTime(seconds: startAt, preferredTimescale: 600))
+                _ = await player.seek(to: CMTime(seconds: startAt, preferredTimescale: 600))
+                guard !Task.isCancelled, player.currentItem === item else { return }
             }
             player.playImmediately(atRate: speed)
             await videoOptions.inspect(item)
