@@ -5,10 +5,14 @@ import UniformTypeIdentifiers
 
 struct SpotifyShareButton<Label: View>: View {
     let url: URL
+    var title: String? = nil
     @ViewBuilder let label: () -> Label
 
     var body: some View {
-        ShareLink(item: url, label: label)
+        let icon = UIImage(named: "AppIcon") ?? UIImage(named: "AppIcon60x60")
+        let preview = SharePreview(title ?? url.host ?? "Spotube",
+                                   icon: icon.map { Image(uiImage: $0) } ?? Image(systemName: "link"))
+        ShareLink(item: url, preview: preview, label: label)
             .accessibilityLabel("Chia sẻ liên kết")
     }
 }
@@ -161,7 +165,7 @@ struct PlaylistShareSheet: View {
                 .frame(maxWidth: .infinity, minHeight: 30)
         }
         .buttonStyle(.bordered)
-        ShareLink(item: link) {
+        SpotifyShareButton(url: link, title: content.title) {
             Label("Gửi liên kết", systemImage: "paperplane")
                 .frame(maxWidth: .infinity, minHeight: 30)
         }

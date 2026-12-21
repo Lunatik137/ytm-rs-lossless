@@ -1056,7 +1056,7 @@ struct TrackActionsSheet: View {
             .padding(.bottom, 6)
             Divider()
             if let shareURL {
-                ShareLink(item: shareURL) {
+                SpotifyShareButton(url: shareURL, title: track.title) {
                     PlaylistActionLabel(title: track.isSpotify ? "Chia sẻ liên kết" : "Chia sẻ bài hát",
                                         icon: "square.and.arrow.up", animated: true)
                 }

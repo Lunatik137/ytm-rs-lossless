@@ -711,6 +711,12 @@ final class CoreLogicTests: XCTestCase {
         XCTAssertEqual(merged[3].cards.first?.subtitle, "Nghệ sĩ")
     }
 
+    func testSpotifyPodcastTranscriptReadsPublisherSeconds() {
+        let json = #"{"segments":[{"startTime":1.25,"endTime":4,"body":"Hello"},{"startTime":9,"endTime":2,"body":"Invalid"}]}"#
+        XCTAssertEqual(SpotifyEngine.parsePodcastTranscript(data: Data(json.utf8)),
+                       [PodcastPreviewCue(start: 1.25, end: 4, text: "Hello")])
+    }
+
     func testSpotifyPodcastTranscriptUsesSentenceTimingAndOmittedZero() {
         let data = Data("""
         {"section":[

@@ -4,9 +4,9 @@ import Speech
 
 @MainActor
 enum PodcastPreviewTranscription {
-    static func cues(for asset: AVAsset, episodeTitle: String,
+    static func cues(for asset: AVAsset, episodeTitle: String, sampleStart: Double? = nil,
                      onPartial: ([PodcastPreviewCue]) -> Void) async throws -> [PodcastPreviewCue] {
-        if let group = try? await asset.loadMediaSelectionGroup(for: .legible), !group.options.isEmpty { return [] }
+        if sampleStart == nil, let group = try? await asset.loadMediaSelectionGroup(for: .legible), !group.options.isEmpty { return [] }
         let language = NLLanguageRecognizer.dominantLanguage(for: episodeTitle)?.rawValue ?? Locale.current.identifier
         let code = Locale(identifier: language).language.languageCode
         let locales = SFSpeechRecognizer.supportedLocales().filter { $0.language.languageCode == code }
@@ -29,6 +29,10 @@ enum PodcastPreviewTranscription {
 
         let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".m4a")
         defer { try? FileManager.default.removeItem(at: url) }
+        if let start = sampleStart {
+            export.timeRange = CMTimeRange(start: CMTime(seconds: start, preferredTimescale: 600),
+                                           duration: CMTime(seconds: 8, preferredTimescale: 600))
+        }
         export.outputURL = url
         export.outputFileType = .m4a
         await withTaskCancellationHandler {

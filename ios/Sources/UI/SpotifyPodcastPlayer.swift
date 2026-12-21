@@ -60,7 +60,7 @@ private struct PodcastEpisodePlayback: View {
     var body: some View {
         let showsVideo = episode.hasVideo && !audioOnly
         PodcastPlaybackLayout(
-            store: store, episode: episode, canSwitchMode: episode.hasVideo, audioOnly: $audioOnly, muted: $muted,
+            store: store, episode: episode, canSwitchMode: episode.hasVideo, videoOptions: controls.videoOptions, audioOnly: $audioOnly, muted: $muted,
             clipSource: {
                 controls.setPlaying(false)
                 return PodcastClipSource(position: Double(progress?.positionMs ?? 0) / 1_000,
@@ -69,8 +69,9 @@ private struct PodcastEpisodePlayback: View {
             },
             onNext: onNext, hasEmbeddedPlayer: true,
             enterPiP: { controls.requestPictureInPicture(manual: true) },
+            transcriptControls: controls,
             transcriptPosition: {
-                progress?.estimatedPosition(after: Date.now.timeIntervalSince(reportedAt)) ?? 0
+                progress?.estimatedPosition(after: controls.intermission ? 0 : Date.now.timeIntervalSince(reportedAt)) ?? 0
             },
             playback: {
                 PodcastPlaybackSnapshot(position: Double(progress?.positionMs ?? 0) / 1_000,
@@ -90,7 +91,7 @@ private struct PodcastEpisodePlayback: View {
                                         playingAllowed: !shortsVisible && store.podcastShorts == nil,
                                         startPositionMs: start, allowsPictureInPicture: showsVideo,
                                         automaticPictureInPicture: showsVideo, backgroundAudioEnabled: !showsVideo,
-                                        muted: showsVideo && muted, controls: controls,
+                                        muted: showsVideo && muted, controls: controls, supportsVideoSettings: true,
                                         onCaptions: { cues in
                         store.spotifyPodcasts.cacheTranscript(cues, for: episode.id)
                     }) { update in
@@ -111,7 +112,7 @@ private struct PodcastEpisodePlayback: View {
                         if !wasLatest || previous?.paused != false || update.paused || previous?.buffering == true {
                             store.savePodcastBookmark(episode)
                         }
-                        if (scenePhase == .active || !showsVideo), !shortsVisible, store.podcastShorts == nil,
+                        if (scenePhase == .active || !showsVideo || controls.activeVideo != nil), !shortsVisible, store.podcastShorts == nil,
                            previous?.paused == false, (episode.durationMs > 0 || store.mixedPlaylist != nil),
                            update.finishedEpisode(expectedDurationMs: episode.durationMs, previous: previous) {
                             if store.mixedPlaylist != nil {
@@ -123,6 +124,12 @@ private struct PodcastEpisodePlayback: View {
                         }
                     }
                     .opacity(!showsVideo || controls.readyVideoMode == true ? 1 : 0)
+                    if showsVideo, let native = controls.activeVideo {
+                        PodcastVideoSurface(player: native.player, gravity: .resizeAspect,
+                                            allowsPictureInPicture: !shortsVisible && store.podcastShorts == nil,
+                                            pipHandle: native.pip)
+                            .allowsHitTesting(false)
+                    }
                 }
 
                 if store.pendingPodcastResume == nil && showsVideo && controls.readyVideoMode != true {
@@ -218,6 +225,7 @@ struct PodcastPlaybackLayout<Media: View, Transport: View>: View {
     @ObservedObject var store: PlayerStore
     let episode: SpotifyPodcastEpisode
     let canSwitchMode: Bool
+    @ObservedObject var videoOptions: PodcastVideoOptions
     @Binding var audioOnly: Bool
     @Binding var muted: Bool
     var onFullEpisode: (() -> Void)?
@@ -225,6 +233,7 @@ struct PodcastPlaybackLayout<Media: View, Transport: View>: View {
     let onNext: (SpotifyPodcastEpisode) -> Void
     var hasEmbeddedPlayer = false
     var enterPiP: (() -> Void)?
+    var transcriptControls: PodcastEmbedControls?
     var transcriptPosition: (() -> Double)?
     var transcriptPreview: URL?
     var caption = ""
@@ -255,7 +264,26 @@ struct PodcastPlaybackLayout<Media: View, Transport: View>: View {
     @State private var showEmbedControls = false
     @State private var videoFullscreen = false
     @State private var subtitlesEnabled = false
-    @State private var subtitleCues: [PodcastPreviewCue] = []
+    @State private var showingVideoSettings = false
+    @State private var selectedCaptions: [PodcastPreviewCue] = []
+    @State private var syncRevision = 0
+    @State private var latestPosition: Double?
+    private struct SyncRequest: Equatable {
+        let episode: String
+        let revision: Int
+        let seek: Int
+        let interval: Double
+    }
+
+    private var syncRequest: SyncRequest? {
+        let snapshot = playback()
+        guard !minimized, selectedTab == .transcript || (subtitlesEnabled && videoOptions.language.isEmpty), snapshot.playing,
+              snapshot.position.isFinite, snapshot.position >= transcript.checkAfter,
+              transcriptControls?.intermission != true, !transcript.loading, !transcript.cues.isEmpty,
+              transcriptPreview == nil else { return nil }
+        return SyncRequest(episode: episode.id, revision: transcript.revision, seek: syncRevision,
+                           interval: transcript.checkAfter)
+    }
     @State private var subtitleNotice = ""
     @State private var toolsVisible = false
     @State private var interaction = 0
@@ -325,6 +353,25 @@ struct PodcastPlaybackLayout<Media: View, Transport: View>: View {
             }
         }
         .modifier(PodcastDismissOffset(motion: dismissMotion))
+        .onReceive(store.spotifyPodcasts.transcriptUpdates) { update in
+            guard hasEmbeddedPlayer, update.id == episode.id else { return }
+            if videoOptions.language.isEmpty { subtitleNotice = "" }
+            if !transcript.loading { transcript.receive(update.cues, for: episode, preview: false) }
+        }
+        .onChange(of: playback().position) { [previous = playback().position] now in
+            latestPosition = now
+            if abs(now - previous) > 3 { transcript.recheck(); syncRevision &+= 1 }
+        }
+        .onChange(of: transcriptControls?.intermission) { active in
+            if active == false { transcript.recheck(); syncRevision &+= 1 }
+        }
+        .task(id: syncRequest) {
+            guard syncRequest != nil else { return }
+            do { try await Task.sleep(for: .milliseconds(400)) } catch { return }
+            await transcript.align(at: transcriptPosition?() ?? playback().position,
+                                   controls: transcriptControls,
+                                   now: { latestPosition ?? playback().position })
+        }
         .onChange(of: dismissActive) { active in
             if !active && swipeMode != nil {
                 swipeMode = nil
@@ -373,6 +420,9 @@ struct PodcastPlaybackLayout<Media: View, Transport: View>: View {
                 shortsDestination = destination
                 relatedShorts = nil
             }
+        }
+        .sheet(isPresented: $showingVideoSettings, onDismiss: revealTools) {
+            PodcastVideoSettings(options: videoOptions, embed: transcriptControls, enabled: $subtitlesEnabled)
         }
         .sheet(isPresented: $showingQueue, onDismiss: {
             guard let pendingEpisode else { return }
@@ -428,7 +478,7 @@ struct PodcastPlaybackLayout<Media: View, Transport: View>: View {
                                 episode: episode, podcasts: store.spotifyPodcasts, state: transcript,
                                 store: store, accent: palette.accent, caption: caption,
                                 position: transcriptPosition?() ?? playback().position,
-                                seek: seek, previewURL: transcriptPreview
+                                seek: seek, previewURL: transcriptPreview, isSelected: selectedTab == .transcript
                             )
                         }
                         .modifier(pagePosition(.transcript, width: bounds.size.width))
@@ -533,7 +583,7 @@ struct PodcastPlaybackLayout<Media: View, Transport: View>: View {
                             actions
                             PodcastPlaybackDetails(
                                 podcasts: store.spotifyPodcasts, episode: episode, transcript: transcript,
-                                caption: caption, cardColor: cardColor, canGenerateTranscript: transcriptPreview != nil,
+                                caption: caption, cardColor: cardColor,
                                 onSave: { choosingPlaylist = true }, onTranscript: { selectTab(.transcript) },
                                 onShow: { show in
                                     store.podcastMinimized = true
@@ -541,7 +591,7 @@ struct PodcastPlaybackLayout<Media: View, Transport: View>: View {
                                 },
                                 onShorts: { selection in
                                     if playback().playing { togglePlayback() }
-                                    relatedShorts = selection
+                                    PodcastShortsSelection.present { relatedShorts = selection }
                                 }
                             )
                         }
@@ -572,11 +622,7 @@ struct PodcastPlaybackLayout<Media: View, Transport: View>: View {
             }
             .clipped()
         }
-        .task(id: transcript.requested) {
-            if let transcriptPreview, transcript.requested {
-                await transcript.generate(for: transcriptPreview, title: episode.title)
-            }
-        }
+
     }
 
     private func playerMedia(fullSize: CGSize) -> some View {
@@ -655,15 +701,19 @@ struct PodcastPlaybackLayout<Media: View, Transport: View>: View {
                     .transition(.opacity)
             }
 
-            if subtitlesEnabled {
+            if subtitlesEnabled && transcriptControls?.intermission != true {
                 VStack {
                     Spacer()
                     if !subtitleNotice.isEmpty {
                         PodcastCaptionOverlay(text: subtitleNotice)
-                    } else if hasEmbeddedPlayer {
+                    } else if hasEmbeddedPlayer || (caption.isEmpty && videoOptions.language.isEmpty) {
                         TimelineView(.periodic(from: .now, by: 0.15)) { _ in
                             let position = transcriptPosition?() ?? playback().position
-                            PodcastCaptionOverlay(text: PodcastPreviewCue.text(at: position, in: subtitleCues))
+                            if !videoOptions.language.isEmpty && hasEmbeddedPlayer {
+                                PodcastCaptionOverlay(text: PodcastPreviewCue.text(at: position, in: selectedCaptions))
+                            } else {
+                                PodcastCaptionOverlay(text: PodcastPreviewCue.text(at: transcript.correctedTime(position), in: transcript.cues))
+                            }
                         }
                     } else {
                         PodcastCaptionOverlay(text: caption)
@@ -685,6 +735,13 @@ struct PodcastPlaybackLayout<Media: View, Transport: View>: View {
                             videoIcon(subtitlesEnabled ? "captions.bubble.fill" : "captions.bubble")
                         }
                         .accessibilityLabel(subtitlesEnabled ? "Tắt phụ đề" : "Bật phụ đề")
+                        Button {
+                            revealTools()
+                            showingVideoSettings = true
+                        } label: {
+                            videoIcon("gearshape")
+                        }
+                        .accessibilityLabel("Cài đặt video")
                         if let enterPiP, AVPictureInPictureController.isPictureInPictureSupported() {
                             Button { revealTools(); enterPiP() } label: { videoIcon("pip.enter") }
                                 .accessibilityLabel("Hình trong hình")
@@ -726,24 +783,50 @@ struct PodcastPlaybackLayout<Media: View, Transport: View>: View {
             do { try await Task.sleep(for: .milliseconds(450)) } catch { return }
             feedback = nil
         }
-        .onReceive(store.spotifyPodcasts.transcriptUpdates) { update in
-            guard hasEmbeddedPlayer, update.id == episode.id else { return }
-            subtitleNotice = ""
-            subtitleCues = update.cues
+        .task(id: subtitlesEnabled ? videoOptions.language : nil) {
+            await loadCaptions()
         }
-        .task(id: subtitlesEnabled) {
-            subtitleNotice = ""
-            guard subtitlesEnabled, hasEmbeddedPlayer, subtitleCues.isEmpty else { return }
+    }
+
+    private func loadCaptions() async {
+        subtitleNotice = ""
+        selectedCaptions = []
+        guard subtitlesEnabled else { return }
+        if !videoOptions.language.isEmpty {
+            guard hasEmbeddedPlayer else { return }
             subtitleNotice = "Đang tải phụ đề…"
-            let cues = await store.spotifyPodcasts.spotifySubtitles(for: episode)
-            guard !Task.isCancelled else { return }
-            subtitleCues = cues
-            subtitleNotice = ""
-            if cues.isEmpty {
-                subtitleNotice = "Chưa có phụ đề cho tập này"
+            do {
+                let lines = try await videoOptions.manifest.cues(for: videoOptions.language)
+                guard !Task.isCancelled else { return }
+                selectedCaptions = lines
+                subtitleNotice = ""
+            } catch {
+                guard !Task.isCancelled else { return }
+                subtitleNotice = "Không tải được phụ đề đã chọn"
                 do { try await Task.sleep(for: .seconds(2)) } catch { return }
-                if subtitleCues.isEmpty { subtitlesEnabled = false }
+                videoOptions.selectLanguage("")
             }
+            return
+        }
+        guard transcript.cues.isEmpty, hasEmbeddedPlayer || caption.isEmpty else { return }
+        subtitleNotice = "Đang tải phụ đề…"
+        let available = videoOptions.languages.keys.sorted()
+        let preferred = Locale.preferredLanguages.lazy.compactMap { language in
+            available.first { $0.lowercased() == language.lowercased() }
+                ?? available.first { $0.split(separator: "-").first == language.lowercased().split(separator: "-").first }
+        }.first
+        if hasEmbeddedPlayer, let code = preferred ?? available.first,
+           let lines = try? await videoOptions.manifest.cues(for: code), !Task.isCancelled {
+            transcript.receive(lines, for: episode, preview: false)
+        }
+        guard !Task.isCancelled else { return }
+        await transcript.load(for: episode, podcasts: store.spotifyPodcasts, previewURL: transcriptPreview)
+        guard !Task.isCancelled else { return }
+        subtitleNotice = ""
+        if transcript.cues.isEmpty && caption.isEmpty {
+            subtitleNotice = transcript.failure ?? "Chưa có phụ đề cho tập này"
+            do { try await Task.sleep(for: .seconds(2)) } catch { return }
+            if transcript.cues.isEmpty && caption.isEmpty { subtitlesEnabled = false }
         }
     }
 
@@ -976,7 +1059,7 @@ struct PodcastPlaybackLayout<Media: View, Transport: View>: View {
                     else { clipUnavailable = true }
                 } label: { actionIcon("scissors") }
                 .accessibilityLabel("Tạo clip")
-                SpotifyShareButton(url: episode.url) { actionIcon("square.and.arrow.up") }
+                SpotifyShareButton(url: episode.url, title: episode.title) { actionIcon("square.and.arrow.up") }
                     .accessibilityLabel("Chia sẻ tập")
                 Button { showingQueue = true } label: { actionIcon("line.3.horizontal") }
                     .accessibilityLabel("Hàng chờ")

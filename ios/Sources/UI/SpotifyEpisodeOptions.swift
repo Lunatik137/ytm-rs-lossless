@@ -46,7 +46,7 @@ struct SpotifyEpisodeOptions: View {
                     }
                 }
                 Divider()
-                ShareLink(item: episode.url) {
+                SpotifyShareButton(url: episode.url, title: episode.title) {
                     PlaylistActionLabel(title: "Chia sẻ liên kết", icon: "square.and.arrow.up", animated: true)
                 }
                 .buttonStyle(.plain)

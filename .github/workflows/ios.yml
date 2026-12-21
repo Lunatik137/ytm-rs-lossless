@@ -113,8 +113,12 @@ jobs:
           test -s "$APP/Assets.car"
           plutil -extract CFBundleIcons.CFBundlePrimaryIcon.CFBundleIconName raw "$APP/Info.plist" | grep -qx AppIcon
           mkdir -p build/ipa/Payload ../dist
-          cp -R build/Build/Products/Release-iphoneos/YtmRsLossless.app build/ipa/Payload/
-          (cd build/ipa && zip -qry "../../../dist/Spotube-${VER}-ios-unsigned.ipa" Payload)
+          ICON=Resources/Assets.xcassets/AppIcon.appiconset/AppIcon.png
+          sips -z 512 512 "$ICON" --out build/ipa/iTunesArtwork >/dev/null
+          cp "$ICON" build/ipa/iTunesArtwork@2x
+          cp -R "$APP" build/ipa/Payload/
+          cp "$ICON" build/ipa/Payload/YtmRsLossless.app/AppIcon.png
+          (cd build/ipa && zip -qry "../../../dist/Spotube-${VER}-ios-unsigned.ipa" iTunesArtwork iTunesArtwork@2x Payload)
           ls -lh "../dist/Spotube-${VER}-ios-unsigned.ipa"
 
       - uses: actions/upload-artifact@v4

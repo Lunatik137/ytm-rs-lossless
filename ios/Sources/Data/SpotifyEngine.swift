@@ -1374,21 +1374,24 @@ final class SpotifyEngine {
         try await SpotifyPublicPodcasts(session: http).episode(episode.id, show: episode.show)
     }
 
-    func podcastTranscript(for episodeID: String, durationMs: Int = 0) async -> [PodcastPreviewCue] {
-        guard let cleanID = SpotifyPodcastPayload.id(episodeID, type: "episode") else { return [] }
-        if let url = URL(string: "https://spclient.wg.spotify.com/transcript-read-along/v2/episode/\(cleanID)?format=json") {
-            if let data = try? await webApiRequest(url) {
-                let cues = Self.parsePodcastTranscript(data: data, durationMs: durationMs)
-                if !cues.isEmpty { return cues }
-                if let obj = JsonSafe.parseObject(data),
-                   let nestedURL = Self.extractTranscriptURL(from: obj),
-                   let nestedData = try? await fetchTranscriptData(nestedURL) {
-                    let nestedCues = Self.parsePodcastTranscript(data: nestedData, durationMs: durationMs)
-                    if !nestedCues.isEmpty { return nestedCues }
-                }
-            }
+    func podcastTranscript(for episodeID: String, durationMs: Int = 0) async throws -> [PodcastPreviewCue] {
+        guard let id = SpotifyPodcastPayload.id(episodeID, type: "episode"),
+              let url = URL(string: "https://spclient.wg.spotify.com/transcript-read-along/v2/episode/\(id)?format=json")
+        else { throw URLError(.badURL) }
+        let data: Data
+        do {
+            data = try await webApiRequest(url)
+        } catch let error as NSError where error.domain == "SpotifyEngine" && error.code == 404 {
+            return []
         }
-        return []
+        let cues = Self.parsePodcastTranscript(data: data, durationMs: durationMs)
+        if !cues.isEmpty || data.isEmpty { return cues }
+        if let obj = JsonSafe.parseObject(data), let nestedURL = Self.extractTranscriptURL(from: obj) {
+            let nested = try await fetchTranscriptData(nestedURL)
+            let result = Self.parsePodcastTranscript(data: nested, durationMs: durationMs)
+            if !result.isEmpty { return result }
+        }
+        throw URLError(.cannotParseResponse)
     }
 
     private func fetchTranscriptData(_ url: URL) async throws -> Data {
@@ -1420,6 +1423,15 @@ final class SpotifyEngine {
 
     static func parsePodcastTranscript(data: Data, durationMs: Int = 0) -> [PodcastPreviewCue] {
         if let object = JsonSafe.parseObject(data) {
+            let segments = JsonSafe.dictArray(object["segments"]).compactMap { segment -> PodcastPreviewCue? in
+                guard let start = JsonSafe.double(segment["startTime"]),
+                      let end = JsonSafe.double(segment["endTime"]), start.isFinite, end.isFinite,
+                      start >= 0, end > start, end * 1000 < Double(Int64.max),
+                      let text = JsonSafe.string(segment["body"])?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !text.isEmpty else { return nil }
+                return PodcastPreviewCue(start: start, end: end, text: text)
+            }
+            if !segments.isEmpty { return segments.sorted { $0.start < $1.start } }
             var rawEntries: [(start: Double, end: Double?, text: String)] = []
             let sections = JsonSafe.dictArray(object["section"]) + JsonSafe.dictArray(object["sections"])
             for sec in sections {
@@ -1496,8 +1508,8 @@ final class SpotifyEngine {
                         i += 1
                     }
                     let joined = body.joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
-                    if !joined.isEmpty {
-                        cues.append(PodcastPreviewCue(start: start, end: max(end, start + 0.5), text: joined))
+                    if !joined.isEmpty, start >= 0, end > start, end * 1000 < Double(Int64.max) {
+                        cues.append(PodcastPreviewCue(start: start, end: end, text: joined))
                     }
                     continue
                 }

@@ -148,6 +148,7 @@ struct SpotifyPodcastVideoPlayer: View {
     let startAt: Double
     let onFullEpisode: (SpotifyPodcastEpisode) -> Void
     @State private var player = AVPlayer()
+    @StateObject private var videoOptions = PodcastVideoOptions()
     @State private var pip = PodcastPiPHandle()
     @State private var audioOnly = false
     @State private var muted = false
@@ -158,7 +159,7 @@ struct SpotifyPodcastVideoPlayer: View {
 
     var body: some View {
         PodcastPlaybackLayout(store: store, episode: episode, canSwitchMode: episode.hasVideo,
-                              audioOnly: $audioOnly, muted: $muted, onFullEpisode: { onFullEpisode(episode) },
+                              videoOptions: videoOptions, audioOnly: $audioOnly, muted: $muted, onFullEpisode: { onFullEpisode(episode) },
                               clipSource: {
             player.pause()
             return PodcastClipSource(position: podcastSeconds(player.currentTime()),
@@ -172,7 +173,7 @@ struct SpotifyPodcastVideoPlayer: View {
                 transport
             }
         }
-        .onAppear {
+        .task(id: episode.id) {
             guard player.currentItem == nil, let url = episode.previewURL else { return }
             let item = AVPlayerItem(url: url)
             let receiver = PodcastPreviewCaptionReceiver { caption = $0 }
@@ -185,6 +186,7 @@ struct SpotifyPodcastVideoPlayer: View {
                 player.seek(to: CMTime(seconds: startAt, preferredTimescale: 600))
             }
             player.playImmediately(atRate: speed)
+            await videoOptions.inspect(item)
         }
         .onChange(of: muted && !audioOnly) { player.isMuted = $0 }
         .onDisappear { player.pause() }

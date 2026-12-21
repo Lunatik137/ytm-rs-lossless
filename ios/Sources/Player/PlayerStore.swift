@@ -1065,6 +1065,7 @@ final class PlayerStore: ObservableObject {
     }
 
     private func clearSpotifyRecentHistory() {
+        UserDefaults.standard.removeObject(forKey: TranscriptAlignment.storageKey)
         closePodcastPlayer()
         defaults.removeObject(forKey: Self.podcastBookmarkKey)
         showingSpotifyHistory = false
@@ -1580,7 +1581,9 @@ final class PlayerStore: ObservableObject {
         guard let index = videos.firstIndex(where: { $0.id == id }) else { return }
         spotifyPodcasts.stopPreview()
         if isPlaying { togglePlayPause() }
-        podcastShorts = PodcastShortsSelection(episodes: videos, startingIndex: index)
+        PodcastShortsSelection.present {
+            podcastShorts = PodcastShortsSelection(episodes: videos, startingIndex: index)
+        }
     }
 
     func closePodcastEpisode() {

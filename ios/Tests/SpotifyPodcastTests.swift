@@ -2,6 +2,225 @@ import XCTest
 @testable import YtmRsLossless
 
 final class SpotifyPodcastTests: XCTestCase {
+    private func nativeStream(encrypted: Bool = false, base: String = "https://video-fa.scdn.co/segments/") -> [String: Any] {
+        let profiles: [[String: Any]] = [
+            ["id": 13, "audio_codec": "mp4a.40.2", "file_type": "mp4", "max_bitrate": 96000],
+            ["id": 2, "video_codec": "avc1.4d401f", "file_type": "mp4", "max_bitrate": 1000000,
+             "video_height": 480, "video_width": 854],
+            ["id": 1, "video_codec": "avc1.4d4020", "file_type": "mp4", "max_bitrate": 2000000,
+             "video_height": 720, "video_width": 1280]
+        ]
+        let period: [String: Any] = ["start_time_millis": 0, "end_time_millis": 10500, "segment_length": 4,
+                                     "encryption_infos": encrypted ? ["protected"] : [], "profiles": profiles]
+        return ["contents": [period], "base_urls": [base],
+                "initialization_template": "v1/{{profile_id}}/inits/{{file_type}}?test=1",
+                "segment_template": "v1/{{profile_id}}/{{segment_timestamp}}.{{file_type}}?test=1"]
+    }
+
+    func testNativeVideoKeepsAudioAndSelectedResolutionIncludingPartialLastSegment() throws {
+        let stream = try XCTUnwrap(PodcastHLS(nativeStream(), height: 720, expectedMs: 10500))
+        let master = try XCTUnwrap(stream.playlist("master.m3u8"))
+        XCTAssertTrue(master.contains("1280x720"))
+        XCTAssertFalse(master.contains("854x480"))
+        XCTAssertTrue(master.contains("audio.m3u8"))
+        let audio = try XCTUnwrap(stream.playlist("audio.m3u8"))
+        XCTAssertTrue(audio.contains("13/inits/mp4?test=1"))
+        XCTAssertTrue(audio.contains("13/8.mp4?test=1"))
+        let video = try XCTUnwrap(stream.playlist("video-1.m3u8"))
+        XCTAssertTrue(video.contains("#EXTINF:2.5,"))
+        XCTAssertTrue(video.contains("1/8.mp4?test=1"))
+        XCTAssertTrue(video.hasSuffix("#EXT-X-ENDLIST\n"))
+        XCTAssertNil(stream.playlist("video-2.m3u8"))
+        XCTAssertEqual(PodcastHLS(nativeStream(), height: 0, expectedMs: 0)?.video.count, 2)
+    }
+
+    func testNativeVideoKeepsEmbedForIneligibleOrMismatchedStreams() {
+        XCTAssertNil(PodcastHLS(nativeStream(encrypted: true), height: 0, expectedMs: 10500))
+        XCTAssertNil(PodcastHLS(nativeStream(), height: 1080, expectedMs: 10500))
+        XCTAssertNil(PodcastHLS(nativeStream(), height: 0, expectedMs: 90000))
+        XCTAssertNil(PodcastHLS(nativeStream(base: "https://video-test.example/segments/"), height: 0, expectedMs: 0))
+        XCTAssertNil(PodcastHLS([:], height: 0, expectedMs: 0))
+    }
+
+    func testUltraHDLabelsOnlyAppearForAvailableHeights() {
+        let hd = PodcastVideoManifest(heights: [720, 1080, 1080])
+        XCTAssertEqual(hd.heights.map(PodcastVideoManifest.qualityLabel), ["1080p", "720p"])
+        let ultra = PodcastVideoManifest(heights: [1440, 1080, 2160, 1440])
+        XCTAssertEqual(ultra.heights.map(PodcastVideoManifest.qualityLabel), ["2160p · 4K", "1440p · 2K", "1080p"])
+        XCTAssertEqual(PodcastVideoManifest.qualityLabel(0), "Tự động")
+    }
+
+    func testVideoOptionsDeduplicateProfilesAndRejectForeignCaptions() {
+        let options = PodcastVideoManifest(heights: [4, 720, 1080, 720, 0, 480], subtitles: [
+            "vi": "https://subtitles.spotifycdn.com/subtitles/demo/vi.webvtt",
+            "en-us": "https://subtitles.spotifycdn.com/subtitles/demo/en.vtt?key=1",
+            "fr": "https://subtitles.spotifycdn.com.example.org/subtitles/demo/fr.vtt",
+            "ja": "http://subtitles.spotifycdn.com/subtitles/demo/ja.vtt",
+            "ko": "https://subtitles.spotifycdn.com/subtitles/demo/ko.mp4",
+            "bad/code": "https://subtitles.spotifycdn.com/subtitles/demo/en.vtt"
+        ])
+        XCTAssertEqual(options.heights, [1080, 720, 480])
+        XCTAssertEqual(options.subtitles.keys.sorted(), ["en-us", "vi"])
+        XCTAssertTrue(PodcastVideoManifest().heights.isEmpty)
+        XCTAssertTrue(PodcastVideoManifest().subtitles.isEmpty)
+    }
+
+    func testClipUsesOnlyItsOwnWordsWhenEpisodeStartsElsewhere() {
+        let intro = PodcastPreviewCue(start: 0, end: 8, text: "An introduction that is absent from the highlight")
+        let highlight = PodcastPreviewCue(start: 0, end: 8, text: "Hôm nay chúng ta cùng đi học nhé")
+        XCTAssertEqual(TranscriptAlignment.clip([highlight], episode: [intro]), [highlight])
+        XCTAssertTrue(TranscriptAlignment.clip([], episode: [intro]).isEmpty)
+        let middle = PodcastPreviewCue(start: 600, end: 608, text: highlight.text)
+        XCTAssertEqual(TranscriptAlignment.match([intro, middle], sample: [highlight], start: 0), 600)
+        XCTAssertEqual(TranscriptAlignment.clip([highlight], episode: [intro, middle]), [highlight])
+    }
+
+    func testMissingSpeechOrSeekCannotConfirmAnEarlierShift() {
+        var policy = TranscriptSyncPolicy()
+        XCTAssertFalse(policy.confirm(-10, at: 30, current: 0))
+        XCTAssertFalse(policy.confirm(nil, at: 40, current: 0))
+        XCTAssertFalse(policy.confirm(-10, at: 50, current: 0))
+        XCTAssertFalse(policy.confirm(-10, at: 1200, current: 0))
+        XCTAssertFalse(policy.confirm(-10, at: 20, current: 0))
+        XCTAssertFalse(policy.confirm(0.2, at: 30, current: 0))
+        XCTAssertEqual(policy.interval, 240)
+    }
+
+    func testRecognitionToleratesSmallErrorsInEnglishAndVietnamese() {
+        let original = PodcastPreviewCue(start: 14, end: 22, text: "I think this is a really good idea")
+        let heard = PodcastPreviewCue(start: 0, end: 8, text: "I think this was a really good idea")
+        XCTAssertEqual(TranscriptAlignment.match([original], sample: [heard], start: 12), 2)
+        let vi = PodcastPreviewCue(start: 30, end: 38, text: "Hôm nay chúng ta cùng đi học nhé")
+        let clip = PodcastPreviewCue(start: 0, end: 8, text: "hôm nay chúng mình cùng đi học nhé")
+        XCTAssertEqual(TranscriptAlignment.match([vi], sample: [clip], start: 32), -2)
+        XCTAssertNil(TranscriptAlignment.match([vi], sample: [heard], start: 30))
+    }
+
+    func testConfirmedAdGapFreezesOnlyTheAffectedInterval() {
+        var clock = TranscriptAlignment()
+        XCTAssertFalse(clock.compensate(600..<600, confirmedShift: 0))
+        XCTAssertFalse(clock.compensate(600..<630, confirmedShift: 0))
+        XCTAssertTrue(clock.compensate(600..<630, confirmedShift: -30))
+        XCTAssertEqual(clock.offset(at: 599), 0)
+        XCTAssertEqual(615 + clock.offset(at: 615), 600)
+        XCTAssertEqual(645 + clock.offset(at: 645), 615)
+        XCTAssertEqual(clock.seekTime(for: 615, from: 10), 645)
+        XCTAssertFalse(clock.compensate(600..<630, confirmedShift: -30))
+        XCTAssertTrue(clock.compensate(1200..<1220, confirmedShift: -50))
+        XCTAssertEqual(clock.offset(at: 1230), -50)
+        XCTAssertEqual(clock.offset(at: 650), -30)
+    }
+
+    func testAdWithSeparateClockDoesNotSubtractElapsedTime() {
+        var policy = TranscriptSyncPolicy()
+        XCTAssertFalse(policy.confirm(0, at: 600, current: 0))
+        XCTAssertFalse(policy.confirm(0, at: 601, current: 0))
+        XCTAssertEqual(policy.interval, 240)
+    }
+
+    func testInsertedAdRequiresTwoSamplesAndRejectsFalsePositive() {
+        var policy = TranscriptSyncPolicy()
+        XCTAssertFalse(policy.confirm(-30, at: 630, current: 0))
+        XCTAssertFalse(policy.confirm(0, at: 640, current: 0))
+        XCTAssertFalse(policy.confirm(-30, at: 650, current: 0))
+        XCTAssertTrue(policy.confirm(-30, at: 660, current: 0))
+        var clock = TranscriptAlignment()
+        clock.transition(at: 670, to: -30)
+        XCTAssertEqual(clock.offset(at: 500), 0)
+        XCTAssertEqual(clock.offset(at: 730), -30)
+        XCTAssertEqual(clock.seekTime(for: 710, from: 0), 740)
+        XCTAssertFalse(policy.confirm(-30, at: 750, current: -30))
+    }
+
+    func testSmoothCorrectionIsMonotonicAndSeeksInvertIt() {
+        var clock = TranscriptAlignment()
+        clock.transition(at: 30, to: 2)
+        clock.transition(at: 90, to: -1)
+        var previous = -1.0
+        for i in 0...1100 {
+            let t = Double(i) / 10
+            let corrected = t + clock.offset(at: t)
+            XCTAssertGreaterThan(corrected, previous)
+            XCTAssertEqual(clock.seekTime(for: corrected, from: 0), t, accuracy: 0.001)
+            previous = corrected
+        }
+    }
+
+    func testCoverageRejectsShortTextStretchedAcrossLongEpisode() {
+        let partial = [PodcastPreviewCue(start: 0, end: 100, text: "Opening")]
+        let full = (0..<20).map { PodcastPreviewCue(start: Double($0 * 5), end: Double($0 * 5 + 5), text: "Full sentence") }
+        XCTAssertEqual(TranscriptQuality.choose(partial, over: full, duration: 100), full)
+        XCTAssertEqual(TranscriptQuality.choose(full, over: partial, duration: 100), full)
+    }
+
+    func testTranscriptMatchesOnlyDistinctSpeechAcrossLines() {
+        let a = PodcastPreviewCue(start: 14, end: 17, text: "One two three")
+        let b = PodcastPreviewCue(start: 17, end: 21, text: "four five six seven")
+        let sample = PodcastPreviewCue(start: 0, end: 7, text: "ONE, two three four five six seven!")
+        XCTAssertEqual(TranscriptAlignment.match([a,b], sample: [sample], start: 10), 4)
+        XCTAssertEqual(TranscriptAlignment.match([a,b], sample: [sample], start: 25), -11)
+        XCTAssertNil(TranscriptAlignment.match([a,b,a,b], sample: [sample], start: 10))
+        XCTAssertNil(TranscriptAlignment.match([a,b], sample: [a], start: 10))
+    }
+
+    func testAlignmentPreservesEarlierSectionsWhenSeekingAcrossAnAd() throws {
+        var alignment = TranscriptAlignment()
+        alignment.record(position: 0, offset: 2)
+        alignment.record(position: 120, offset: -28)
+        alignment.manualMs = 500
+        let restored = try JSONDecoder().decode(TranscriptAlignment.self, from: JSONEncoder().encode(alignment))
+        XCTAssertEqual(restored.offset(at: 50), 2)
+        XCTAssertEqual(restored.offset(at: 150), -28)
+        XCTAssertEqual(restored.seekTime(for: 52.5, from: 160), 50)
+        XCTAssertEqual(restored.seekTime(for: 132.5, from: 20), 160)
+    }
+
+    func testPublisherMatchesDateAndTitleAndOnlyAcceptsSecureTimedLinks() {
+        let episode = SpotifyPodcastEpisode(id: "id", title: "One & Two", description: "", artwork: nil,
+                                            durationMs: 18000, releaseDate: "2026-12-18", explicit: false, show: nil)
+        let parser = PublisherTranscript(episode)
+        let xml = """
+        <rss xmlns:podcast="https://podcastindex.org/namespace/1.0"><channel><item>
+        <title><![CDATA[One & Two]]></title><pubDate>Fri, 18 Dec 2026 02:00:00 +0000</pubDate>
+        <podcast:transcript url="http://example.org/show.vtt" type="text/vtt"/>
+        <podcast:transcript url="https://example.org/show.txt" type="text/plain"/>
+        <podcast:transcript url="https://example.org/captions" type="application/json"/>
+        </item></channel></rss>
+        """
+        XCTAssertEqual(parser.transcriptURLs(Data(xml.utf8)).map(\.absoluteString), ["https://example.org/captions"])
+        XCTAssertTrue(parser.transcriptURLs(Data(xml.replacingOccurrences(of: "18 Dec", with: "11 Dec").utf8)).isEmpty)
+        XCTAssertTrue(parser.transcriptURLs(Data(xml.replacingOccurrences(of: "One", with: "Three").utf8)).isEmpty)
+    }
+
+    func testPublicTranscriptUsesCompleteWordsInLongEpisodeSlug() {
+        let title = "NFL Week 15 Picks And Preview, Brandon Walker Talking CFB Playoffs + Fyre Fest Of The Week"
+        let url = PublicPodcastTranscript.url(show: "Pardon My Take", title: title)
+        XCTAssertEqual(url?.host, "podcasts.whipscribe.com")
+        XCTAssertEqual(url?.path, "/pardon-my-take/nfl-week-15-picks-and-preview-brandon-walker-talking-cfb-playoffs-fyre-fest-of")
+    }
+
+    func testPublicTranscriptRejectsOtherEpisodesAndPartialText() {
+        let html = """
+        <script type="application/ld+json">{"@type":"PodcastEpisode","name":"Test","partOfSeries":{"name":"Talk"},"datePublished":"2026-12-18"}</script>
+        <p class="trp" data-sec="0"><a href="#t=0">0:00</a>Hello &amp; welcome</p>
+        <p class="trp" data-sec="12"><a href="#t=12">0:12</a>Next</p>
+        """
+        func parse(show: String = "Talk", title: String = "Test", date: String = "2026-12-18",
+                   duration: Int = 18_000) -> [PodcastPreviewCue] {
+            PublicPodcastTranscript.parse(html, show: show, title: title, date: date, durationMs: duration)
+        }
+        XCTAssertEqual(parse().map(\.text), ["Hello & welcome", "Next"])
+        XCTAssertEqual(parse().map(\.end), [12, 18])
+        XCTAssertTrue(parse(title: "Other").isEmpty)
+        XCTAssertTrue(parse(show: "Other").isEmpty)
+        XCTAssertTrue(parse(date: "2026-12-12").isEmpty)
+        XCTAssertTrue(parse(duration: 1_800_000).isEmpty)
+        let long = html.replacingOccurrences(of: "Hello &amp; welcome", with: String(repeating: "word ", count: 20))
+        let split = PublicPodcastTranscript.parse(long, show: "Talk", title: "Test", date: "2026-12-18", durationMs: 18_000)
+        XCTAssertEqual(split.map(\.start), [0, 6, 12])
+        XCTAssertEqual(split.map(\.end), [6, 12, 18])
+    }
+
     func testLibrarySubtitleIncludesPublisherOnlyWhenAvailable() {
         let show = SpotifyPodcastShow(id: "a", title: "Video", publisher: " Monsieur Tuna ", artwork: nil)
         XCTAssertEqual(show.librarySubtitle, "Podcast · Monsieur Tuna")

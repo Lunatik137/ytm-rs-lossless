@@ -8,6 +8,12 @@ struct PodcastShortsSelection: Identifiable {
     let id = UUID()
     let episodes: [SpotifyPodcastEpisode]
     let startingIndex: Int
+
+    static func present(_ update: () -> Void) {
+        var transaction = Transaction(animation: nil)
+        transaction.disablesAnimations = true
+        withTransaction(transaction, update)
+    }
 }
 
 struct PodcastShortShelf: View {
@@ -293,7 +299,7 @@ struct SpotifyPodcastShorts: View {
             }
 
             VStack(spacing: 2) {
-                ShareLink(item: episode.url) {
+                SpotifyShareButton(url: episode.url, title: episode.title) {
                     Image(systemName: "square.and.arrow.up").frame(width: 44, height: 44)
                 }
                 .accessibilityLabel("Chia sẻ tập")
@@ -418,7 +424,7 @@ struct SpotifyPodcastShorts: View {
                 }
             }
             Divider()
-            ShareLink(item: episode.url) {
+            SpotifyShareButton(url: episode.url, title: episode.title) {
                 PlaylistActionLabel(title: "Chia sẻ liên kết", icon: "square.and.arrow.up", animated: true)
             }
             .buttonStyle(.plain)
@@ -615,6 +621,13 @@ private struct PodcastShortVideo: View {
     @State private var item: AVPlayerItem?
     @State private var captionReceiver: PodcastPreviewCaptionReceiver?
     @State private var caption = ""
+    @State private var lines: [PodcastPreviewCue] = []
+
+    private var captionID: String? {
+        guard playingAllowed else { return nil }
+        if useVideoEmbed { return episode.id }
+        return item.map { String(describing: ObjectIdentifier($0)) }
+    }
     @State private var loadAttempt = 0
     @State private var useVideoEmbed = false
     @StateObject private var embedControls = PodcastEmbedControls()
@@ -639,7 +652,10 @@ private struct PodcastShortVideo: View {
                 ZStack {
                     SpotifyPodcastEmbed(episode: episode, preferVideo: true,
                                         playingAllowed: playingAllowed, autoplayOnLoad: true, allowsPictureInPicture: true,
-                                        muted: muted, controls: embedControls) { update in
+                                        muted: muted, controls: embedControls, onCaptions: { embedded in
+                        guard playbackPermitted else { return }
+                        lines = TranscriptQuality.choose(embedded, over: lines, duration: Double(episode.durationMs) / 1000)
+                    }) { update in
                         guard playbackPermitted else { return }
                         embedProgress = update
                         onEnd(update)
@@ -713,8 +729,25 @@ private struct PodcastShortVideo: View {
             }
         }
         .overlay(alignment: .bottom) {
-            PodcastCaptionOverlay(text: caption).padding(.horizontal, 10).padding(.bottom, 10)
-                .allowsHitTesting(false)
+            if playingAllowed && !embedControls.intermission {
+                TimelineView(.periodic(from: .now, by: 0.15)) { _ in
+                    let time = useVideoEmbed ? Double(embedProgress?.positionMs ?? 0) / 1000 : podcastSeconds(player.currentTime())
+                    PodcastCaptionOverlay(text: caption.isEmpty ? PodcastPreviewCue.text(at: time, in: lines) : caption)
+                        .padding(.horizontal, 10).padding(.bottom, 10)
+                        .allowsHitTesting(false)
+                }
+            }
+        }
+        .task(id: captionID) {
+            lines = []
+            guard playingAllowed, useVideoEmbed || item != nil else { return }
+            let asset = item?.asset as? AVURLAsset
+            if !useVideoEmbed && asset == nil { return }
+            let result = await podcasts.fetchTranscript(for: episode, playingPreview: useVideoEmbed ? nil : asset?.url, asset: asset) { partial in
+                if !Task.isCancelled && !useVideoEmbed { lines = partial }
+            }
+            guard !Task.isCancelled else { return }
+            lines = TranscriptQuality.choose(lines, over: result.cues, duration: Double(episode.durationMs) / 1000)
         }
         .task(id: loadAttempt) { await loadVideo() }
         .onAppear {

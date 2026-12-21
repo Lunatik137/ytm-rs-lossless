@@ -178,7 +178,7 @@ struct SpotifyPodcastShowScreen: View {
                     .playerGlass(cornerRadius: 15, interactive: true)
             } content: { close in
                 Text(currentShow.title).font(.headline).accessibilityAddTraits(.isHeader)
-                SpotifyShareButton(url: currentShow.url) {
+                SpotifyShareButton(url: currentShow.url, title: currentShow.title) {
                     PlaylistActionLabel(title: "Chia sẻ chương trình", icon: "square.and.arrow.up", animated: true)
                 }
                 .buttonStyle(.plain)
