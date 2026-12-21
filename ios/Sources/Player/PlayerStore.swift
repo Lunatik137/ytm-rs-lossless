@@ -851,7 +851,7 @@ final class PlayerStore: ObservableObject {
         if loadingSearch { loadingSearch = false }
         if searchError != nil { searchError = nil }
         if loadingCollection { loadingCollection = false }
-        if !suggest.suggestions.isEmpty || !suggest.hits.isEmpty { suggest = SuggestResponse() }
+        if suggest.catalog != nil || !suggest.suggestions.isEmpty || !suggest.hits.isEmpty { suggest = SuggestResponse() }
         if searchResults != nil { searchResults = nil }
         if collectionDetail != nil { collectionDetail = nil }
         if personalPlaylistID != nil { personalPlaylistID = nil }
@@ -1492,7 +1492,7 @@ final class PlayerStore: ObservableObject {
         guard (podcastPlaybackEpisode?.id ?? podcastVideo?.id) == episode.id else { return }
         if podcastPlaying != (rate > 0) {
             podcastPlaying = rate > 0
-            if podcastPlaying { spotifyPodcasts.mutePreview() }
+            if podcastPlaying { spotifyPodcasts.stopPreview() }
         }
         playerEngine.updatePodcastTime(episode, position: position, duration: duration, rate: rate)
     }
@@ -1674,15 +1674,17 @@ final class PlayerStore: ObservableObject {
         searchQuery = q
         loadingSuggestions = false
         loadingSearch = true
-        let instantPodcasts = sameQuery ? suggest.podcasts : nil
-        searchResults = instantHits.isEmpty && instantPodcasts?.isEmpty != false ? nil : SearchResponse(
-            query: q,
-            tracks: instantHits.compactMap(\.track),
-            albums: instantHits.filter { $0.kind == "album" },
-            artists: instantHits.filter { $0.kind == "artist" },
-            playlists: instantHits.filter { $0.kind == "playlist" },
-            podcasts: instantPodcasts
-        )
+        if mode == .SPOTIFY {
+            searchResults = suggest.catalog?.query == q ? suggest.catalog : nil
+        } else {
+            searchResults = instantHits.isEmpty ? nil : SearchResponse(
+                query: q,
+                tracks: instantHits.compactMap(\.track),
+                albums: instantHits.filter { $0.kind == "album" },
+                artists: instantHits.filter { $0.kind == "artist" },
+                playlists: instantHits.filter { $0.kind == "playlist" }
+            )
+        }
         suggest = SuggestResponse()
         searchError = nil
 

@@ -106,7 +106,7 @@ struct RootView: View {
             .onChange(of: store.isPlaying) { playing in
                 if playing {
                     store.closePodcastPlayer()
-                    store.spotifyPodcasts.mutePreview()
+                    store.spotifyPodcasts.stopPreview()
                 }
             }
             .onChange(of: navigation.selected) { _ in

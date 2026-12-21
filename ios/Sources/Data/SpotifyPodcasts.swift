@@ -436,57 +436,30 @@ enum SpotifyPodcastPayload {
     }
 }
 
+enum SpotifySearchItems {
+    static func desktopRows(_ value: Any?) -> [[String: Any]] {
+        guard let group = JsonSafe.dict(value) else { return [] }
+        let rows = JsonSafe.dictArray(group["itemsV2"])
+        return rows.isEmpty ? JsonSafe.dictArray(group["items"]) : rows
+    }
+
+    static func items(_ value: Any?) -> [[String: Any]] {
+        desktopRows(value).map {
+            JsonSafe.dict($0["itemV2"] ?? $0["item"] ?? $0["entity"]) ?? $0
+        }
+    }
+
+}
+
 struct SpotifyPodcastMatches: Codable, Hashable {
     var shows: [SpotifyPodcastShow] = []
     var episodes: [SpotifyPodcastEpisode] = []
     var isEmpty: Bool { shows.isEmpty && episodes.isEmpty }
 
     static func parse(_ search: [String: Any]) -> Self {
-        func items(_ key: String) -> [[String: Any]] {
-            guard let section = JsonSafe.dict(search[key]) else { return [] }
-            return JsonSafe.dictArray(section["items"] ?? section["itemsV2"]).map {
-                JsonSafe.dict($0["itemV2"] ?? $0["item"] ?? $0["entity"]) ?? $0
-            }
-        }
-        let top = items("topResultsV2")
-        let shows = (top + items("podcasts") + items("shows")).compactMap { SpotifyPodcastPayload.show($0) }
-        let episodes = (top + items("episodes") + items("episodesV2")).compactMap { SpotifyPodcastPayload.episode($0) }
-        return Self(shows: shows, episodes: episodes)
-    }
-
-    private static func normalized(_ value: String) -> String {
-        value.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: Locale(identifier: "vi_VN"))
-            .replacingOccurrences(of: "đ", with: "d")
-            .split(whereSeparator: { !$0.isLetter && !$0.isNumber }).joined(separator: " ")
-    }
-
-    func ranked(for query: String, local: Self, includeRelated: Bool = true) -> Self {
-        let term = Self.normalized(query)
-        let words = term.split(separator: " ")
-        func sorted<T: Identifiable>(_ remote: [T], _ cached: [T], fields: (T) -> (String, String)) -> [T] {
-            var seen = Set<T.ID>()
-            var buckets = [[T]](repeating: [], count: 5)
-            for (index, item) in (remote + cached).enumerated() where seen.insert(item.id).inserted {
-                if term.isEmpty {
-                    if query.isEmpty || index < remote.count { buckets[0].append(item) }
-                    continue
-                }
-                let (name, creator) = fields(item)
-                let title = Self.normalized(name)
-                if title == term { buckets[0].append(item) }
-                else if title.hasPrefix(term) { buckets[1].append(item) }
-                else if title.contains(term) { buckets[2].append(item) }
-                else {
-                    let combined = title + " " + Self.normalized(creator)
-                    if words.allSatisfy({ combined.contains($0) }) { buckets[3].append(item) }
-                    else if includeRelated && index < remote.count { buckets[4].append(item) }
-                }
-            }
-            return buckets.flatMap { $0 }
-        }
-        return Self(shows: sorted(shows, local.shows) { ($0.title, $0.publisher) },
-                    episodes: sorted(episodes, local.episodes) {
-                        ($0.title, ($0.show?.title ?? "") + " " + ($0.show?.publisher ?? ""))
-                    })
+        let shows = SpotifySearchItems.items(search["podcasts"] ?? search["shows"])
+        let episodes = SpotifySearchItems.items(search["episodesV2"] ?? search["episodes"])
+        return Self(shows: shows.compactMap { SpotifyPodcastPayload.show($0) },
+                    episodes: episodes.compactMap { SpotifyPodcastPayload.episode($0) })
     }
 }

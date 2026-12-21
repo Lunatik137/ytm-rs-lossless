@@ -109,7 +109,12 @@ struct SpotifyPodcastScreen: View {
             guard !Task.isCancelled, automaticFocus == focus, podcasts.previewID == nil else { return }
             guard await podcasts.resolveFeedPreview(episode), !Task.isCancelled,
                   automaticFocus == focus, podcasts.previewID == nil else { return }
-            podcasts.startPreview(episode, muted: store.isPlaying || store.podcastPlaying || episode.needsEmbeddedPreview,
+            // Even muted embeds can interrupt WebKit's main audio session.
+            if store.hasPodcastPlayer || store.isPlaying {
+                podcasts.startSilentPreview(episode)
+                return
+            }
+            podcasts.startPreview(episode, muted: episode.needsEmbeddedPreview,
                                   videoCard: episode.hasVideo)
         }
         .onDisappear { podcasts.stopPreview() }

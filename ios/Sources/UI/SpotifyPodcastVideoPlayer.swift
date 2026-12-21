@@ -97,8 +97,7 @@ struct SpotifyPodcastVideoCard: View {
             .overlay(alignment: .bottomLeading) {
                 if active {
                     TimelineView(.periodic(from: .now, by: 0.15)) { _ in
-                        let time = podcasts.embeddedPreview != nil ? podcasts.embeddedPreviewSeconds
-                            : podcastSeconds(podcasts.previewPlayer?.currentTime())
+                        let time = podcasts.previewSeconds
                         PodcastCaptionOverlay(text: podcasts.previewCaption.isEmpty
                             ? PodcastPreviewCue.text(at: time, in: podcasts.previewSpeechCues)
                             : podcasts.previewCaption)

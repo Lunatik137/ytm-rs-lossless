@@ -279,7 +279,7 @@ struct PodcastPlaybackLayout<Media: View, Transport: View>: View {
         let snapshot = playback()
         guard !minimized, selectedTab == .transcript || (subtitlesEnabled && videoOptions.language.isEmpty), snapshot.playing,
               snapshot.position.isFinite, snapshot.position >= transcript.checkAfter,
-              transcriptControls?.intermission != true, !transcript.loading, !transcript.cues.isEmpty,
+              transcriptControls?.intermission != true, !transcript.loading, transcript.canSync(episode.id),
               transcriptPreview == nil else { return nil }
         return SyncRequest(episode: episode.id, revision: transcript.revision, seek: syncRevision,
                            interval: transcript.checkAfter)
@@ -368,6 +368,10 @@ struct PodcastPlaybackLayout<Media: View, Transport: View>: View {
         .task(id: syncRequest) {
             guard syncRequest != nil else { return }
             do { try await Task.sleep(for: .milliseconds(400)) } catch { return }
+            if transcript.usingSpeech || transcript.cues.isEmpty {
+                await transcript.recognize(episode, at: transcriptPosition?() ?? playback().position, controls: transcriptControls)
+                return
+            }
             await transcript.align(at: transcriptPosition?() ?? playback().position,
                                    controls: transcriptControls,
                                    now: { latestPosition ?? playback().position })
@@ -810,12 +814,7 @@ struct PodcastPlaybackLayout<Media: View, Transport: View>: View {
         }
         guard transcript.cues.isEmpty, hasEmbeddedPlayer || caption.isEmpty else { return }
         subtitleNotice = "Đang tải phụ đề…"
-        let available = videoOptions.languages.keys.sorted()
-        let preferred = Locale.preferredLanguages.lazy.compactMap { language in
-            available.first { $0.lowercased() == language.lowercased() }
-                ?? available.first { $0.split(separator: "-").first == language.lowercased().split(separator: "-").first }
-        }.first
-        if hasEmbeddedPlayer, let code = preferred ?? available.first,
+        if hasEmbeddedPlayer, let code = videoOptions.manifest.preferredSubtitle(),
            let lines = try? await videoOptions.manifest.cues(for: code), !Task.isCancelled {
             transcript.receive(lines, for: episode, preview: false)
         }

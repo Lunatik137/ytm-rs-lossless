@@ -19,7 +19,7 @@ final class PodcastEmbedControls: ObservableObject {
 
     fileprivate var audioFrame: WKFrameInfo?
 
-    func sample(at position: Double, title: String) async -> (Double, [PodcastPreviewCue])? {
+    func sample(at position: Double, title: String, seconds: Double = 8) async -> (Double, [PodcastPreviewCue])? {
         guard let webView, let audioFrame, SFSpeechRecognizer.authorizationStatus() != .denied,
               SFSpeechRecognizer.authorizationStatus() != .restricted else { return nil }
         let script = """
@@ -65,7 +65,7 @@ final class PodcastEmbedControls: ObservableObject {
                 SFSpeechRecognizer.requestAuthorization { continuation.resume(returning: $0) }
             }
             guard status == .authorized, !Task.isCancelled else { return nil }
-            return await sample(at: position, title: title)
+            return await sample(at: position, title: title, seconds: seconds)
         }
         // Only use the active, unprotected CDN asset. Never substitute an episode trailer.
         if let src = result["src"] as? String, let duration = result["duration"] as? Double,
@@ -75,7 +75,7 @@ final class PodcastEmbedControls: ObservableObject {
             let asset = AVURLAsset(url: url)
             guard let length = try? await asset.load(.duration), abs(length.seconds - duration) < 1,
                   !Task.isCancelled, let cues = try? await PodcastPreviewTranscription.cues(
-                    for: asset, episodeTitle: title, sampleStart: start, onPartial: { _ in }
+                    for: asset, episodeTitle: title, sampleStart: start, sampleDuration: seconds, onPartial: { _ in }
                   ) else { return nil }
             return (start, cues)
         }
@@ -174,6 +174,7 @@ struct SpotifyPodcastEmbed: UIViewRepresentable {
         coordinator.onCaptions = onCaptions
         coordinator.onProgress = onProgress
         coordinator.controls = controls
+        coordinator.nativePlaybackAllowed = supportsVideoSettings
         coordinator.expectedMs = episode.durationMs
         guard SpotifyPodcastPayload.id(episode.id, type: "episode") == episode.id else { return }
         let uri = "spotify:episode:" + episode.id
@@ -182,6 +183,8 @@ struct SpotifyPodcastEmbed: UIViewRepresentable {
             let height = controls?.videoOptions.height ?? 0
             let changingMode = coordinator.uri == uri && (coordinator.preferVideo != preferVideo || coordinator.height != height)
             coordinator.height = height
+            coordinator.captionTask?.cancel()
+            coordinator.captionURL = nil
             coordinator.releaseNative()
             coordinator.retryCount = retryCount
             let position = changingMode ? coordinator.positionMs : max(startPositionMs, 0)
@@ -202,7 +205,7 @@ struct SpotifyPodcastEmbed: UIViewRepresentable {
             controls?.interruptedRange = nil
             let scripts = webView.configuration.userContentController
             scripts.removeAllUserScripts()
-            if preferVideo, supportsVideoSettings {
+            if preferVideo, supportsVideoSettings || onCaptions != nil {
                 let script = PodcastVideoManifest.script(episodeID: episode.id, height: height)
                 scripts.addUserScript(WKUserScript(source: script, injectionTime: .atDocumentStart, forMainFrameOnly: false))
             }
@@ -225,6 +228,7 @@ struct SpotifyPodcastEmbed: UIViewRepresentable {
     }
 
     static func dismantleUIView(_ webView: WKWebView, coordinator: Coordinator) {
+        coordinator.captionTask?.cancel()
         coordinator.releaseNative()
         webView.configuration.userContentController.removeScriptMessageHandler(forName: "podcastPlayback")
         webView.stopLoading()
@@ -549,6 +553,7 @@ struct SpotifyPodcastEmbed: UIViewRepresentable {
 
     @MainActor
     final class Coordinator: NSObject, WKScriptMessageHandler {
+        var nativePlaybackAllowed = false
         var expectedMs = 0
         var native: PodcastNativePlayback?
 
@@ -606,6 +611,8 @@ struct SpotifyPodcastEmbed: UIViewRepresentable {
         var positionMs = 0
         var paused = true
         weak var controls: PodcastEmbedControls?
+        var captionTask: Task<Void, Never>?
+        var captionURL: URL?
         var onCaptions: (([PodcastPreviewCue]) -> Void)?
         var onProgress: (PodcastPlaybackProgress) -> Void = { _ in }
 
@@ -615,8 +622,19 @@ struct SpotifyPodcastEmbed: UIViewRepresentable {
                 if preferVideo, message.frameInfo.securityOrigin.host == "open.spotify.com",
                    let id = body["optionsID"] as? String, uri == "spotify:episode:" + id,
                    let heights = body["heights"] as? [Int], let subtitles = body["subtitles"] as? [String: String] {
-                    controls?.videoOptions.update(PodcastVideoManifest(heights: heights, subtitles: subtitles))
-                    if let stream = body["stream"] as? [String: Any], let webView = message.webView {
+                    let options = PodcastVideoManifest(heights: heights, subtitles: subtitles)
+                    controls?.videoOptions.update(options)
+                    if let code = options.preferredSubtitle(), let url = options.subtitles[code],
+                       captionURL != url, onCaptions != nil {
+                        captionTask?.cancel()
+                        captionURL = url
+                        captionTask = Task { [weak self] in
+                            let cues = try? await options.cues(for: code)
+                            guard let self, !Task.isCancelled, self.captionURL == url else { return }
+                            if let cues { self.onCaptions?(cues) } else { self.captionURL = nil }
+                        }
+                    }
+                    if nativePlaybackAllowed, let stream = body["stream"] as? [String: Any], let webView = message.webView {
                         prepareVideo(stream, in: webView)
                     }
                 } else if preferVideo, message.frameInfo.securityOrigin.host == "open.spotify.com",

@@ -881,60 +881,14 @@ final class SpotifyEngine {
     func suggestions(_ query: String) async throws -> SuggestResponse {
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !q.isEmpty else { return SuggestResponse() }
-        let (sr, topHits) = try await searchDesktopRaw(q, limit: 6, topResults: 4)
-
-        var seenTerms = Set<String>()
-        var terms: [SuggestTerm] = []
-        func addTerm(_ raw: String) {
-            let clean = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard (2...64).contains(clean.count), clean.compare(q, options: .caseInsensitive) != .orderedSame else { return }
-            if seenTerms.insert(clean.lowercased()).inserted {
-                terms.append(SuggestTerm(text: clean))
-            }
-        }
-
-        topHits.forEach { addTerm($0.title) }
-        sr.artists.prefix(3).forEach { addTerm($0.title) }
-        sr.tracks.prefix(4).forEach {
-            addTerm($0.title)
-            if !$0.artist.isEmpty {
-                let firstArtist = $0.artist.split(separator: ",").first.map(String.init) ?? ""
-                if !firstArtist.isEmpty { addTerm("\($0.title) \(firstArtist)") }
-            }
-        }
-        sr.albums.prefix(2).forEach { addTerm($0.title) }
-        sr.playlists.prefix(2).forEach { addTerm($0.title) }
-
-        let termOptions: String.CompareOptions = [.caseInsensitive, .diacriticInsensitive]
-        let matchingTerms = terms.filter { $0.text.range(of: q, options: termOptions) != nil }
-        let displayedTerms = matchingTerms.isEmpty ? terms : matchingTerms
-
-        var seenHit = Set<String>()
-        let trackCards = sr.tracks.prefix(5).map { CardItem(title: $0.title, subtitle: $0.artist, thumb: $0.thumb, kind: "song", id: $0.id, track: $0) }
-        var rawHits: [CardItem] = topHits
-        rawHits.append(contentsOf: trackCards)
-        rawHits.append(contentsOf: sr.playlists.prefix(2))
-        rawHits.append(contentsOf: sr.artists.prefix(2))
-        rawHits.append(contentsOf: sr.albums.prefix(2))
-        let combined = rawHits.filter {
-            seenHit.insert("\($0.kind):\($0.id)").inserted
-        }
-        return SuggestResponse(
-            suggestions: Array(displayedTerms.prefix(5)),
-            hits: Array(combined.prefix(10)), podcasts: sr.podcasts
-        )
+        let catalog = try await searchDesktopRaw(q, limit: 6, topResults: 4)
+        return SuggestResponse(catalog: catalog)
     }
 
     func search(_ query: String) async throws -> SearchResponse {
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !q.isEmpty else { return SearchResponse() }
-        let (results, topHits) = try await searchDesktopRaw(q, limit: 15, topResults: 5)
-        var ranked = results
-        var seen = Set<String>()
-        ranked.tracks = (topHits.compactMap(\.track) + results.tracks).filter {
-            seen.insert($0.id).inserted
-        }
-        return ranked
+        return try await searchDesktopRaw(q, limit: 15, topResults: 5)
     }
 
     func searchArtists(_ query: String, continuation: String? = nil) async throws -> ArtistSearchPage {
@@ -1055,64 +1009,82 @@ final class SpotifyEngine {
                                 continuation: continuation)
     }
 
-    private func searchDesktopRaw(_ q: String, limit: Int, topResults: Int) async throws -> (SearchResponse, [CardItem]) {
+    private func searchDesktopRaw(_ q: String, limit: Int, topResults: Int) async throws -> SearchResponse {
         let pf = try? await desktopSearch(q, offset: 0, limit: limit, topResults: topResults)
-        if let s = JsonSafe.dict(JsonSafe.dict(pf?["data"])?["searchV2"]) {
-            let tracks = JsonSafe.dictArray(JsonSafe.dict(s["tracksV2"])?["items"]).compactMap { row -> TrackItem? in
-                guard let item = JsonSafe.dict(row["item"]) else { return nil }
-                let rawData = JsonSafe.dict(item["data"])
-                let data = JsonSafe.dict(rawData?["track"]) ?? rawData
-                let uri = JsonSafe.string(item["uri"]) ?? JsonSafe.string(item["_uri"]) ?? JsonSafe.string(data?["uri"])
+        try Task.checkCancellation()
+        if let s = JsonSafe.dict(JsonSafe.dict(pf?["data"])?["searchV2"]),
+           ["tracksV2", "artists", "albumsV2", "playlists", "episodes", "podcasts", "topResultsV2"].contains(where: { JsonSafe.dict(s[$0]) != nil }) {
+            func track(_ item: [String: Any]) -> TrackItem? {
+                let raw = JsonSafe.dict(item["data"]) ?? item
+                let data = JsonSafe.dict(raw["track"]) ?? raw
+                let uri = JsonSafe.string(item["uri"]) ?? JsonSafe.string(item["_uri"]) ?? JsonSafe.string(data["uri"])
                 return parsePfTrack(data, uriHint: uri)
             }
-            let artists = JsonSafe.dictArray(JsonSafe.dict(s["artists"])?["items"]).compactMap {
-                parsePfArtistCard($0)
-            }
-            let albums = JsonSafe.dictArray(JsonSafe.dict(s["albumsV2"])?["items"]).compactMap {
-                parsePfAlbumCard(JsonSafe.dict($0["data"]))
-            }
-            let playlists = JsonSafe.dictArray(JsonSafe.dict(s["playlists"])?["items"]).compactMap {
-                parsePfPlaylistCard(JsonSafe.dict($0["data"]))
-            }
-            let topHits = JsonSafe.dictArray(JsonSafe.dict(s["topResultsV2"])?["itemsV2"]).compactMap { row -> CardItem? in
-                guard let wrap = JsonSafe.dict(row["item"]),
-                      let rawData = JsonSafe.dict(wrap["data"]) else { return nil }
-                let data = JsonSafe.dict(rawData["track"]) ?? rawData
-                let tn = JsonSafe.string(data["__typename"]) ?? ""
-                let uri = JsonSafe.string(wrap["uri"]) ?? JsonSafe.string(wrap["_uri"]) ?? JsonSafe.string(data["uri"])
-                if tn.localizedCaseInsensitiveContains("Track") || uri?.contains(":track:") == true {
-                    return parsePfTrack(data, uriHint: uri).map {
-                        CardItem(title: $0.title, subtitle: "Bài hát · \($0.artist)", thumb: $0.thumb, kind: "song", id: $0.id, track: $0)
-                    }
+            let top = SpotifySearchItems.items(s["topResultsV2"]).compactMap { item -> SpotifySearchHit? in
+                let data = JsonSafe.dict(item["data"]) ?? item
+                let uri = JsonSafe.string(item["uri"]) ?? JsonSafe.string(item["_uri"]) ?? JsonSafe.string(data["uri"])
+                if let song = track(item) { return .song(song) }
+                if let artist = parsePfArtistCard(item) { return .music(artist) }
+                if let show = SpotifyPodcastPayload.show(item, uri: uri) { return .show(show) }
+                if let episode = SpotifyPodcastPayload.episode(item, uri: uri) { return .episode(episode) }
+                let kind = JsonSafe.string(data["__typename"]) ?? ""
+                if uri?.hasPrefix("spotify:album:") == true || kind.contains("Album") {
+                    return parsePfAlbumCard(data).map(SpotifySearchHit.music)
                 }
-                if tn.localizedCaseInsensitiveContains("Artist") || uri?.hasPrefix("spotify:artist:") == true {
-                    return parsePfArtistCard(wrap)
+                if uri?.hasPrefix("spotify:playlist:") == true || kind.contains("Playlist") {
+                    return parsePfPlaylistCard(data).map(SpotifySearchHit.music)
                 }
-                if tn.localizedCaseInsensitiveContains("Album") { return parsePfAlbumCard(data) }
-                if tn.localizedCaseInsensitiveContains("Playlist") { return parsePfPlaylistCard(data) }
                 return nil
             }
-            return (SearchResponse(query: q, tracks: tracks, albums: albums, artists: artists, playlists: playlists, podcasts: SpotifyPodcastMatches.parse(s)), topHits)
+            return SearchResponse(
+                spotifyTop: top, query: q,
+                tracks: SpotifySearchItems.items(s["tracksV2"]).compactMap(track),
+                albums: SpotifySearchItems.items(s["albumsV2"]).compactMap { parsePfAlbumCard(JsonSafe.dict($0["data"]) ?? $0) },
+                artists: SpotifySearchItems.items(s["artists"]).compactMap { parsePfArtistCard($0) },
+                playlists: SpotifySearchItems.items(s["playlists"]).compactMap { parsePfPlaylistCard(JsonSafe.dict($0["data"]) ?? $0) },
+                podcasts: SpotifyPodcastMatches.parse(s)
+            )
         }
 
-        let queryCharacters = CharacterSet.urlQueryAllowed.subtracting(CharacterSet(charactersIn: "&+=?#;"))
-        let encQ = q.addingPercentEncoding(withAllowedCharacters: queryCharacters) ?? q
-        let v = try await webApiGet("https://api.spotify.com/v1/search?q=\(encQ)&type=track,artist,album,playlist,show,episode&limit=\(min(limit, 10))")
-        let tracks = JsonSafe.dictArray(JsonSafe.dict(v["tracks"])?["items"]).compactMap { parseRestTrack($0) }
-        let artists = JsonSafe.dictArray(JsonSafe.dict(v["artists"])?["items"]).compactMap(parseRestArtistCard)
-        let albums = JsonSafe.dictArray(JsonSafe.dict(v["albums"])?["items"]).compactMap { o -> CardItem? in
+        let url = try podcastEndpoint("/v1/search", query: [
+            .init(name: "q", value: q),
+            .init(name: "type", value: "track,artist,album,playlist,show,episode"),
+            .init(name: "limit", value: String(min(limit, 10))),
+            .init(name: "market", value: Locale.current.region?.identifier ?? "VN"),
+            .init(name: "best_match", value: "true")
+        ])
+        let v = try await webApiGet(url.absoluteString)
+        func albumCard(_ o: [String: Any]) -> CardItem? {
             guard let id = JsonSafe.string(o["id"]), let name = JsonSafe.string(o["name"]) else { return nil }
             let art = JsonSafe.dictArray(o["artists"]).compactMap { JsonSafe.string($0["name"]) }.joined(separator: ", ")
             let thumb = JsonSafe.dictArray(o["images"]).first.flatMap { JsonSafe.string($0["url"]) }
             return CardItem(title: name, subtitle: art.isEmpty ? "Album" : art, thumb: thumb, kind: "album", id: id)
         }
-        let playlists = JsonSafe.dictArray(JsonSafe.dict(v["playlists"])?["items"]).compactMap { o -> CardItem? in
+        func playlistCard(_ o: [String: Any]) -> CardItem? {
             guard let id = JsonSafe.string(o["id"]), let name = JsonSafe.string(o["name"]) else { return nil }
             let owner = JsonSafe.string(JsonSafe.dict(o["owner"])?["display_name"]) ?? "Spotify"
             let thumb = JsonSafe.dictArray(o["images"]).first.flatMap { JsonSafe.string($0["url"]) }
             return CardItem(title: name, subtitle: owner, thumb: thumb, kind: "playlist", id: id)
         }
-        return (SearchResponse(query: q, tracks: tracks, albums: albums, artists: artists, playlists: playlists, podcasts: SpotifyPodcastMatches.parse(v)), [])
+        let top = SpotifySearchItems.items(v["best_match"]).compactMap { item -> SpotifySearchHit? in
+            switch item["type"] as? String {
+            case "track": return parseRestTrack(item).map(SpotifySearchHit.song)
+            case "artist": return parseRestArtistCard(item).map(SpotifySearchHit.music)
+            case "album": return albumCard(item).map(SpotifySearchHit.music)
+            case "playlist": return playlistCard(item).map(SpotifySearchHit.music)
+            case "show": return SpotifyPodcastPayload.show(item).map(SpotifySearchHit.show)
+            case "episode": return SpotifyPodcastPayload.episode(item).map(SpotifySearchHit.episode)
+            default: return nil
+            }
+        }
+        return SearchResponse(
+            spotifyTop: top, query: q,
+            tracks: SpotifySearchItems.items(v["tracks"]).compactMap { parseRestTrack($0) },
+            albums: SpotifySearchItems.items(v["albums"]).compactMap(albumCard),
+            artists: SpotifySearchItems.items(v["artists"]).compactMap(parseRestArtistCard),
+            playlists: SpotifySearchItems.items(v["playlists"]).compactMap(playlistCard),
+            podcasts: SpotifyPodcastMatches.parse(v)
+        )
     }
 
     var podcastCacheScope: String? {
@@ -1422,12 +1394,13 @@ final class SpotifyEngine {
     }
 
     static func parsePodcastTranscript(data: Data, durationMs: Int = 0) -> [PodcastPreviewCue] {
-        if let object = JsonSafe.parseObject(data) {
-            let segments = JsonSafe.dictArray(object["segments"]).compactMap { segment -> PodcastPreviewCue? in
-                guard let start = JsonSafe.double(segment["startTime"]),
-                      let end = JsonSafe.double(segment["endTime"]), start.isFinite, end.isFinite,
+        if let root = JsonSafe.parseObject(data) {
+            let object = JsonSafe.dict(root["transcript"]) ?? root
+            let segments: [PodcastPreviewCue] = JsonSafe.dictArray(object["segments"]).compactMap { segment -> PodcastPreviewCue? in
+                guard let start = JsonSafe.double(segment["startTime"] ?? segment["start"]),
+                      let end = JsonSafe.double(segment["endTime"] ?? segment["end"]), start.isFinite, end.isFinite,
                       start >= 0, end > start, end * 1000 < Double(Int64.max),
-                      let text = JsonSafe.string(segment["body"])?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      let text = JsonSafe.string(segment["body"] ?? segment["text"])?.trimmingCharacters(in: .whitespacesAndNewlines),
                       !text.isEmpty else { return nil }
                 return PodcastPreviewCue(start: start, end: end, text: text)
             }
@@ -1439,7 +1412,7 @@ final class SpotifyEngine {
                 let sentence = JsonSafe.dict(textObj?["sentence"])
                 let sectionStart = JsonSafe.int64(sec["startMs"]) ?? JsonSafe.int64(sec["start_ms"])
                     ?? JsonSafe.int64(sec["startTimeMs"])
-                let sentenceStart = JsonSafe.int64(sentence?["startMs"])
+                let sentenceStart = JsonSafe.int64(sentence?["startMs"] ?? sentence?["startTimeMs"] ?? sentence?["start_ms"])
                 let startMs = sentenceStart == 0 ? sectionStart ?? 0 : sentenceStart ?? sectionStart
                 guard let startMs = startMs ?? (sentence != nil && rawEntries.isEmpty ? 0 : nil),
                       startMs >= 0 else { continue }
@@ -1453,7 +1426,8 @@ final class SpotifyEngine {
                     ?? ""
                 let clean = text.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !clean.isEmpty else { continue }
-                let endMs = JsonSafe.int64(sentence?["endMs"]) ?? JsonSafe.int64(sec["endMs"]) ?? JsonSafe.int64(sec["end_ms"])
+                let sentenceEnd = JsonSafe.int64(sentence?["endMs"] ?? sentence?["endTimeMs"] ?? sentence?["end_ms"])
+                let endMs = sentenceEnd ?? JsonSafe.int64(sec["endMs"] ?? sec["end_ms"] ?? sec["endTimeMs"])
                 rawEntries.append((Double(startMs) / 1_000, endMs.map { Double($0) / 1_000 }, clean))
             }
 
