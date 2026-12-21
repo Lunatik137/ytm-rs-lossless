@@ -78,7 +78,9 @@ final class SpotifyEngine {
                 _spDc = newValue
                 sessionGeneration += 1
             }
+            let revision = sessionGeneration
             lock.unlock()
+            Task { [authActor] in await authActor.invalidate(before: revision) }
         }
     }
 
@@ -203,15 +205,18 @@ final class SpotifyEngine {
         private var generation = 0
         private var pending: Task<(Session, (Int, [UInt8])), Error>?
 
+        func invalidate(before revision: Int) {
+            guard revision > generation else { return }
+            generation = revision
+            pending?.cancel()
+            pending = nil
+            cachedSession = nil
+        }
+
         func getSession(force: Bool, spDc: String?, generation requestedGeneration: Int,
                         loader: @escaping () async throws -> (Session, (Int, [UInt8]))) async throws -> Session {
             guard requestedGeneration >= generation else { throw CancellationError() }
-            if requestedGeneration != generation {
-                generation = requestedGeneration
-                pending?.cancel()
-                pending = nil
-                cachedSession = nil
-            }
+            invalidate(before: requestedGeneration)
             if let pending {
                 let (session, _) = try await pending.value
                 guard generation == requestedGeneration else { throw CancellationError() }
@@ -232,6 +237,11 @@ final class SpotifyEngine {
         }
 
         func currentTotp() -> (Int, [UInt8])? { cachedTotp }
+    }
+
+    func validateLogin() async throws {
+        guard isSignedIn else { return }
+        _ = try await ensureSession()
     }
 
     private func ensureSession(force: Bool = false) async throws -> Session {
@@ -281,8 +291,11 @@ final class SpotifyEngine {
             guard (200...299).contains(tCode), let tObj = JsonSafe.parseObject(tData) else {
                 throw NSError(domain: "SpotifyEngine", code: tCode, userInfo: [NSLocalizedDescriptionKey: "Spotify /api/token HTTP \(tCode)"])
             }
-            if dcUsed != nil && JsonSafe.bool(tObj["isAnonymous"]) != false {
-                throw NSError(domain: "SpotifyEngine", code: 401, userInfo: [NSLocalizedDescriptionKey: "Phiên Spotify hết hạn — vui lòng đăng nhập lại"])
+            if dcUsed != nil && JsonSafe.bool(tObj["isAnonymous"]) == true {
+                throw LoginFailure.expired
+            }
+            if dcUsed != nil && JsonSafe.bool(tObj["isAnonymous"]) == nil {
+                throw URLError(.cannotParseResponse)
             }
             guard let accessToken = JsonSafe.string(tObj["accessToken"]),
                   let clientId = JsonSafe.string(tObj["clientId"]) else {
@@ -471,11 +484,13 @@ final class SpotifyEngine {
         let endpoint = URL(string: "https://api-partner.spotify.com/pathfinder/v2/query")!
         let host = endpoint.host ?? ""
         try await requestCooldown.check(host: host)
+        let revision = credentials().generation
         var sess = try await ensureSession(force: false)
         for attempt in 0...1 {
             if attempt == 1 {
                 sess = try await ensureSession(force: true)
             }
+            guard credentials().generation == revision else { throw CancellationError() }
             if let account, sess.spDcUsed != account || spDc != account {
                 throw URLError(.userAuthenticationRequired)
             }
@@ -503,6 +518,7 @@ final class SpotifyEngine {
             req.setValue(Self.ua, forHTTPHeaderField: "User-Agent")
 
             let (data, resp) = try await spotifyResponse(for: req)
+            guard credentials().generation == revision else { throw CancellationError() }
             let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
             if code == 401 && attempt == 0 { continue }
             let rawStr = String(data: data, encoding: .utf8) ?? ""
@@ -529,27 +545,38 @@ final class SpotifyEngine {
 
     private func webApiRequest(_ url: URL, method: String = "GET", forAccount account: String? = nil, jpegBody: Data? = nil) async throws -> Data {
         try await requestCooldown.check(host: url.host ?? "")
-        let sess = try await ensureSession(force: false)
-        if let account, sess.spDcUsed != account || spDc != account {
-            throw URLError(.userAuthenticationRequired)
-        }
+        let revision = credentials().generation
         var req = URLRequest(url: url)
         req.httpMethod = method
+        if url.path.hasPrefix("/transcript-read-along/") {
+            req.setValue("application/json", forHTTPHeaderField: "Accept")
+        }
         if let jpegBody {
             req.httpBody = jpegBody
             req.setValue("image/jpeg", forHTTPHeaderField: "Content-Type")
         }
-        req.setValue("Bearer \(sess.accessToken)", forHTTPHeaderField: "Authorization")
-        req.setValue(sess.clientToken, forHTTPHeaderField: "Client-Token")
-        req.setValue(sess.clientVersion, forHTTPHeaderField: "Spotify-App-Version")
-        req.setValue(Self.ua, forHTTPHeaderField: "User-Agent")
+        for refresh in [false, true] {
+            try Task.checkCancellation()
+            let sess = try await ensureSession(force: refresh)
+            guard credentials().generation == revision else { throw CancellationError() }
+            if let account, sess.spDcUsed != account || spDc != account {
+                throw URLError(.userAuthenticationRequired)
+            }
+            req.setValue("Bearer \(sess.accessToken)", forHTTPHeaderField: "Authorization")
+            req.setValue(sess.clientToken, forHTTPHeaderField: "Client-Token")
+            req.setValue(sess.clientVersion, forHTTPHeaderField: "Spotify-App-Version")
+            req.setValue(Self.ua, forHTTPHeaderField: "User-Agent")
 
-        let (data, resp) = try await spotifyResponse(for: req)
-        let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
-        guard (200...299).contains(code) else {
-            throw NSError(domain: "SpotifyEngine", code: code, userInfo: [NSLocalizedDescriptionKey: "Spotify Web API HTTP \(code)"])
+            let (data, resp) = try await spotifyResponse(for: req)
+            let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            guard credentials().generation == revision else { throw CancellationError() }
+            if code == 401 && !refresh { continue }
+            guard (200...299).contains(code) else {
+                throw NSError(domain: "SpotifyEngine", code: code, userInfo: [NSLocalizedDescriptionKey: "Spotify Web API HTTP \(code)"])
+            }
+            return data
         }
-        return data
+        throw URLError(.userAuthenticationRequired)
     }
 
     private func spotifyResponse(for request: URLRequest) async throws -> (Data, URLResponse) {
@@ -1349,7 +1376,7 @@ final class SpotifyEngine {
 
     func podcastTranscript(for episodeID: String, durationMs: Int = 0) async -> [PodcastPreviewCue] {
         guard let cleanID = SpotifyPodcastPayload.id(episodeID, type: "episode") else { return [] }
-        if isSignedIn, let url = URL(string: "https://spclient.wg.spotify.com/transcript-read-along/v2/episode/\(cleanID)?format=json") {
+        if let url = URL(string: "https://spclient.wg.spotify.com/transcript-read-along/v2/episode/\(cleanID)?format=json") {
             if let data = try? await webApiRequest(url) {
                 let cues = Self.parsePodcastTranscript(data: data, durationMs: durationMs)
                 if !cues.isEmpty { return cues }
@@ -1365,7 +1392,7 @@ final class SpotifyEngine {
     }
 
     private func fetchTranscriptData(_ url: URL) async throws -> Data {
-        if url.host?.hasSuffix("spotify.com") == true, isSignedIn {
+        if url.scheme == "https", url.host == "spclient.wg.spotify.com" {
             if let data = try? await webApiRequest(url) { return data }
         }
         var req = URLRequest(url: url, timeoutInterval: 10)
@@ -1396,13 +1423,17 @@ final class SpotifyEngine {
             var rawEntries: [(start: Double, end: Double?, text: String)] = []
             let sections = JsonSafe.dictArray(object["section"]) + JsonSafe.dictArray(object["sections"])
             for sec in sections {
-                let startMs = JsonSafe.int64(sec["startMs"]) ?? JsonSafe.int64(sec["start_ms"])
-                    ?? JsonSafe.int64(sec["startTimeMs"]) ?? -1
-                guard startMs >= 0 else { continue }
                 let textObj = JsonSafe.dict(sec["text"])
+                let sentence = JsonSafe.dict(textObj?["sentence"])
+                let sectionStart = JsonSafe.int64(sec["startMs"]) ?? JsonSafe.int64(sec["start_ms"])
+                    ?? JsonSafe.int64(sec["startTimeMs"])
+                let sentenceStart = JsonSafe.int64(sentence?["startMs"])
+                let startMs = sentenceStart == 0 ? sectionStart ?? 0 : sentenceStart ?? sectionStart
+                guard let startMs = startMs ?? (sentence != nil && rawEntries.isEmpty ? 0 : nil),
+                      startMs >= 0 else { continue }
                 let titleObj = JsonSafe.dict(sec["title"])
                 let fallbackObj = JsonSafe.dict(sec["fallback"])
-                let text = JsonSafe.string(JsonSafe.dict(textObj?["sentence"])?["text"])
+                let text = JsonSafe.string(sentence?["text"])
                     ?? JsonSafe.string(textObj?["text"])
                     ?? JsonSafe.string(sec["text"])
                     ?? JsonSafe.string(titleObj?["text"])
@@ -1410,7 +1441,7 @@ final class SpotifyEngine {
                     ?? ""
                 let clean = text.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !clean.isEmpty else { continue }
-                let endMs = JsonSafe.int64(sec["endMs"]) ?? JsonSafe.int64(sec["end_ms"])
+                let endMs = JsonSafe.int64(sentence?["endMs"]) ?? JsonSafe.int64(sec["endMs"]) ?? JsonSafe.int64(sec["end_ms"])
                 rawEntries.append((Double(startMs) / 1_000, endMs.map { Double($0) / 1_000 }, clean))
             }
 

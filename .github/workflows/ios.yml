@@ -109,6 +109,9 @@ jobs:
           VER="$(sed -nE 's/.*MARKETING_VERSION:[[:space:]]*"([^"]+)".*/\1/p' project.yml | head -n1)"
           test -n "$VER"
           echo "version=$VER" >> "$GITHUB_OUTPUT"
+          APP=build/Build/Products/Release-iphoneos/YtmRsLossless.app
+          test -s "$APP/Assets.car"
+          plutil -extract CFBundleIcons.CFBundlePrimaryIcon.CFBundleIconName raw "$APP/Info.plist" | grep -qx AppIcon
           mkdir -p build/ipa/Payload ../dist
           cp -R build/Build/Products/Release-iphoneos/YtmRsLossless.app build/ipa/Payload/
           (cd build/ipa && zip -qry "../../../dist/Spotube-${VER}-ios-unsigned.ipa" Payload)

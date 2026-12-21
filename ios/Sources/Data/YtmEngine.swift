@@ -302,6 +302,15 @@ final class YtmEngine {
         return text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : text
     }
 
+    func validateLogin() async throws {
+        guard let account = cookie, isSignedIn else { return }
+        let response = try await callWebRemix("browse", body: ["browseId": "FEmusic_library_corpus_artists"],
+                                              forAccount: account)
+        if JsonSafe.bool(JsonSafe.dict(response["responseContext"])?["loggedOut"]) == true {
+            throw LoginFailure.expired
+        }
+    }
+
     func subscribedArtists() async throws -> [CardItem] {
         guard isSignedIn else { throw URLError(.userAuthenticationRequired) }
         try Task.checkCancellation()
@@ -694,15 +703,30 @@ final class YtmEngine {
             req.setValue(Self.consentCookie, forHTTPHeaderField: "Cookie")
         }
 
-        let (data, resp) = try await session.data(for: req)
-        let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
-        guard (200...299).contains(code) else {
-            throw NSError(domain: "YtmEngine", code: code, userInfo: [NSLocalizedDescriptionKey: "YTM \(endpoint) HTTP \(code)"])
+        for retry in [false, true] {
+            let (data, resp) = try await session.data(for: req)
+            let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            if authenticated, cookie != currentCookie { throw CancellationError() }
+            if code == 401, !retry, authenticated, let currentCookie,
+               let sapisid = extractSapisid(currentCookie) {
+                // The authorization header is time-based. Never replay a mutation.
+                guard ["browse", "search", "next"].contains(endpoint) else {
+                    throw URLError(.userAuthenticationRequired)
+                }
+                try await Task.sleep(nanoseconds: 1_000_000_000)
+                guard cookie == currentCookie else { throw CancellationError() }
+                req.setValue(sapisidHash(sapisid), forHTTPHeaderField: "Authorization")
+                continue
+            }
+            guard (200...299).contains(code) else {
+                throw NSError(domain: "YtmEngine", code: code, userInfo: [NSLocalizedDescriptionKey: "YTM \(endpoint) HTTP \(code)"])
+            }
+            guard let obj = JsonSafe.parseObject(data) else {
+                throw NSError(domain: "YtmEngine", code: -3, userInfo: [NSLocalizedDescriptionKey: "Invalid YTM \(endpoint) JSON"])
+            }
+            return obj
         }
-        guard let obj = JsonSafe.parseObject(data) else {
-            throw NSError(domain: "YtmEngine", code: -3, userInfo: [NSLocalizedDescriptionKey: "Invalid YTM \(endpoint) JSON"])
-        }
-        return obj
+        throw URLError(.userAuthenticationRequired)
     }
 
     private func callPlayer(body: [String: Any], clientName: String, clientVersion: String, userAgent: String) async throws -> [String: Any] {
