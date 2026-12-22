@@ -12,6 +12,11 @@ final class PublisherTranscript: NSObject, XMLParserDelegate, URLSessionTaskDele
     private var field = ""
     private var inItem = false
     private var links: [URL] = []
+    private var plainText: URL?
+    private var enclosure: URL?
+    private var length = ""
+    private(set) var matchedAudio: URL?
+    private(set) var matchedText: URL?
     private var matches: [URL] = []
     private let episode: SpotifyPodcastEpisode
 
@@ -35,13 +40,14 @@ final class PublisherTranscript: NSObject, XMLParserDelegate, URLSessionTaskDele
         completionHandler(request.url.map(Self.publicURL) == true ? request : nil)
     }
 
-    func load() async throws -> [PodcastPreviewCue] {
-        guard let show = episode.show, !show.title.isEmpty, episode.releaseDate.count >= 10 else { return [] }
-        var query = URLComponents(string: "https://itunes.apple.com/search")
-        query?.queryItems = [URLQueryItem(name: "term", value: show.title),
-                             URLQueryItem(name: "entity", value: "podcast"),
-                             URLQueryItem(name: "limit", value: "8")]
-        guard let url = query?.url else { return [] }
+    static func spotifyFileURL(for episode: SpotifyPodcastEpisode) -> URL? {
+        guard let show = episode.show,
+              let showID = SpotifyPodcastPayload.id(show.id, type: "show"),
+              let episodeID = SpotifyPodcastPayload.id(episode.id, type: "episode") else { return nil }
+        return URL(string: "https://transcript-files.spotifycdn.com/\(showID)/\(episodeID)/transcript.srt")
+    }
+
+    func load() async throws -> PublicPodcastTranscript.Reading {
         let config = URLSessionConfiguration.ephemeral
         config.httpCookieStorage = nil
         config.urlCredentialStorage = nil
@@ -57,6 +63,17 @@ final class PublisherTranscript: NSObject, XMLParserDelegate, URLSessionTaskDele
             else { throw URLError(.badServerResponse) }
             return data
         }
+        let duration = Double(episode.durationMs) / 1000
+        if let file = Self.spotifyFileURL(for: episode), let data = try? await fetch(file) {
+            let cues = SpotifyEngine.parsePodcastTranscript(data: data, durationMs: episode.durationMs)
+            if !cues.isEmpty { return .init(cues: cues) }
+        }
+        guard let show = episode.show, !show.title.isEmpty, episode.releaseDate.count >= 10 else { return .init() }
+        var query = URLComponents(string: "https://itunes.apple.com/search")
+        query?.queryItems = [URLQueryItem(name: "term", value: show.title),
+                             URLQueryItem(name: "entity", value: "podcast"),
+                             URLQueryItem(name: "limit", value: "8")]
+        guard let url = query?.url else { return .init() }
         let directory = try await fetch(url)
         let results = JsonSafe.dictArray(JsonSafe.parseObject(directory)?["results"]).filter {
             Self.normalized($0["collectionName"] as? String ?? "") == Self.normalized(show.title)
@@ -64,17 +81,31 @@ final class PublisherTranscript: NSObject, XMLParserDelegate, URLSessionTaskDele
         let chosen = results.first {
             !show.publisher.isEmpty && Self.normalized($0["artistName"] as? String ?? "") == Self.normalized(show.publisher)
         } ?? (results.count == 1 ? results.first : nil)
-        guard let feed = chosen?["feedUrl"] as? String, let feedURL = URL(string: feed) else { return [] }
-        let feedData = try await fetch(feedURL)
+        guard let feed = chosen?["feedUrl"] as? String, let feedURL = URL(string: feed) else { return .init() }
+        try Task.checkCancellation()
+        guard Self.publicURL(feedURL) else { throw URLError(.badURL) }
+        // Long-running shows can exceed the size limit. Parse complete items in the bounded prefix.
+        let (fileURL, response) = try await session.download(from: feedURL)
+        defer { try? FileManager.default.removeItem(at: fileURL) }
+        guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw URLError(.badServerResponse) }
+        let file = try FileHandle(forReadingFrom: fileURL)
+        defer { try? file.close() }
+        let feedData = try file.read(upToCount: 12_000_000) ?? Data()
+        try Task.checkCancellation()
         var best: [PodcastPreviewCue] = []
-        let duration = Double(episode.durationMs) / 1000
         for link in transcriptURLs(feedData).prefix(3) {
             guard let data = try? await fetch(link) else { continue }
             let cues = SpotifyEngine.parsePodcastTranscript(data: data, durationMs: episode.durationMs)
             best = TranscriptQuality.choose(best, over: cues, duration: duration)
             if TranscriptQuality.coverage(best, duration: duration) >= 0.8 { break }
         }
-        return best
+        var paragraphs: [String] = []
+        if best.isEmpty, let matchedText, let data = try? await fetch(matchedText),
+           data.count <= 2_000_000, let text = String(data: data, encoding: .utf8),
+           !text.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("<") {
+            paragraphs = text.split(whereSeparator: \.isNewline).map(String.init)
+        }
+        return .init(cues: best, paragraphs: paragraphs, audioURL: matchedAudio)
     }
 
     func transcriptURLs(_ data: Data) -> [URL] {
@@ -82,6 +113,9 @@ final class PublisherTranscript: NSObject, XMLParserDelegate, URLSessionTaskDele
         parser.shouldResolveExternalEntities = false
         parser.delegate = self
         matches = []
+        matchedAudio = nil
+        matchedText = nil
+        inItem = false
         _ = parser.parse()
         return matches
     }
@@ -94,10 +128,19 @@ final class PublisherTranscript: NSObject, XMLParserDelegate, URLSessionTaskDele
             title = ""
             date = ""
             links = []
+            enclosure = nil
+            plainText = nil
+            length = ""
         }
-        guard inItem, field.hasSuffix(":transcript"), let raw = attributeDict["url"],
+        guard inItem, let raw = attributeDict["url"],
               let url = URL(string: raw), Self.publicURL(url) else { return }
         let mime = attributeDict["type"]?.lowercased().components(separatedBy: ";").first ?? ""
+        if field == "enclosure", mime.hasPrefix("audio/") {
+            enclosure = url
+            return
+        }
+        guard field.hasSuffix(":transcript") else { return }
+        if mime == "text/plain" { plainText = url; return }
         if ["text/vtt", "application/x-subrip", "application/json"].contains(mime) ||
             ["vtt", "srt", "json"].contains(url.pathExtension.lowercased()) {
             links.append(url)
@@ -108,6 +151,7 @@ final class PublisherTranscript: NSObject, XMLParserDelegate, URLSessionTaskDele
         guard inItem else { return }
         if field == "title" { title += string }
         if field == "pubDate" { date += string }
+        if field == "itunes:duration" { length += string }
     }
 
     func parser(_ parser: XMLParser, foundCDATA CDATABlock: Data) {
@@ -119,7 +163,8 @@ final class PublisherTranscript: NSObject, XMLParserDelegate, URLSessionTaskDele
         field = ""
         guard elementName == "item" else { return }
         inItem = false
-        guard !links.isEmpty, !title.isEmpty, Self.normalized(title) == Self.normalized(episode.title) else { return }
+        let name = Self.normalized(title)
+        guard !name.isEmpty, name == Self.normalized(episode.title) else { return }
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.dateFormat = "EEE, d MMM yyyy HH:mm:ss Z"
@@ -127,6 +172,14 @@ final class PublisherTranscript: NSObject, XMLParserDelegate, URLSessionTaskDele
         formatter.timeZone = TimeZone(secondsFromGMT: 0)
         formatter.dateFormat = "yyyy-MM-dd"
         guard formatter.string(from: published) == String(episode.releaseDate.prefix(10)) else { return }
+        let parts = length.trimmingCharacters(in: .whitespacesAndNewlines).components(separatedBy: ":")
+        let values = parts.compactMap { Double($0) }
+        if values.count == parts.count, (1...3).contains(values.count),
+           values.allSatisfy({ $0.isFinite && $0 >= 0 }), values.dropFirst().allSatisfy({ $0 < 60 }),
+           episode.durationMs > 0, abs(values.reduce(0) { $0 * 60 + $1 } - Double(episode.durationMs) / 1000) <= 2 {
+            matchedAudio = enclosure
+        }
+        matchedText = plainText
         matches = links
         parser.abortParsing()
     }

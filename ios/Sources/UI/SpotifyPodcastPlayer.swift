@@ -277,10 +277,10 @@ struct PodcastPlaybackLayout<Media: View, Transport: View>: View {
 
     private var syncRequest: SyncRequest? {
         let snapshot = playback()
-        guard !minimized, selectedTab == .transcript || (subtitlesEnabled && videoOptions.language.isEmpty), snapshot.playing,
+        guard !minimized, (selectedTab == .transcript && transcript.paragraphs.isEmpty) || (subtitlesEnabled && videoOptions.language.isEmpty), snapshot.playing,
               snapshot.position.isFinite, snapshot.position >= transcript.checkAfter,
               transcriptControls?.intermission != true, !transcript.loading, transcript.canSync(episode.id),
-              transcriptPreview == nil else { return nil }
+              transcriptPreview == nil, PodcastPreviewTranscription.canTranscribe else { return nil }
         return SyncRequest(episode: episode.id, revision: transcript.revision, seek: syncRevision,
                            interval: transcript.checkAfter)
     }
@@ -353,6 +353,10 @@ struct PodcastPlaybackLayout<Media: View, Transport: View>: View {
             }
         }
         .modifier(PodcastDismissOffset(motion: dismissMotion))
+        .task(id: episode.id) {
+            guard hasEmbeddedPlayer, transcriptPreview == nil else { return }
+            await transcript.load(for: episode, podcasts: store.spotifyPodcasts)
+        }
         .onReceive(store.spotifyPodcasts.transcriptUpdates) { update in
             guard hasEmbeddedPlayer, update.id == episode.id else { return }
             if videoOptions.language.isEmpty { subtitleNotice = "" }
@@ -482,7 +486,7 @@ struct PodcastPlaybackLayout<Media: View, Transport: View>: View {
                                 episode: episode, podcasts: store.spotifyPodcasts, state: transcript,
                                 store: store, accent: palette.accent, caption: caption,
                                 position: transcriptPosition?() ?? playback().position,
-                                seek: seek, previewURL: transcriptPreview, isSelected: selectedTab == .transcript
+                                seek: seek, previewURL: transcriptPreview, loadOnSelection: selectedTab == .transcript && (!hasEmbeddedPlayer || transcriptPreview != nil)
                             )
                         }
                         .modifier(pagePosition(.transcript, width: bounds.size.width))
@@ -819,13 +823,15 @@ struct PodcastPlaybackLayout<Media: View, Transport: View>: View {
             transcript.receive(lines, for: episode, preview: false)
         }
         guard !Task.isCancelled else { return }
-        await transcript.load(for: episode, podcasts: store.spotifyPodcasts, previewURL: transcriptPreview)
+        if !transcript.loading {
+            await transcript.load(for: episode, podcasts: store.spotifyPodcasts, previewURL: transcriptPreview)
+        }
         guard !Task.isCancelled else { return }
         subtitleNotice = ""
-        if transcript.cues.isEmpty && caption.isEmpty {
+        if !hasEmbeddedPlayer && !transcript.loading && transcript.cues.isEmpty && caption.isEmpty {
             subtitleNotice = transcript.failure ?? "Chưa có phụ đề cho tập này"
             do { try await Task.sleep(for: .seconds(2)) } catch { return }
-            if transcript.cues.isEmpty && caption.isEmpty { subtitlesEnabled = false }
+            if !transcript.loading && transcript.cues.isEmpty && caption.isEmpty { subtitlesEnabled = false }
         }
     }
 

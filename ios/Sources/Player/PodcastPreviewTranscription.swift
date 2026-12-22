@@ -4,26 +4,39 @@ import Speech
 
 @MainActor
 enum PodcastPreviewTranscription {
+    static var canTranscribe: Bool {
+        #if compiler(>=6.2)
+        if #available(iOS 26.0, *) { return true }
+        #endif
+        return SFSpeechRecognizer.authorizationStatus() == .authorized
+    }
+
+    static func publisherAsset(_ url: URL, episode: SpotifyPodcastEpisode) async -> AVURLAsset? {
+        guard episode.durationMs > 0, canTranscribe, !Task.isCancelled else { return nil }
+        let config = URLSessionConfiguration.ephemeral
+        config.httpCookieStorage = nil
+        config.urlCredentialStorage = nil
+        config.urlCache = nil
+        let session = URLSession(configuration: config, delegate: PublisherTranscript(episode), delegateQueue: nil)
+        defer { session.invalidateAndCancel() }
+        var request = URLRequest(url: url, timeoutInterval: 10)
+        request.setValue("bytes=0-63", forHTTPHeaderField: "Range")
+        guard let (_, response) = try? await session.bytes(for: request),
+              let http = response as? HTTPURLResponse, http.statusCode == 206,
+              http.mimeType?.hasPrefix("audio/") == true,
+              let source = http.url, source.scheme == "https", !Task.isCancelled else { return nil }
+        let asset = AVURLAsset(url: source)
+        guard let length = try? await asset.load(.duration), length.seconds.isFinite,
+              abs(length.seconds - Double(episode.durationMs) / 1000) <= 2, !Task.isCancelled else { return nil }
+        return asset
+    }
+
     static func cues(for asset: AVAsset, episodeTitle: String, sampleStart: Double? = nil, sampleDuration: Double = 8,
                      onPartial: ([PodcastPreviewCue]) -> Void) async throws -> [PodcastPreviewCue] {
+        guard canTranscribe else { return [] }
         let language = NLLanguageRecognizer.dominantLanguage(for: episodeTitle)?.rawValue ?? Locale.current.identifier
         let code = Locale(identifier: language).language.languageCode
-        let locales = SFSpeechRecognizer.supportedLocales().filter { $0.language.languageCode == code }
-        let preferred = Locale.current.language.languageCode == code ? Locale.current : Locale(identifier: language)
-        guard let recognizer = ([preferred] + locales.sorted { $0.identifier < $1.identifier } + [Locale.current, Locale(identifier: "en-US")])
-            .lazy.compactMap({ SFSpeechRecognizer(locale: $0) })
-            .first(where: { $0.supportsOnDeviceRecognition && $0.isAvailable }) else { return [] }
-
-        let status: SFSpeechRecognizerAuthorizationStatus
-        if SFSpeechRecognizer.authorizationStatus() == .notDetermined {
-            status = await withCheckedContinuation { continuation in
-                SFSpeechRecognizer.requestAuthorization { continuation.resume(returning: $0) }
-            }
-        } else {
-            status = SFSpeechRecognizer.authorizationStatus()
-        }
         try Task.checkCancellation()
-        guard status == .authorized else { return [] }
         let export = AVAssetExportSession(asset: asset, presetName: AVAssetExportPresetAppleM4A)
         let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".m4a")
         defer { try? FileManager.default.removeItem(at: url) }
@@ -58,6 +71,19 @@ enum PodcastPreviewTranscription {
             return try await cues(for: AVURLAsset(url: local), episodeTitle: episodeTitle, onPartial: onPartial)
         }
 
+        #if compiler(>=6.2)
+        if #available(iOS 26.0, *),
+           let lines = try? await analyze(url, locale: Locale(identifier: language), onPartial: onPartial),
+           !lines.isEmpty { return lines }
+        #endif
+        try Task.checkCancellation()
+        guard SFSpeechRecognizer.authorizationStatus() == .authorized else { return [] }
+        let locales = SFSpeechRecognizer.supportedLocales().filter { $0.language.languageCode == code }
+        let preferred = Locale.current.language.languageCode == code ? Locale.current : Locale(identifier: language)
+        guard let recognizer = ([preferred] + locales.sorted { $0.identifier < $1.identifier } + [Locale.current, Locale(identifier: "en-US")])
+            .lazy.compactMap({ SFSpeechRecognizer(locale: $0) })
+            .first(where: { $0.supportsOnDeviceRecognition && $0.isAvailable }) else { return [] }
+
         let request = SFSpeechURLRecognitionRequest(url: url)
         request.requiresOnDeviceRecognition = true
         request.shouldReportPartialResults = true
@@ -87,3 +113,56 @@ enum PodcastPreviewTranscription {
         return latest
     }
 }
+
+#if compiler(>=6.2)
+@available(iOS 26.0, *)
+private extension PodcastPreviewTranscription {
+    static func analyze(_ url: URL, locale: Locale,
+                        onPartial: ([PodcastPreviewCue]) -> Void) async throws -> [PodcastPreviewCue] {
+        if SpeechTranscriber.isAvailable,
+           let supported = await SpeechTranscriber.supportedLocale(equivalentTo: locale) {
+            let module = SpeechTranscriber(locale: supported, transcriptionOptions: [],
+                                           reportingOptions: [], attributeOptions: [])
+            if let lines = try? await analyzeFile(url, module: module, results: module.results,
+                                                  text: { $0.text }, onPartial: onPartial), !lines.isEmpty {
+                return lines
+            }
+        }
+        try Task.checkCancellation()
+        guard let supported = await DictationTranscriber.supportedLocale(equivalentTo: locale) else { return [] }
+        let module = DictationTranscriber(locale: supported, contentHints: [], transcriptionOptions: [],
+                                          reportingOptions: [], attributeOptions: [])
+        return try await analyzeFile(url, module: module, results: module.results,
+                                     text: { $0.text }, onPartial: onPartial)
+    }
+
+    static func analyzeFile<S: AsyncSequence>(_ url: URL, module: any SpeechModule, results: S,
+                                               text: (S.Element) -> AttributedString,
+                                               onPartial: ([PodcastPreviewCue]) -> Void) async throws -> [PodcastPreviewCue]
+    where S.Element: SpeechModuleResult {
+        try Task.checkCancellation()
+        if let install = try await AssetInventory.assetInstallationRequest(supporting: [module]) {
+            try await install.downloadAndInstall()
+        }
+        try Task.checkCancellation()
+        let analyzer = SpeechAnalyzer(modules: [module])
+        let file = try AVAudioFile(forReading: url)
+        return try await withTaskCancellationHandler {
+            try await analyzer.start(inputAudioFile: file, finishAfterFile: true)
+            var cues: [PodcastPreviewCue] = []
+            for try await result in results {
+                try Task.checkCancellation()
+                let line = String(text(result).characters).trimmingCharacters(in: .whitespacesAndNewlines)
+                let range = result.range
+                guard !line.isEmpty, result.isFinal, range.start.seconds.isFinite,
+                      range.duration.seconds > 0, range.end.seconds.isFinite else { continue }
+                cues.append(PodcastPreviewCue(start: range.start.seconds, end: range.end.seconds, text: line))
+                onPartial(cues)
+            }
+            return cues
+        } onCancel: {
+            Task { await analyzer.cancelAndFinishNow() }
+        }
+    }
+}
+#endif

@@ -148,7 +148,7 @@ struct PodcastSpokenPreview: View {
             let time = podcasts.previewSeconds
             if !podcasts.previewCaption.isEmpty {
                 captionPill(spoken: podcasts.previewCaption, upcoming: "")
-            } else if let cue = activeCue(at: time) {
+            } else if let cue = PodcastPreviewCue.active(at: time, in: podcasts.previewSpeechCues) {
                 let parts = splitWords(for: cue, at: time)
                 captionPill(spoken: parts.spoken, upcoming: parts.upcoming)
             } else if !fallbackDescription.isEmpty {
@@ -164,18 +164,10 @@ struct PodcastSpokenPreview: View {
         .frame(minHeight: 36)
     }
 
-    private func activeCue(at time: Double) -> PodcastPreviewCue? {
-        podcasts.previewSpeechCues.last { $0.start <= time && time < $0.end }
-            ?? podcasts.previewSpeechCues.last { $0.start <= time }
-            ?? podcasts.previewSpeechCues.first
-    }
-
     private func splitWords(for cue: PodcastPreviewCue, at time: Double) -> (spoken: String, upcoming: String) {
         let words = cue.text.split(whereSeparator: \.isWhitespace).map(String.init)
         guard !words.isEmpty else { return ("", "") }
-        let span = max(cue.end - cue.start, 0.4)
-        let progress = min(max((time - cue.start) / span, 0), 1)
-        let spokenCount = min(words.count, max(1, Int(ceil(progress * Double(words.count)))))
+        let spokenCount = cue.spokenCount(at: time, wordCount: words.count)
 
         let windowSize = 6
         let startIdx: Int
@@ -185,7 +177,7 @@ struct PodcastSpokenPreview: View {
             startIdx = max(0, min(spokenCount - 4, words.count - windowSize))
         }
         let endIdx = min(words.count, startIdx + windowSize)
-        let visibleSpokenEnd = min(max(spokenCount, startIdx + 1), endIdx)
+        let visibleSpokenEnd = min(max(spokenCount, startIdx), endIdx)
         let spoken = words[startIdx..<visibleSpokenEnd].joined(separator: " ")
         let upcoming = visibleSpokenEnd < endIdx ? words[visibleSpokenEnd..<endIdx].joined(separator: " ") : ""
         return (spoken, upcoming)

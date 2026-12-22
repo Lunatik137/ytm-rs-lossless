@@ -4,6 +4,7 @@ import SwiftUI
 @MainActor
 final class PodcastPlaybackTranscript: ObservableObject {
     @Published private(set) var loading = false
+    @Published private(set) var recognizing = false
     @Published private(set) var cues: [PodcastPreviewCue] = [] {
         didSet {
             lyrics = LyricsResponse(lines: cues.compactMap(\.lyricLine))
@@ -28,8 +29,12 @@ final class PodcastPlaybackTranscript: ObservableObject {
         }
     }
 
+    @Published private(set) var paragraphs: [String] = []
     @Published private(set) var failure: String?
     @Published private(set) var alignment = TranscriptAlignment()
+    private var speechCache: (PodcastTranscriptDisk, String)?
+    private var publisherURL: URL?
+    private var publisherAsset: AVURLAsset?
     private var loadedEpisodeID: String?
     private(set) var usingSpeech = false
 
@@ -39,9 +44,35 @@ final class PodcastPlaybackTranscript: ObservableObject {
 
     func recognize(_ episode: SpotifyPodcastEpisode, at position: Double, controls: PodcastEmbedControls?) async {
         let request = generation
-        guard let (start, words) = await controls?.sample(at: position, title: episode.title, seconds: 30),
-              !words.isEmpty else {
-            if !Task.isCancelled, request == generation { checkAfter = position + 60 }
+        if usingSpeech, let active = PodcastPreviewCue.active(at: position, in: cues),
+           active.end > position + 1 {
+            checkAfter = active.end
+            return
+        }
+        recognizing = true
+        defer { if generation == request { recognizing = false } }
+        var sample = await controls?.sample(at: position, title: episode.title, seconds: 30)
+        guard !Task.isCancelled, request == generation else { return }
+        if sample?.1.isEmpty != false, let publisherURL, position.isFinite, position >= 0 {
+            if publisherAsset == nil {
+                let asset = await PodcastPreviewTranscription.publisherAsset(publisherURL, episode: episode)
+                guard !Task.isCancelled, request == generation else { return }
+                publisherAsset = asset
+            }
+            let duration = min(30, Double(episode.durationMs) / 1000 - position)
+            if let asset = publisherAsset, duration > 0,
+               let lines = try? await PodcastPreviewTranscription.cues(
+                for: asset, episodeTitle: episode.title, sampleStart: position, sampleDuration: duration,
+                onPartial: { _ in }
+               ) {
+                sample = (position, lines)
+            }
+        }
+        guard let (start, words) = sample, !words.isEmpty else {
+            if !Task.isCancelled, request == generation {
+                publisherAsset = nil
+                checkAfter = position + 12
+            }
             return
         }
         guard !Task.isCancelled, request == generation, loadedEpisodeID == episode.id else { return }
@@ -50,8 +81,11 @@ final class PodcastPlaybackTranscript: ObservableObject {
         let previous = usingSpeech ? cues.filter { $0.end <= start || $0.start >= end } : []
         usingSpeech = true
         failure = nil
-        checkAfter = max(position + 5, end - 2)
+        checkAfter = max(position + 3, end - 5)
         cues = (previous + lines).sorted { $0.start < $1.start }
+        if let (disk, id) = speechCache {
+            await disk.save(.init(cues: cues, paragraphs: []), key: id)
+        }
     }
 
     private var key = ""
@@ -72,7 +106,11 @@ final class PodcastPlaybackTranscript: ObservableObject {
             if selected != lines { return }
         }
         usingSpeech = false
+        paragraphs = []
+        publisherURL = nil
+        publisherAsset = nil
         generation += 1
+        recognizing = false
         loading = false
         failure = nil
         loadedEpisodeID = episode.id
@@ -91,11 +129,15 @@ final class PodcastPlaybackTranscript: ObservableObject {
               previewURL: URL? = nil, force: Bool = false) async {
         if !force && loadedEpisodeID == episode.id && !cues.isEmpty && !loading { return }
         generation += 1
+        recognizing = false
         let request = generation
         if loadedEpisodeID != episode.id {
             usingSpeech = false
             recheck()
             cues = []
+            paragraphs = []
+            publisherURL = nil
+            publisherAsset = nil
             alignment = TranscriptAlignment()
             key = ""
         }
@@ -103,12 +145,30 @@ final class PodcastPlaybackTranscript: ObservableObject {
         loadedEpisodeID = episode.id
         loading = true
         defer { if generation == request { loading = false } }
-        let fetched = await podcasts.fetchTranscript(for: episode, playingPreview: previewURL) { partial in
+        speechCache = previewURL == nil ? podcasts.speechCache(for: episode) : nil
+        if let (disk, id) = speechCache, cues.isEmpty,
+           let saved = await disk.read(id), !saved.cues.isEmpty {
+            guard !Task.isCancelled, generation == request else { return }
+            cues = saved.cues
+            usingSpeech = true
+        }
+        guard !Task.isCancelled, generation == request else { return }
+        let fetched = await podcasts.fetchTranscript(for: episode, playingPreview: previewURL, onText: { text in
             guard !Task.isCancelled, self.generation == request else { return }
-            self.cues = partial
+            self.paragraphs = text
+        }) { partial in
+            guard !Task.isCancelled, self.generation == request else { return }
+            self.paragraphs = []
+            if self.cues != partial { self.cues = partial }
         }
         guard !Task.isCancelled, generation == request else { return }
         if fetched.cues.isEmpty {
+            if force { recheck() }
+            if let url = fetched.audioURL, publisherURL != url {
+                publisherAsset = nil
+                publisherURL = url
+            }
+            if !fetched.paragraphs.isEmpty { paragraphs = fetched.paragraphs }
             failure = fetched.failure
         } else {
             receive(fetched.cues, for: episode, preview: previewURL != nil)
@@ -353,7 +413,7 @@ struct PodcastTranscriptPage: View {
     let position: Double
     let seek: (Double) -> Void
     var previewURL: URL? = nil
-    let isSelected: Bool
+    let loadOnSelection: Bool
     private struct TranslationRequest: Equatable {
         let revision: Int
         let block: Int
@@ -398,7 +458,7 @@ struct PodcastTranscriptPage: View {
             .padding(.top, 8)
             .padding(.bottom, 4)
 
-            if !state.lyrics.lines.isEmpty {
+            if !state.lyrics.lines.isEmpty && state.paragraphs.isEmpty {
                 let effective = max(0, positionMs + Int64(state.alignment.manualMs))
                 let block = (state.lyrics.activeLineIndex(at: effective) ?? 0) / 6
                 let request = settings.lyricsTranslateLang == "vi" && !state.loading
@@ -411,6 +471,19 @@ struct PodcastTranscriptPage: View {
                 .task(id: request) {
                     if let request { await state.translate(block: request.block, using: store.lyricsEngine) }
                 }
+            } else if !state.paragraphs.isEmpty {
+                ScrollView {
+                    LazyVStack(alignment: alignment.horizontal, spacing: 18) {
+                        ForEach(state.paragraphs.indices, id: \.self) { index in
+                            Text(state.paragraphs[index])
+                                .font(.system(size: 20 * textScale, weight: settings.lyricsBold ? .semibold : .regular))
+                                .multilineTextAlignment(textAlign)
+                        }
+                    }
+                    .foregroundColor(.white.opacity(0.9))
+                    .padding(24)
+                }
+                .id(episode.id)
             } else if !caption.isEmpty {
                 ScrollView(showsIndicators: false) {
                     Text(caption)
@@ -420,10 +493,10 @@ struct PodcastTranscriptPage: View {
                         .frame(maxWidth: .infinity, alignment: alignment)
                         .padding(24)
                 }
-            } else if state.loading {
+            } else if state.loading || state.recognizing {
                 VStack(spacing: 14) {
                     ProgressView().tint(accent)
-                    Text("Đang tìm lời podcast…")
+                    Text(state.recognizing ? "Đang nhận dạng lời podcast…" : "Đang tìm lời podcast…")
                         .font(.system(size: 15))
                         .foregroundColor(AppColors.textSecondary)
                 }
@@ -456,8 +529,8 @@ struct PodcastTranscriptPage: View {
                 }
             }
         }
-        .task(id: isSelected ? episode.id : nil) {
-            guard isSelected else { return }
+        .task(id: loadOnSelection ? episode.id : nil) {
+            guard loadOnSelection else { return }
             await state.load(for: episode, podcasts: podcasts, previewURL: previewURL)
         }
     }

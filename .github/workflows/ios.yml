@@ -118,7 +118,7 @@ jobs:
           cp "$ICON" build/ipa/iTunesArtwork@2x
           cp -R "$APP" build/ipa/Payload/
           cp "$ICON" build/ipa/Payload/YtmRsLossless.app/AppIcon.png
-          (cd build/ipa && zip -qry "../../../dist/Spotube-${VER}-ios-unsigned.ipa" iTunesArtwork iTunesArtwork@2x Payload)
+          (cd build/ipa && zip -9qry "../../../dist/Spotube-${VER}-ios-unsigned.ipa" iTunesArtwork iTunesArtwork@2x Payload)
           ls -lh "../dist/Spotube-${VER}-ios-unsigned.ipa"
 
       - uses: actions/upload-artifact@v4

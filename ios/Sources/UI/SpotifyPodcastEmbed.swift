@@ -1,6 +1,5 @@
 import SwiftUI
 import WebKit
-import Speech
 import AVFoundation
 import AVKit
 
@@ -20,8 +19,21 @@ final class PodcastEmbedControls: ObservableObject {
     fileprivate var audioFrame: WKFrameInfo?
 
     func sample(at position: Double, title: String, seconds: Double = 8) async -> (Double, [PodcastPreviewCue])? {
-        guard let webView, let audioFrame, SFSpeechRecognizer.authorizationStatus() != .denied,
-              SFSpeechRecognizer.authorizationStatus() != .restricted else { return nil }
+        guard position.isFinite, position >= 0, seconds > 0, !Task.isCancelled,
+              PodcastPreviewTranscription.canTranscribe else { return nil }
+        if let video = activeVideo {
+            guard let item = video.player.currentItem, item.status == .readyToPlay,
+                  abs(item.currentTime().seconds - position) < 2,
+                  (try? await item.asset.load(.hasProtectedContent)) == false,
+                  (try? await item.asset.load(.isExportable)) == true, !Task.isCancelled,
+                  activeVideo === video, video.player.currentItem === item,
+                  let lines = try? await PodcastPreviewTranscription.cues(
+                    for: item.asset, episodeTitle: title, sampleStart: position,
+                    sampleDuration: seconds, onPartial: { _ in }
+                  ), !Task.isCancelled, activeVideo === video, video.player.currentItem === item else { return nil }
+            return (position, lines)
+        }
+        guard let webView, let audioFrame else { return nil }
         let script = """
         const media = [...document.querySelectorAll('audio,video')].find(m => !m.paused && !m.ended &&
             Math.abs(m.currentTime - position) < 2 && m.playbackRate === 1);
@@ -30,7 +42,6 @@ final class PodcastEmbedControls: ObservableObject {
         if (!media.captureStream || !window.MediaRecorder?.isTypeSupported('audio/mp4')) {
           return {start, src: media.currentSrc, duration: media.duration};
         }
-        if (!authorized) return {ask: true, start};
         const stream = media.captureStream();
         try {
           const audio = stream.getAudioTracks().find(t => !t.muted && t.enabled);
@@ -57,16 +68,9 @@ final class PodcastEmbedControls: ObservableObject {
           stream.getTracks().forEach(t => t.stop());
         }
         """
-        guard let result = try? await webView.callAsyncJavaScript(script, arguments: ["position": position, "authorized": SFSpeechRecognizer.authorizationStatus() == .authorized],
+        guard let result = try? await webView.callAsyncJavaScript(script, arguments: ["position": position],
                                                                   in: audioFrame, contentWorld: .page) as? [String: Any],
               !Task.isCancelled, let start = result["start"] as? Double, abs(start - position) < 2 else { return nil }
-        if result["ask"] as? Bool == true {
-            let status = await withCheckedContinuation { continuation in
-                SFSpeechRecognizer.requestAuthorization { continuation.resume(returning: $0) }
-            }
-            guard status == .authorized, !Task.isCancelled else { return nil }
-            return await sample(at: position, title: title, seconds: seconds)
-        }
         // Only use the active, unprotected CDN asset. Never substitute an episode trailer.
         if let src = result["src"] as? String, let duration = result["duration"] as? Double,
            duration.isFinite, duration > start, let url = URL(string: src), url.scheme == "https",

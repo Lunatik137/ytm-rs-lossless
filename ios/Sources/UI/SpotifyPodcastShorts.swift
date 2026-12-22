@@ -654,6 +654,7 @@ private struct PodcastShortVideo: View {
                                         playingAllowed: playingAllowed, autoplayOnLoad: true, allowsPictureInPicture: true,
                                         muted: muted, controls: embedControls, onCaptions: { embedded in
                         guard playbackPermitted else { return }
+                        podcasts.cacheTranscript(embedded, for: episode.id)
                         lines = TranscriptQuality.choose(embedded, over: lines, duration: Double(episode.durationMs) / 1000)
                     }) { update in
                         guard playbackPermitted else { return }
@@ -744,7 +745,10 @@ private struct PodcastShortVideo: View {
             let asset = item?.asset as? AVURLAsset
             if !useVideoEmbed && asset == nil { return }
             let result = await podcasts.fetchTranscript(for: episode, playingPreview: useVideoEmbed ? nil : asset?.url, asset: asset) { partial in
-                if !Task.isCancelled && !useVideoEmbed { lines = partial }
+                guard !Task.isCancelled else { return }
+                lines = useVideoEmbed
+                    ? TranscriptQuality.choose(lines, over: partial, duration: Double(episode.durationMs) / 1000)
+                    : partial
             }
             guard !Task.isCancelled else { return }
             lines = TranscriptQuality.choose(lines, over: result.cues, duration: Double(episode.durationMs) / 1000)
