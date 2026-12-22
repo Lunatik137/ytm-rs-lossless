@@ -101,11 +101,16 @@ struct SpotifyPodcastScreen: View {
             if !visible { podcasts.stopPreview() }
         }
         .task(id: automaticFocus) {
+            podcasts.prepareFocusedSpeech(nil)
             let episodes = following ? podcasts.latest : displayedFeed?.episodes ?? []
             guard let focus = automaticFocus,
                   let episode = episodes.first(where: { $0.id == focus.id }),
                   podcasts.previewID != episode.id else { return }
-            try? await Task.sleep(nanoseconds: 750_000_000)
+            do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
+            guard automaticFocus == focus, podcasts.previewID == nil else { return }
+            podcasts.prepareFocusedSpeech(episode)
+            defer { if podcasts.previewID == nil && automaticFocus == focus { podcasts.prepareFocusedSpeech(nil) } }
+            do { try await Task.sleep(for: .milliseconds(500)) } catch { return }
             guard !Task.isCancelled, automaticFocus == focus, podcasts.previewID == nil else { return }
             guard await podcasts.resolveFeedPreview(episode), !Task.isCancelled,
                   automaticFocus == focus, podcasts.previewID == nil else { return }

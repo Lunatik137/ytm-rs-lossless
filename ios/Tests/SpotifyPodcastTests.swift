@@ -2,6 +2,68 @@ import XCTest
 @testable import YtmRsLossless
 
 final class SpotifyPodcastTests: XCTestCase {
+    func testTranscriptDiskRefreshesExpiryAndClearsClips() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let disk = PodcastTranscriptDisk(directory: directory)
+        let cue = PodcastPreviewCue(start: 1, end: 4, text: "hello")
+        let day: TimeInterval = 86400
+        let now = Date()
+        await disk.save(.init(cues: [cue], paragraphs: []), key: "full", now: now)
+        await disk.save(.init(cues: [], paragraphs: ["plain"]), key: "other", now: now)
+        let reopened = PodcastTranscriptDisk(directory: directory)
+        let first = await reopened.read("full", now: now + 20 * day)
+        XCTAssertEqual(first?.cues, [cue])
+        await reopened.prune(now: now + 31 * day)
+        let expired = await reopened.read("other", now: now + 31 * day)
+        let retained = await reopened.read("full", now: now + 31 * day)
+        XCTAssertNil(expired)
+        XCTAssertEqual(retained?.cues, [cue])
+        await reopened.clear()
+        let cleared = await reopened.read("full")
+        XCTAssertNil(cleared)
+    }
+
+    func testTranscriptDiskEvictsOldestAndRejectsCorruptData() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let entry = PodcastTranscriptDisk.Entry(cues: [], paragraphs: ["sample"])
+        let now = Date()
+        await PodcastTranscriptDisk(directory: directory).save(entry, key: "first", now: now)
+        let first = directory.appendingPathComponent("first.cues")
+        let size = try Data(contentsOf: first).count
+        let disk = PodcastTranscriptDisk(directory: directory, limit: size)
+        await disk.save(entry, key: "second", now: now.addingTimeInterval(10))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: first.path))
+        let second = directory.appendingPathComponent("second.cues")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: second.path))
+        try Data([1, 2]).write(to: second)
+        let bad = await disk.read("second")
+        XCTAssertNil(bad)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: second.path))
+    }
+
+    func testYouTubeCaptionRequiresSameEpisodeAndChannel() {
+        let show = SpotifyPodcastShow(id: "show", title: "Talk", publisher: "Host", artwork: nil)
+        let episode = SpotifyPodcastEpisode(id: "episode", title: "News #5", description: "", artwork: nil,
+                                            durationMs: 60000, releaseDate: "2026-12-19", explicit: false, show: show)
+        func url(_ author: String = "Host", _ name: String = "Talk - News #5",
+                 _ seconds: String = "60", _ link: String = "https://www.youtube.com/api/timedtext?v=abc") -> URL? {
+            let player: [String: Any] = [
+                "playabilityStatus": ["status": "OK"],
+                "videoDetails": ["videoId": "abc", "author": author, "title": name, "lengthSeconds": seconds],
+                "captions": ["playerCaptionsTracklistRenderer": ["captionTracks": [["baseUrl": link]]]]
+            ]
+            return PodcastCaptionMatch.url(player, id: "abc", episode: episode)
+        }
+        XCTAssertEqual(url()?.query, "v=abc&fmt=vtt")
+        XCTAssertNil(url("Other"))
+        XCTAssertNil(url("Host", "News #50"))
+        XCTAssertNil(url("Host", "News #5", "68"))
+        XCTAssertNil(url("Host", "News #5", "60", "https://www.youtube.com/api/timedtext?v=def"))
+        XCTAssertNil(url("Host", "News #5", "60", "https://example.org/api/timedtext?v=abc"))
+    }
+
     private func nativeStream(encrypted: Bool = false, base: String = "https://video-fa.scdn.co/segments/") -> [String: Any] {
         let profiles: [[String: Any]] = [
             ["id": 13, "audio_codec": "mp4a.40.2", "file_type": "mp4", "max_bitrate": 96000],
@@ -175,9 +237,65 @@ final class SpotifyPodcastTests: XCTestCase {
         XCTAssertEqual(restored.seekTime(for: 132.5, from: 20), 160)
     }
 
+    func testPublicCaptionsRequireValidEpisodeAndShowIDs() {
+        let show = SpotifyPodcastShow(id: "1iBRwf9zg4O8gmn87yIGnF", title: "Show", publisher: "", artwork: nil)
+        let episode = SpotifyPodcastEpisode(id: "0SHGxU0GoBLWBA7nQs1OzQ", title: "Episode", description: "",
+                                            artwork: nil, durationMs: 0, releaseDate: "", explicit: false, show: show)
+        XCTAssertEqual(PublisherTranscript.spotifyFileURL(for: episode)?.absoluteString,
+                       "https://transcript-files.spotifycdn.com/1iBRwf9zg4O8gmn87yIGnF/0SHGxU0GoBLWBA7nQs1OzQ/transcript.srt")
+    }
+
+    func testPublicTranscriptKeepsOnlyVerifiedTextWhenTimingDoesNotMatch() {
+        let meta = #"<script type="application/ld+json">{"@type":"PodcastEpisode","name":"Test ","partOfSeries":{"name":"Talk"},"datePublished":"2026-12-17"}</script>"#
+        let html = meta + [0, 300, 600, 900, 1150].map { #"<p data-sec="\#($0)"><a>time</a>Sentence</p>"# }.joined()
+        var paragraphs: [String] = []
+        let cues = PublicPodcastTranscript.parse(html, show: "Talk", title: "Test", date: "2026-12-17",
+                                                 durationMs: 1_000_000) { paragraphs = $0 }
+        XCTAssertTrue(cues.isEmpty)
+        XCTAssertEqual(paragraphs, Array(repeating: "Sentence", count: 5))
+        for title in ["Other", "Test"] {
+            let duration = title == "Other" ? 1_000_000 : 6_000_000
+            XCTAssertTrue(PublicPodcastTranscript.parse(html, show: "Talk", title: title, date: "2026-12-17",
+                                                        durationMs: duration) { _ in XCTFail("Unverified text") }.isEmpty)
+        }
+    }
+
+    func testPublisherFallbackVerifiesEpisodeDateDurationAndSecureMedia() {
+        let episode = SpotifyPodcastEpisode(id: "id", title: "Sample", description: "", artwork: nil,
+                                            durationMs: 4412784, releaseDate: "2026-12-19", explicit: false, show: nil)
+        let parser = PublisherTranscript(episode)
+        let xml = """
+        <rss xmlns:podcast="https://podcastindex.org/namespace/1.0" xmlns:itunes="http://www.itunes.com/dtds/podcast-1.0.dtd">
+        <channel><item>
+        <title>Sample</title><pubDate>Sat, 19 Dec 2026 17:00:00 GMT</pubDate>
+        <enclosure url="https://example.org/episode.mp3" type="audio/mpeg"/>
+        <itunes:duration>4412</itunes:duration>
+        <podcast:transcript url="https://example.org/transcript" type="text/plain"/>
+        </item></channel></rss>
+        """
+        let prefix = xml.components(separatedBy: "</item>")[0]
+        _ = parser.transcriptURLs(Data((prefix + "</item><item><title>").utf8))
+        XCTAssertNotNil(parser.matchedAudio)
+        _ = parser.transcriptURLs(Data(prefix.utf8))
+        XCTAssertNil(parser.matchedAudio)
+        XCTAssertNil(parser.matchedText)
+        for length in ["4412", "01:13:32", "73:32"] {
+            XCTAssertTrue(parser.transcriptURLs(Data(xml.replacingOccurrences(of: "4412", with: length).utf8)).isEmpty)
+            XCTAssertEqual(parser.matchedAudio?.lastPathComponent, "episode.mp3")
+            XCTAssertEqual(parser.matchedText?.lastPathComponent, "transcript")
+        }
+        for (key, value) in [("4412", "4400"), ("4412", "72:92"), ("audio/mpeg", "video/mp4"),
+                             ("https://example.org", "http://example.org"), ("Sample", "Other"), ("19 Dec", "12 Dec")] {
+            _ = parser.transcriptURLs(Data(xml.replacingOccurrences(of: key, with: value).utf8))
+            XCTAssertNil(parser.matchedAudio)
+        }
+        XCTAssertNil(parser.matchedText)
+    }
+
     func testPublisherMatchesDateAndTitleAndOnlyAcceptsSecureTimedLinks() {
         let episode = SpotifyPodcastEpisode(id: "id", title: "One & Two", description: "", artwork: nil,
                                             durationMs: 18000, releaseDate: "2026-12-18", explicit: false, show: nil)
+        XCTAssertNil(PublisherTranscript.spotifyFileURL(for: episode))
         let parser = PublisherTranscript(episode)
         let xml = """
         <rss xmlns:podcast="https://podcastindex.org/namespace/1.0"><channel><item>
@@ -207,6 +325,12 @@ final class SpotifyPodcastTests: XCTestCase {
         <p data-sec="9353"><a>155:53</a>Extra</p>
         """
         let lines = PublicPodcastTranscript.parse(html, show: "Talk", title: "Test", date: "2026-12-17", durationMs: 9_263_000)
+        let alternate = #"<script type="application/ld+json">{}</script>"# + html
+            .replacingOccurrences(of: "<script type", with: "<script id='episode' type")
+            .replacingOccurrences(of: "2026-12-17", with: "2026-12-17T07:00:00Z")
+            .replacingOccurrences(of: "9248", with: "9248.0")
+        XCTAssertEqual(PublicPodcastTranscript.parse(alternate, show: "Talk", title: "Test",
+                                                      date: "2026-12-17", durationMs: 9_263_000), lines)
         XCTAssertEqual(lines.map(\.text), ["Introduction", "End"])
         XCTAssertEqual(lines.last?.end, 9263)
         XCTAssertTrue(PublicPodcastTranscript.parse(html, show: "Talk", title: "Test", date: "2026-12-17", durationMs: 600_000).isEmpty)
@@ -438,6 +562,19 @@ final class SpotifyPodcastTests: XCTestCase {
         XCTAssertNil(PodcastPreviewCue(start: 2, end: 1, text: "Invalid").lyricLine)
     }
 
+    func testPreviewUsesWordTimestampsAcrossPausesAndReplay() throws {
+        let cues = PodcastPreviewCue.phrases(from: [
+            .init(start: 0.2, end: 1.4, text: "Hello"),
+            .init(start: 1.5, end: 1.6, text: "again")
+        ])
+        let cue = try XCTUnwrap(PodcastPreviewCue.active(at: 1.3, in: cues))
+        XCTAssertEqual(cue.spokenCount(at: 1.3, wordCount: 2), 1)
+        XCTAssertEqual(cue.spokenCount(at: 1.5, wordCount: 2), 2)
+        XCTAssertNil(PodcastPreviewCue.active(at: 1.6, in: cues))
+        XCTAssertNil(PodcastPreviewCue.active(at: 0, in: cues))
+        XCTAssertEqual(cue.spokenCount(at: 0.3, wordCount: 2), 1)
+    }
+
     func testPreviewSpeechShowsThePhraseAtThePlayheadAndClearsDuringSilence() {
         let phrases = PodcastPreviewCue.phrases(from: [
             .init(start: 0.3, end: 0.6, text: "Xin"),
@@ -630,6 +767,15 @@ final class SpotifyPodcastTests: XCTestCase {
         store.stopPreview()
         XCTAssertTrue(store.previewSpeechCues.isEmpty)
         XCTAssertNil(store.previewID)
+        store.startSilentPreview(episode)
+        XCTAssertEqual(store.previewSpeechCues, lines)
+        store.stopPreview()
+        let next = SpotifyPodcastEpisode(id: "next", title: "Next", description: "", artwork: nil,
+                                         durationMs: 60000, releaseDate: "", explicit: false, show: nil)
+        store.startSilentPreview(next)
+        store.cacheTranscript(lines, for: episode.id)
+        XCTAssertTrue(store.previewSpeechCues.isEmpty)
+        store.stopPreview()
     }
     #endif
 

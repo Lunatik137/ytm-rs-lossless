@@ -727,6 +727,17 @@ final class CoreLogicTests: XCTestCase {
         XCTAssertEqual(SpotifyEngine.parsePodcastTranscript(data: segments), [PodcastPreviewCue(start: 2, end: 3, text: "Welcome")])
     }
 
+    func testSpotifyPodcastTranscriptHandlesNestedMillisecondsAndAlternateLinks() {
+        let json = #"{"data":{"transcript":{"segments":[{"start_ms":250,"text":"Hello"},{"startTimeMs":1500,"endMs":3000,"body":"World"}]}}}"#
+        let cues = SpotifyEngine.parsePodcastTranscript(data: Data(json.utf8))
+        XCTAssertEqual(cues, [.init(start: 0.25, end: 1.5, text: "Hello"), .init(start: 1.5, end: 3, text: "World")])
+        let urls = SpotifyEngine.transcriptURLs(in: ["transcript": ["variants": [
+            ["url": "https://example.org/a"], ["url": "https://example.org/a"],
+            ["url": "http://example.org/b"], ["cdnUrl": "https://example.org/c"]
+        ]]])
+        XCTAssertEqual(urls.map(\.lastPathComponent), ["a", "c"])
+    }
+
     func testSpotifyPodcastTranscriptReadsPublisherSeconds() {
         let json = #"{"segments":[{"startTime":1.25,"endTime":4,"body":"Hello"},{"startTime":9,"endTime":2,"body":"Invalid"}]}"#
         XCTAssertEqual(SpotifyEngine.parsePodcastTranscript(data: Data(json.utf8)),

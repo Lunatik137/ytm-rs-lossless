@@ -1,6 +1,6 @@
 import Foundation
 
-struct PodcastPreviewCue: Equatable {
+struct PodcastPreviewCue: Equatable, Codable {
     let start: TimeInterval
     let end: TimeInterval
     let text: String
@@ -35,7 +35,20 @@ struct PodcastPreviewCue: Equatable {
         return phrases
     }
 
+    func spokenCount(at time: Double, wordCount: Int) -> Int {
+        guard wordCount > 0, time.isFinite, time >= start, end > start else { return 0 }
+        if timedWords.count == wordCount {
+            return timedWords.prefix { Double($0.startMs) <= time * 1000 }.count
+        }
+        let progress = min(1, (time - start) / (end - start))
+        return min(wordCount, 1 + Int(progress * Double(wordCount)))
+    }
+
+    static func active(at time: TimeInterval, in cues: [Self]) -> Self? {
+        cues.last { $0.start <= time && time < $0.end }
+    }
+
     static func text(at time: TimeInterval, in cues: [Self]) -> String {
-        cues.last { $0.start <= time && time < $0.end }?.text ?? ""
+        active(at: time, in: cues)?.text ?? ""
     }
 }

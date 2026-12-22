@@ -1358,10 +1358,13 @@ final class SpotifyEngine {
         }
         let cues = Self.parsePodcastTranscript(data: data, durationMs: durationMs)
         if !cues.isEmpty || data.isEmpty { return cues }
-        if let obj = JsonSafe.parseObject(data), let nestedURL = Self.extractTranscriptURL(from: obj) {
-            let nested = try await fetchTranscriptData(nestedURL)
-            let result = Self.parsePodcastTranscript(data: nested, durationMs: durationMs)
-            if !result.isEmpty { return result }
+        if let obj = JsonSafe.parseObject(data) {
+            for url in Self.transcriptURLs(in: obj).prefix(4) {
+                try Task.checkCancellation()
+                guard let nested = try? await fetchTranscriptData(url) else { continue }
+                let result = Self.parsePodcastTranscript(data: nested, durationMs: durationMs)
+                if !result.isEmpty { return result }
+            }
         }
         throw URLError(.cannotParseResponse)
     }
@@ -1379,37 +1382,26 @@ final class SpotifyEngine {
         return data
     }
 
-    private static func extractTranscriptURL(from object: [String: Any]) -> URL? {
-        for key in ["url", "transcriptUrl", "transcript_url", "cdnUrl", "uri"] {
-            if let raw = JsonSafe.string(object[key]), raw.hasPrefix("https://"), let url = URL(string: raw) {
-                return url
-            }
-        }
-        for key in ["transcripts", "items", "variants"] {
-            for row in JsonSafe.dictArray(object[key]) {
-                if let url = extractTranscriptURL(from: row) { return url }
-            }
-        }
-        return nil
-    }
-
     static func parsePodcastTranscript(data: Data, durationMs: Int = 0) -> [PodcastPreviewCue] {
         if let root = JsonSafe.parseObject(data) {
-            let object = JsonSafe.dict(root["transcript"]) ?? root
-            let segments: [PodcastPreviewCue] = JsonSafe.dictArray(object["segments"]).compactMap { segment -> PodcastPreviewCue? in
-                guard let start = JsonSafe.double(segment["startTime"] ?? segment["start"]),
-                      let end = JsonSafe.double(segment["endTime"] ?? segment["end"]), start.isFinite, end.isFinite,
-                      start >= 0, end > start, end * 1000 < Double(Int64.max),
-                      let text = JsonSafe.string(segment["body"] ?? segment["text"])?.trimmingCharacters(in: .whitespacesAndNewlines),
-                      !text.isEmpty else { return nil }
-                return PodcastPreviewCue(start: start, end: end, text: text)
-            }
-            if !segments.isEmpty { return segments.sorted { $0.start < $1.start } }
+            let payload = JsonSafe.dict(root["data"]) ?? root
+            let object = JsonSafe.dict(payload["transcript"]) ?? payload
             var rawEntries: [(start: Double, end: Double?, text: String)] = []
+            for segment in JsonSafe.dictArray(object["segments"]) {
+                let startMs = JsonSafe.double(segment["startMs"] ?? segment["startTimeMs"] ?? segment["start_ms"])
+                let endMs = JsonSafe.double(segment["endMs"] ?? segment["endTimeMs"] ?? segment["end_ms"])
+                let start = startMs.map { $0 / 1000 } ?? JsonSafe.double(segment["startTime"] ?? segment["start"])
+                let end = endMs.map { $0 / 1000 } ?? JsonSafe.double(segment["endTime"] ?? segment["end"])
+                guard let start, start.isFinite, start >= 0, start * 1000 < Double(Int64.max),
+                      let text = JsonSafe.string(segment["body"] ?? segment["text"])?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !text.isEmpty else { continue }
+                if let end, !end.isFinite || end <= start || end * 1000 >= Double(Int64.max) { continue }
+                rawEntries.append((start, end, text))
+            }
             let sections = JsonSafe.dictArray(object["section"]) + JsonSafe.dictArray(object["sections"])
-            for sec in sections {
+            for sec in (rawEntries.isEmpty ? sections : []) {
                 let textObj = JsonSafe.dict(sec["text"])
-                let sentence = JsonSafe.dict(textObj?["sentence"])
+                let sentence = JsonSafe.dict(textObj?["sentence"] ?? sec["sentence"])
                 let sectionStart = JsonSafe.int64(sec["startMs"]) ?? JsonSafe.int64(sec["start_ms"])
                     ?? JsonSafe.int64(sec["startTimeMs"])
                 let sentenceStart = JsonSafe.int64(sentence?["startMs"] ?? sentence?["startTimeMs"] ?? sentence?["start_ms"])
@@ -1436,7 +1428,7 @@ final class SpotifyEngine {
                 for line in lines {
                     let startMs = JsonSafe.int64(line["startTimeMs"]) ?? JsonSafe.int64(line["startMs"]) ?? -1
                     guard startMs >= 0 else { continue }
-                    let words = (JsonSafe.string(line["words"]) ?? JsonSafe.string(line["text"]) ?? "")
+                    let words = (JsonSafe.string(line["words"]) ?? JsonSafe.string(line["text"]) ?? JsonSafe.string(line["body"]) ?? "")
                         .trimmingCharacters(in: .whitespacesAndNewlines)
                     guard !words.isEmpty else { continue }
                     let endMs = JsonSafe.int64(line["endTimeMs"]) ?? JsonSafe.int64(line["endMs"])
@@ -1459,6 +1451,23 @@ final class SpotifyEngine {
             return parseWebVTT(text)
         }
         return []
+    }
+
+    static func transcriptURLs(in object: [String: Any]) -> [URL] {
+        var urls: [URL] = []
+        func collect(_ item: [String: Any], depth: Int) {
+            guard depth < 6, urls.count < 4 else { return }
+            for key in ["transcriptUrl", "transcript_url", "cdnUrl", "url", "uri"] {
+                if let raw = JsonSafe.string(item[key]), let url = URL(string: raw), url.scheme == "https",
+                   url.host != nil, url.user == nil, url.password == nil, !urls.contains(url) { urls.append(url) }
+            }
+            for key in ["data", "transcript", "transcripts", "items", "variants"] {
+                if let child = JsonSafe.dict(item[key]) { collect(child, depth: depth + 1) }
+                for child in JsonSafe.dictArray(item[key]) { collect(child, depth: depth + 1) }
+            }
+        }
+        collect(object, depth: 0)
+        return urls
     }
 
     private static func parseWebVTT(_ raw: String) -> [PodcastPreviewCue] {

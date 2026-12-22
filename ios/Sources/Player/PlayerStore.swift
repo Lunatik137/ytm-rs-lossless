@@ -290,7 +290,7 @@ final class PlayerStore: ObservableObject {
         self.ytm = YtmEngine(session: sess)
         let spotifyEngine = SpotifyEngine(session: sess, defaults: defaults)
         self.spotify = spotifyEngine
-        self.spotifyPodcasts = SpotifyPodcastStore(engine: spotifyEngine)
+        self.spotifyPodcasts = SpotifyPodcastStore(engine: spotifyEngine, youtube: ytm)
         self.downloadManager = DownloadManager()
         self.resolver = LosslessResolver(ytm: ytm, downloads: downloadManager)
         self.lyricsEngine = LyricsEngine(session: sess, ytm: ytm)
@@ -1126,6 +1126,7 @@ final class PlayerStore: ObservableObject {
     }
 
     func clearAppCache() {
+        spotifyPodcasts.clearTranscripts()
         defaults.removeObject(forKey: "cache_ytm_home_vi")
         defaults.removeObject(forKey: "cache_sp_home")
         defaults.removeObject(forKey: "cache_ytm_lib")
