@@ -546,7 +546,7 @@ struct SearchScreen: View {
                             .padding(.horizontal, 16)
                             .padding(.top, 4)
                         }
-                        if store.loadingSearch || store.loadingSuggestions {
+                        if !store.usingLocalSearch && (store.loadingSearch || store.loadingSuggestions) {
                             ProgressView()
                                 .tint(store.accentColor)
                                 .frame(maxWidth: .infinity)
@@ -561,6 +561,8 @@ struct SearchScreen: View {
                                 }
                             } else if store.searchQuery.isEmpty {
                                 searchHint("Nhập từ khóa để tìm kiếm")
+                            } else if !store.searchSubmitted && store.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).count < 2 {
+                                searchHint("Nhập thêm ký tự hoặc bấm Tìm trên bàn phím.")
                             }
                         } else if let results = store.searchResults ?? (isYouTube ? nil : store.suggest.catalog) {
                             submittedResults(results)
@@ -588,7 +590,8 @@ struct SearchScreen: View {
             let cards = scope == .artists ? results.artists : scope == .albums ? results.albums :
                 scope == .playlists ? results.playlists : []
             if cards.isEmpty {
-                if !store.loadingSearch && !store.loadingSuggestions { searchHint("Không tìm thấy kết quả phù hợp") }
+                if store.usingLocalSearch { searchHint("Chưa có kết quả phù hợp trên thiết bị") }
+                else if !store.loadingSearch && !store.loadingSuggestions { searchHint("Không tìm thấy kết quả phù hợp") }
             } else {
                 SectionHeaderView(title: scope.rawValue)
                 CardShelfRow(cards: cards) {
@@ -628,7 +631,9 @@ struct SearchScreen: View {
             ForEach(Array(top.enumerated()), id: \.offset) { _, hit in topResult(hit) }
         }
         if res.spotifyTop?.isEmpty != false && res.tracks.isEmpty && res.videos.isEmpty && res.artists.isEmpty && res.albums.isEmpty && res.playlists.isEmpty {
-            if res.podcasts?.isEmpty != false { searchHint("Không tìm thấy kết quả") }
+            if res.podcasts?.isEmpty != false {
+                searchHint(store.usingLocalSearch ? "Chưa có kết quả phù hợp trên thiết bị" : "Không tìm thấy kết quả")
+            }
         }
         if preferVideo {
             resultTracks("Video nhạc", tracks: res.videos)
@@ -701,7 +706,7 @@ struct SearchScreen: View {
         if !hasQuery && store.recentSearchEntries.isEmpty && artists.isEmpty {
             searchHint(isYouTube ? "Nhập tên bài hát, nghệ sĩ, album hoặc danh sách phát." : "Nhập tên bài hát, nghệ sĩ, chương trình hoặc tập podcast.")
         } else if hasQuery && !store.loadingSearch && !store.loadingSuggestions
-                    && store.searchError == nil && store.suggest.suggestions.isEmpty && store.suggest.hits.isEmpty {
+                    && store.searchError == nil && !store.usingLocalSearch && store.suggest.suggestions.isEmpty && store.suggest.hits.isEmpty {
             searchHint("Chưa có gợi ý. Bấm Tìm trên bàn phím để xem kết quả.")
         }
         if !hasQuery && !store.recentSearchEntries.isEmpty {
@@ -1521,6 +1526,7 @@ private struct SpotifyPodcastSearchResults: View {
     @Environment(\.mainTabVisible) private var visible
     @State private var fallback = SpotifyPodcastMatches()
     @State private var completed: Request?
+    @State private var localOnly = false
     @State private var failed = false
     @State private var loading = false
     @State private var retry = 0
@@ -1535,9 +1541,10 @@ private struct SpotifyPodcastSearchResults: View {
     var body: some View {
         let query = store.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         let primary = (store.searchResults ?? store.suggest.catalog)?.podcasts ?? SpotifyPodcastMatches()
-        let waiting = store.loadingSearch || store.loadingSuggestions
+        let waiting = !store.usingLocalSearch && (store.loadingSearch || store.loadingSuggestions)
         let missing = scope == .shows ? primary.shows.isEmpty : primary.episodes.isEmpty
-        let needsLookup = visible && !waiting && !query.isEmpty && scope != .all && missing
+        let ready = store.searchSubmitted || query.count >= 2
+        let needsLookup = visible && !waiting && ready && !query.isEmpty && scope != .all && missing && !store.usingLocalSearch
         let request = needsLookup ? Request(query: query, scope: scope, session: podcasts.sessionID, retry: retry) : nil
         let matches = needsLookup && completed == request ? fallback : primary
         let empty = scope == .shows ? matches.shows.isEmpty : matches.episodes.isEmpty
@@ -1569,8 +1576,11 @@ private struct SpotifyPodcastSearchResults: View {
                     ProgressView().tint(AppColors.spotifyGreen).frame(maxWidth: .infinity).padding()
                 } else if failed {
                     ErrorBannerView(message: "Không thể tải thêm kết quả podcast.") { retry += 1 }
+                } else if empty && (localOnly || store.usingLocalSearch) {
+                    Text("Chưa có podcast phù hợp trên thiết bị")
+                        .foregroundStyle(.secondary).frame(maxWidth: .infinity).padding()
                 } else if empty {
-                    Text(query.isEmpty ? "Nhập từ khóa để tìm podcast" : "Không tìm thấy podcast phù hợp")
+                    Text(!ready ? "Nhập thêm ký tự hoặc bấm Tìm để tìm podcast" : "Không tìm thấy podcast phù hợp")
                         .foregroundStyle(.secondary).frame(maxWidth: .infinity).padding()
                 }
             }
@@ -1579,6 +1589,7 @@ private struct SpotifyPodcastSearchResults: View {
         .task(id: request) {
             completed = nil
             fallback = SpotifyPodcastMatches()
+            localOnly = false
             failed = false
             loading = request != nil
             guard let request else { return }
@@ -1595,7 +1606,13 @@ private struct SpotifyPodcastSearchResults: View {
                 completed = request
             } catch {
                 guard !Task.isCancelled else { return }
-                failed = true
+                if SpotifyRequestCooldown.deadline(for: error) != nil {
+                    fallback = store.localSpotifyResults(request.query).podcasts ?? SpotifyPodcastMatches()
+                    completed = request
+                    localOnly = true
+                } else {
+                    failed = true
+                }
             }
             loading = false
         }

@@ -94,6 +94,27 @@ struct KaraokeLyricsView: View {
         }
     }
 
+    private struct ManualLyricsScroll: ViewModifier {
+        let enabled: Bool
+        @Binding var scrolledAway: Bool
+
+        func body(content: Content) -> some View {
+            if #available(iOS 18.0, *) {
+                // Observe the scroll view itself so horizontal paging has no competing drag.
+                content.onScrollPhaseChange { _, phase in
+                    if enabled && phase == .interacting { scrolledAway = true }
+                }
+            } else {
+                content.simultaneousGesture(DragGesture().onChanged { swipe in
+                    let drag = swipe.translation
+                    if enabled && !scrolledAway && abs(drag.height) > abs(drag.width) * 1.2 {
+                        scrolledAway = true
+                    }
+                })
+            }
+        }
+    }
+
     private func lyricsContent(positionMs: Int64) -> some View {
         let lyrics = transcript?.lyrics ?? store.lyrics
         let settings = store.settings
@@ -137,14 +158,7 @@ struct KaraokeLyricsView: View {
                             }
                             .padding(.horizontal, compact ? 0 : 20)
                         }
-                        .simultaneousGesture(
-                            DragGesture().onChanged { swipe in
-                                let drag = swipe.translation
-                                if followsPlayback && !userScrolledAway && abs(drag.height) > abs(drag.width) * 1.2 {
-                                    userScrolledAway = true
-                                }
-                            }
-                        )
+                        .modifier(ManualLyricsScroll(enabled: followsPlayback, scrolledAway: $userScrolledAway))
                         .onChange(of: activeIdx) { newIdx in
                             guard followsPlayback, !userScrolledAway, !adjustingOffset, newIdx >= 0 || compact else { return }
                             withAnimation(reduceMotion ? nil : .spring(response: 0.52, dampingFraction: 0.88)) {

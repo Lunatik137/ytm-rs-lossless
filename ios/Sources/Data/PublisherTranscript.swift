@@ -18,6 +18,8 @@ final class PublisherTranscript: NSObject, XMLParserDelegate, URLSessionTaskDele
     private(set) var matchedAudio: URL?
     private(set) var matchedText: URL?
     private var matches: [URL] = []
+    private var matchedItem = false
+    private var skippedTranscript = false
     private let episode: SpotifyPodcastEpisode
 
     init(_ episode: SpotifyPodcastEpisode) { self.episode = episode }
@@ -47,7 +49,7 @@ final class PublisherTranscript: NSObject, XMLParserDelegate, URLSessionTaskDele
         return URL(string: "https://transcript-files.spotifycdn.com/\(showID)/\(episodeID)/transcript.srt")
     }
 
-    func load() async throws -> PublicPodcastTranscript.Reading {
+    func load(audit: Bool = false) async throws -> PublicPodcastTranscript.Reading {
         let config = URLSessionConfiguration.ephemeral
         config.httpCookieStorage = nil
         config.urlCredentialStorage = nil
@@ -59,29 +61,50 @@ final class PublisherTranscript: NSObject, XMLParserDelegate, URLSessionTaskDele
             try Task.checkCancellation()
             guard Self.publicURL(url) else { throw URLError(.badURL) }
             let (data, response) = try await session.data(from: url)
+            if audit, (response as? HTTPURLResponse)?.statusCode == 404 { throw URLError(.fileDoesNotExist) }
             guard (response as? HTTPURLResponse)?.statusCode == 200, data.count <= 12_000_000
             else { throw URLError(.badServerResponse) }
             return data
         }
         let duration = Double(episode.durationMs) / 1000
-        if let file = Self.spotifyFileURL(for: episode), let data = try? await fetch(file) {
-            let cues = SpotifyEngine.parsePodcastTranscript(data: data, durationMs: episode.durationMs)
-            if !cues.isEmpty { return .init(cues: cues) }
+        var unverified = false
+        if let file = Self.spotifyFileURL(for: episode) {
+            do {
+                let data = try await fetch(file)
+                let cues = SpotifyEngine.parsePodcastTranscript(data: data, durationMs: episode.durationMs,
+                                                               markEstimatedTiming: audit)
+                if !cues.isEmpty { return .init(cues: cues) }
+                unverified = audit
+            } catch let error as URLError where error.code == .fileDoesNotExist {
+                // An explicit 404 is a checked negative, not a transport failure.
+            } catch {
+                try Task.checkCancellation()
+                unverified = audit
+            }
+        } else {
+            unverified = audit
         }
-        guard let show = episode.show, !show.title.isEmpty, episode.releaseDate.count >= 10 else { return .init() }
+        guard let show = episode.show, !show.title.isEmpty, episode.releaseDate.count >= 10 else {
+            return .init(hasUnverifiedSources: audit)
+        }
         var query = URLComponents(string: "https://itunes.apple.com/search")
         query?.queryItems = [URLQueryItem(name: "term", value: show.title),
                              URLQueryItem(name: "entity", value: "podcast"),
                              URLQueryItem(name: "limit", value: "8")]
         guard let url = query?.url else { return .init() }
         let directory = try await fetch(url)
+        if audit, JsonSafe.parseObject(directory)?["results"] as? [[String: Any]] == nil {
+            throw URLError(.cannotParseResponse)
+        }
         let results = JsonSafe.dictArray(JsonSafe.parseObject(directory)?["results"]).filter {
             Self.normalized($0["collectionName"] as? String ?? "") == Self.normalized(show.title)
         }
         let chosen = results.first {
             !show.publisher.isEmpty && Self.normalized($0["artistName"] as? String ?? "") == Self.normalized(show.publisher)
         } ?? (results.count == 1 ? results.first : nil)
-        guard let feed = chosen?["feedUrl"] as? String, let feedURL = URL(string: feed) else { return .init() }
+        guard let feed = chosen?["feedUrl"] as? String, let feedURL = URL(string: feed) else {
+            return .init(hasUnverifiedSources: unverified || (audit && !results.isEmpty))
+        }
         try Task.checkCancellation()
         guard Self.publicURL(feedURL) else { throw URLError(.badURL) }
         // Long-running shows can exceed the size limit. Parse complete items in the bounded prefix.
@@ -93,9 +116,17 @@ final class PublisherTranscript: NSObject, XMLParserDelegate, URLSessionTaskDele
         let feedData = try file.read(upToCount: 12_000_000) ?? Data()
         try Task.checkCancellation()
         var best: [PodcastPreviewCue] = []
-        for link in transcriptURLs(feedData).prefix(3) {
-            guard let data = try? await fetch(link) else { continue }
-            let cues = SpotifyEngine.parsePodcastTranscript(data: data, durationMs: episode.durationMs)
+        let transcriptLinks = transcriptURLs(feedData)
+        unverified = unverified || (audit && (!matchedItem || skippedTranscript || transcriptLinks.count > 3))
+        for link in transcriptLinks.prefix(3) {
+            guard let data = try? await fetch(link) else {
+                try Task.checkCancellation()
+                unverified = unverified || audit
+                continue
+            }
+            let cues = SpotifyEngine.parsePodcastTranscript(data: data, durationMs: episode.durationMs,
+                                                           markEstimatedTiming: audit)
+            unverified = unverified || (audit && cues.isEmpty)
             best = TranscriptQuality.choose(best, over: cues, duration: duration)
             if TranscriptQuality.coverage(best, duration: duration) >= 0.8 { break }
         }
@@ -105,7 +136,8 @@ final class PublisherTranscript: NSObject, XMLParserDelegate, URLSessionTaskDele
            !text.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("<") {
             paragraphs = text.split(whereSeparator: \.isNewline).map(String.init)
         }
-        return .init(cues: best, paragraphs: paragraphs, audioURL: matchedAudio)
+        unverified = unverified || (audit && best.isEmpty && matchedText != nil && paragraphs.isEmpty)
+        return .init(cues: best, paragraphs: paragraphs, audioURL: matchedAudio, hasUnverifiedSources: unverified)
     }
 
     func transcriptURLs(_ data: Data) -> [URL] {
@@ -113,6 +145,7 @@ final class PublisherTranscript: NSObject, XMLParserDelegate, URLSessionTaskDele
         parser.shouldResolveExternalEntities = false
         parser.delegate = self
         matches = []
+        matchedItem = false
         matchedAudio = nil
         matchedText = nil
         inItem = false
@@ -128,12 +161,16 @@ final class PublisherTranscript: NSObject, XMLParserDelegate, URLSessionTaskDele
             title = ""
             date = ""
             links = []
+            skippedTranscript = false
             enclosure = nil
             plainText = nil
             length = ""
         }
-        guard inItem, let raw = attributeDict["url"],
-              let url = URL(string: raw), Self.publicURL(url) else { return }
+        guard inItem else { return }
+        guard let raw = attributeDict["url"], let url = URL(string: raw), Self.publicURL(url) else {
+            if field.hasSuffix(":transcript") { skippedTranscript = true }
+            return
+        }
         let mime = attributeDict["type"]?.lowercased().components(separatedBy: ";").first ?? ""
         if field == "enclosure", mime.hasPrefix("audio/") {
             enclosure = url
@@ -144,6 +181,8 @@ final class PublisherTranscript: NSObject, XMLParserDelegate, URLSessionTaskDele
         if ["text/vtt", "application/x-subrip", "application/json"].contains(mime) ||
             ["vtt", "srt", "json"].contains(url.pathExtension.lowercased()) {
             links.append(url)
+        } else {
+            skippedTranscript = true
         }
     }
 
@@ -179,6 +218,7 @@ final class PublisherTranscript: NSObject, XMLParserDelegate, URLSessionTaskDele
            episode.durationMs > 0, abs(values.reduce(0) { $0 * 60 + $1 } - Double(episode.durationMs) / 1000) <= 2 {
             matchedAudio = enclosure
         }
+        matchedItem = true
         matchedText = plainText
         matches = links
         parser.abortParsing()

@@ -73,6 +73,7 @@ final class PlayerStore: ObservableObject {
     @Published private(set) var searchActive = false
     @Published private(set) var loadingSuggestions = false
     @Published private(set) var searchError: String?
+    @Published private(set) var usingLocalSearch = false
     @Published var searchQuery: String = ""
     @Published var suggest: SuggestResponse = SuggestResponse()
     @Published var searchResults: SearchResponse? = nil
@@ -103,8 +104,10 @@ final class PlayerStore: ObservableObject {
     var hasPodcastPlayer: Bool { podcastVideo != nil || podcastPlaybackEpisode != nil }
     @Published var podcastVideo: PodcastVideoSelection?
     @Published var podcastShorts: PodcastShortsSelection?
+    private(set) var podcastPlaybackID = UUID()
     @Published var podcastPlaybackEpisode: SpotifyPodcastEpisode? {
         didSet {
+            podcastPlaybackID = UUID()
             if oldValue?.id != podcastPlaybackEpisode?.id { pendingPodcastResume = nil }
         }
     }
@@ -359,10 +362,7 @@ final class PlayerStore: ObservableObject {
            let home = try? JSONDecoder().decode(YtmHomeResponse.self, from: data) {
             ytmHome = home
         }
-        if let data = defaults.data(forKey: "cache_sp_home"),
-           let home = try? JSONDecoder().decode(SpotifyHomeResponse.self, from: data) {
-            spotifyHome = home
-        }
+        defaults.removeObject(forKey: "cache_sp_home")
         var cachedYtmLib = YtmLibraryResponse()
         if let data = defaults.data(forKey: "cache_ytm_lib"),
            let lib = try? JSONDecoder().decode(YtmLibraryResponse.self, from: data) {
@@ -850,6 +850,7 @@ final class PlayerStore: ObservableObject {
         if loadingSuggestions { loadingSuggestions = false }
         if loadingSearch { loadingSearch = false }
         if searchError != nil { searchError = nil }
+        usingLocalSearch = false
         if loadingCollection { loadingCollection = false }
         if suggest.catalog != nil || !suggest.suggestions.isEmpty || !suggest.hits.isEmpty { suggest = SuggestResponse() }
         if searchResults != nil { searchResults = nil }
@@ -1065,6 +1066,7 @@ final class PlayerStore: ObservableObject {
     }
 
     private func clearSpotifyRecentHistory() {
+        if platform == .SPOTIFY { endSearch() }
         UserDefaults.standard.removeObject(forKey: TranscriptAlignment.storageKey)
         closePodcastPlayer()
         defaults.removeObject(forKey: Self.podcastBookmarkKey)
@@ -1098,6 +1100,7 @@ final class PlayerStore: ObservableObject {
     }
 
     func clearSearchHistory() {
+        Task { await SpotifyCatalogCache.shared.clear(.search) }
         defaults.removeObject(forKey: "recent_entries_yt")
         defaults.removeObject(forKey: "recent_entries_sp")
         defaults.removeObject(forKey: "recent_yt")
@@ -1132,6 +1135,7 @@ final class PlayerStore: ObservableObject {
         defaults.removeObject(forKey: "cache_ytm_lib")
         defaults.removeObject(forKey: "cache_sp_lib")
         Task {
+            await SpotifyCatalogCache.shared.clear()
             await ArtworkLoader.shared.clearCache()
             refreshAll()
         }
@@ -1191,8 +1195,13 @@ final class PlayerStore: ObservableObject {
                     }
                     ytmHome = res
                 } else {
+                    if spotifyHome.shelves.isEmpty, spotifyHome.recommendedTracks.isEmpty,
+                       let cached = await spotify.cachedHome() {
+                        guard homeRequests[mode] == request, !Task.isCancelled else { return }
+                        spotifyHome = cached
+                    }
                     let previous = spotifyHome
-                    let res = try await spotify.home { page in
+                    let res = try await spotify.home(refresh: onVisible != nil) { page in
                         guard onVisible != nil, self.homeRequests[mode] == request, !Task.isCancelled else { return }
                         var visible = page
                         visible.recentlyPlayed = previous.recentlyPlayed
@@ -1200,7 +1209,8 @@ final class PlayerStore: ObservableObject {
                         onVisible?()
                     }
                     guard homeRequests[mode] == request, !Task.isCancelled else { return }
-                    if let d = try? JSONEncoder().encode(res) { defaults.set(d, forKey: "cache_sp_home") }
+                    guard !res.shelves.isEmpty || !res.recommendedTracks.isEmpty ||
+                          (previous.shelves.isEmpty && previous.recommendedTracks.isEmpty) else { return }
                     let recommendationsChanged = previous.shelves != res.shelves ||
                         previous.recommendedTracks != res.recommendedTracks
                     spotifyHome = res
@@ -1211,6 +1221,8 @@ final class PlayerStore: ObservableObject {
             } catch {
                 guard homeRequests[mode] == request, !Task.isCancelled else { return }
                 if mode == .YOUTUBE { selectedYtmMood = displayedYtmMood }
+                if mode == .SPOTIFY, SpotifyRequestCooldown.deadline(for: error) != nil,
+                   !spotifyHome.shelves.isEmpty || !spotifyHome.recommendedTracks.isEmpty { return }
                 if platform == mode {
                     self.error = mode == .YOUTUBE ? "Không thể cập nhật đề xuất YouTube Music. Hãy thử lại." : error.localizedDescription
                 }
@@ -1554,13 +1566,29 @@ final class PlayerStore: ObservableObject {
     }
 
     private func startPodcast(_ episode: SpotifyPodcastEpisode, playlist: [SpotifyPodcastEpisode]?) {
-        pendingPodcastResume = nil
         podcastMinimized = false
-        podcastVideo = nil
+        spotifyPodcasts.beginPlaybackQueue(episode, playlist: playlist)
+        replacePodcastEpisode(episode, audioOnly: spotifyPodcasts.playbackQueue.startsInAudioMode)
+    }
+
+    func playQueuedPodcast(_ id: String, from currentID: String, audioOnly: Bool) {
+        guard mixedPlaylist == nil, (podcastPlaybackEpisode?.id ?? podcastVideo?.id) == currentID,
+              let next = spotifyPodcasts.takePlaybackEpisode(id) else { return }
+        replacePodcastEpisode(next, audioOnly: audioOnly)
+    }
+
+    // Queue navigation must keep the existing history, ordering and pagination.
+    func replacePodcastEpisode(_ episode: SpotifyPodcastEpisode, audioOnly: Bool) {
+        if hasPodcastPlayer {
+            playerEngine.pausePodcast()
+            playerEngine.disconnectPodcastRemote()
+        }
+        podcastPlaying = false
+        pendingPodcastResume = nil
         spotifyPodcasts.stopPreview()
         pauseMusicForPodcast()
-        spotifyPodcasts.beginPlaybackQueue(episode, playlist: playlist)
-        podcastAudioOnly = spotifyPodcasts.playbackQueue.startsInAudioMode
+        podcastVideo = nil
+        podcastAudioOnly = audioOnly
         podcastPlaybackEpisode = episode
     }
 
@@ -1619,29 +1647,49 @@ final class PlayerStore: ObservableObject {
         searchResults = nil
         suggest = SuggestResponse()
         searchError = nil
+        usingLocalSearch = false
 
         let trimmed = q.trimmingCharacters(in: .whitespacesAndNewlines)
-        loadingSuggestions = !trimmed.isEmpty
+        let mode = platform
+        if mode == .SPOTIFY && !trimmed.isEmpty {
+            var seen = Set<String>()
+            let terms = recentSearchEntriesSp.compactMap { entry -> SuggestTerm? in
+                let text = entry.track?.title ?? entry.query
+                guard text.localizedCaseInsensitiveContains(trimmed), seen.insert(text.lowercased()).inserted else { return nil }
+                return SuggestTerm(text: text)
+            }
+            suggest.suggestions = Array(terms.prefix(5))
+        }
+        loadingSuggestions = mode == .SPOTIFY ? trimmed.count >= 2 : !trimmed.isEmpty
         guard loadingSuggestions else { return }
 
-        let mode = platform
         suggestTask = Task {
             defer {
                 if !Task.isCancelled && platform == mode && searchQuery == q {
                     loadingSuggestions = false
                 }
             }
-            try? await Task.sleep(nanoseconds: 200_000_000)
-            guard !Task.isCancelled else { return }
+            if mode == .SPOTIFY, let cached = await spotify.cachedSuggestions(trimmed) {
+                guard !Task.isCancelled, !searchSubmitted, platform == mode, searchQuery == q else { return }
+                suggest = SuggestResponse(catalog: cached)
+                return
+            }
+            try? await Task.sleep(for: .milliseconds(mode == .SPOTIFY ? 300 : 200))
+            guard !Task.isCancelled, !searchSubmitted else { return }
             do {
                 let res = mode == .YOUTUBE
                     ? try await ytm.suggestions(trimmed)
                     : try await spotify.suggestions(trimmed)
-                if !Task.isCancelled && platform == mode && searchQuery == q {
+                if !Task.isCancelled && platform == mode && searchQuery == q && !searchSubmitted {
                     suggest = res
                 }
             } catch {
-                if error is CancellationError || Task.isCancelled { return }
+                if error is CancellationError || Task.isCancelled || searchSubmitted { return }
+                if SpotifyRequestCooldown.deadline(for: error) != nil {
+                    usingLocalSearch = true
+                    suggest.catalog = localSpotifyResults(trimmed)
+                    return
+                }
                 if platform == mode && searchQuery == q && suggest.suggestions.isEmpty && suggest.hits.isEmpty {
                     self.searchError = error.localizedDescription
                 }
@@ -1660,6 +1708,7 @@ final class PlayerStore: ObservableObject {
     func submitSearch(_ query: String? = nil) {
         let q = (query ?? searchQuery).trimmingCharacters(in: .whitespacesAndNewlines)
         guard !q.isEmpty else { return }
+        if platform == .SPOTIFY && searchSubmitted && searchQuery == q && loadingSearch { return }
         let matchOptions: String.CompareOptions = [.caseInsensitive, .diacriticInsensitive]
         let sameQuery = q.compare(searchQuery.trimmingCharacters(in: .whitespacesAndNewlines), options: matchOptions) == .orderedSame
         let instantHits = sameQuery ? suggest.hits : suggest.hits.filter {
@@ -1668,7 +1717,9 @@ final class PlayerStore: ObservableObject {
             }
         }
         let mode = platform
-        suggestTask?.cancel()
+        if mode != .SPOTIFY || q != searchQuery.trimmingCharacters(in: .whitespacesAndNewlines) {
+            suggestTask?.cancel()
+        }
         searchTask?.cancel()
         beginSearch()
         searchSubmitted = true
@@ -1676,7 +1727,7 @@ final class PlayerStore: ObservableObject {
         loadingSuggestions = false
         loadingSearch = true
         if mode == .SPOTIFY {
-            searchResults = suggest.catalog?.query == q ? suggest.catalog : nil
+            if searchResults?.query != q { searchResults = suggest.catalog?.query == q ? suggest.catalog : nil }
         } else {
             searchResults = instantHits.isEmpty ? nil : SearchResponse(
                 query: q,
@@ -1688,12 +1739,15 @@ final class PlayerStore: ObservableObject {
         }
         suggest = SuggestResponse()
         searchError = nil
+        usingLocalSearch = false
 
         searchTask = Task {
             do {
                 let res = mode == .YOUTUBE
                     ? try await ytm.search(q)
-                    : try await spotify.search(q)
+                    : try await SpotifyRequestCooldown.$intent.withValue(.search) {
+                        try await submittedSpotifySearch(q)
+                    }
                 guard !Task.isCancelled else { return }
                 if platform == mode && searchQuery.trimmingCharacters(in: .whitespacesAndNewlines) == q && searchSubmitted {
                     let current = mode == .SPOTIFY ? recentSearchEntriesSp : recentSearchEntriesYt
@@ -1701,15 +1755,54 @@ final class PlayerStore: ObservableObject {
                     persistRecentEntries(mode: mode, entries: updated)
                     if mode == .SPOTIFY { recentSearchEntriesSp = updated } else { recentSearchEntriesYt = updated }
                     searchResults = res
+                    usingLocalSearch = false
                     loadingSearch = false
                 }
             } catch {
-                if error is CancellationError || Task.isCancelled { return }
+                if Task.isCancelled { return }
                 if platform == mode && searchQuery.trimmingCharacters(in: .whitespacesAndNewlines) == q && searchSubmitted {
                     loadingSearch = false
-                    self.searchError = error.localizedDescription
+                    if error is CancellationError { return }
+                    if SpotifyRequestCooldown.deadline(for: error) != nil {
+                        showLocalResults(q)
+                    } else if usingLocalSearch {
+                        return
+                    } else {
+                        self.searchError = error.localizedDescription
+                    }
                 }
             }
+        }
+    }
+
+    func localSpotifyResults(_ query: String) -> SearchResponse {
+        let shelves = spotifyHome.shelves
+        let cards = spotifyLibrary.playlists + (providerArtists[.SPOTIFY] ?? []).map(\.card) + shelves.flatMap(\.cards)
+        let tracks = [recentSearchEntriesSp.compactMap(\.track), recentlyPlayedSpotifyTracks,
+                      spotifyHome.recentlyPlayed, spotifyLibrary.likedTracks, spotifyHome.recommendedTracks,
+                      cards.compactMap(\.track)] + shelves.map(\.tracks)
+        let shows = (spotifyPodcasts.followed ?? []) + (spotifyPodcasts.feed?.shows ?? [])
+        let episodes = spotifyPodcasts.listeningHistory.map(\.episode) + spotifyPodcasts.latest +
+            (spotifyPodcasts.feed?.episodes ?? [])
+        return SearchResponse.localSpotify(query: query, tracks: tracks, cards: cards, shows: shows, episodes: episodes)
+    }
+
+    private func showLocalResults(_ query: String) {
+        usingLocalSearch = true
+        if searchResults?.query != query { searchResults = localSpotifyResults(query) }
+    }
+
+    private func submittedSpotifySearch(_ query: String) async throws -> SearchResponse {
+        do { return try await spotify.search(query) }
+        catch {
+            try Task.checkCancellation()
+            guard SpotifyRequestCooldown.canRetry(error),
+                  let deadline = SpotifyRequestCooldown.deadline(for: error),
+                  deadline.timeIntervalSinceNow <= 60 else { throw error }
+            showLocalResults(query)
+            try await Task.sleep(for: .seconds(max(0, deadline.timeIntervalSinceNow)))
+            try Task.checkCancellation()
+            return try await spotify.search(query)
         }
     }
 
@@ -1864,7 +1957,9 @@ final class PlayerStore: ObservableObject {
             }
             var candidates: [TrackItem] = []
             if mode == .similar || mode == .ai {
-                candidates = (try? await (seed.isSpotify ? spotify.radio(for: seed) : ytm.radio(for: seed))) ?? []
+                candidates = (try? await SpotifyRequestCooldown.$intent.withValue(.playback) {
+                    try await (seed.isSpotify ? spotify.radio(for: seed) : ytm.radio(for: seed))
+                }) ?? []
             }
             guard !Task.isCancelled, queueVersion == revision else { return }
             if candidates.isEmpty || mode == .ai {
@@ -2600,3 +2695,15 @@ final class PlayerStore: ObservableObject {
         }
     }
 }
+
+#if DEBUG
+extension PlayerStore {
+    var podcastAuditEngine: SpotifyEngine { spotify }
+
+    var podcastAuditCurrentEpisodes: [SpotifyPodcastEpisode] {
+        let active = [podcastEpisode, podcastPlaybackEpisode, podcastVideo?.episode]
+        let collection = collectionDetail.flatMap { $0.platform == .SPOTIFY ? $0.playlistEpisodes : nil } ?? []
+        return active.compactMap { $0 } + (podcastEpisodePlaylist ?? []) + (podcastShorts?.episodes ?? []) + collection
+    }
+}
+#endif

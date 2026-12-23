@@ -1199,9 +1199,12 @@ private extension String {
 }
 
 extension YtmEngine {
-    func podcastCaptions(for episode: SpotifyPodcastEpisode) async throws -> [PodcastPreviewCue] {
+    func podcastCaptions(for episode: SpotifyPodcastEpisode, audit: Bool = false) async throws -> [PodcastPreviewCue] {
         guard let show = episode.show, !show.title.isEmpty, !episode.title.isEmpty,
-              episode.durationMs > 0 else { return [] }
+              episode.durationMs > 0 else {
+            if audit { throw URLError(.cannotParseResponse) }
+            return []
+        }
         let search = try await callWebRemix("search", body: [
             "query": show.title + " " + episode.title,
             "params": "EgWKAQIQAWoQEAMQBBAJEAoQBRAREBAQFQ%3D%3D"
@@ -1211,6 +1214,7 @@ extension YtmEngine {
         let candidates = deduplicateTracks(tracks, limit: 12).filter {
             PodcastCaptionMatch.title($0.title, for: episode)
         }
+        var unverified = candidates.count > 2
         for track in candidates.prefix(2) {
             try Task.checkCancellation()
             let player = try await callWebRemix("player", body: ["videoId": track.id], authenticated: false)
@@ -1220,10 +1224,12 @@ extension YtmEngine {
             let (data, response) = try await session.data(for: request)
             guard (response as? HTTPURLResponse)?.statusCode == 200, data.count <= 8_000_000,
                   response.url?.scheme == "https", response.url?.host == url.host,
-                  data.starts(with: Data("WEBVTT".utf8)) else { continue }
+                  data.starts(with: Data("WEBVTT".utf8)) else { unverified = true; continue }
             let lines = SpotifyEngine.parsePodcastTranscript(data: data, durationMs: episode.durationMs)
             if !lines.isEmpty { return lines }
+            unverified = true
         }
+        if audit && unverified { throw URLError(.cannotParseResponse) }
         return []
     }
 }

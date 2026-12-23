@@ -1,5 +1,50 @@
 import Foundation
 
+enum TranscriptFailure: Int {
+    case invalid = 1, temporary, restricted, offline
+
+    init?(_ error: Error) {
+        let ns = error as NSError
+        if error is CancellationError { return nil }
+        if ns.domain == NSURLErrorDomain {
+            switch URLError.Code(rawValue: ns.code) {
+            case .cancelled, .fileDoesNotExist: return nil
+            case .notConnectedToInternet, .dataNotAllowed: self = .offline
+            case .timedOut, .networkConnectionLost, .cannotConnectToHost, .dnsLookupFailed, .cannotFindHost:
+                self = .temporary
+            default: self = .invalid
+            }
+        } else {
+            switch ns.code {
+            case 404, 410: return nil
+            case 401, 403: self = .restricted
+            case 408, 500...599: self = .temporary
+            default: self = .invalid
+            }
+        }
+    }
+
+    var message: String {
+        switch self {
+        case .offline: return "Mất kết nối mạng. Ứng dụng sẽ thử lại khi có mạng."
+        case .restricted: return "Không thể truy cập lời của tập này."
+        case .temporary: return "Tạm thời không kết nối được đến máy chủ. Hãy thử lại."
+        case .invalid: return "Không đọc được dữ liệu lời podcast. Hãy thử lại."
+        }
+    }
+
+    static func retry<T>(_ operation: () async throws -> T) async throws -> T {
+        try Task.checkCancellation()
+        do { return try await operation() }
+        catch {
+            guard TranscriptFailure(error) == .temporary else { throw error }
+            try await Task.sleep(for: .milliseconds(750))
+            try Task.checkCancellation()
+            return try await operation()
+        }
+    }
+}
+
 actor PodcastTranscriptDisk {
     struct Entry: Codable {
         let cues: [PodcastPreviewCue]

@@ -210,10 +210,64 @@ struct SpotifyPublicPodcasts {
             forHTTPHeaderField: "User-Agent"
         )
         request.setValue("vi-VN,vi;q=0.9", forHTTPHeaderField: "Accept-Language")
-        let (data, response) = try await session.data(for: request)
+        let (data, response) = try await SpotifyRequestCooldown.shared.data(for: request, using: session)
         guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
             throw URLError(.badServerResponse)
         }
         return data
     }
 }
+
+#if DEBUG
+extension SpotifyPublicPodcasts {
+    func podcastAuditEpisodes(for show: SpotifyPodcastShow, limit: Int, offset: Int) async throws
+        -> (items: [SpotifyPodcastEpisode], next: Int?, issue: String?) {
+        let page = try await showPage(show)
+        let count = page.episodeIDs.count
+        let total = page.show.totalEpisodes ?? show.totalEpisodes
+        guard offset < count || (offset == 0 && count == 0) else { throw URLError(.resourceUnavailable) }
+        let ids = Array(page.episodeIDs.dropFirst(offset).prefix(limit))
+        var lookup = Dictionary(page.episodes.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        for id in ids where lookup[id] == nil {
+            try Task.checkCancellation()
+            // No playback or preview refresh is started; retrieve only the
+            // metadata missing from the same public show page.
+            if let loaded = try? await episode(id, show: nil), loaded.show?.id == page.show.id {
+                lookup[id] = loaded
+            }
+        }
+        try Task.checkCancellation()
+        let result = ids.compactMap { lookup[$0] }
+        let end = offset + ids.count
+        let next = end < count ? end : nil
+        let issue = PodcastAuditCoverage.issue(
+            result.count != ids.count ? "Có tập không tải được thông tin từ trang công khai." : nil,
+            next == nil && total != count ? "Trang công khai không xác nhận đủ tập; không có đường tải phần còn lại." : nil)
+        return (items: result, next: next, issue: issue)
+    }
+
+    func podcastAuditDiscoveryShelves() async throws -> [PodcastAuditShelf] {
+        let shows = await chart("top-podcasts")
+        try Task.checkCancellation()
+        let episodes = await chart("top-episodes")
+        try Task.checkCancellation()
+        let local = await vietnameseDiscovery()
+        try Task.checkCancellation()
+        let parsedShows = shows.compactMap(Self.chartShow)
+        let parsedEpisodes = episodes.compactMap(Self.chartEpisode)
+        // These chart endpoints return arrays (not a paged connection).
+        // Do not apply the production UI's 16-row cap to an audit.
+        return [
+            PodcastAuditShelf(title: "Bảng xếp hạng chương trình Spotify", shows: parsedShows, episodes: [],
+                              issue: parsedShows.count != shows.count || shows.isEmpty
+                                ? "Không tải được đầy đủ bảng xếp hạng chương trình." : nil),
+            PodcastAuditShelf(title: "Bảng xếp hạng tập Spotify", shows: [], episodes: parsedEpisodes,
+                              issue: parsedEpisodes.count != episodes.count || episodes.isEmpty
+                                ? "Không tải được đầy đủ bảng xếp hạng tập." : nil),
+            PodcastAuditShelf(title: "Tập mới của các đề xuất Việt Nam", shows: local.shows, episodes: local.episodes,
+                              issue: local.shows.count < 4 || local.episodes.count < 4
+                                ? "Không tải được tập mới từ một số chương trình đề xuất." : nil)
+        ]
+    }
+}
+#endif

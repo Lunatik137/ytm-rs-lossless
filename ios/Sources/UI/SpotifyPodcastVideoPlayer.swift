@@ -99,7 +99,7 @@ struct SpotifyPodcastVideoCard: View {
                     TimelineView(.periodic(from: .now, by: 0.15)) { _ in
                         let time = podcasts.previewSeconds
                         PodcastCaptionOverlay(text: podcasts.previewCaption.isEmpty
-                            ? PodcastPreviewCue.text(at: time, in: podcasts.previewSpeechCues)
+                            ? (PodcastPreviewCue.preview(at: time, in: podcasts.previewSpeechCues)?.text ?? "")
                             : podcasts.previewCaption)
                     }
                         .padding(.horizontal, 66)

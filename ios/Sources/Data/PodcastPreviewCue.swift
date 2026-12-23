@@ -5,6 +5,8 @@ struct PodcastPreviewCue: Equatable, Codable {
     let end: TimeInterval
     let text: String
     var timedWords: [LyricWord] = []
+    var startIsEstimated: Bool? = nil
+    var endIsEstimated: Bool? = nil
 
     var lyricLine: LyricLine? {
         let words = text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -42,6 +44,13 @@ struct PodcastPreviewCue: Equatable, Codable {
         }
         let progress = min(1, (time - start) / (end - start))
         return min(wordCount, 1 + Int(progress * Double(wordCount)))
+    }
+
+    static func preview(at time: TimeInterval, in cues: [Self]) -> Self? {
+        if let first = cues.first, time >= 0, time < first.start, first.start <= 0.5 {
+            return first
+        }
+        return active(at: time, in: cues)
     }
 
     static func active(at time: TimeInterval, in cues: [Self]) -> Self? {

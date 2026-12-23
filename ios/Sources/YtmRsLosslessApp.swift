@@ -48,7 +48,6 @@ struct RootView: View {
     @Namespace private var navigationSelection
     @GestureState private var miniGestureActive = false
     @State private var miniAxis: PlayerDragAxis?
-    @State private var miniTrackOffset: CGFloat = 0
     @State private var miniVerticalOffset: CGFloat = 0
     @State private var miniTitleDrag: CGFloat?
     @State private var playerMounted = false
@@ -219,7 +218,15 @@ struct RootView: View {
             guard scenePhase == .active else { return }
             await store.spotifyPodcasts.monitorRecommendations()
         }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
+            store.spotifyPodcasts.releaseTranscriptMemory()
+            Task { await SpotifyCatalogCache.shared.releaseMemory() }
+        }
         .onChange(of: scenePhase) { phase in
+            if phase == .background { store.spotifyPodcasts.releaseTranscriptMemory() }
+            if phase != .inactive {
+                Task { await SpotifyCatalogCache.shared.setBackground(phase == .background) }
+            }
             if phase != .active { store.savePlaybackSession() }
         }
         .background {
@@ -433,7 +440,7 @@ struct RootView: View {
         }
         .clipShape(RoundedRectangle(cornerRadius: 14))
         .modifier(MiniPlayerSurface(glassEnabled: store.settings.liquidGlass, palette: palette))
-        .offset(x: reduceMotion ? 0 : miniTrackOffset, y: reduceMotion ? 0 : miniVerticalOffset)
+        .offset(y: reduceMotion ? 0 : miniVerticalOffset)
         .animation(pageAnimation, value: palette)
         .contentShape(Rectangle())
         .highPriorityGesture(miniPlayerSwipe(height: height))
@@ -454,7 +461,6 @@ struct RootView: View {
                     playerTravel = 1 - min(max(-drag.height / height, 0), 1)
                 case .horizontal:
                     miniTitleDrag = drag.width
-                    miniTrackOffset = min(max(drag.width * 0.55, -112), 112)
                 case nil:
                     break
                 }
@@ -487,7 +493,6 @@ struct RootView: View {
         miniAxis = nil
         miniTitleDrag = nil
         withAnimation(reduceMotion ? nil : .spring(response: 0.26, dampingFraction: 0.88)) {
-            miniTrackOffset = 0
             miniVerticalOffset = 0
         }
         if wasVertical { updatePlayerPresentation(open: store.nowPlayingOpen) }

@@ -352,7 +352,7 @@ struct LibraryCatalogPicker: View {
         completedRequest = nil
         searchFailed = false
         do {
-            try await Task.sleep(nanoseconds: 240_000_000)
+            try await Task.sleep(nanoseconds: pending.mode == .SPOTIFY ? 300_000_000 : 240_000_000)
             let page = try await store.searchLibraryArtists(pending.term, on: pending.mode)
             let response = SearchResponse(query: pending.term, artists: page.artists)
             let continuation = page.continuation

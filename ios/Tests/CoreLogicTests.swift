@@ -96,14 +96,27 @@ final class CoreLogicTests: XCTestCase {
         XCTAssertEqual(motion.dragOffset, 0)
     }
 
-    func testPlayerPageSwipeMinimizesOnlyFromFirstPodcastTab() {
+    func testMusicAndPodcastUpwardSwipeRequiresVerticalPullOrFlick() {
+        func minimizes(_ x: CGFloat, _ y: CGFloat, _ projected: CGFloat) -> Bool {
+            PlayerSurfaceSwipe.shouldMinimizeUp(translation: CGSize(width: x, height: y),
+                                               projected: CGSize(width: x, height: projected))
+        }
+        XCTAssertTrue(minimizes(12, -110, -125))
+        XCTAssertTrue(minimizes(-4, -35, -160))
+        XCTAssertFalse(minimizes(0, -20, -180))
+        XCTAssertFalse(minimizes(0, -70, -90))
+        XCTAssertFalse(minimizes(120, -110, -200))
+        XCTAssertFalse(minimizes(0, 130, 180))
+    }
+
+    func testPlayerPageSwipeMinimizesOnlyFromFirstMusicOrPodcastTab() {
         for index in 0...2 {
-            XCTAssertEqual(NowPlayingPageSwipe.minimizesPodcast(from: index, width: 400,
+            XCTAssertEqual(NowPlayingPageSwipe.minimizesPlayer(from: index, width: 400,
                                                                translation: 120, projected: 140), index == 0)
         }
-        XCTAssertTrue(NowPlayingPageSwipe.minimizesPodcast(from: 0, width: 400, translation: 32, projected: 190))
-        XCTAssertFalse(NowPlayingPageSwipe.minimizesPodcast(from: 0, width: 400, translation: 20, projected: 35))
-        XCTAssertFalse(NowPlayingPageSwipe.minimizesPodcast(from: 0, width: 400, translation: -120, projected: -145))
+        XCTAssertTrue(NowPlayingPageSwipe.minimizesPlayer(from: 0, width: 400, translation: 32, projected: 190))
+        XCTAssertFalse(NowPlayingPageSwipe.minimizesPlayer(from: 0, width: 400, translation: 20, projected: 35))
+        XCTAssertFalse(NowPlayingPageSwipe.minimizesPlayer(from: 0, width: 400, translation: -120, projected: -145))
     }
 
     func testPlayerPageSwipeMovesBetweenQueueAndLyricsInBothDirections() {

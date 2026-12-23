@@ -20,7 +20,7 @@ struct PodcastBackGesture {
 }
 
 enum NowPlayingPageSwipe {
-    static func minimizesPodcast(from index: Int, width: CGFloat, translation: CGFloat, projected: CGFloat) -> Bool {
+    static func minimizesPlayer(from index: Int, width: CGFloat, translation: CGFloat, projected: CGFloat) -> Bool {
         // Treat the mini player as the page before the first tab.
         index == 0 && targetIndex(from: 1, count: 2, width: width, translation: translation, projected: projected) == 0
     }
@@ -57,6 +57,11 @@ enum PlayerSurfaceSwipe: Equatable {
         distance > 100 || (distance > 25 && projected > 145)
     }
 
+    static func shouldMinimizeUp(translation: CGSize, projected: CGSize) -> Bool {
+        -translation.height > abs(translation.width) * 1.5 &&
+            shouldDismiss(distance: -translation.height, projected: -projected.height)
+    }
+
     init?(translation: CGSize, allowsPaging: Bool, allowsDismissal: Bool) {
         let horizontal = abs(translation.width)
         let vertical = abs(translation.height)
@@ -67,6 +72,24 @@ enum PlayerSurfaceSwipe: Equatable {
         } else {
             return nil
         }
+    }
+}
+
+struct PlayerMinimizeSwipe: ViewModifier {
+    let enabled: Bool
+    let minimize: () -> Void
+
+    func body(content: Content) -> some View {
+        content.simultaneousGesture(
+            DragGesture(minimumDistance: 16, coordinateSpace: .global)
+                .onEnded { value in
+                    guard enabled, PlayerSurfaceSwipe.shouldMinimizeUp(
+                        translation: value.translation, projected: value.predictedEndTranslation
+                    ) else { return }
+                    minimize()
+                },
+            including: enabled ? .all : .subviews
+        )
     }
 }
 

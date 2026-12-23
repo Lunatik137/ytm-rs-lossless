@@ -10,20 +10,34 @@ private struct SettingsCategory: Identifiable {
     let systemIcon: String
 }
 
-private let SETTINGS_CATEGORIES: [SettingsCategory] = [
-    SettingsCategory(id: "playback", group: "Nghe nhạc", title: "Phát nhạc & Chất lượng", subtitle: "Auto Lossless FLAC, tốc độ phát, tự động phát, hẹn giờ", keywords: "lossless quality speed autoplay sleep ab loop", systemIcon: "play.circle.fill"),
-    SettingsCategory(id: "sound", group: "Nghe nhạc", title: "Âm thanh & Equalizer", subtitle: "EQ 5 băng tần, Bass Boost, chuẩn hoá âm lượng", keywords: "sound eq equalizer bass normalize volume", systemIcon: "waveform.path"),
-    SettingsCategory(id: "lyrics", group: "Nghe nhạc", title: "Lời bài hát (Karaoke)", subtitle: "Cỡ chữ, word-sync, glow, mờ chiều sâu, độ trễ, dịch tự động", keywords: "lyrics karaoke glow blur wave translation offset font", systemIcon: "text.bubble.fill"),
-    SettingsCategory(id: "themes", group: "Giao diện", title: "Chủ đề & Đổi màu động", subtitle: "Đổi màu theo ảnh bìa, nền Mesh Kawarp, 6 preset", keywords: "theme color dynamic kawarp amoled mesh", systemIcon: "paintpalette.fill"),
-    SettingsCategory(id: "appearance", group: "Giao diện", title: "Hiển thị & Biểu tượng", subtitle: "Badge chất lượng, giữ sáng màn hình, icon Warp", keywords: "appearance keep screen icon warp badge", systemIcon: "slider.horizontal.3"),
-    SettingsCategory(id: "accounts", group: "Tài khoản & Nguồn", title: "Tài khoản & Nguồn nhạc", subtitle: "Google YT Music, Spotify, Qobuz 24-bit, Monochrome, NetEase", keywords: "account login google spotify qobuz monochrome netease jiosaavn", systemIcon: "person.crop.circle.fill"),
-    SettingsCategory(id: "myspoti", group: "Tài khoản & Nguồn", title: "Kho MySpoti", subtitle: "Thêm kho và quản lý extension nguồn phát", keywords: "myspoti extension plugin repo", systemIcon: "puzzlepiece.extension"),
-    SettingsCategory(id: "app", group: "Ứng dụng", title: "Tải xuống, Bộ nhớ & Thông tin", subtitle: "Nhạc offline, xoá cache, lịch sử, phiên bản 0.4.6", keywords: "downloads storage cache history clear about version", systemIcon: "internaldrive.fill")
-]
+private let SETTINGS_CATEGORIES: [SettingsCategory] = {
+    let categories = [
+        SettingsCategory(id: "playback", group: "Nghe nhạc", title: "Phát nhạc & Chất lượng", subtitle: "Auto Lossless FLAC, tốc độ phát, tự động phát, hẹn giờ", keywords: "lossless quality speed autoplay sleep ab loop", systemIcon: "play.circle.fill"),
+        SettingsCategory(id: "sound", group: "Nghe nhạc", title: "Âm thanh & Equalizer", subtitle: "EQ 5 băng tần, Bass Boost, chuẩn hoá âm lượng", keywords: "sound eq equalizer bass normalize volume", systemIcon: "waveform.path"),
+        SettingsCategory(id: "lyrics", group: "Nghe nhạc", title: "Lời bài hát (Karaoke)", subtitle: "Cỡ chữ, word-sync, glow, mờ chiều sâu, độ trễ, dịch tự động", keywords: "lyrics karaoke glow blur wave translation offset font", systemIcon: "text.bubble.fill"),
+        SettingsCategory(id: "themes", group: "Giao diện", title: "Chủ đề & Đổi màu động", subtitle: "Đổi màu theo ảnh bìa, nền Mesh Kawarp, 6 preset", keywords: "theme color dynamic kawarp amoled mesh", systemIcon: "paintpalette.fill"),
+        SettingsCategory(id: "appearance", group: "Giao diện", title: "Hiển thị & Biểu tượng", subtitle: "Badge chất lượng, giữ sáng màn hình, icon Warp", keywords: "appearance keep screen icon warp badge", systemIcon: "slider.horizontal.3"),
+        SettingsCategory(id: "accounts", group: "Tài khoản & Nguồn", title: "Tài khoản & Nguồn nhạc", subtitle: "Google YT Music, Spotify, Qobuz 24-bit, Monochrome, NetEase", keywords: "account login google spotify qobuz monochrome netease jiosaavn", systemIcon: "person.crop.circle.fill"),
+        SettingsCategory(id: "myspoti", group: "Tài khoản & Nguồn", title: "Kho MySpoti", subtitle: "Thêm kho và quản lý extension nguồn phát", keywords: "myspoti extension plugin repo", systemIcon: "puzzlepiece.extension"),
+        SettingsCategory(id: "app", group: "Ứng dụng", title: "Tải xuống, Bộ nhớ & Thông tin", subtitle: "Nhạc offline, xoá cache, lịch sử, phiên bản 0.4.6", keywords: "downloads storage cache history clear about version", systemIcon: "internaldrive.fill")
+    ]
+#if DEBUG
+    return categories + [SettingsCategory(
+        id: "podcast-audit", group: "Debug", title: "Kiểm tra lời podcast",
+        subtitle: "Rà soát từng tập và xuất CSV", keywords: "debug transcript podcast preview csv",
+        systemIcon: "text.magnifyingglass"
+    )]
+#else
+    return categories
+#endif
+}()
 
 struct SettingsScreen: View {
     @ObservedObject var store: PlayerStore
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+#if DEBUG
+    @StateObject private var podcastAudit = PodcastAuditViewModel()
+#endif
 
     var body: some View {
         ZStack {
@@ -37,7 +51,15 @@ struct SettingsScreen: View {
     @ViewBuilder
     private var content: some View {
         if let sec = store.settingsSection {
+#if DEBUG
+            if sec == "podcast-audit" {
+                PodcastAuditView(store: store, model: podcastAudit)
+            } else {
+                SettingsDetailView(section: sec, store: store)
+            }
+#else
             SettingsDetailView(section: sec, store: store)
+#endif
         } else {
             let q = store.settingsQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             let filtered = q.isEmpty ? SETTINGS_CATEGORIES : SETTINGS_CATEGORIES.filter {
@@ -45,7 +67,12 @@ struct SettingsScreen: View {
                     || $0.subtitle.lowercased().contains(q)
                     || $0.keywords.lowercased().contains(q)
             }
-            let groups = ["Nghe nhạc", "Giao diện", "Tài khoản & Nguồn", "Ứng dụng"]
+            let baseGroups = ["Nghe nhạc", "Giao diện", "Tài khoản & Nguồn", "Ứng dụng"]
+#if DEBUG
+            let groups = baseGroups + ["Debug"]
+#else
+            let groups = baseGroups
+#endif
 
             ScrollView(showsIndicators: false) {
                 VStack(alignment: .leading, spacing: 12) {

@@ -106,14 +106,15 @@ struct SpotifyPodcastScreen: View {
             guard let focus = automaticFocus,
                   let episode = episodes.first(where: { $0.id == focus.id }),
                   podcasts.previewID != episode.id else { return }
-            do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
+            do { try await Task.sleep(for: .milliseconds(100)) } catch { return }
             guard automaticFocus == focus, podcasts.previewID == nil else { return }
-            podcasts.prepareFocusedSpeech(episode)
-            defer { if podcasts.previewID == nil && automaticFocus == focus { podcasts.prepareFocusedSpeech(nil) } }
-            do { try await Task.sleep(for: .milliseconds(500)) } catch { return }
-            guard !Task.isCancelled, automaticFocus == focus, podcasts.previewID == nil else { return }
+            let playbackDeadline = ContinuousClock.now.advanced(by: .milliseconds(650))
             guard await podcasts.resolveFeedPreview(episode), !Task.isCancelled,
                   automaticFocus == focus, podcasts.previewID == nil else { return }
+            podcasts.prepareFocusedSpeech(episode)
+            defer { if podcasts.previewID == nil && automaticFocus == focus { podcasts.prepareFocusedSpeech(nil) } }
+            do { try await Task.sleep(until: playbackDeadline, clock: .continuous) } catch { return }
+            guard !Task.isCancelled, automaticFocus == focus, podcasts.previewID == nil else { return }
             // Even muted embeds can interrupt WebKit's main audio session.
             if store.hasPodcastPlayer || store.isPlaying {
                 podcasts.startSilentPreview(episode)
@@ -554,7 +555,7 @@ struct SpotifyPodcastEpisodeCard: View {
                     SpotifyEpisodeOptions(store: store, episode: episode, onShow: onShow, onDetails: onDetails)
                 }
             }
-            if podcasts.previewID == episode.id && podcasts.previewPlaying {
+            if podcasts.previewID == episode.id && (podcasts.previewPlaying || !podcasts.previewSpeechCues.isEmpty) {
                 Button(action: openCard) {
                     PodcastSpokenPreview(podcasts: podcasts, fallbackDescription: episode.description)
                         .contentShape(Rectangle())

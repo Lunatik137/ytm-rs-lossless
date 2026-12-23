@@ -2,6 +2,7 @@ import Combine
 import CryptoKit
 import Foundation
 import AVFoundation
+import Network
 
 @MainActor
 final class SpotifyPodcastStore: ObservableObject {
@@ -13,12 +14,21 @@ final class SpotifyPodcastStore: ObservableObject {
 
     private let engine: SpotifyEngine
     private let youtube: YtmEngine?
+    private let network = NWPathMonitor()
+    private var disconnected = false
+    let transcriptReconnected = PassthroughSubject<Void, Never>()
     private let disk = PodcastTranscriptDisk(directory: URL.cachesDirectory.appendingPathComponent("Spotube/Transcripts"))
 
-    func clearTranscripts() {
+    func releaseTranscriptMemory() {
+        transcriptCosts.removeAll()
+        transcriptOrder.removeAll()
         previewSpeechCache.removeAll()
         apiTranscripts.removeAll()
         transcriptCache.removeAll()
+    }
+
+    func clearTranscripts() {
+        releaseTranscriptMemory()
         Task { await disk.clear() }
     }
 
@@ -32,7 +42,20 @@ final class SpotifyPodcastStore: ObservableObject {
         (disk, transcriptKey(episode, preview: nil) + "-speech")
     }
 
+    private var transcriptCosts: [String: Int] = [:]
+    private var transcriptOrder: [String] = []
+
+    private func transcriptCost(_ cues: [PodcastPreviewCue]) -> Int {
+        var total = cues.count * MemoryLayout<PodcastPreviewCue>.stride
+        for cue in cues {
+            total += cue.text.utf8.count + cue.timedWords.count * MemoryLayout<LyricWord>.stride
+            for word in cue.timedWords { total += word.text.utf8.count }
+        }
+        return total
+    }
+
     private func rememberClip(_ cues: [PodcastPreviewCue], for url: URL) {
+        guard !cues.isEmpty, transcriptCost(cues) <= 100_000 else { return }
         if previewSpeechCache.count >= 3, let old = previewSpeechCache.keys.first {
             previewSpeechCache.removeValue(forKey: old)
         }
@@ -123,12 +146,30 @@ final class SpotifyPodcastStore: ObservableObject {
         self.engine = engine
         self.youtube = youtube
         self.discoveryCache = discoveryCache
+        network.pathUpdateHandler = { [weak self] path in
+            let online = path.status == .satisfied
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let restored = self.disconnected && online
+                self.disconnected = !online
+                guard restored else { return }
+                self.transcriptReconnected.send(())
+                if let episode = self.previewSpeechEpisode, self.previewSpeechCues.isEmpty {
+                    self.previewSpeechTask?.cancel()
+                    self.previewSpeechTask = nil
+                    self.loadPreviewSpeech(episode, url: self.speechURL)
+                }
+            }
+        }
+        network.start(queue: .main)
         Task { [disk] in await disk.prune() }
         if let data = UserDefaults.standard.data(forKey: historyKey),
            let entries = try? JSONDecoder().decode([SpotifyPodcastListeningEntry].self, from: data) {
             listeningHistory = entries
         }
     }
+
+    deinit { network.cancel() }
 
     func clearListeningHistory() {
         listeningHistory = []
@@ -167,9 +208,7 @@ final class SpotifyPodcastStore: ObservableObject {
         saving = false
         scrollEpisodes.removeAll()
         resetPreviewAvailability()
-        previewSpeechCache.removeAll()
-        apiTranscripts.removeAll()
-        transcriptCache.removeAll()
+        releaseTranscriptMemory()
         sessionID = UUID()
     }
 
@@ -286,7 +325,7 @@ final class SpotifyPodcastStore: ObservableObject {
 
     func prepareFocusedSpeech(_ episode: SpotifyPodcastEpisode?) {
         guard previewID == nil else { return }
-        guard let episode, PodcastPreviewTranscription.canTranscribe,
+        guard let episode,
               let url = (refreshedPreviews[episode.id] ?? episode).previewURL else {
             if previewSpeechEpisode != nil { stopPreview() }
             return
@@ -297,19 +336,33 @@ final class SpotifyPodcastStore: ObservableObject {
     }
 
     private func loadPreviewSpeech(_ episode: SpotifyPodcastEpisode, url: URL?, asset: AVURLAsset? = nil) {
-        if let url, speechURL == url, previewSpeechTask != nil { return }
+        if let url, speechURL == url, previewSpeechTask != nil || !previewSpeechCues.isEmpty { return }
         previewSpeechTask?.cancel()
         speechURL = url
         previewSpeechCues = url.map { previewSpeechCache[$0] ?? [] } ?? transcriptCache[episode.id] ?? []
+        if url != nil, !previewSpeechCues.isEmpty {
+            previewSpeechTask = nil
+            return
+        }
         previewSpeechTask = Task { [weak self] in
             let result = await self?.fetchTranscript(for: episode, playingPreview: url, asset: asset) { lines in
                 guard !Task.isCancelled, self?.previewSpeechEpisode?.id == episode.id else { return }
-                self?.previewSpeechCues = lines
+                self?.publishPreview(lines)
             }
             guard !Task.isCancelled, self?.previewSpeechEpisode?.id == episode.id else { return }
             self?.previewSpeechTask = nil
-            if let result, !result.cues.isEmpty { self?.previewSpeechCues = result.cues }
+            if let result, !result.cues.isEmpty { self?.publishPreview(result.cues) }
         }
+    }
+
+    private func publishPreview(_ lines: [PodcastPreviewCue]) {
+        guard !lines.isEmpty else { return }
+        // A silent audio card has no player clock. Start it with the first available phrase.
+        if previewSpeechCues.isEmpty, silentPreviewStart != nil, previewPlayer == nil,
+           previewSpeechEpisode?.shortVideoURL == nil, let first = lines.first {
+            silentPreviewStart = ProcessInfo.processInfo.systemUptime - first.start
+        }
+        previewSpeechCues = lines
     }
 
     func togglePreviewSound(_ episode: SpotifyPodcastEpisode, videoCard: Bool = false, beforeSound: @escaping () -> Void) {
@@ -433,31 +486,62 @@ final class SpotifyPodcastStore: ObservableObject {
         return url
     }
 
-    private func loadSpotifyTranscript(for episode: SpotifyPodcastEpisode) async throws -> [PodcastPreviewCue] {
-        if apiTranscripts.contains(episode.id), let cached = transcriptCache[episode.id] { return cached }
+    private func loadSpotifyTranscript(for episode: SpotifyPodcastEpisode, audit: Bool = false) async throws -> [PodcastPreviewCue] {
+        if !audit, apiTranscripts.contains(episode.id), let cached = transcriptCache[episode.id] {
+            transcriptOrder.removeAll { $0 == episode.id }
+            transcriptOrder.append(episode.id)
+            return cached
+        }
         let session = sessionID
-        let cues = try await engine.podcastTranscript(for: episode.id, durationMs: episode.durationMs)
-        guard sessionID == session, !Task.isCancelled else { return [] }
+        let cues = try await engine.podcastTranscript(for: episode.id, durationMs: episode.durationMs, markEstimatedTiming: audit)
+        guard sessionID == session, !Task.isCancelled else {
+            if audit { throw CancellationError() }
+            return []
+        }
+        if audit { return cues }
         cacheTranscript(cues, for: episode.id, fromAPI: true)
-        return transcriptCache[episode.id] ?? []
+        return transcriptCache[episode.id] ?? cues
     }
 
     func cacheTranscript(_ cues: [PodcastPreviewCue], for id: String, fromAPI: Bool = false) {
         guard !cues.isEmpty else { return }
-        if fromAPI { apiTranscripts.insert(id) }
         if let previous = transcriptCache[id] {
             let duration = max(previous.last?.end ?? 0, cues.last?.end ?? 0)
             let best = fromAPI ? TranscriptQuality.choose(cues, over: previous, duration: duration)
                                : TranscriptQuality.choose(previous, over: cues, duration: duration)
-            guard best != previous else { return }
+            guard best != previous else {
+                if fromAPI && previous == cues { apiTranscripts.insert(id) }
+                return
+            }
         }
-        if transcriptCache[id] == nil, transcriptCache.count >= 3, let old = transcriptCache.keys.first {
+        transcriptCache[id] = nil
+        apiTranscripts.remove(id)
+        transcriptCosts[id] = nil
+        transcriptOrder.removeAll { $0 == id }
+        let cost = transcriptCost(cues)
+        while cost <= 1_700_000, let old = transcriptOrder.first,
+              transcriptOrder.count >= 3 || transcriptCosts.values.reduce(0, +) + cost > 1_700_000 {
+            transcriptOrder.removeFirst()
+            transcriptCosts[old] = nil
             apiTranscripts.remove(old)
             transcriptCache.removeValue(forKey: old)
         }
-        transcriptCache[id] = cues
+        if cost <= 1_700_000 {
+            transcriptOrder.append(id)
+            transcriptCosts[id] = cost
+            transcriptCache[id] = cues
+            if fromAPI { apiTranscripts.insert(id) }
+        }
         transcriptUpdates.send((id, cues))
         if previewID == id, embeddedPreview != nil || (silentPreviewStart != nil && previewSpeechEpisode?.previewURL == nil) { previewSpeechCues = cues }
+    }
+
+    private static func backup(after delay: Int, load: () async throws -> PublicPodcastTranscript.Reading)
+        async -> (Bool, PublicPodcastTranscript.Reading?, Int) {
+        do {
+            try await Task.sleep(for: .milliseconds(delay))
+            return (false, try await TranscriptFailure.retry(load), 0)
+        } catch { return (false, nil, TranscriptFailure(error)?.rawValue ?? 0) }
     }
 
     func fetchTranscript(for episode: SpotifyPodcastEpisode, playingPreview: URL?, asset: AVURLAsset? = nil,
@@ -467,7 +551,7 @@ final class SpotifyPodcastStore: ObservableObject {
         let key = transcriptKey(episode, preview: playingPreview)
         let cachedEntry = await disk.read(key)
         guard !Task.isCancelled, sessionID == session else { return ([], nil, [], nil) }
-        var failure: String?
+        var failure: TranscriptFailure?
         var paragraphs = cachedEntry?.paragraphs ?? []
         var audioURL: URL?
         // A highlight may start anywhere in the episode. Its own timeline is authoritative.
@@ -480,31 +564,191 @@ final class SpotifyPodcastStore: ObservableObject {
             func consider(_ lines: [PodcastPreviewCue]) {
                 best = TranscriptQuality.choose(best, over: lines, duration: duration)
             }
-            do {
-                let official = try await loadSpotifyTranscript(for: episode)
-                best = TranscriptQuality.choose(official, over: best, duration: duration)
-            } catch let error as NSError where error.domain == "SpotifyEngine" && [401, 403].contains(error.code) {
-                failure = "Không thể truy cập lời của tập này."
-            } catch {
-                failure = "Không tải được lời podcast. Hãy thử lại."
+            let needsBackup = TranscriptQuality.needsRecovery(best, duration: duration)
+            await withTaskGroup(of: (Bool, PublicPodcastTranscript.Reading?, Int).self) { group in
+                group.addTask {
+                    do {
+                        let lines = try await TranscriptFailure.retry { try await self.loadSpotifyTranscript(for: episode) }
+                        return (true, .init(cues: lines), 0)
+                    } catch { return (true, nil, TranscriptFailure(error)?.rawValue ?? 0) }
+                }
+                if needsBackup {
+                    // Give Spotify a head start, but don't wait for a network timeout.
+                    group.addTask {
+                        await Self.backup(after: 350) { try await PublisherTranscript(episode).load() }
+                    }
+                    group.addTask {
+                        await Self.backup(after: 350) { try await PublicPodcastTranscript.load(for: episode) }
+                    }
+                    group.addTask {
+                        await Self.backup(after: 650) { try await PublicPodcastTranscript.podScripts(for: episode) }
+                    }
+                }
+                var officialFinished = false
+                for await (official, result, code) in group {
+                    guard !Task.isCancelled, sessionID == session else { group.cancelAll(); break }
+                    if official { officialFinished = true }
+                    if let result {
+                        if let url = result.audioURL { audioURL = url }
+                        if result.paragraphs.count > paragraphs.count {
+                            paragraphs = result.paragraphs
+                            if best.isEmpty { onText(paragraphs) }
+                        }
+                        let previous = best
+                        if official {
+                            best = TranscriptQuality.choose(result.cues, over: best, duration: duration)
+                        } else { consider(result.cues) }
+                        let primary = best
+                        let secondary = primary == result.cues ? previous : result.cues
+                        if !secondary.isEmpty {
+                            best = await Task.detached(priority: .utility) {
+                                TranscriptQuality.supplement(primary, with: secondary)
+                            }.value
+                            guard !Task.isCancelled, sessionID == session else { group.cancelAll(); break }
+                        }
+                    } else if let issue = TranscriptFailure(rawValue: code), code > (failure?.rawValue ?? 0) {
+                        failure = issue
+                    }
+                    consider(transcriptCache[episode.id] ?? [])
+                    guard !best.isEmpty else { continue }
+                    onPartial(best)
+                    if officialFinished && !TranscriptQuality.needsRecovery(best, duration: duration) {
+                        group.cancelAll()
+                        break
+                    }
+                }
             }
             guard !Task.isCancelled, sessionID == session else { return ([], nil, [], nil) }
             consider(transcriptCache[episode.id] ?? [])
+            if let youtube, best.isEmpty || TranscriptQuality.coverage(best, duration: duration) < 0.5 {
+                do {
+                    let lines = try await TranscriptFailure.retry { try await youtube.podcastCaptions(for: episode) }
+                    let previous = best
+                    consider(lines)
+                    let primary = best
+                    best = await Task.detached(priority: .utility) {
+                        TranscriptQuality.supplement(primary, with: primary == lines ? previous : lines)
+                    }.value
+                } catch {
+                    if let issue = TranscriptFailure(error), issue.rawValue > (failure?.rawValue ?? 0) { failure = issue }
+                }
+                guard !Task.isCancelled, sessionID == session else { return ([], nil, [], nil) }
+                consider(transcriptCache[episode.id] ?? [])
+            }
+            if let url = episode.previewURL, !best.isEmpty, TranscriptQuality.needsRecovery(best, duration: duration) {
+                let clip: [PodcastPreviewCue]
+                if let cached = previewSpeechCache[url] { clip = cached }
+                else { clip = await disk.read(transcriptKey(episode, preview: url))?.cues ?? [] }
+                let primary = best
+                best = await Task.detached(priority: .utility) {
+                    TranscriptQuality.supplement(primary, with: clip)
+                }.value
+                guard !Task.isCancelled, sessionID == session else { return ([], nil, [], nil) }
+            }
+            cacheTranscript(best, for: episode.id)
+            if best != cachedEntry?.cues || paragraphs != cachedEntry?.paragraphs {
+                await disk.save(.init(cues: best, paragraphs: paragraphs), key: key)
+            }
+            guard !Task.isCancelled, sessionID == session else { return ([], nil, [], nil) }
+            return (best, best.isEmpty && paragraphs.isEmpty ? failure?.message : nil, best.isEmpty ? paragraphs : [], audioURL)
+        }
+        guard !Task.isCancelled, sessionID == session else { return ([], nil, [], nil) }
+        if let cached = previewSpeechCache[previewURL], !cached.isEmpty { return (cached, nil, [], nil) }
+        if let clip = cachedEntry?.cues, !clip.isEmpty {
+            rememberClip(clip, for: previewURL)
+            return (clip, nil, [], nil)
+        }
+        do {
+            let generated = try await TranscriptFailure.retry {
+                try await PodcastPreviewTranscription.cues(
+                    for: asset ?? AVURLAsset(url: previewURL), episodeTitle: episode.title, onPartial: onPartial
+                )
+            }
+            guard !generated.isEmpty, sessionID == session, !Task.isCancelled else { return ([], nil, [], nil) }
+            onPartial(generated)
+            let full: [PodcastPreviewCue]
+            if let cached = transcriptCache[episode.id] { full = cached }
+            else { full = await disk.read(transcriptKey(episode, preview: nil))?.cues ?? [] }
+            let resolved = await Task.detached(priority: .utility) {
+                TranscriptAlignment.clip(generated, episode: full)
+            }.value
+            guard !Task.isCancelled, sessionID == session else { return ([], nil, [], nil) }
+            rememberClip(resolved, for: previewURL)
+            await disk.save(.init(cues: resolved, paragraphs: []), key: key)
+            guard !Task.isCancelled, sessionID == session else { return ([], nil, [], nil) }
+            return (resolved, nil, [], nil)
+        } catch {
+            return ([], TranscriptFailure(error)?.message, [], nil)
+        }
+    }
+
+#if DEBUG
+    private func fetchTranscript(for episode: SpotifyPodcastEpisode, playingPreview: URL?, asset: AVURLAsset?,
+                                 onText: ([String]) -> Void, onPartial: ([PodcastPreviewCue]) -> Void,
+                                 onAudit: ((String?, String?) -> Void)?)
+        async -> (cues: [PodcastPreviewCue], failure: String?, paragraphs: [String], audioURL: URL?) {
+        let session = sessionID
+        let audit = onAudit != nil
+        // The full playback cache also accepts embedded-preview captions keyed only by
+        // episode ID. Never let it count as evidence of a full-episode transcript.
+        let readPlaybackCache = !audit || playingPreview != nil
+        let key = readPlaybackCache ? transcriptKey(episode, preview: playingPreview) : ""
+        let cachedEntry = readPlaybackCache ? await disk.read(key) : nil
+        guard !Task.isCancelled, sessionID == session else { return ([], nil, [], nil) }
+        var failure: String?
+        var paragraphs = cachedEntry?.paragraphs ?? []
+        var audioURL: URL?
+        // A highlight may start anywhere in the episode. Its own timeline is authoritative.
+        guard let previewURL = playingPreview else {
+            let duration = Double(episode.durationMs) / 1000
+            var best = audit ? [] : TranscriptQuality.choose(transcriptCache[episode.id] ?? [],
+                                                              over: cachedEntry?.cues ?? [], duration: duration)
+            var timedSource: String?
+            var textSource: String?
+            var failedSources: [String] = []
+            if !best.isEmpty { onPartial(best) }
+            else if !paragraphs.isEmpty { onText(paragraphs) }
+            func consider(_ lines: [PodcastPreviewCue], source: String? = nil, preferOnTie: Bool = false) {
+                let chosen = preferOnTie ? TranscriptQuality.choose(lines, over: best, duration: duration)
+                    : TranscriptQuality.choose(best, over: lines, duration: duration)
+                if !lines.isEmpty, chosen == lines { timedSource = source }
+                best = chosen
+            }
+            do {
+                let official = try await loadSpotifyTranscript(for: episode, audit: audit)
+                consider(official, source: "Spotify", preferOnTie: true)
+            } catch let error as NSError where error.domain == "SpotifyEngine" && [401, 403].contains(error.code) {
+                failure = "Không thể truy cập lời của tập này."
+                if audit { failedSources.append("Spotify: không có quyền truy cập") }
+            } catch {
+                failure = "Không tải được lời podcast. Hãy thử lại."
+                if audit { failedSources.append("Spotify: lỗi tải hoặc đọc lời") }
+            }
+            guard !Task.isCancelled, sessionID == session else { return ([], nil, [], nil) }
+            if !audit { consider(transcriptCache[episode.id] ?? []) }
             if best.isEmpty || (duration > 0 && TranscriptQuality.coverage(best, duration: duration) < 0.8) {
                 if !best.isEmpty { onPartial(best) }
-                await withTaskGroup(of: PublicPodcastTranscript.Reading?.self) { group in
-                    group.addTask { try? await PublisherTranscript(episode).load() }
-                    group.addTask { try? await PublicPodcastTranscript.load(for: episode) }
-                    for await result in group {
+                await withTaskGroup(of: (String, PublicPodcastTranscript.Reading?).self) { group in
+                    group.addTask { ("Nhà xuất bản/Spotify CDN", try? await PublisherTranscript(episode).load(audit: audit)) }
+                    group.addTask { ("PodScripts", try? await PublicPodcastTranscript.podScripts(for: episode, audit: true)) }
+                    group.addTask { ("Whipscribe", try? await PublicPodcastTranscript.load(for: episode, audit: audit)) }
+                    for await (source, reading) in group {
                         guard !Task.isCancelled, sessionID == session else { group.cancelAll(); break }
-                        guard let result else {
+                        guard let reading else {
                             failure = failure ?? "Không tải được lời podcast. Hãy thử lại."
+                            if audit { failedSources.append(source + ": lỗi tải hoặc đọc lời") }
                             continue
                         }
-                        consider(transcriptCache[episode.id] ?? [])
-                        if let url = result.audioURL { audioURL = url }
-                        if result.paragraphs.count > paragraphs.count { paragraphs = result.paragraphs }
-                        consider(result.cues)
+                        if audit && reading.hasUnverifiedSources {
+                            failedSources.append(source + ": chưa xác minh hết nguồn")
+                        }
+                        if !audit { consider(transcriptCache[episode.id] ?? []) }
+                        if let url = reading.audioURL { audioURL = url }
+                        if reading.paragraphs.count > paragraphs.count {
+                            paragraphs = reading.paragraphs
+                            textSource = source
+                        }
+                        consider(reading.cues, source: source)
                         guard !best.isEmpty else { continue }
                         onPartial(best)
                         if duration > 0 && TranscriptQuality.coverage(best, duration: duration) >= 0.8 {
@@ -515,28 +759,51 @@ final class SpotifyPodcastStore: ObservableObject {
                 }
             }
             guard !Task.isCancelled, sessionID == session else { return ([], nil, [], nil) }
-            consider(transcriptCache[episode.id] ?? [])
+            if !audit { consider(transcriptCache[episode.id] ?? []) }
             if let youtube, best.isEmpty || TranscriptQuality.coverage(best, duration: duration) < 0.5 {
-                if let lines = try? await youtube.podcastCaptions(for: episode) { consider(lines) }
+                do {
+                    let lines = try await youtube.podcastCaptions(for: episode, audit: audit)
+                    consider(lines, source: "YouTube")
+                } catch {
+                    if audit { failedSources.append("YouTube: lỗi tải hoặc chưa xác minh hết nguồn") }
+                }
                 guard !Task.isCancelled, sessionID == session else { return ([], nil, [], nil) }
-                consider(transcriptCache[episode.id] ?? [])
+                if !audit { consider(transcriptCache[episode.id] ?? []) }
             }
-            cacheTranscript(best, for: episode.id)
-            if best != cachedEntry?.cues || paragraphs != cachedEntry?.paragraphs {
-                await disk.save(.init(cues: best, paragraphs: best.isEmpty ? paragraphs : []), key: key)
+            if !audit {
+                cacheTranscript(best, for: episode.id)
+                if best != cachedEntry?.cues || paragraphs != cachedEntry?.paragraphs {
+                    await disk.save(.init(cues: best, paragraphs: best.isEmpty ? paragraphs : []), key: key)
+                }
             }
             guard !Task.isCancelled, sessionID == session else { return ([], nil, [], nil) }
+            let auditFailure = failedSources.isEmpty ? nil : failedSources.sorted().joined(separator: "; ")
+            onAudit?(best.isEmpty ? textSource : timedSource, auditFailure)
             return (best, best.isEmpty && paragraphs.isEmpty ? failure : nil, best.isEmpty ? paragraphs : [], audioURL)
         }
         guard !Task.isCancelled, sessionID == session else { return ([], nil, [], nil) }
-        if let cached = previewSpeechCache[previewURL], !cached.isEmpty { return (cached, nil, [], nil) }
+        if let cached = previewSpeechCache[previewURL], !cached.isEmpty {
+            onAudit?("Bộ nhớ đệm đoạn nghe thử", nil)
+            return (cached, nil, [], nil)
+        }
         if let clip = cachedEntry?.cues, !clip.isEmpty {
-            rememberClip(clip, for: previewURL)
+            if !audit { rememberClip(clip, for: previewURL) }
+            onAudit?("Bộ nhớ đệm đoạn nghe thử", nil)
             return (clip, nil, [], nil)
         }
+        if audit && !PodcastPreviewTranscription.canTranscribeWithoutNewPermission {
+            onAudit?(nil, "Chưa cấp quyền nhận dạng giọng nói; bản kiểm tra không yêu cầu quyền mới")
+            return ([], nil, [], nil)
+        }
         if let generated = try? await PodcastPreviewTranscription.cues(
-            for: asset ?? AVURLAsset(url: previewURL), episodeTitle: episode.title, onPartial: onPartial
+            for: asset ?? AVURLAsset(url: previewURL), episodeTitle: episode.title,
+            existingAuthorizationOnly: audit, onPartial: onPartial
         ), !generated.isEmpty, sessionID == session, !Task.isCancelled {
+            if audit {
+                // Report only timings obtained from the clip itself, not aligned full captions.
+                onAudit?("Nhận dạng giọng nói trên thiết bị", nil)
+                return (generated, nil, [], nil)
+            }
             let full = transcriptCache[episode.id] ?? []
             let resolved = await Task.detached(priority: .utility) {
                 TranscriptAlignment.clip(generated, episode: full)
@@ -547,8 +814,11 @@ final class SpotifyPodcastStore: ObservableObject {
             guard !Task.isCancelled, sessionID == session else { return ([], nil, [], nil) }
             return (resolved, nil, [], nil)
         }
+        onAudit?(nil, "Không lấy được lời đáng tin cậy từ đoạn nghe thử")
         return ([], failure, [], nil)
     }
+
+#endif
 
     private func setPreviewMuted(_ muted: Bool) {
         if muted {
@@ -897,3 +1167,62 @@ final class PodcastPreviewCaptionReceiver: NSObject, AVPlayerItemLegibleOutputPu
         update(strings.map(\.string).joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines))
     }
 }
+
+#if DEBUG
+extension SpotifyPodcastStore {
+    func auditTranscript(_ episode: SpotifyPodcastEpisode, preview: Bool) async -> AuditEvidence {
+        let currentSession = sessionID
+        func isCurrent() -> Bool { !Task.isCancelled && currentSession == sessionID }
+        var clip: URL?
+        var asset: AVURLAsset?
+        var durationMs: Int? = episode.durationMs > 0 ? episode.durationMs : nil
+        if preview {
+            var item = refreshedPreviews[episode.id] ?? episode
+            if item.previewURL == nil, item.audioPreviewURL == nil {
+                do {
+                    item = try await SpotifyRequestCooldown.$intent.withValue(.background) {
+                        try await engine.podcastPreview(episode)
+                    }
+                }
+                catch { return .unavailable("Không tải được thông tin đoạn nghe thử") }
+            }
+            guard isCurrent() else { return .unavailable("Đã dừng hoặc phiên Spotify đã thay đổi") }
+            guard let url = item.previewURL ?? item.audioPreviewURL else {
+                return item.needsEmbeddedPreview || episode.needsEmbeddedPreview
+                    ? .unavailable("Đoạn video nhúng cần giao diện phát; chưa thể xác minh tự động")
+                    : .notApplicable
+            }
+            guard url.scheme == "https", url.user == nil, url.password == nil else {
+                return .unavailable("Địa chỉ đoạn nghe thử không hợp lệ")
+            }
+            let previewAsset = AVURLAsset(url: url)
+            let duration = try? await previewAsset.load(.duration).seconds
+            guard isCurrent() else { return .unavailable("Đã dừng hoặc phiên Spotify đã thay đổi") }
+            guard let duration, duration.isFinite, duration > 0, duration <= 120,
+                  episode.durationMs <= 0 || (duration * 1_000) < Double(episode.durationMs) - 500 else {
+                return .unavailable("Không xác minh được thời lượng riêng của đoạn nghe thử")
+            }
+            durationMs = Int((duration * 1_000).rounded())
+            clip = url
+            asset = previewAsset
+        }
+        var source: String?
+        var issue: String?
+        let result = await fetchTranscript(for: episode, playingPreview: clip, asset: asset,
+                                           onText: { _ in }, onPartial: { _ in }, onAudit: { source = $0; issue = $1 })
+        guard isCurrent() else { return .unavailable("Đã dừng hoặc phiên Spotify đã thay đổi") }
+        if !preview, result.cues.isEmpty, result.paragraphs.isEmpty {
+            let (speechDisk, key) = speechCache(for: episode)
+            let sampled = await speechDisk.read(key)?.cues ?? []
+            guard isCurrent() else { return .unavailable("Đã dừng hoặc phiên Spotify đã thay đổi") }
+            if !sampled.isEmpty {
+                return PodcastAuditTranscriptEvidence.make(cues: sampled, hasText: false,
+                                                           source: "Mẫu giọng nói đã lưu của tập đầy đủ",
+                                                           durationMs: durationMs, issue: issue, truncated: true)
+            }
+        }
+        return PodcastAuditTranscriptEvidence.make(cues: result.cues, hasText: !result.paragraphs.isEmpty,
+                                                   source: source, durationMs: durationMs, issue: issue)
+    }
+}
+#endif

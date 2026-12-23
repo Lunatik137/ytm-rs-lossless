@@ -148,7 +148,7 @@ struct PodcastSpokenPreview: View {
             let time = podcasts.previewSeconds
             if !podcasts.previewCaption.isEmpty {
                 captionPill(spoken: podcasts.previewCaption, upcoming: "")
-            } else if let cue = PodcastPreviewCue.active(at: time, in: podcasts.previewSpeechCues) {
+            } else if let cue = PodcastPreviewCue.preview(at: time, in: podcasts.previewSpeechCues) {
                 let parts = splitWords(for: cue, at: time)
                 captionPill(spoken: parts.spoken, upcoming: parts.upcoming)
             } else if !fallbackDescription.isEmpty {

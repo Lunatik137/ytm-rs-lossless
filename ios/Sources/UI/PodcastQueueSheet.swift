@@ -167,13 +167,12 @@ private struct PodcastQueueRow<Label: View, Options: View>: View {
 
     var body: some View {
         HStack(spacing: 0) {
-            label().contentShape(Rectangle())
-                .gesture(reorder.gesture(active: $dragging).exclusively(before: TapGesture()).onEnded { value in
-                    if case .second = value { onPlay() }
-                })
-                .accessibilityElement(children: .combine)
-                .accessibilityAddTraits(.isButton)
-                .accessibilityAction { onPlay() }
+            Button(action: onPlay) {
+                label()
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
             options()
             Image(systemName: "line.3.horizontal")
                 .foregroundStyle(.secondary)

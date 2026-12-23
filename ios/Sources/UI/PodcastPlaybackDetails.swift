@@ -33,13 +33,22 @@ final class PodcastPlaybackTranscript: ObservableObject {
     @Published private(set) var failure: String?
     @Published private(set) var alignment = TranscriptAlignment()
     private var speechCache: (PodcastTranscriptDisk, String)?
+    private var speechLines: [PodcastPreviewCue] = []
     private var publisherURL: URL?
     private var publisherAsset: AVURLAsset?
     private var loadedEpisodeID: String?
     private(set) var usingSpeech = false
 
+    var needsSpokenText: Bool {
+        paragraphs.isEmpty || (paragraphs.count <= 10 && paragraphs.joined().count < 600)
+    }
+
     func canSync(_ id: String) -> Bool {
         loadedEpisodeID == id && !loading
+    }
+
+    func missingSpeech(at position: Double) -> Bool {
+        !usingSpeech && !cues.isEmpty && TranscriptQuality.hasGap(cues, at: correctedTime(position))
     }
 
     func recognize(_ episode: SpotifyPodcastEpisode, at position: Double, controls: PodcastEmbedControls?) async {
@@ -53,7 +62,7 @@ final class PodcastPlaybackTranscript: ObservableObject {
         defer { if generation == request { recognizing = false } }
         var sample = await controls?.sample(at: position, title: episode.title, seconds: 30)
         guard !Task.isCancelled, request == generation else { return }
-        if sample?.1.isEmpty != false, let publisherURL, position.isFinite, position >= 0 {
+        if sample?.1.isEmpty != false, (usingSpeech || cues.isEmpty), let publisherURL, position.isFinite, position >= 0 {
             if publisherAsset == nil {
                 let asset = await PodcastPreviewTranscription.publisherAsset(publisherURL, episode: episode)
                 guard !Task.isCancelled, request == generation else { return }
@@ -76,15 +85,18 @@ final class PodcastPlaybackTranscript: ObservableObject {
             return
         }
         guard !Task.isCancelled, request == generation, loadedEpisodeID == episode.id else { return }
-        let lines = words.map { PodcastPreviewCue(start: start + $0.start, end: start + $0.end, text: $0.text) }
-        guard let end = lines.last?.end else { return }
-        let previous = usingSpeech ? cues.filter { $0.end <= start || $0.start >= end } : []
-        usingSpeech = true
+        guard let end = words.last?.end else { return }
+        let fillingGap = !usingSpeech && !cues.isEmpty
+        let updated = TranscriptQuality.filling(cues, with: words, shift: fillingGap ? correctedTime(start) : start)
+        checkAfter = max(position + 3, start + end - 5)
+        guard updated != cues else { return }
+        speechLines = TranscriptQuality.filling(speechLines, with: words, shift: start)
+        usingSpeech = !fillingGap
+        if needsSpokenText { paragraphs = [] }
         failure = nil
-        checkAfter = max(position + 3, end - 5)
-        cues = (previous + lines).sorted { $0.start < $1.start }
+        cues = updated
         if let (disk, id) = speechCache {
-            await disk.save(.init(cues: cues, paragraphs: []), key: id)
+            await disk.save(.init(cues: speechLines, paragraphs: []), key: id)
         }
     }
 
@@ -122,7 +134,8 @@ final class PodcastPlaybackTranscript: ObservableObject {
             alignment.manualMs = stored.manualMs
             recheck()
         }
-        if cues != lines { cues = lines }
+        let combined = preview ? lines : TranscriptQuality.filling(lines, with: speechLines, shift: Double(alignment.manualMs) / 1000)
+        if cues != combined { cues = combined }
     }
 
     func load(for episode: SpotifyPodcastEpisode, podcasts: SpotifyPodcastStore,
@@ -132,6 +145,7 @@ final class PodcastPlaybackTranscript: ObservableObject {
         recognizing = false
         let request = generation
         if loadedEpisodeID != episode.id {
+            speechLines = []
             usingSpeech = false
             recheck()
             cues = []
@@ -149,6 +163,7 @@ final class PodcastPlaybackTranscript: ObservableObject {
         if let (disk, id) = speechCache, cues.isEmpty,
            let saved = await disk.read(id), !saved.cues.isEmpty {
             guard !Task.isCancelled, generation == request else { return }
+            speechLines = saved.cues
             cues = saved.cues
             usingSpeech = true
         }
@@ -169,6 +184,7 @@ final class PodcastPlaybackTranscript: ObservableObject {
                 publisherURL = url
             }
             if !fetched.paragraphs.isEmpty { paragraphs = fetched.paragraphs }
+            if usingSpeech && !cues.isEmpty && needsSpokenText { paragraphs = [] }
             failure = fetched.failure
         } else {
             receive(fetched.cues, for: episode, preview: previewURL != nil)
