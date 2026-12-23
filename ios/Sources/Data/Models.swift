@@ -201,6 +201,35 @@ struct SearchResponse: Codable, Hashable {
     }
 }
 
+extension SearchResponse {
+    static func localSpotify(query: String, tracks: [[TrackItem]], cards: [CardItem],
+                             shows: [SpotifyPodcastShow], episodes: [SpotifyPodcastEpisode]) -> SearchResponse {
+        let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !term.isEmpty else { return SearchResponse() }
+        func matches(_ text: String) -> Bool {
+            text.range(of: term, options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive]) != nil
+        }
+        func select<S: Sequence>(_ values: S, id: (S.Element) -> String,
+                                 text: (S.Element) -> String) -> [S.Element] {
+            var seen = Set<String>()
+            var hits: [S.Element] = []
+            for item in values where matches(text(item)) && seen.insert(id(item)).inserted {
+                hits.append(item)
+                if hits.count == 50 { break }
+            }
+            return hits
+        }
+        func shelf(_ kind: String) -> [CardItem] {
+            select(cards.lazy.filter { $0.kind == kind }, id: { $0.id }, text: { $0.title + " " + $0.subtitle })
+        }
+        let songs = select(tracks.joined(), id: { $0.id }, text: { $0.title + " " + $0.artist })
+        let programs = select(shows + episodes.compactMap(\.show), id: { $0.id }, text: { $0.title + " " + $0.publisher })
+        let clips = select(episodes, id: { $0.id }, text: { $0.title + " " + ($0.show?.title ?? "") })
+        return SearchResponse(query: term, tracks: songs, albums: shelf("album"), artists: shelf("artist"),
+                              playlists: shelf("playlist"), podcasts: SpotifyPodcastMatches(shows: programs, episodes: clips))
+    }
+}
+
 struct ArtistSearchPage {
     let artists: [CardItem]
     let continuation: String?

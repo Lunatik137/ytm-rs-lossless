@@ -185,7 +185,7 @@ struct SpotifyPodcastPicker: View {
         results = []
         guard search.canSearch else { return }
         do {
-            try await Task.sleep(nanoseconds: 280_000_000)
+            try await Task.sleep(nanoseconds: 300_000_000)
             let page = try await podcasts.search(search.term, offset: 0)
             guard !Task.isCancelled, search == request else { return }
             var ids = Set<String>()

@@ -269,6 +269,9 @@ struct SpotifyPodcastPage<Item> {
     let nextOffset: Int?
 }
 
+extension SpotifyPodcastPage: Codable where Item: Codable {}
+extension SpotifyPodcastPage: Sendable where Item: Sendable {}
+
 enum SpotifyPodcastPayload {
     static func id(_ raw: String?, type: String) -> String? {
         guard let raw else { return nil }

@@ -2,6 +2,93 @@ import XCTest
 @testable import YtmRsLossless
 
 final class SpotifyPodcastTests: XCTestCase {
+    func testPreviewFirstPhraseAppearsImmediatelyWithoutBridgingSilence() {
+        let cues = [PodcastPreviewCue(start: 0.25, end: 1.3, text: "Hello"),
+                    PodcastPreviewCue(start: 3, end: 4, text: "Again")]
+        XCTAssertEqual(PodcastPreviewCue.preview(at: 0, in: cues)?.text, "Hello")
+        XCTAssertNil(PodcastPreviewCue.preview(at: 2.9, in: cues))
+        XCTAssertNil(PodcastPreviewCue.preview(at: 0, in: [cues[1]]))
+        XCTAssertEqual(PodcastPreviewCue.preview(at: 3, in: cues)?.text, "Again")
+        XCTAssertNil(PodcastPreviewCue.preview(at: 4, in: cues))
+    }
+
+    func testPodScriptsRejectsWrongEpisodeAndPreservesPartialText() {
+        let show = SpotifyPodcastShow(id: "show", title: "Example", publisher: "", artwork: nil)
+        let episode = SpotifyPodcastEpisode(id: "episode", title: "Talk #2", description: "", artwork: nil,
+                                            durationMs: 60000, releaseDate: "2026-12-18", explicit: false, show: show)
+        let html = """
+        <script>window.__EPISODE__ = {"podcast":{"title":"Example"},
+        "episode":{"title":"Talk #2","release_date":"2026-12-18T03:00:00Z"},
+        "segments":[{"currTime":0,"endTime":2,"text":"Hello"},{"currTime":3,"endTime":60,"text":"Test"}]};</script>
+        """
+        let full = PublicPodcastTranscript.parsePodScripts(html, episode: episode)
+        XCTAssertEqual(full.cues.map(\.start), [0, 3])
+        let partial = PublicPodcastTranscript.parsePodScripts(html.replacingOccurrences(of: "60", with: "14"), episode: episode)
+        XCTAssertTrue(partial.cues.isEmpty)
+        XCTAssertEqual(partial.paragraphs, ["Hello", "Test"])
+        for field in ["2026-12-18", "Example", "Talk #2"] {
+            let wrong = PublicPodcastTranscript.parsePodScripts(html.replacingOccurrences(of: field, with: "Other"), episode: episode)
+            XCTAssertTrue(wrong.cues.isEmpty)
+            XCTAssertTrue(wrong.paragraphs.isEmpty)
+        }
+    }
+
+    func testTranscriptRecoveryOnlyBridgesVerifiedGaps() {
+        let first = PodcastPreviewCue(start: 2, end: 5, text: "first phrase identifies the topic")
+        let last = PodcastPreviewCue(start: 18, end: 21, text: "second phrase confirms the ending")
+        let base = [first, last]
+        let clip = [
+            PodcastPreviewCue(start: 0, end: 3, text: first.text),
+            PodcastPreviewCue(start: 4, end: 7, text: "missing phrase"),
+            PodcastPreviewCue(start: 16, end: 19, text: last.text)
+        ]
+        let merged = TranscriptQuality.supplement(base, with: clip)
+        XCTAssertEqual(merged, [first, .init(start: 6, end: 9, text: "missing phrase"), last])
+        XCTAssertEqual(TranscriptQuality.choose(base, over: merged, duration: 3600), merged)
+        XCTAssertEqual(TranscriptQuality.choose(merged, over: base, duration: 3600), merged)
+        XCTAssertEqual(TranscriptQuality.supplement(merged, with: clip), merged)
+        XCTAssertEqual(TranscriptQuality.supplement(base, with: clip + [clip[0]]), base)
+        let drift = PodcastPreviewCue(start: 22, end: 25, text: last.text)
+        XCTAssertEqual(TranscriptQuality.supplement([first, drift], with: clip), [first, drift])
+        XCTAssertEqual(TranscriptQuality.supplement(base, with: Array(clip.dropFirst())), base)
+    }
+
+    func testSpeechFillsSilenceWithoutOverwritingExistingCaptions() {
+        let full = (0..<20).map { index in
+            PodcastPreviewCue(start: Double(index * 5), end: Double(index * 5 + 5), text: "one long spoken sentence")
+        }
+        XCTAssertFalse(TranscriptQuality.needsRecovery(full, duration: 100))
+        XCTAssertTrue(TranscriptQuality.needsRecovery(Array(full.prefix(9) + full.suffix(9)), duration: 100))
+        let base = [PodcastPreviewCue(start: 0, end: 4, text: "opening"),
+                    PodcastPreviewCue(start: 20, end: 24, text: "ending")]
+        XCTAssertTrue(TranscriptQuality.hasGap(base, at: 5))
+        XCTAssertFalse(TranscriptQuality.hasGap(base, at: 3))
+        XCTAssertFalse(TranscriptQuality.hasGap(base, at: 19))
+        let heard = [PodcastPreviewCue(start: 0, end: 2, text: "overlap"),
+                     PodcastPreviewCue(start: 3, end: 5, text: "new"),
+                     PodcastPreviewCue(start: 16, end: 19, text: "overlap")]
+        let result = TranscriptQuality.filling(base, with: heard, shift: 3)
+        XCTAssertEqual(result, [base[0], .init(start: 6, end: 8, text: "new"), base[1]])
+        XCTAssertEqual(TranscriptQuality.filling(result, with: heard, shift: 3), result)
+    }
+
+    func testTranscriptRetryStopsAfterTwoAttemptsAndSkipsPermanentFailures() async {
+        for (code, expected) in [(503, 2), (401, 1), (404, 1), (429, 1)] {
+            var calls = 0
+            do {
+                try await TranscriptFailure.retry { () throws -> Void in
+                    calls += 1
+                    throw NSError(domain: "SpotifyEngine", code: code)
+                }
+                XCTFail("Expected error")
+            } catch { XCTAssertEqual(calls, expected) }
+        }
+        XCTAssertNil(TranscriptFailure(NSError(domain: "SpotifyEngine", code: 404)))
+        XCTAssertEqual(TranscriptFailure(URLError(.notConnectedToInternet)), .offline)
+        XCTAssertEqual(TranscriptFailure(URLError(.timedOut)), .temporary)
+        XCTAssertEqual(TranscriptFailure(NSError(domain: "SpotifyEngine", code: 403)), .restricted)
+    }
+
     func testTranscriptDiskRefreshesExpiryAndClearsClips() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -421,6 +508,24 @@ final class SpotifyPodcastTests: XCTestCase {
         ])
         XCTAssertEqual(videos.map(\.id), ["a", "b", "c", "new", "d"])
         XCTAssertEqual(queue.upcoming, before)
+    }
+
+    func testPodcastQueueSelectingLaterEpisodePreservesSkippedRowsAndHistory() {
+        let episodes = ["playing", "first", "selected"].map {
+            SpotifyPodcastEpisode(id: $0, title: $0, description: "", artwork: nil, durationMs: 100_000,
+                                  releaseDate: "", explicit: false, show: nil, videoAvailable: false)
+        }
+        var queue = PodcastPlaybackQueue(current: episodes[0], playlist: episodes)
+        XCTAssertEqual(queue.take(id: "selected")?.id, "selected")
+        XCTAssertEqual(queue.upcoming.map(\.id), ["first"])
+        XCTAssertNil(queue.take(id: "selected"))
+        XCTAssertEqual(queue.goBack()?.id, "playing")
+        XCTAssertEqual(queue.upcoming.map(\.id), ["selected", "first"])
+        XCTAssertEqual(queue.take(id: "first")?.id, "first")
+        XCTAssertEqual(queue.take(id: "selected")?.id, "selected")
+        XCTAssertEqual(queue.goBack()?.id, "first")
+        XCTAssertEqual(queue.goBack()?.id, "playing")
+        XCTAssertTrue(queue.startsInAudioMode)
     }
 
     func testPodcastQueueUsesTheReorderedNextEpisodeAndDoesNotReinsertPlayedEpisodes() throws {

@@ -185,6 +185,76 @@ struct TranscriptSyncPolicy {
 }
 
 enum TranscriptQuality {
+    static func needsRecovery(_ lines: [PodcastPreviewCue], duration: Double) -> Bool {
+        guard let first = lines.first, let last = lines.last else { return true }
+        if first.start >= 15 || duration - last.end >= 15 { return true }
+        if zip(lines, lines.dropFirst()).contains(where: { $1.start - $0.end >= 8 }) { return true }
+        return coverage(lines, duration: duration) < 0.8
+    }
+
+    static func hasGap(_ lines: [PodcastPreviewCue], at time: Double) -> Bool {
+        guard time.isFinite, time >= 0 else { return false }
+        var low = 0, high = lines.count
+        while low < high {
+            let mid = (low + high) / 2
+            if lines[mid].start <= time { low = mid + 1 } else { high = mid }
+        }
+        let previous = low == 0 ? 0 : lines[low - 1].end
+        let next = low == lines.count ? Double.infinity : lines[low].start
+        return previous <= time && next - previous >= 8 && next - time >= 2
+    }
+
+    static func filling(_ lines: [PodcastPreviewCue], with sample: [PodcastPreviewCue],
+                        shift: Double) -> [PodcastPreviewCue] {
+        guard shift.isFinite, !sample.isEmpty else { return lines }
+        var result: [PodcastPreviewCue] = []
+        var index = 0
+        for cue in sample {
+            let start = cue.start + shift, end = cue.end + shift
+            guard start >= 0, end.isFinite, end > start, !cue.text.isEmpty else { continue }
+            while index < lines.count && lines[index].start <= start {
+                result.append(lines[index])
+                index += 1
+            }
+            guard (result.last?.end ?? 0) <= start, index == lines.count || end <= lines[index].start else { continue }
+            result.append(PodcastPreviewCue(start: start, end: end, text: cue.text))
+        }
+        result.append(contentsOf: lines.dropFirst(index))
+        return result
+    }
+
+    // Only bridge gaps bracketed by two unique phrases with consistent timing.
+    static func supplement(_ base: [PodcastPreviewCue], with other: [PodcastPreviewCue]) -> [PodcastPreviewCue] {
+        guard base.count >= 2, other.count >= 3, base != other else { return base }
+        let gaps = base.indices.dropFirst().filter { base[$0].start - base[$0 - 1].end >= 3 }
+        guard !gaps.isEmpty else { return base }
+        func anchors(_ cues: [PodcastPreviewCue]) -> [String: Int] {
+            var map = [String: Int]()
+            for (i, cue) in cues.enumerated() {
+                let words = cue.text.lowercased().split { !$0.isLetter && !$0.isNumber }
+                guard words.count >= 4, Set(words).count >= 3 else { continue }
+                let key = words.joined(separator: " ")
+                map[key] = map[key] == nil ? i : -1
+            }
+            return map
+        }
+        let source = anchors(other)
+        var matches = [Int: Int]()
+        for (phrase, index) in anchors(base) where index >= 0 {
+            if let j = source[phrase], j >= 0 { matches[index] = j }
+        }
+        var additions = [PodcastPreviewCue]()
+        for i in gaps {
+            guard let left = matches[i - 1], let right = matches[i], right > left + 1 else { continue }
+            let shift = base[i - 1].end - other[left].end
+            guard abs(base[i].start - other[right].start - shift) <= 0.45 else { continue }
+            for cue in other[(left + 1)..<right] where cue.start + shift >= base[i - 1].end && cue.end + shift <= base[i].start {
+                additions.append(.init(start: cue.start + shift, end: cue.end + shift, text: cue.text))
+            }
+        }
+        return filling(base, with: additions, shift: 0)
+    }
+
     static func coverage(_ cues: [PodcastPreviewCue], duration: Double) -> Double {
         guard duration > 0 else { return 0 }
         var end = 0.0
@@ -200,7 +270,16 @@ enum TranscriptQuality {
     static func choose(_ original: [PodcastPreviewCue], over alternative: [PodcastPreviewCue],
                        duration: Double) -> [PodcastPreviewCue] {
         guard !original.isEmpty else { return alternative }
-        guard !alternative.isEmpty, duration > 0 else { return original }
+        guard !alternative.isEmpty else { return original }
+        // A gap repair can add only seconds to an hours-long episode.
+        if alternative.count > original.count {
+            var index = 0
+            for line in alternative where line == original[index] {
+                index += 1
+                if index == original.count { return alternative }
+            }
+        }
+        guard duration > 0 else { return original }
         return coverage(alternative, duration: duration) > coverage(original, duration: duration) + 0.15
             ? alternative : original
     }

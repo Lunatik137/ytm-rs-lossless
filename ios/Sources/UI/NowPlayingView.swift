@@ -12,8 +12,6 @@ struct NowPlayingView: View {
     @GestureState private var surfaceSwipeActive = false
     @State private var surfaceSwipeMode: PlayerSurfaceSwipe?
     @State private var pageMotion = PlayerPageMotion()
-    @State private var isPaging = false
-    @State private var resumePageUpdatesTask: Task<Void, Never>?
     @State private var queueLift: QueueLift?
     private let queueRowHeight: CGFloat = 64
     private let queueRowSpacing: CGFloat = 4
@@ -52,6 +50,9 @@ struct NowPlayingView: View {
                 }
             }
         }
+        .modifier(PlayerMinimizeSwipe(enabled: innerTab == .PLAYER) {
+            store.nowPlayingOpen = false
+        })
         .preferredColorScheme(.dark)
         .onPreferenceChange(PlayerScrubberFrameKey.self) { frame in
             pageMotion.scrubberFrame = frame
@@ -70,7 +71,6 @@ struct NowPlayingView: View {
             UIApplication.shared.isIdleTimerDisabled = (newTab == .LYRICS && store.settings.keepScreenOnLyrics)
         }
         .onDisappear {
-            resumePageUpdatesTask?.cancel()
             UIApplication.shared.isIdleTimerDisabled = false
         }
         .sheet(isPresented: $store.sourceSheetOpen) {
@@ -101,7 +101,7 @@ struct NowPlayingView: View {
                             playerPage(tabs[index], track: track, palette: palette, width: bounds.size.width)
                                 .frame(width: bounds.size.width, height: bounds.size.height)
                                 .opacity(index == selected ? 1 : 0)
-                                .allowsHitTesting(index == selected && !isPaging)
+                                .allowsHitTesting(index == selected)
                                 .accessibilityHidden(index != selected)
                         }
                     }
@@ -110,7 +110,7 @@ struct NowPlayingView: View {
                         ForEach(tabs.indices, id: \.self) { index in
                             playerPage(tabs[index], track: track, palette: palette, width: bounds.size.width)
                                 .frame(width: bounds.size.width, height: bounds.size.height)
-                                .allowsHitTesting(index == selected && !isPaging)
+                                .allowsHitTesting(index == selected)
                                 .accessibilityHidden(index != selected)
                         }
                     }
@@ -130,7 +130,7 @@ struct NowPlayingView: View {
             if store.mixedPlaylist != nil { MixedQueueView(store: store, accent: palette.accent) }
             else { upNextBody(accent: palette.accent) }
         case .LYRICS:
-            KaraokeLyricsView(store: store, followsPlayback: innerTab == .LYRICS && !isPaging)
+            KaraokeLyricsView(store: store, followsPlayback: innerTab == .LYRICS)
         }
     }
 
@@ -150,11 +150,6 @@ struct NowPlayingView: View {
 
     private func updatePageSwipe(_ translation: CGFloat, width: CGFloat) {
         guard surfaceSwipeMode != .dismiss, !reduceMotion else { return }
-        if let resumePageUpdatesTask {
-            resumePageUpdatesTask.cancel()
-            self.resumePageUpdatesTask = nil
-        }
-        if !isPaging { isPaging = true }
         let atEnd = (innerTab == .PLAYER && translation > 0) || (innerTab == .LYRICS && translation < 0)
         pageMotion.track(NowPlayingPageSwipe.offset(translation, width: width, atBoundary: atEnd))
     }
@@ -165,6 +160,11 @@ struct NowPlayingView: View {
             settlePageSwipe()
             return
         }
+        if NowPlayingPageSwipe.minimizesPlayer(from: current, width: width, translation: translation, projected: projected) {
+            pageMotion.reset()
+            store.nowPlayingOpen = false
+            return
+        }
         let next = NowPlayingPageSwipe.targetIndex(from: current, count: pages.count, width: width,
                                                    translation: translation, projected: projected)
         if next == current { settlePageSwipe() } else { openPlayerTab(pages[next]) }
@@ -173,18 +173,6 @@ struct NowPlayingView: View {
     private func settlePageSwipe() {
         withAnimation(.spring(response: 0.29, dampingFraction: 0.96)) {
             pageMotion.reset()
-        }
-        resumePageUpdatesAfterSettling()
-    }
-
-    private func resumePageUpdatesAfterSettling() {
-        guard isPaging else { return }
-        resumePageUpdatesTask?.cancel()
-        resumePageUpdatesTask = Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 380_000_000)
-            guard !Task.isCancelled else { return }
-            resumePageUpdatesTask = nil
-            isPaging = false
         }
     }
 
@@ -346,7 +334,7 @@ struct NowPlayingView: View {
 
                 PlayerScrubber(
                     clock: store.playbackClock,
-                    active: store.nowPlayingOpen && innerTab == .PLAYER && !isPaging,
+                    active: store.nowPlayingOpen && innerTab == .PLAYER,
                     resolving: store.isResolving,
                     qualityBadge: store.qualityBadge,
                     mixProgress: mixP,
@@ -487,7 +475,7 @@ struct NowPlayingView: View {
                 .font(.subheadline.weight(.semibold))
                 .accessibilityAddTraits(.isHeader)
 
-            KaraokeLyricsView(store: store, compact: true, followsPlayback: innerTab == .PLAYER && !isPaging)
+            KaraokeLyricsView(store: store, compact: true, followsPlayback: innerTab == .PLAYER)
                 .id(store.currentTrack?.id)
                 .allowsHitTesting(false)
 
@@ -526,13 +514,11 @@ struct NowPlayingView: View {
         }
         if tab == .LYRICS {
             store.preservePlaybackDuringLyricsTransition()
-            if !reduceMotion { isPaging = true }
         }
-        withAnimation(reduceMotion ? .easeOut(duration: 0.15) : .spring(response: 0.35, dampingFraction: 0.98)) {
+        withAnimation(reduceMotion ? .easeOut(duration: 0.15) : .spring(response: 0.27, dampingFraction: 1)) {
             innerTab = tab
             pageMotion.reset()
         }
-        resumePageUpdatesAfterSettling()
     }
 
     private func blendedPalette(from prev: ArtworkPalette?, to next: ArtworkPalette, progress: Float?) -> ArtworkPalette {

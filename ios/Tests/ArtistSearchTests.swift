@@ -2,6 +2,31 @@ import XCTest
 @testable import YtmRsLossless
 
 final class ArtistSearchTests: XCTestCase {
+    func testLocalSpotifyMatchesWithoutAccentsAndDeduplicates() {
+        let song = TrackItem(id: "sp:1", title: "Tìm Em", artist: "Bảo Anh", spotify: true)
+        let artist = CardItem(title: "Bảo Anh", kind: "artist", id: "artist")
+        let result = SearchResponse.localSpotify(query: " bao anh ", tracks: [[song], [song]],
+                                                 cards: [artist, artist], shows: [], episodes: [])
+        XCTAssertEqual(result.tracks, [song])
+        XCTAssertEqual(result.artists, [artist])
+        XCTAssertTrue(result.albums.isEmpty)
+        XCTAssertTrue(result.playlists.isEmpty)
+    }
+
+    func testLocalSpotifyFindsEpisodeByShowAndPreservesPlaybackData() {
+        let show = SpotifyPodcastShow(id: "a", title: "The Daily", publisher: "News", artwork: nil)
+        let episode = SpotifyPodcastEpisode(id: "b", title: "Today", description: "", artwork: nil,
+                                            durationMs: 9000, releaseDate: "", explicit: false, show: show,
+                                            videoAvailable: true)
+        let result = SearchResponse.localSpotify(query: "daily", tracks: [], cards: [],
+                                                 shows: [show], episodes: [episode, episode])
+        XCTAssertEqual(result.podcasts?.episodes, [episode])
+        XCTAssertEqual(result.podcasts?.shows, [show])
+        let empty = SearchResponse.localSpotify(query: "unrelated", tracks: [], cards: [],
+                                                shows: [show], episodes: [episode])
+        XCTAssertEqual(empty.podcasts?.isEmpty, true)
+    }
+
     func testArtistRankingKeepsTheExactArtistAndTheLongerPrefixMatch() {
         let unrelated = CardItem(title: "Other", kind: "artist", id: "other")
         let exact = CardItem(title: "Yoa", kind: "artist", id: "yoa")

@@ -166,4 +166,170 @@ final class SpotifyPlaylistLoadingTests: XCTestCase {
         try await cooldown.check(host: "another-host.example", now: now)
         try await cooldown.check(host: host, now: now.addingTimeInterval(75))
     }
+
+    func testSpotifyCooldownKeepsLongestDeadlineAndReadsHTTPDates() async throws {
+        let gate = SpotifyRequestCooldown()
+        let host = "api.spotify.com"
+        let now = Date(timeIntervalSince1970: 0)
+        _ = await gate.limited(host: host, retryAfter: "Thu, 01 Jan 1970 00:01:00 GMT", now: now)
+        let shorter = await gate.limited(host: host, retryAfter: "3", now: now.addingTimeInterval(2))
+        XCTAssertEqual(SpotifyRequestCooldown.deadline(for: shorter), now.addingTimeInterval(60))
+        try await gate.check(host: host, now: now.addingTimeInterval(60))
+        let invalid = await gate.limited(host: "other.invalid", retryAfter: "invalid", now: now)
+        XCTAssertEqual(SpotifyRequestCooldown.deadline(for: invalid), now.addingTimeInterval(30))
+    }
+
+    func testSpotifySearchSharesPendingRequestsOnlyWithinSession() async throws {
+        actor Counter {
+            var count = 0
+            func next() -> Int { count += 1; return count }
+        }
+        let counter = Counter()
+        let cache = SpotifySearchCache<Int>()
+        let load: @Sendable () async throws -> Int = {
+            try await Task.sleep(for: .milliseconds(30))
+            return await counter.next()
+        }
+        async let suggestion = cache.result(query: "voce", generation: 1, load: load)
+        async let submitted = cache.result(query: "voce", generation: 1, load: load)
+        let results = try await [suggestion, submitted]
+        XCTAssertEqual(results, [1, 1])
+        let changed = try await cache.result(query: "voce", generation: 2, load: load)
+        XCTAssertEqual(changed, 2)
+    }
+
+    func testSpotifyBackoffAndQuota() async throws {
+        let gate = SpotifyRequestCooldown()
+        let now = Date()
+        let first = await gate.limited(host: "test", retryAfter: nil, now: now)
+        XCTAssertTrue(SpotifyRequestCooldown.canRetry(first))
+        let later = now.addingTimeInterval(31)
+        try await gate.check(host: "test", now: later)
+        let second = await gate.limited(host: "test", retryAfter: nil, now: later)
+        XCTAssertEqual(SpotifyRequestCooldown.deadline(for: second), later.addingTimeInterval(60))
+        let quota = await gate.limited(host: "other", retryAfter: "20", now: now, quota: true)
+        XCTAssertFalse(SpotifyRequestCooldown.canRetry(quota))
+        do {
+            try await gate.check(host: "other", now: now)
+            XCTFail("Quota must block pending requests")
+        } catch { XCTAssertFalse(SpotifyRequestCooldown.canRetry(error)) }
+    }
+
+    func testCatalogDiskRecoveryExpiryAndInvalidation() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let cache = SpotifyCatalogCache(directory: dir)
+        await cache.write(["track"], group: .search, key: "account1", revision: 0)
+        await cache.releaseMemory()
+        let restored = await cache.read([String].self, group: .search, key: "account1", age: 600)
+        XCTAssertEqual(restored, ["track"])
+        let other = await cache.read([String].self, group: .search, key: "account2", age: 600)
+        XCTAssertNil(other)
+        let expired = await cache.read([String].self, group: .search, key: "account1", age: 600, now: Date().addingTimeInterval(601))
+        XCTAssertNil(expired)
+        await cache.clear(.search)
+        await cache.write(["late"], group: .search, key: "account1", revision: 0)
+        let stale = await cache.read([String].self, group: .search, key: "account1", age: 600)
+        XCTAssertNil(stale)
+    }
+
+    func testCatalogLRUAndBackgroundMemoryLimit() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let cache = SpotifyCatalogCache(directory: dir, memoryLimit: 6, diskLimit: 9)
+        for key in ["a", "b"] { await cache.write(key, group: .home, key: key, revision: 0) }
+        _ = await cache.read(String.self, group: .home, key: "a", age: 60)
+        await cache.write("c", group: .home, key: "c", revision: 0)
+        try FileManager.default.removeItem(at: dir)
+        let recent = await cache.read(String.self, group: .home, key: "a", age: 60)
+        let evicted = await cache.read(String.self, group: .home, key: "b", age: 60)
+        XCTAssertEqual(recent, "a")
+        XCTAssertNil(evicted)
+        await cache.setBackground(true)
+        for key in ["a", "b", "c", "d"] { await cache.write(key, group: .home, key: key, revision: 0) }
+        let files = try FileManager.default.contentsOfDirectory(atPath: dir.appendingPathComponent("home").path)
+        XCTAssertEqual(files.count, 3)
+        try FileManager.default.removeItem(at: dir)
+        let background = await cache.read(String.self, group: .home, key: "d", age: 60)
+        XCTAssertNil(background)
+    }
+
+    func testSpotifySearchFailureDoesNotPoisonRetry() async throws {
+        let cache = SpotifySearchCache<Int>()
+        do {
+            _ = try await cache.result(query: "t", generation: 0) { throw URLError(.timedOut) }
+            XCTFail("Expected a transient failure")
+        } catch { XCTAssertEqual((error as? URLError)?.code, .timedOut) }
+        let value = try await cache.result(query: "t", generation: 0) { 7 }
+        XCTAssertEqual(value, 7)
+    }
+
+    func testSpotifyCancellationDoesNotCancelAnotherListener() async throws {
+        let requests = SpotifySearchCache<Int>()
+        let load: @Sendable () async throws -> Int = {
+            try await Task.sleep(for: .milliseconds(80))
+            return 42
+        }
+        let preview = Task { try await requests.result(query: "music", generation: 1, load: load) }
+        let search = Task { try await requests.result(query: "music", generation: 1, load: load) }
+        try await Task.sleep(for: .milliseconds(20))
+        preview.cancel()
+        let result = try await search.value
+        XCTAssertEqual(result, 42)
+        do {
+            _ = try await preview.value
+            XCTFail("Cancelled listener must not receive a result")
+        } catch is CancellationError {}
+    }
+
+    func testCatalogRejectsOversizedReplacement() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let cache = SpotifyCatalogCache(directory: dir, memoryLimit: 5, diskLimit: 10)
+        await cache.write("abc", group: .podcasts, key: "show", revision: 0)
+        await cache.write("exceeds the limit", group: .podcasts, key: "show", revision: 0)
+        await cache.releaseMemory()
+        let result = await cache.read(String.self, group: .podcasts, key: "show", age: 60)
+        XCTAssertEqual(result, "abc")
+    }
+
+    func testSpotify429BlocksOtherPathsOnlyOnSameHost() async throws {
+        final class Stub: URLProtocol, @unchecked Sendable {
+            override class func canInit(with request: URLRequest) -> Bool { true }
+            override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+            override func startLoading() {
+                let url = request.url!
+                let response = HTTPURLResponse(url: url, statusCode: url.path == "/search" ? 429 : 200,
+                                               httpVersion: nil, headerFields: ["Retry-After": "25"])!
+                client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+                client?.urlProtocolDidFinishLoading(self)
+            }
+            override func stopLoading() {}
+        }
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [Stub.self]
+        let session = URLSession(configuration: config)
+        defer { session.invalidateAndCancel() }
+        let gate = SpotifyRequestCooldown()
+        let start = Date()
+        var deadlines: [Date] = []
+        for path in ["search", "playlist"] {
+            let url = URL(string: "https://example.invalid/" + path)!
+            do {
+                _ = try await gate.data(for: URLRequest(url: url), using: session)
+                XCTFail("Expected a rate limit")
+            } catch {
+                deadlines.append(try XCTUnwrap(SpotifyRequestCooldown.deadline(for: error)))
+            }
+        }
+        let deadline = try XCTUnwrap(deadlines.first)
+        XCTAssertEqual(deadlines, [deadline, deadline])
+        XCTAssertGreaterThanOrEqual(deadline.timeIntervalSince(start), 25)
+        let other = URLRequest(url: URL(string: "https://other.invalid/playlist")!)
+        let (_, response) = try await gate.data(for: other, using: session)
+        XCTAssertEqual((response as? HTTPURLResponse)?.statusCode, 200)
+        let metrics = await gate.metrics
+        XCTAssertEqual(metrics["example.invalid/search"]?.limited, 1)
+        XCTAssertNil(metrics["example.invalid/other"])
+    }
 }

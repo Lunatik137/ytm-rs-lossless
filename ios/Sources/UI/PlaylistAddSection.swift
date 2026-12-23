@@ -337,7 +337,7 @@ private struct PlaylistAddPicker: View {
                     response.tracks = store.playlistRecent(on: mode)
                 }
             } else {
-                try await Task.sleep(nanoseconds: 280_000_000)
+                try await Task.sleep(nanoseconds: mode == .SPOTIFY ? 300_000_000 : 280_000_000)
                 switch pending.category {
                 case .podcasts: series = try await podcasts.search(pending.term, offset: 0).items
                 case .episodes: items = try await store.playlistEpisodes(matching: pending.term)

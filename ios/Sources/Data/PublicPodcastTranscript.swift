@@ -15,14 +15,14 @@ enum PublicPodcastTranscript {
         return URLSession(configuration: config)
     }()
 
-    private static func slug(_ name: String) -> String {
+    private static func slug(_ name: String, limit: Int = 80) -> String {
         let words = name.lowercased().folding(options: .diacriticInsensitive, locale: Locale(identifier: "en_US_POSIX"))
             .replacingOccurrences(of: "đ", with: "d")
             .split { !$0.isASCII || !($0.isLetter || $0.isNumber) }
         var result = ""
         for word in words {
             let next = result.isEmpty ? String(word) : result + "-" + word
-            if next.count > 80 { break }
+            if next.count > limit { break }
             result = next
         }
         return result
@@ -39,11 +39,60 @@ enum PublicPodcastTranscript {
         var cues: [PodcastPreviewCue] = []
         var paragraphs: [String] = []
         var audioURL: URL?
+        var hasUnverifiedSources = false
     }
 
-    static func load(for episode: SpotifyPodcastEpisode) async throws -> Reading {
+    static func podScripts(for episode: SpotifyPodcastEpisode, audit: Bool = false) async throws -> Reading {
+        guard let show = episode.show?.title, episode.releaseDate.count >= 10 else { return Reading(hasUnverifiedSources: audit) }
+        let series = slug(show, limit: 200)
+        let title = slug(episode.title, limit: 300)
+        guard !series.isEmpty, !title.isEmpty,
+              let url = URL(string: "https://podscripts.co/podcasts/\(series)/\(title)") else { return Reading(hasUnverifiedSources: audit) }
+        let (data, response) = try await session.data(from: url)
+        if let http = response as? HTTPURLResponse, http.url?.host == "podscripts.co", http.statusCode == 404 { return Reading() }
+        guard let http = response as? HTTPURLResponse, http.url?.scheme == "https",
+              http.url?.host == "podscripts.co", http.statusCode == 200, data.count <= 5_000_000,
+              let html = String(data: data, encoding: .utf8) else { return Reading(hasUnverifiedSources: audit) }
+        try Task.checkCancellation()
+        var reading = parsePodScripts(html, episode: episode)
+        if audit && reading.cues.isEmpty && reading.paragraphs.isEmpty { reading.hasUnverifiedSources = true }
+        return reading
+    }
+
+    static func parsePodScripts(_ html: String, episode: SpotifyPodcastEpisode) -> Reading {
+        func matches(_ value: Any?, _ expected: String) -> Bool {
+            guard let value = value as? String, !expected.isEmpty else { return false }
+            return value.trimmingCharacters(in: .whitespacesAndNewlines)
+                .caseInsensitiveCompare(expected.trimmingCharacters(in: .whitespacesAndNewlines)) == .orderedSame
+        }
+        let trim = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: ";"))
+        guard let start = html.range(of: "window.__EPISODE__ = ")?.upperBound,
+              let end = html[start...].range(of: "</script>")?.lowerBound,
+              let root = JsonSafe.parseObject(Data(html[start..<end].trimmingCharacters(in: trim).utf8)),
+              let metadata = JsonSafe.dict(root["episode"]),
+              let show = episode.show?.title, matches(JsonSafe.dict(root["podcast"])?["title"], show),
+              matches(metadata["title"], episode.title), let date = metadata["release_date"] as? String,
+              episode.releaseDate.count >= 10, date.prefix(10) == episode.releaseDate.prefix(10)
+        else { return Reading() }
+
+        var lines: [PodcastPreviewCue] = []
+        for segment in JsonSafe.dictArray(root["segments"]) {
+            guard let start = JsonSafe.double(segment["currTime"]), let end = JsonSafe.double(segment["endTime"]),
+                  start >= 0, start >= (lines.last?.start ?? 0), end.isFinite, end > start,
+                  let text = (segment["text"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !text.isEmpty else { continue }
+            lines.append(.init(start: start, end: end, text: text))
+        }
+        let duration = Double(episode.durationMs) / 1000
+        guard let last = lines.last, duration > 0, abs(last.end - duration) <= max(2, duration * 0.015) else {
+            return Reading(paragraphs: lines.map(\.text))
+        }
+        return Reading(cues: lines)
+    }
+
+    static func load(for episode: SpotifyPodcastEpisode, audit: Bool = false) async throws -> Reading {
         guard let show = episode.show?.title, !episode.releaseDate.isEmpty,
-              let url = url(show: show, title: episode.title) else { return Reading() }
+              let url = url(show: show, title: episode.title) else { return Reading(hasUnverifiedSources: audit) }
         let (data, response) = try await session.data(from: url)
         guard let http = response as? HTTPURLResponse,
               http.url?.scheme == "https" else { throw URLError(.badServerResponse) }
@@ -53,12 +102,13 @@ enum PublicPodcastTranscript {
         try Task.checkCancellation()
         var paragraphs: [String] = []
         let cues = parse(html, show: show, title: episode.title, date: episode.releaseDate,
-                         durationMs: episode.durationMs) { paragraphs = $0 }
-        return Reading(cues: cues, paragraphs: paragraphs)
+                         durationMs: episode.durationMs, markEstimatedTiming: audit) { paragraphs = $0 }
+        return Reading(cues: cues, paragraphs: paragraphs,
+                       hasUnverifiedSources: audit && cues.isEmpty && paragraphs.isEmpty)
     }
 
     static func parse(_ html: String, show: String, title: String, date: String,
-                      durationMs: Int, unsynced: ([String]) -> Void = { _ in }) -> [PodcastPreviewCue] {
+                      durationMs: Int, markEstimatedTiming: Bool = false, unsynced: ([String]) -> Void = { _ in }) -> [PodcastPreviewCue] {
         // Slugs truncate long titles. Verify the complete episode identity before using any timing.
         let source = html as NSString
         let scripts = #"<script\b[^>]*\btype\s*=\s*["']application/ld\+json["'][^>]*>(.*?)</script>"#
@@ -133,7 +183,9 @@ enum PublicPodcastTranscript {
                 let startTime = row.start + (end - row.start) * (weights[first] / weights[words.count])
                 let endTime = limit == words.count ? end : row.start + (end - row.start) * (weights[limit] / weights[words.count])
                 cues.append(PodcastPreviewCue(start: startTime, end: endTime,
-                                              text: words[first..<limit].joined(separator: " ")))
+                                              text: words[first..<limit].joined(separator: " "),
+                                              startIsEstimated: markEstimatedTiming && first != 0 ? true : nil,
+                                              endIsEstimated: markEstimatedTiming ? true : nil))
                 first = limit
             }
         }

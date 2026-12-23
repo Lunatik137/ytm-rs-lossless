@@ -4,6 +4,10 @@ import Speech
 
 @MainActor
 enum PodcastPreviewTranscription {
+    static var canTranscribeWithoutNewPermission: Bool {
+        SFSpeechRecognizer.authorizationStatus() == .authorized
+    }
+
     static var canTranscribe: Bool {
         #if compiler(>=6.2)
         if #available(iOS 26.0, *) { return true }
@@ -32,10 +36,18 @@ enum PodcastPreviewTranscription {
     }
 
     static func cues(for asset: AVAsset, episodeTitle: String, sampleStart: Double? = nil, sampleDuration: Double = 8,
+                     existingAuthorizationOnly: Bool = false,
                      onPartial: ([PodcastPreviewCue]) -> Void) async throws -> [PodcastPreviewCue] {
-        guard canTranscribe else { return [] }
+        guard existingAuthorizationOnly ? canTranscribeWithoutNewPermission : canTranscribe else { return [] }
         let language = NLLanguageRecognizer.dominantLanguage(for: episodeTitle)?.rawValue ?? Locale.current.identifier
         let code = Locale(identifier: language).language.languageCode
+        // A downloaded audio preview can be decoded directly without re-encoding it to M4A.
+        #if compiler(>=6.2)
+        if #available(iOS 26.0, *), !existingAuthorizationOnly, sampleStart == nil,
+           let local = (asset as? AVURLAsset)?.url, local.isFileURL,
+           let lines = try? await analyze(local, locale: Locale(identifier: language), onPartial: onPartial),
+           !lines.isEmpty { return lines }
+        #endif
         try Task.checkCancellation()
         let export = AVAssetExportSession(asset: asset, presetName: AVAssetExportPresetAppleM4A)
         let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".m4a")
@@ -68,11 +80,12 @@ enum PodcastPreviewTranscription {
             let local = file.appendingPathExtension(ext)
             try FileManager.default.moveItem(at: file, to: local)
             defer { try? FileManager.default.removeItem(at: local) }
-            return try await cues(for: AVURLAsset(url: local), episodeTitle: episodeTitle, onPartial: onPartial)
+            return try await cues(for: AVURLAsset(url: local), episodeTitle: episodeTitle,
+                                  existingAuthorizationOnly: existingAuthorizationOnly, onPartial: onPartial)
         }
 
         #if compiler(>=6.2)
-        if #available(iOS 26.0, *),
+        if #available(iOS 26.0, *), !existingAuthorizationOnly,
            let lines = try? await analyze(url, locale: Locale(identifier: language), onPartial: onPartial),
            !lines.isEmpty { return lines }
         #endif
@@ -122,7 +135,7 @@ private extension PodcastPreviewTranscription {
         if SpeechTranscriber.isAvailable,
            let supported = await SpeechTranscriber.supportedLocale(equivalentTo: locale) {
             let module = SpeechTranscriber(locale: supported, transcriptionOptions: [],
-                                           reportingOptions: [], attributeOptions: [])
+                                           reportingOptions: [.volatileResults, .fastResults], attributeOptions: [.audioTimeRange])
             if let lines = try? await analyzeFile(url, module: module, results: module.results,
                                                   text: { $0.text }, onPartial: onPartial), !lines.isEmpty {
                 return lines
@@ -131,7 +144,7 @@ private extension PodcastPreviewTranscription {
         try Task.checkCancellation()
         guard let supported = await DictationTranscriber.supportedLocale(equivalentTo: locale) else { return [] }
         let module = DictationTranscriber(locale: supported, contentHints: [], transcriptionOptions: [],
-                                          reportingOptions: [], attributeOptions: [])
+                                          reportingOptions: [.volatileResults], attributeOptions: [.audioTimeRange])
         return try await analyzeFile(url, module: module, results: module.results,
                                      text: { $0.text }, onPartial: onPartial)
     }
@@ -149,17 +162,28 @@ private extension PodcastPreviewTranscription {
         let file = try AVAudioFile(forReading: url)
         return try await withTaskCancellationHandler {
             try await analyzer.start(inputAudioFile: file, finishAfterFile: true)
-            var cues: [PodcastPreviewCue] = []
+            var committed: [PodcastPreviewCue] = []
+            var latest: [PodcastPreviewCue] = []
             for try await result in results {
                 try Task.checkCancellation()
-                let line = String(text(result).characters).trimmingCharacters(in: .whitespacesAndNewlines)
+                let attributed = text(result)
+                let line = String(attributed.characters).trimmingCharacters(in: .whitespacesAndNewlines)
                 let range = result.range
-                guard !line.isEmpty, result.isFinal, range.start.seconds.isFinite,
+                guard !line.isEmpty, range.start.seconds.isFinite,
                       range.duration.seconds > 0, range.end.seconds.isFinite else { continue }
-                cues.append(PodcastPreviewCue(start: range.start.seconds, end: range.end.seconds, text: line))
-                onPartial(cues)
+                let words = attributed.runs.compactMap { run -> PodcastPreviewCue? in
+                    guard let time = run[AttributeScopes.SpeechAttributes.TimeRangeAttribute.self],
+                          time.start.seconds.isFinite, time.end.seconds.isFinite else { return nil }
+                    let value = String(attributed[run.range].characters).trimmingCharacters(in: .whitespacesAndNewlines)
+                    return PodcastPreviewCue(start: time.start.seconds, end: time.end.seconds, text: value)
+                }
+                let phrases = PodcastPreviewCue.phrases(from: words)
+                let fallback = PodcastPreviewCue(start: range.start.seconds, end: range.end.seconds, text: line)
+                latest = committed + (phrases.isEmpty ? [fallback] : phrases)
+                if result.isFinal { committed = latest }
+                onPartial(latest)
             }
-            return cues
+            return committed.isEmpty ? latest : committed
         } onCancel: {
             Task { await analyzer.cancelAndFinishNow() }
         }
