@@ -14,6 +14,7 @@ final class SpotifyPodcastStore: ObservableObject {
 
     private let engine: SpotifyEngine
     private let youtube: YtmEngine?
+    private let rssPages = SpotifySearchCache<[SpotifyPodcastEpisode]>()
     private let network = NWPathMonitor()
     private var disconnected = false
     let transcriptReconnected = PassthroughSubject<Void, Never>()
@@ -237,7 +238,8 @@ final class SpotifyPodcastStore: ObservableObject {
             let page = try await episodes(for: show, offset: offset)
             guard session == playbackQueueSession, !Task.isCancelled else { return }
             playbackQueue.append(page.items, videoSession: seed.hasVideo)
-            playbackQueueOffset = page.nextOffset.flatMap { $0 > offset ? $0 : nil }
+            playbackQueueFailed = page.nextOffset == offset
+            playbackQueueOffset = page.nextOffset.flatMap { $0 >= offset ? $0 : nil }
         } catch {
             if session == playbackQueueSession, !Task.isCancelled { playbackQueueFailed = true }
         }
@@ -486,8 +488,8 @@ final class SpotifyPodcastStore: ObservableObject {
         return url
     }
 
-    private func loadSpotifyTranscript(for episode: SpotifyPodcastEpisode, audit: Bool = false) async throws -> [PodcastPreviewCue] {
-        if !audit, apiTranscripts.contains(episode.id), let cached = transcriptCache[episode.id] {
+    private func loadSpotifyTranscript(for episode: SpotifyPodcastEpisode, audit: Bool = false, refresh: Bool = false) async throws -> [PodcastPreviewCue] {
+        if !audit, !refresh, apiTranscripts.contains(episode.id), let cached = transcriptCache[episode.id] {
             transcriptOrder.removeAll { $0 == episode.id }
             transcriptOrder.append(episode.id)
             return cached
@@ -545,7 +547,7 @@ final class SpotifyPodcastStore: ObservableObject {
     }
 
     func fetchTranscript(for episode: SpotifyPodcastEpisode, playingPreview: URL?, asset: AVURLAsset? = nil,
-                         onText: ([String]) -> Void = { _ in },
+                         refresh: Bool = false, onText: ([String]) -> Void = { _ in },
                          onPartial: ([PodcastPreviewCue]) -> Void) async -> (cues: [PodcastPreviewCue], failure: String?, paragraphs: [String], audioURL: URL?) {
         let session = sessionID
         let key = transcriptKey(episode, preview: playingPreview)
@@ -565,10 +567,13 @@ final class SpotifyPodcastStore: ObservableObject {
                 best = TranscriptQuality.choose(best, over: lines, duration: duration)
             }
             let needsBackup = TranscriptQuality.needsRecovery(best, duration: duration)
+            if !refresh, duration > 0, !needsBackup {
+                return (best, nil, [], nil)
+            }
             await withTaskGroup(of: (Bool, PublicPodcastTranscript.Reading?, Int).self) { group in
                 group.addTask {
                     do {
-                        let lines = try await TranscriptFailure.retry { try await self.loadSpotifyTranscript(for: episode) }
+                        let lines = try await TranscriptFailure.retry { try await self.loadSpotifyTranscript(for: episode, refresh: refresh) }
                         return (true, .init(cues: lines), 0)
                     } catch { return (true, nil, TranscriptFailure(error)?.rawValue ?? 0) }
                 }
@@ -606,7 +611,8 @@ final class SpotifyPodcastStore: ObservableObject {
                             }.value
                             guard !Task.isCancelled, sessionID == session else { group.cancelAll(); break }
                         }
-                    } else if let issue = TranscriptFailure(rawValue: code), code > (failure?.rawValue ?? 0) {
+                    } else if let issue = TranscriptFailure(rawValue: code),
+                              official || failure == nil || issue == .offline {
                         failure = issue
                     }
                     consider(transcriptCache[episode.id] ?? [])
@@ -630,7 +636,7 @@ final class SpotifyPodcastStore: ObservableObject {
                         TranscriptQuality.supplement(primary, with: primary == lines ? previous : lines)
                     }.value
                 } catch {
-                    if let issue = TranscriptFailure(error), issue.rawValue > (failure?.rawValue ?? 0) { failure = issue }
+                    if let issue = TranscriptFailure(error), failure == nil || issue == .offline { failure = issue }
                 }
                 guard !Task.isCancelled, sessionID == session else { return ([], nil, [], nil) }
                 consider(transcriptCache[episode.id] ?? [])
@@ -1050,7 +1056,7 @@ final class SpotifyPodcastStore: ObservableObject {
 
             let episodes = try await engine.latestPodcastEpisodes(for: shows)
             guard session == sessionID, revision == followingRevision, !Task.isCancelled else { return false }
-            latest = episodes
+            if !episodes.isEmpty || shows.isEmpty { latest = episodes }
             followingSavedTask?.cancel()
             followingSavedTask = Task(priority: .utility) { [weak self] in
                 guard let self, self.sessionID == session, !Task.isCancelled else { return }
@@ -1071,8 +1077,37 @@ final class SpotifyPodcastStore: ObservableObject {
         try await engine.searchPodcastShows(query, offset: offset)
     }
 
+    func initialEpisodes(for show: SpotifyPodcastShow) async -> [SpotifyPodcastEpisode] {
+        let rows = await engine.cachedEpisodes(for: show, age: 7 * 86400)
+        if !rows.isEmpty { return rows }
+        return SpotifyPodcastPage<SpotifyPodcastEpisode>.localItems(
+            showID: show.id, sources: [feed?.recentEpisodes ?? [], latest, feed?.episodes ?? [], listeningHistory.map(\.episode)]
+        )
+    }
+
     func episodes(for show: SpotifyPodcastShow, offset: Int) async throws -> SpotifyPodcastPage<SpotifyPodcastEpisode> {
-        try await engine.podcastEpisodes(for: show, offset: offset)
+        let session = sessionID
+        do {
+            return try await engine.podcastEpisodes(for: show, offset: offset)
+        } catch {
+            try Task.checkCancellation()
+            guard sessionID == session, offset == 0, !(error is CancellationError),
+                  SpotifyPodcastPayload.id(show.id, type: "show") != nil else { throw error }
+            var items = await initialEpisodes(for: show)
+            guard !Task.isCancelled, sessionID == session else { throw CancellationError() }
+            if !SpotifyRequestCooldown.requiresLocalOnly(after: error),
+               items.isEmpty || (items.count == 1 && items.first?.id == playbackQueueSeed?.id) {
+                let rss = try? await rssPages.result(query: session.uuidString + show.id, generation: 0) {
+                    try await PublisherTranscript(show: show).episodes()
+                }
+                try Task.checkCancellation()
+                guard sessionID == session else { throw CancellationError() }
+                items = SpotifyPodcastPage<SpotifyPodcastEpisode>.localItems(showID: show.id, sources: [items, rss ?? []])
+            }
+            guard !items.isEmpty else { throw error }
+            // Local rows do not consume positions in Spotify's remote cursor.
+            return SpotifyPodcastPage(items: items, nextOffset: offset)
+        }
     }
 
     func showDetails(_ show: SpotifyPodcastShow) async throws -> SpotifyPodcastShow {

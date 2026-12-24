@@ -20,7 +20,16 @@ final class PublisherTranscript: NSObject, XMLParserDelegate, URLSessionTaskDele
     private var matches: [URL] = []
     private var matchedItem = false
     private var skippedTranscript = false
-    private let episode: SpotifyPodcastEpisode
+    private let episode: SpotifyPodcastEpisode?
+    private var itemLink = ""
+    private var feedShow: SpotifyPodcastShow?
+    private var feedItems: [SpotifyPodcastEpisode] = []
+    private var seen = Set<String>()
+
+    init(show: SpotifyPodcastShow) {
+        episode = nil
+        feedShow = show
+    }
 
     init(_ episode: SpotifyPodcastEpisode) { self.episode = episode }
 
@@ -49,19 +58,47 @@ final class PublisherTranscript: NSObject, XMLParserDelegate, URLSessionTaskDele
         return URL(string: "https://transcript-files.spotifycdn.com/\(showID)/\(episodeID)/transcript.srt")
     }
 
-    func load(audit: Bool = false) async throws -> PublicPodcastTranscript.Reading {
+    private func makeSession() -> URLSession {
         let config = URLSessionConfiguration.ephemeral
         config.httpCookieStorage = nil
         config.urlCredentialStorage = nil
         config.urlCache = nil
         config.timeoutIntervalForResource = 8
-        let session = URLSession(configuration: config, delegate: self, delegateQueue: nil)
+        return URLSession(configuration: config, delegate: self, delegateQueue: nil)
+    }
+
+    func episodes() async throws -> [SpotifyPodcastEpisode] {
+        guard let show = feedShow, !show.title.isEmpty, !show.publisher.isEmpty else { return [] }
+        let session = makeSession()
+        defer { session.finishTasksAndInvalidate() }
+        guard let data = try await feedData(show, session: session, strict: true) else { return [] }
+        return parseEpisodes(data)
+    }
+
+    func parseEpisodes(_ data: Data) -> [SpotifyPodcastEpisode] {
+        feedItems.removeAll()
+        seen.removeAll()
+        _ = transcriptURLs(data)
+        return feedItems
+    }
+
+    func load(audit: Bool = false) async throws -> PublicPodcastTranscript.Reading {
+        guard let episode else { return .init() }
+        let session = makeSession()
         defer { session.finishTasksAndInvalidate() }
         func fetch(_ url: URL) async throws -> Data {
             try Task.checkCancellation()
             guard Self.publicURL(url) else { throw URLError(.badURL) }
-            let (data, response) = try await session.data(from: url)
-            if audit, (response as? HTTPURLResponse)?.statusCode == 404 { throw URLError(.fileDoesNotExist) }
+            let (data, response): (Data, URLResponse)
+            if url.host == "transcript-files.spotifycdn.com" {
+                (data, response) = try await SpotifyRequestCooldown.shared.data(for: URLRequest(url: url), using: session)
+            } else {
+                (data, response) = try await session.data(from: url)
+            }
+            if (response as? HTTPURLResponse)?.statusCode == 404 { throw URLError(.fileDoesNotExist) }
+            if let http = response as? HTTPURLResponse, http.statusCode != 200 {
+                throw NSError(domain: "PublisherTranscript", code: http.statusCode)
+            }
             guard (response as? HTTPURLResponse)?.statusCode == 200, data.count <= 12_000_000
             else { throw URLError(.badServerResponse) }
             return data
@@ -87,34 +124,9 @@ final class PublisherTranscript: NSObject, XMLParserDelegate, URLSessionTaskDele
         guard let show = episode.show, !show.title.isEmpty, episode.releaseDate.count >= 10 else {
             return .init(hasUnverifiedSources: audit)
         }
-        var query = URLComponents(string: "https://itunes.apple.com/search")
-        query?.queryItems = [URLQueryItem(name: "term", value: show.title),
-                             URLQueryItem(name: "entity", value: "podcast"),
-                             URLQueryItem(name: "limit", value: "8")]
-        guard let url = query?.url else { return .init() }
-        let directory = try await fetch(url)
-        if audit, JsonSafe.parseObject(directory)?["results"] as? [[String: Any]] == nil {
-            throw URLError(.cannotParseResponse)
+        guard let feedData = try await feedData(show, session: session, strict: false) else {
+            return .init(hasUnverifiedSources: unverified)
         }
-        let results = JsonSafe.dictArray(JsonSafe.parseObject(directory)?["results"]).filter {
-            Self.normalized($0["collectionName"] as? String ?? "") == Self.normalized(show.title)
-        }
-        let chosen = results.first {
-            !show.publisher.isEmpty && Self.normalized($0["artistName"] as? String ?? "") == Self.normalized(show.publisher)
-        } ?? (results.count == 1 ? results.first : nil)
-        guard let feed = chosen?["feedUrl"] as? String, let feedURL = URL(string: feed) else {
-            return .init(hasUnverifiedSources: unverified || (audit && !results.isEmpty))
-        }
-        try Task.checkCancellation()
-        guard Self.publicURL(feedURL) else { throw URLError(.badURL) }
-        // Long-running shows can exceed the size limit. Parse complete items in the bounded prefix.
-        let (fileURL, response) = try await session.download(from: feedURL)
-        defer { try? FileManager.default.removeItem(at: fileURL) }
-        guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw URLError(.badServerResponse) }
-        let file = try FileHandle(forReadingFrom: fileURL)
-        defer { try? file.close() }
-        let feedData = try file.read(upToCount: 12_000_000) ?? Data()
-        try Task.checkCancellation()
         var best: [PodcastPreviewCue] = []
         let transcriptLinks = transcriptURLs(feedData)
         unverified = unverified || (audit && (!matchedItem || skippedTranscript || transcriptLinks.count > 3))
@@ -140,6 +152,41 @@ final class PublisherTranscript: NSObject, XMLParserDelegate, URLSessionTaskDele
         return .init(cues: best, paragraphs: paragraphs, audioURL: matchedAudio, hasUnverifiedSources: unverified)
     }
 
+    private func feedData(_ show: SpotifyPodcastShow, session: URLSession, strict: Bool) async throws -> Data? {
+        var query = URLComponents(string: "https://itunes.apple.com/search")
+        query?.queryItems = [URLQueryItem(name: "term", value: show.title),
+                             URLQueryItem(name: "entity", value: "podcast"),
+                             URLQueryItem(name: "limit", value: "8")]
+        guard let url = query?.url else { return nil }
+        let (directory, reply) = try await session.data(from: url)
+        guard let http = reply as? HTTPURLResponse, http.statusCode == 200,
+              directory.count < 2_000_000 else { throw URLError(.badServerResponse) }
+        guard let entries = JsonSafe.parseObject(directory)?["results"] as? [[String: Any]] else {
+            throw URLError(.cannotParseResponse)
+        }
+        let results = entries.filter {
+            Self.normalized($0["collectionName"] as? String ?? "") == Self.normalized(show.title)
+        }
+        let chosen = results.first {
+            !show.publisher.isEmpty && Self.normalized($0["artistName"] as? String ?? "") == Self.normalized(show.publisher)
+        } ?? (!strict && results.count == 1 ? results.first : nil)
+        guard let feed = chosen?["feedUrl"] as? String, let feedURL = URL(string: feed) else {
+            if !results.isEmpty { throw URLError(.cannotParseResponse) }
+            return nil
+        }
+        try Task.checkCancellation()
+        guard Self.publicURL(feedURL) else { throw URLError(.badURL) }
+        // Long-running shows can exceed the size limit. Parse complete items in the bounded prefix.
+        let (fileURL, response) = try await session.download(from: feedURL)
+        defer { try? FileManager.default.removeItem(at: fileURL) }
+        guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw URLError(.badServerResponse) }
+        let file = try FileHandle(forReadingFrom: fileURL)
+        defer { try? file.close() }
+        let feedData = try file.read(upToCount: 12_000_000) ?? Data()
+        try Task.checkCancellation()
+        return feedData
+    }
+
     func transcriptURLs(_ data: Data) -> [URL] {
         let parser = XMLParser(data: data)
         parser.shouldResolveExternalEntities = false
@@ -158,6 +205,7 @@ final class PublisherTranscript: NSObject, XMLParserDelegate, URLSessionTaskDele
         field = elementName
         if field == "item" {
             inItem = true
+            itemLink = ""
             title = ""
             date = ""
             links = []
@@ -188,6 +236,7 @@ final class PublisherTranscript: NSObject, XMLParserDelegate, URLSessionTaskDele
 
     func parser(_ parser: XMLParser, foundCharacters string: String) {
         guard inItem else { return }
+        if field == "link" { itemLink += string }
         if field == "title" { title += string }
         if field == "pubDate" { date += string }
         if field == "itunes:duration" { length += string }
@@ -202,6 +251,30 @@ final class PublisherTranscript: NSObject, XMLParserDelegate, URLSessionTaskDele
         field = ""
         guard elementName == "item" else { return }
         inItem = false
+        if let show = feedShow {
+            // Only Spotify episode permalinks can be opened by the embedded player.
+            let text = title.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !text.isEmpty, let url = URL(string: itemLink.trimmingCharacters(in: .whitespacesAndNewlines)),
+                  url.scheme == "https", url.host == "open.spotify.com",
+                  url.pathComponents.count == 3, url.pathComponents[1] == "episode",
+                  let id = SpotifyPodcastPayload.id(url.lastPathComponent, type: "episode"),
+                  seen.insert(id).inserted else { return }
+            let formatter = DateFormatter()
+            formatter.locale = Locale(identifier: "en_US_POSIX")
+            formatter.dateFormat = "EEE, d MMM yyyy HH:mm:ss Z"
+            let published = formatter.date(from: date.trimmingCharacters(in: .whitespacesAndNewlines))
+            formatter.timeZone = TimeZone(secondsFromGMT: 0)
+            formatter.dateFormat = "yyyy-MM-dd"
+            let parts = length.trimmingCharacters(in: .whitespacesAndNewlines).split(separator: ":")
+            let seconds = parts.reduce(0.0) { $0 * 60 + (Double($1) ?? 0) }
+            let duration = (0...864000).contains(seconds) ? Int(seconds * 1000) : 0
+            feedItems.append(.init(id: id, title: text, description: "", artwork: show.artwork,
+                                   durationMs: duration, releaseDate: published.map { formatter.string(from: $0) } ?? "",
+                                   explicit: false, show: show))
+            if feedItems.count >= 20 { parser.abortParsing() }
+            return
+        }
+        guard let episode else { return }
         let name = Self.normalized(title)
         guard !name.isEmpty, name == Self.normalized(episode.title) else { return }
         let formatter = DateFormatter()

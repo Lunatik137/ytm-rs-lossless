@@ -73,6 +73,7 @@ struct KaraokeLyricsView: View {
         let seek: (Double) -> Void
         let offsetMs: Int
         let adjustOffset: (Int) -> Void
+        let activeIndex: Int?
     }
 
     var transcript: Transcript?
@@ -128,8 +129,7 @@ struct KaraokeLyricsView: View {
             if lyrics.lines.isEmpty {
                 plainLyrics(lyrics, settings: settings)
             } else {
-                let index = lyrics.activeLineIndex(at: effectivePosMs) ?? -1
-                let activeIdx = transcript != nil && index >= 0 && effectivePosMs >= lyrics.lines[index].endMs ? -1 : index
+                let activeIdx = transcript.map { $0.activeIndex ?? -1 } ?? (lyrics.activeLineIndex(at: effectivePosMs) ?? -1)
                 let scrollAnchor = compact ? UnitPoint(x: 0.5, y: 0.12) : .center
                 ScrollViewReader { proxy in
                     ZStack(alignment: .bottom) {
@@ -143,7 +143,7 @@ struct KaraokeLyricsView: View {
                                         idx: idx,
                                         activeIdx: activeIdx,
                                         effectivePosMs: effectivePosMs,
-                                        isWordSynced: lyrics.isWordSynced,
+                                        isWordSynced: transcript == nil ? lyrics.isWordSynced : !line.words.isEmpty,
                                         settings: settings
                                     )
                                     .id(idx)
@@ -335,7 +335,9 @@ struct KaraokeLyricsView: View {
             let textAlign: TextAlignment = settings.lyricsCentered ? .center : .leading
 
             VStack(alignment: settings.lyricsCentered ? .center : .leading, spacing: 4) {
-                if isActive || isJustPast {
+                if transcript != nil && line.words.isEmpty && (isActive || isJustPast) {
+                    PodcastTimedLineText(line: line, active: isActive, accent: accent, settings: settings)
+                } else if isActive || isJustPast {
                     ActiveKaraokeWordsView(
                         line: line,
                         effectivePosMs: effectivePosMs,
@@ -375,6 +377,33 @@ struct KaraokeLyricsView: View {
     }
 
     private var lyricsControlStrip: some View {
+        LyricsControlStrip(store: store, accent: accent,
+                           offset: transcript?.offsetMs ?? store.settings.lyricsOffsetMs,
+                           offsetLimit: transcript == nil ? 2000 : 120000) { step in
+            adjustingOffset = true
+            if let transcript { transcript.adjustOffset(step) }
+            else { store.updateSettings { $0.lyricsOffsetMs = min(2000, max(-2000, $0.lyricsOffsetMs + step)) } }
+        }
+    }
+
+    private func lyricsSourceTitle(_ lyr: LyricsResponse) -> String {
+        guard let src = lyr.source, !src.isEmpty else { return "Lời bài hát" }
+        return "Lời bài hát · \(src)"
+    }
+
+}
+
+/// Both players edit the same persisted preferences. Untimed text may configure
+/// visual effects, but has no timing or translated lines to adjust.
+struct LyricsControlStrip: View {
+    @ObservedObject var store: PlayerStore
+    let accent: Color
+    let offset: Int
+    let offsetLimit: Int
+    var timedControlsEnabled = true
+    let adjustOffset: (Int) -> Void
+
+    var body: some View {
         ViewThatFits(in: .horizontal) {
             controls(dense: false)
             controls(dense: true)
@@ -386,7 +415,6 @@ struct KaraokeLyricsView: View {
 
     private func controls(dense: Bool) -> some View {
         let settings = store.settings
-        let offset = (transcript?.offsetMs ?? settings.lyricsOffsetMs)
         let value = String(format: "%.2fs", Double(offset) / 1000)
         let translated = settings.lyricsTranslateLang == "vi"
         return HStack(spacing: dense ? 4 : 7) {
@@ -398,11 +426,13 @@ struct KaraokeLyricsView: View {
                     .frame(width: dense ? 28 : 34, height: 44)
                     .contentShape(Rectangle())
             }
+            .disabled(!timedControlsEnabled)
             .accessibilityLabel("Phiên âm")
             .accessibilityAddTraits(settings.lyricsRomanized ? .isSelected : [])
             option(translated && !dense ? "Dịch: VI" : "Dịch", active: translated, dense: dense) {
                 store.updateSettings { $0.lyricsTranslateLang = translated ? "off" : "vi" }
             }
+            .disabled(!timedControlsEnabled)
             option("Glow", active: settings.lyricsGlow, dense: dense) {
                 store.updateSettings { $0.lyricsGlow.toggle() }
             }
@@ -412,7 +442,7 @@ struct KaraokeLyricsView: View {
             Spacer(minLength: 0)
             HStack(spacing: 0) {
                 offsetButton("minus", label: "Giảm độ lệch", step: -200, dense: dense)
-                    .disabled(offset <= -2_000)
+                    .disabled(!timedControlsEnabled || offset <= -offsetLimit)
                 ZStack {
                     Text("-2.00s").hidden().accessibilityHidden(true)
                     Text(value).accessibilityLabel("Độ lệch").accessibilityValue(value)
@@ -420,7 +450,7 @@ struct KaraokeLyricsView: View {
                 .font(.system(size: dense ? 12 : 13, weight: .semibold, design: .monospaced))
                 .transaction { $0.animation = nil }
                 offsetButton("plus", label: "Tăng độ lệch", step: 200, dense: dense)
-                    .disabled(offset >= 2_000)
+                    .disabled(!timedControlsEnabled || offset >= offsetLimit)
             }
             .fixedSize(horizontal: true, vertical: false)
             .foregroundStyle(.white)
@@ -450,12 +480,7 @@ struct KaraokeLyricsView: View {
             var transaction = Transaction(animation: nil)
             transaction.disablesAnimations = true
             withTransaction(transaction) {
-                adjustingOffset = true
-                if let transcript {
-                    transcript.adjustOffset(step)
-                } else {
-                    store.updateSettings { $0.lyricsOffsetMs = min(2000, max(-2000, $0.lyricsOffsetMs + step)) }
-                }
+                adjustOffset(step)
             }
         } label: {
             Image(systemName: symbol)
@@ -465,12 +490,38 @@ struct KaraokeLyricsView: View {
         }
         .accessibilityLabel(label)
     }
+}
 
-    private func lyricsSourceTitle(_ lyr: LyricsResponse) -> String {
-        guard let src = lyr.source, !src.isEmpty else { return "Lời bài hát" }
-        return "Lời bài hát · \(src)"
+struct PodcastTimedLineText: View {
+    let line: LyricLine
+    let active: Bool
+    let accent: Color
+    let settings: AppSettings
+
+    var body: some View {
+        Text(line.text)
+            .font(.system(size: 21 * CGFloat(settings.lyricsTextScale), weight: settings.lyricsBold ? .bold : .semibold))
+            .foregroundColor(.white.opacity(active ? 1 : 0.65))
+            .shadow(color: active && settings.lyricsGlow ? accent.opacity(0.55) : .clear,
+                    radius: active && settings.lyricsGlow ? 6 : 0)
     }
+}
 
+/// No nested scroll view or drag gesture: the outer player owns the scroll.
+struct PodcastReadAlongLine: View {
+    let line: LyricLine
+    let positionMs: Int64
+    let accent: Color
+    let settings: AppSettings
+
+    var body: some View {
+        if line.words.isEmpty {
+            PodcastTimedLineText(line: line, active: true, accent: accent, settings: settings)
+        } else {
+            ActiveKaraokeWordsView(line: line, effectivePosMs: positionMs, isActive: true,
+                                   isWordSynced: true, accent: accent, settings: settings)
+        }
+    }
 }
 
 private struct RomanizedLyric: View, Equatable {

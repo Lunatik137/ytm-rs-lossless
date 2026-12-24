@@ -51,7 +51,13 @@ struct SpotifyPublicPodcasts {
                                   episodes: local.compactMap { $0.2 })
     }
 
-    func showPage(_ show: SpotifyPodcastShow) async throws -> (show: SpotifyPodcastShow, episodeIDs: [String], episodes: [SpotifyPodcastEpisode]) {
+    struct ShowPage: Codable, Sendable {
+        let show: SpotifyPodcastShow
+        let episodeIDs: [String]
+        let episodes: [SpotifyPodcastEpisode]
+    }
+
+    func showPage(_ show: SpotifyPodcastShow) async throws -> ShowPage {
         let html = try await html(at: show.url)
         let entity = Self.entity(in: html, uri: "spotify:show:\(show.id)")
         guard let details = entity.flatMap({ SpotifyPodcastPayload.show($0) }) ?? Self.showMetadata(in: html, id: show.id) else {
@@ -62,11 +68,13 @@ struct SpotifyPublicPodcasts {
             SpotifyPodcastPayload.episode(JsonSafe.dict(row["entity"]) ?? row, show: details)
         }
         var ids = Set<String>()
-        return (details, (episodes.map(\.id) + Self.episodeIDs(in: html)).filter { ids.insert($0).inserted }, episodes)
+        guard details.id == show.id else { throw URLError(.cannotParseResponse) }
+        return ShowPage(show: details,
+                        episodeIDs: (episodes.map(\.id) + Self.episodeIDs(in: html)).filter { ids.insert($0).inserted },
+                        episodes: episodes)
     }
 
-    func episodes(for show: SpotifyPodcastShow, limit: Int, offset: Int) async throws -> SpotifyPodcastPage<SpotifyPodcastEpisode> {
-        let page = try await showPage(show)
+    func episodes(from page: ShowPage, limit: Int, offset: Int) async throws -> SpotifyPodcastPage<SpotifyPodcastEpisode> {
         if page.episodeIDs.isEmpty {
             guard page.show.totalEpisodes == 0 else { throw URLError(.cannotParseResponse) }
             return SpotifyPodcastPage(items: [], nextOffset: nil)
@@ -80,7 +88,8 @@ struct SpotifyPublicPodcasts {
         try Task.checkCancellation()
         if !ids.isEmpty, result.isEmpty { throw URLError(.cannotLoadFromNetwork) }
         let end = offset + ids.count
-        return SpotifyPodcastPage(items: result, nextOffset: end < page.episodeIDs.count ? end : nil)
+        let more = end < page.episodeIDs.count || end < (page.show.totalEpisodes ?? 0)
+        return SpotifyPodcastPage(items: result, nextOffset: more ? end : nil)
     }
 
     static func showID(from query: String) -> String? {
@@ -177,7 +186,10 @@ struct SpotifyPublicPodcasts {
     private func loadEpisodes(_ ids: [String], show: SpotifyPodcastShow) async -> [SpotifyPodcastEpisode] {
         await withTaskGroup(of: (Int, SpotifyPodcastEpisode?).self) { group in
             for (index, id) in ids.enumerated() {
-                group.addTask { (index, try? await episode(id, show: show)) }
+                group.addTask {
+                    guard let item = try? await episode(id, show: nil), item.show?.id == show.id else { return (index, nil) }
+                    return (index, item)
+                }
             }
             var episodes: [(Int, SpotifyPodcastEpisode?)] = []
             for await item in group { episodes.append(item) }

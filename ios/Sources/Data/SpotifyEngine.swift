@@ -64,8 +64,12 @@ final class SpotifyEngine {
     private let lock = NSLock()
     private let authActor = SpotifySessionCoordinator()
     private let requestCooldown = SpotifyRequestCooldown.shared
+    private let reads = SpotifySearchCache<(Data, URLResponse)>()
     private let searchCache = SpotifySearchCache<SearchResponse>()
     private let collections = SpotifySearchCache<CollectionDetail>()
+    private let publicShows = SpotifySearchCache<SpotifyPublicPodcasts.ShowPage>()
+    private let previews = SpotifySearchCache<SpotifyPodcastEpisode>()
+    private let transcripts = SpotifySearchCache<[PodcastPreviewCue]>()
     private let shows = SpotifySearchCache<SpotifyPodcastShow>()
     private let episodes = SpotifySearchCache<SpotifyPodcastPage<SpotifyPodcastEpisode>>()
     private let homes = SpotifySearchCache<SpotifyHomeResponse>()
@@ -573,7 +577,7 @@ final class SpotifyEngine {
             ]
             var req = URLRequest(url: endpoint)
             req.httpMethod = "POST"
-            req.httpBody = try JSONSerialization.data(withJSONObject: payload)
+            req.httpBody = try JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
             req.setValue("Bearer \(sess.accessToken)", forHTTPHeaderField: "Authorization")
             req.setValue(sess.clientToken, forHTTPHeaderField: "Client-Token")
@@ -581,7 +585,10 @@ final class SpotifyEngine {
             req.setValue("vi-VN,vi;q=0.9", forHTTPHeaderField: "Accept-Language")
             req.setValue(Self.ua, forHTTPHeaderField: "User-Agent")
 
-            let (data, resp) = try await spotifyResponse(for: req)
+            let readOnly = ["home", "searchDesktop", "searchSuggestions", "searchArtists", "searchPodcasts",
+                            "queryPodcastEpisodes", "queryShowMetadataV2", "queryArtistOverview", "getAlbum",
+                            "libraryV3", "fetchPlaylist", "fetchLibraryTracks"].contains(operation)
+            let (data, resp) = try await spotifyResponse(for: req, shareRead: readOnly)
             guard credentials().generation == revision else { throw CancellationError() }
             let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
             if code == 401 && attempt == 0 { continue }
@@ -631,7 +638,7 @@ final class SpotifyEngine {
             req.setValue(sess.clientVersion, forHTTPHeaderField: "Spotify-App-Version")
             req.setValue(Self.ua, forHTTPHeaderField: "User-Agent")
 
-            let (data, resp) = try await spotifyResponse(for: req)
+            let (data, resp) = try await spotifyResponse(for: req, shareRead: method == "GET")
             let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
             guard credentials().generation == revision else { throw CancellationError() }
             if code == 401 && !refresh { continue }
@@ -643,8 +650,19 @@ final class SpotifyEngine {
         throw URLError(.userAuthenticationRequired)
     }
 
-    private func spotifyResponse(for request: URLRequest) async throws -> (Data, URLResponse) {
-        try await requestCooldown.data(for: request, using: http)
+    private func spotifyResponse(for request: URLRequest, shareRead: Bool = false) async throws -> (Data, URLResponse) {
+        guard shareRead, let url = request.url else {
+            return try await requestCooldown.data(for: request, using: http)
+        }
+        // Share identical in-flight reads only. Authentication headers never become stored cache keys.
+        var digest = SHA256()
+        digest.update(data: Data(url.absoluteString.utf8))
+        digest.update(data: try JSONSerialization.data(withJSONObject: request.allHTTPHeaderFields ?? [:], options: [.sortedKeys]))
+        if let body = request.httpBody { digest.update(data: body) }
+        let key = Data(digest.finalize()).base64EncodedString()
+        return try await reads.result(query: key, generation: credentials().generation) { [requestCooldown, http] in
+            try await requestCooldown.data(for: request, using: http)
+        }
     }
 
     // MARK: - Public Operations
@@ -1293,6 +1311,13 @@ final class SpotifyEngine {
         return try SpotifyPodcastPayload.searchShows(response, offset: offset, limit: limit)
     }
 
+    private func publicShow(_ show: SpotifyPodcastShow) async throws -> SpotifyPublicPodcasts.ShowPage {
+        try await catalog(.podcasts, "public:\(show.id)", age: 3600, requests: publicShows,
+                          usable: { !$0.episodes.isEmpty }) { [self] in
+            try await SpotifyPublicPodcasts(session: http).showPage(show)
+        }
+    }
+
     func podcastShow(_ show: SpotifyPodcastShow) async throws -> SpotifyPodcastShow {
         try await catalog(.podcasts, "show:\(show.id)", age: 21600, requests: shows,
                           usable: { !$0.title.isEmpty }) { [self] in
@@ -1302,7 +1327,7 @@ final class SpotifyEngine {
 
     private func fetchShow(_ show: SpotifyPodcastShow) async throws -> SpotifyPodcastShow {
         guard let id = SpotifyPodcastPayload.id(show.id, type: "show") else { throw URLError(.badURL) }
-        do { return try await SpotifyPublicPodcasts(session: http).showPage(show).show }
+        do { return try await publicShow(show).show }
         catch {
             if SpotifyRequestCooldown.deadline(for: error) != nil { throw error }
         }
@@ -1385,7 +1410,16 @@ final class SpotifyEngine {
         let response: [String: Any]?
         do { response = try await homePayload(facet: "podcasts-following-chip") }
         catch {
-            if SpotifyRequestCooldown.deadline(for: error) != nil { throw error }
+            try Task.checkCancellation()
+            if SpotifyRequestCooldown.deadline(for: error) != nil {
+                var cached: [SpotifyPodcastEpisode] = []
+                for show in shows.prefix(6) {
+                    let rows = await cachedEpisodes(for: show, age: 7 * 86400)
+                    cached.append(contentsOf: rows.prefix(3))
+                }
+                guard !cached.isEmpty else { throw error }
+                return cached.sorted { $0.releaseDate > $1.releaseDate }
+            }
             response = nil
         }
         if let response,
@@ -1425,11 +1459,85 @@ final class SpotifyEngine {
         return episodes.sorted { $0.releaseDate > $1.releaseDate }
     }
 
+    func cachedEpisodes(for show: SpotifyPodcastShow, age: TimeInterval = 21600) async -> [SpotifyPodcastEpisode] {
+        let session = credentials()
+        let cache = SpotifyCatalogCache.shared
+        let revision = await cache.revision(.podcasts)
+        let pageKey = catalogKey("public:\(show.id)", cookie: session.cookie)
+        var items = await cache.read(SpotifyPublicPodcasts.ShowPage.self, group: .podcasts,
+                                     key: pageKey, age: age)?.episodes ?? []
+        for size in [20, 3] where items.count < size {
+            let key = catalogKey("episodes:\(show.id):\(size):0", cookie: session.cookie)
+            if let page = await cache.read(SpotifyPodcastPage<SpotifyPodcastEpisode>.self,
+                                           group: .podcasts, key: key, age: age), page.items.count > items.count {
+                items = page.items
+            }
+        }
+        guard revision == (await cache.revision(.podcasts)), session.generation == credentials().generation,
+              !Task.isCancelled else { return [] }
+        return items.filter { $0.show?.id == show.id }
+    }
+
     func podcastEpisodes(for show: SpotifyPodcastShow, limit: Int = 20, offset: Int) async throws
         -> SpotifyPodcastPage<SpotifyPodcastEpisode> {
-        try await catalog(.podcasts, "episodes:\(show.id):\(limit):\(offset)", age: 21600, requests: episodes,
-                          usable: { !$0.items.isEmpty }) { [self] in
-            try await fetchEpisodes(for: show, limit: limit, offset: offset)
+        guard limit > 0, offset >= 0, SpotifyPodcastPayload.id(show.id, type: "show") != nil else {
+            throw URLError(.badURL)
+        }
+        let session = credentials()
+        let cache = SpotifyCatalogCache.shared
+        let revision = await cache.revision(.podcasts)
+        let resource = "episodes:\(show.id):\(limit):\(offset)"
+        func cached(_ size: Int, age: TimeInterval) async -> SpotifyPodcastPage<SpotifyPodcastEpisode>? {
+            let key = catalogKey("episodes:\(show.id):\(size):\(offset)", cookie: session.cookie)
+            return await cache.read(SpotifyPodcastPage<SpotifyPodcastEpisode>.self, group: .podcasts, key: key, age: age)
+        }
+        func validate() async throws {
+            try Task.checkCancellation()
+            guard revision == (await cache.revision(.podcasts)), credentials().generation == session.generation else {
+                throw CancellationError()
+            }
+        }
+        if limit < 20, let page = await cached(20, age: 21600) {
+            try await validate()
+            return page.prefixPage(limit, offset: offset)
+        }
+        if offset == 0, let page = await cache.read(SpotifyPublicPodcasts.ShowPage.self, group: .podcasts,
+            key: catalogKey("public:\(show.id)", cookie: session.cookie), age: 3600),
+           await cached(limit, age: 21600) == nil,
+           let local = SpotifyPodcastPage<SpotifyPodcastEpisode>.cachedPrefix(
+               ids: page.episodeIDs, rows: page.episodes.filter { $0.show?.id == show.id },
+               id: \.id, total: page.show.totalEpisodes, limit: limit) {
+            try await validate()
+            return local
+        }
+        do {
+            try await validate()
+            return try await catalog(.podcasts, resource, age: 21600, requests: episodes,
+                                     usable: { !$0.items.isEmpty }) { [self] in
+                try await fetchEpisodes(for: show, limit: limit, offset: offset)
+            }
+        } catch {
+            try await validate()
+            guard !(error is CancellationError) else { throw error }
+            for size in Set([limit, 20, 3]).sorted(by: >) {
+                if let page = await cached(size, age: 7 * 86400), !page.items.isEmpty {
+                    try await validate()
+                    return page.prefixPage(limit, offset: offset)
+                }
+            }
+            guard offset == 0 else { throw error }
+            if let stale = await cache.read(SpotifyPublicPodcasts.ShowPage.self, group: .podcasts,
+                key: catalogKey("public:\(show.id)", cookie: session.cookie), age: 7 * 86400), !stale.episodes.isEmpty {
+                try await validate()
+                return SpotifyPodcastPage(items: Array(stale.episodes.prefix(limit)), nextOffset: 0)
+            }
+            guard !SpotifyRequestCooldown.requiresLocalOnly(after: error) else { throw error }
+            let snapshot = try? await publicShow(show)
+            try await validate()
+            if let snapshot, !snapshot.episodeIDs.isEmpty {
+                return try await SpotifyPublicPodcasts(session: http).episodes(from: snapshot, limit: limit, offset: offset)
+            }
+            throw error
         }
     }
 
@@ -1453,7 +1561,7 @@ final class SpotifyEngine {
             return page
         } catch {
             try Task.checkCancellation()
-            if SpotifyRequestCooldown.deadline(for: error) != nil { throw error }
+            if SpotifyRequestCooldown.requiresLocalOnly(after: error) { throw error }
             do {
                 let response = try await pathfinder("queryPodcastEpisodes", variables: [
                     "uri": "spotify:show:\(id)", "offset": offset, "limit": limit,
@@ -1466,18 +1574,31 @@ final class SpotifyEngine {
                 return page
             } catch {
                 try Task.checkCancellation()
-                if SpotifyRequestCooldown.deadline(for: error) != nil { throw error }
-                return try await SpotifyPublicPodcasts(session: http).episodes(for: show, limit: limit, offset: offset)
+                if SpotifyRequestCooldown.requiresLocalOnly(after: error) { throw error }
+                guard offset > 0 else { throw error }
+                let snapshot = try await publicShow(show)
+                return try await SpotifyPublicPodcasts(session: http).episodes(from: snapshot, limit: limit, offset: offset)
             }
         }
     }
 
     func podcastPreview(_ episode: SpotifyPodcastEpisode) async throws -> SpotifyPodcastEpisode {
-        try await SpotifyPublicPodcasts(session: http).episode(episode.id, show: episode.show)
+        try await previews.result(query: episode.id, generation: credentials().generation) { [http] in
+            try await SpotifyRequestCooldown.$intent.withValue(.background) {
+                try await SpotifyPublicPodcasts(session: http).episode(episode.id, show: episode.show)
+            }
+        }
     }
 
     func podcastTranscript(for episodeID: String, durationMs: Int = 0,
                            markEstimatedTiming: Bool = false) async throws -> [PodcastPreviewCue] {
+        try await transcripts.result(query: "\(episodeID):\(durationMs):\(markEstimatedTiming)",
+                                     generation: credentials().generation) { [self] in
+            try await fetchTranscript(episodeID, durationMs: durationMs, markEstimatedTiming: markEstimatedTiming)
+        }
+    }
+
+    private func fetchTranscript(_ episodeID: String, durationMs: Int, markEstimatedTiming: Bool) async throws -> [PodcastPreviewCue] {
         guard let id = SpotifyPodcastPayload.id(episodeID, type: "episode"),
               let url = URL(string: "https://spclient.wg.spotify.com/transcript-read-along/v2/episode/\(id)?format=json")
         else { throw URLError(.badURL) }
@@ -1493,27 +1614,34 @@ final class SpotifyEngine {
                                                markEstimatedTiming: markEstimatedTiming)
         if !cues.isEmpty || data.isEmpty { return cues }
         if let obj = JsonSafe.parseObject(data) {
+            var failure: Error?
             for url in Self.transcriptURLs(in: obj).prefix(4) {
                 try Task.checkCancellation()
-                guard let nested = try? await fetchTranscriptData(url) else { continue }
+                let nested: Data
+                do { nested = try await fetchTranscriptData(url) }
+                catch {
+                    try Task.checkCancellation()
+                    if failure == nil || SpotifyRequestCooldown.deadline(for: error) != nil { failure = error }
+                    continue
+                }
                 let result = Self.parsePodcastTranscript(data: nested, durationMs: durationMs,
                                                          markEstimatedTiming: markEstimatedTiming)
                 if !result.isEmpty { return result }
             }
+            if let failure { throw failure }
         }
         throw URLError(.cannotParseResponse)
     }
 
     private func fetchTranscriptData(_ url: URL) async throws -> Data {
         if url.scheme == "https", url.host == "spclient.wg.spotify.com" {
-            if let data = try? await webApiRequest(url) { return data }
+            return try await webApiRequest(url)
         }
         var req = URLRequest(url: url, timeoutInterval: 10)
         req.setValue(Self.ua, forHTTPHeaderField: "User-Agent")
         let (data, resp) = try await spotifyResponse(for: req)
-        guard let code = (resp as? HTTPURLResponse)?.statusCode, (200...299).contains(code) else {
-            throw URLError(.badServerResponse)
-        }
+        guard let code = (resp as? HTTPURLResponse)?.statusCode else { throw URLError(.badServerResponse) }
+        guard (200...299).contains(code) else { throw NSError(domain: "SpotifyEngine", code: code) }
         return data
     }
 
@@ -1561,13 +1689,14 @@ final class SpotifyEngine {
             if rawEntries.isEmpty {
                 let lines = JsonSafe.dictArray(object["lines"]) + JsonSafe.dictArray(object["cues"])
                 for line in lines {
-                    let startMs = JsonSafe.int64(line["startTimeMs"]) ?? JsonSafe.int64(line["startMs"]) ?? -1
-                    guard startMs >= 0 else { continue }
+                    let ms = JsonSafe.double(line["startTimeMs"] ?? line["startMs"] ?? line["start_ms"])
+                    let start = ms.map { $0 / 1000 } ?? JsonSafe.double(line["start"] ?? line["startTime"])
                     let words = (JsonSafe.string(line["words"]) ?? JsonSafe.string(line["text"]) ?? JsonSafe.string(line["body"]) ?? "")
                         .trimmingCharacters(in: .whitespacesAndNewlines)
-                    guard !words.isEmpty else { continue }
-                    let endMs = JsonSafe.int64(line["endTimeMs"]) ?? JsonSafe.int64(line["endMs"])
-                    rawEntries.append((Double(startMs) / 1_000, endMs.map { Double($0) / 1_000 }, words, false))
+                    guard let start, start.isFinite, start >= 0, start * 1000 < Double(Int64.max), !words.isEmpty else { continue }
+                    let endMs = JsonSafe.double(line["endTimeMs"] ?? line["endMs"] ?? line["end_ms"])
+                    let end = endMs.map { $0 / 1000 } ?? JsonSafe.double(line["end"] ?? line["endTime"])
+                    rawEntries.append((start, end.flatMap { $0.isFinite && $0 * 1000 < Double(Int64.max) ? $0 : nil }, words, false))
                 }
             }
 
@@ -1599,7 +1728,7 @@ final class SpotifyEngine {
                 if let raw = JsonSafe.string(item[key]), let url = URL(string: raw), url.scheme == "https",
                    url.host != nil, url.user == nil, url.password == nil, !urls.contains(url) { urls.append(url) }
             }
-            for key in ["data", "transcript", "transcripts", "items", "variants"] {
+            for key in ["data", "transcript", "transcripts", "items", "variants", "subtitles", "captions"] {
                 if let child = JsonSafe.dict(item[key]) { collect(child, depth: depth + 1) }
                 for child in JsonSafe.dictArray(item[key]) { collect(child, depth: depth + 1) }
             }

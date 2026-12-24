@@ -51,7 +51,7 @@ struct SpotifyAllHome: View {
             }
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 26) {
-                    if let error = store.error {
+                    if let error = store.error, shortcuts.isEmpty, history.isEmpty, home.shelves.isEmpty, shows.isEmpty, videos.isEmpty {
                         ErrorBannerView(message: error) { store.refreshAll() }.padding(.horizontal, 16)
                     }
                     if !shortcuts.isEmpty { shortcutGrid(shortcuts) }

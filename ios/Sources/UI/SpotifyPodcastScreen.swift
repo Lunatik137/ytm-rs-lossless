@@ -255,7 +255,7 @@ struct SpotifyPodcastScreen: View {
             addPodcastRow
         }
         if podcasts.signedIn {
-            if podcasts.followingFailed { failure("Chưa tải được đầy đủ podcast đang theo dõi.") }
+            if podcasts.followingFailed, podcasts.followed?.isEmpty != false, podcasts.latest.isEmpty { failure("Chưa tải được đầy đủ podcast đang theo dõi.") }
             if podcasts.loadingFollowing && podcasts.followed == nil {
                 ProgressView().frame(maxWidth: .infinity).padding(22)
             }
