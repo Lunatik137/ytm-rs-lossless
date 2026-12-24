@@ -180,7 +180,7 @@ struct HomeScreen: View {
         let accent = store.accentColor
         return ScrollView(showsIndicators: false) {
             LazyVStack(alignment: .leading, spacing: 14) {
-                if let err = store.error {
+                if let err = store.error, store.platform != .SPOTIFY || (store.spotifyHome.shelves.isEmpty && store.spotifyHome.recommendedTracks.isEmpty) {
                     ErrorBannerView(message: err) { store.refreshAll() }
                         .padding(.horizontal, 16)
                 }
@@ -1574,6 +1574,8 @@ private struct SpotifyPodcastSearchResults: View {
             if scope != .all {
                 if waiting || loading {
                     ProgressView().tint(AppColors.spotifyGreen).frame(maxWidth: .infinity).padding()
+                } else if failed && !empty {
+                    Button("Tải thêm") { retry += 1 }
                 } else if failed {
                     ErrorBannerView(message: "Không thể tải thêm kết quả podcast.") { retry += 1 }
                 } else if empty && (localOnly || store.usingLocalSearch) {

@@ -1,6 +1,17 @@
 import SwiftUI
 
 struct SpotifyPodcastShowScreen: View {
+    @ObservedObject var store: PlayerStore
+    let show: SpotifyPodcastShow
+    @ObservedObject var podcasts: SpotifyPodcastStore
+
+    var body: some View {
+        SpotifyPodcastShowContent(store: store, show: show, podcasts: podcasts)
+            .id(show.id + ":" + podcasts.sessionID.uuidString)
+    }
+}
+
+private struct SpotifyPodcastShowContent: View {
     private enum Section: String, CaseIterable, Identifiable {
         case episodes = "Tập", about = "Giới thiệu", similar = "Tương tự"
         var id: Self { self }
@@ -19,6 +30,8 @@ struct SpotifyPodcastShowScreen: View {
     @State private var episodes: [SpotifyPodcastEpisode] = []
     @State private var nextOffset: Int? = 0
     @State private var loadingEpisodes = false
+    @State private var pageRequest = 0
+    @State private var retriedOffset: Int?
     @State private var episodeLoadFailed = false
     @State private var ascending = false
     @State private var related: [SpotifyPodcastShow]?
@@ -79,10 +92,27 @@ struct SpotifyPodcastShowScreen: View {
             }
         }
         .task(id: show.id) {
-            details = try? await podcasts.showDetails(show)
+            if episodes.isEmpty {
+                let saved = await podcasts.initialEpisodes(for: show)
+                guard !Task.isCancelled else { return }
+                episodes = saved
+            }
+            let metadata = try? await podcasts.showDetails(show)
+            guard !Task.isCancelled else { return }
+            if let metadata { details = metadata }
+            if nextOffset == 0 { await loadEpisodes() }
         }
-        .task(id: show.id) {
-            await loadEpisodes()
+        .task(id: pageRequest) {
+            if pageRequest > 0 { await loadEpisodes() }
+        }
+        .task(id: episodeLoadFailed) {
+            guard episodeLoadFailed, let offset = nextOffset, retriedOffset != offset,
+                  await SpotifyRequestCooldown.shared.waitForEpisodeRetry(), nextOffset == offset else { return }
+            retriedOffset = offset
+            pageRequest += 1
+        }
+        .onReceive(podcasts.transcriptReconnected) { _ in
+            if episodeLoadFailed { pageRequest += 1 }
         }
         .task(id: podcasts.sessionID) {
             if podcasts.followed == nil { await podcasts.refreshFollowing(force: false) }
@@ -254,15 +284,21 @@ struct SpotifyPodcastShowScreen: View {
         LazyVStack(spacing: 10) {
             ForEach(filteredEpisodes) { episode in
                 episodeCard(episode, inList: true)
+                    .task {
+                        guard !ascending, query.isEmpty, !episodeLoadFailed,
+                              nextOffset != nil, !loadingEpisodes, episodes.count >= 5,
+                              episode.id == episodes.dropLast(3).last?.id else { return }
+                        pageRequest += 1
+                    }
                 Divider()
             }
         }
         if loadingEpisodes {
             ProgressView().frame(maxWidth: .infinity).padding(10)
-        } else if episodeLoadFailed {
-            ErrorBannerView(message: "Không thể tải tập podcast từ Spotify.") { Task { await loadEpisodes() } }
+        } else if episodeLoadFailed && episodes.isEmpty {
+            ErrorBannerView(message: "Không thể tải tập podcast từ Spotify.") { pageRequest += 1 }
         } else if nextOffset != nil {
-            Button("Tải thêm tập") { Task { await loadEpisodes() } }
+            Button("Tải thêm tập") { pageRequest += 1 }
                 .buttonStyle(.bordered)
                 .frame(maxWidth: .infinity)
         }
@@ -337,10 +373,12 @@ struct SpotifyPodcastShowScreen: View {
         do {
             let page = try await podcasts.episodes(for: currentShow, offset: offset)
             guard !Task.isCancelled else { return }
+            episodeLoadFailed = page.nextOffset == offset
+            if offset == 0, !episodeLoadFailed, !page.items.isEmpty { episodes = [] }
             var seen = Set(episodes.map(\.id))
             episodes.append(contentsOf: page.items.filter { seen.insert($0.id).inserted })
             nextOffset = page.nextOffset
-            await podcasts.refreshSavedEpisodes(page.items)
+            if !episodeLoadFailed { await podcasts.refreshSavedEpisodes(page.items) }
         } catch {
             if !Task.isCancelled { episodeLoadFailed = true }
         }

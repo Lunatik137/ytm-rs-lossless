@@ -5,9 +5,11 @@ import SwiftUI
 final class PodcastPlaybackTranscript: ObservableObject {
     @Published private(set) var loading = false
     @Published private(set) var recognizing = false
+    private(set) var display = PodcastTranscriptDisplay()
     @Published private(set) var cues: [PodcastPreviewCue] = [] {
         didSet {
-            lyrics = LyricsResponse(lines: cues.compactMap(\.lyricLine))
+            display = PodcastTranscriptDisplay(cues)
+            lyrics = LyricsResponse(lines: display.lines)
             translatedBlocks.removeAll()
             revision += 1
         }
@@ -168,7 +170,7 @@ final class PodcastPlaybackTranscript: ObservableObject {
             usingSpeech = true
         }
         guard !Task.isCancelled, generation == request else { return }
-        let fetched = await podcasts.fetchTranscript(for: episode, playingPreview: previewURL, onText: { text in
+        let fetched = await podcasts.fetchTranscript(for: episode, playingPreview: previewURL, refresh: force, onText: { text in
             guard !Task.isCancelled, self.generation == request else { return }
             self.paragraphs = text
         }) { partial in
@@ -185,7 +187,7 @@ final class PodcastPlaybackTranscript: ObservableObject {
             }
             if !fetched.paragraphs.isEmpty { paragraphs = fetched.paragraphs }
             if usingSpeech && !cues.isEmpty && needsSpokenText { paragraphs = [] }
-            failure = fetched.failure
+            failure = (cues.isEmpty && paragraphs.isEmpty) ? fetched.failure : nil
         } else {
             receive(fetched.cues, for: episode, preview: previewURL != nil)
         }
@@ -248,6 +250,9 @@ struct PodcastPlaybackDetails: View {
     @ObservedObject var transcript: PodcastPlaybackTranscript
     let caption: String
     let cardColor: Color
+    let accent: Color
+    let settings: AppSettings
+    let readPosition: () -> Double
     let onSave: () -> Void
     let onTranscript: () -> Void
     let onShow: (SpotifyPodcastShow) -> Void
@@ -382,14 +387,26 @@ struct PodcastPlaybackDetails: View {
         PodcastDetailCard(cardColor: cardColor, title: "Đọc theo") {
             Button(action: onTranscript) {
                 HStack(alignment: .top, spacing: 12) {
-                    if !caption.isEmpty {
-                        Text(caption).font(.body.weight(.semibold)).lineLimit(3)
-                    } else if !transcript.cues.isEmpty {
-                        Text(transcript.cues.prefix(2).map(\.text).joined(separator: "\n"))
-                            .font(.body.weight(.semibold)).lineLimit(3)
-                    } else {
-                        Text("Mở lời podcast")
-                            .font(.subheadline).foregroundStyle(.secondary)
+                    TimelineView(.periodic(from: .now, by: 0.12)) { _ in
+                        let position = readPosition()
+                        let ms = PodcastTranscriptDisplay.milliseconds(position: position, sectionOffset: transcript.alignment.offset(at: position))
+                            + Int64(transcript.alignment.manualMs)
+                        if let index = transcript.display.activeIndex(at: ms) {
+                            PodcastReadAlongLine(line: transcript.lyrics.lines[index], positionMs: ms,
+                                                 accent: accent, settings: settings)
+                                .accessibilityElement(children: .ignore)
+                                .accessibilityLabel(transcript.lyrics.lines[index].text)
+                        } else if !caption.isEmpty {
+                            Text(caption).font(.body.weight(.semibold)).lineLimit(3)
+                        } else if let paragraph = transcript.paragraphs.first, transcript.display.lines.isEmpty {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text("Văn bản không có mốc thời gian").font(.caption).foregroundStyle(.secondary)
+                                Text(paragraph).lineLimit(3)
+                            }
+                        } else {
+                            Text(transcript.display.lines.isEmpty ? "Mở lời podcast" : "Chưa có lời tại vị trí này")
+                                .font(.subheadline).foregroundStyle(.secondary)
+                        }
                     }
                     Spacer(minLength: 0)
                     Image(systemName: "arrow.up.left.and.arrow.down.right").font(.subheadline)
@@ -426,10 +443,12 @@ struct PodcastTranscriptPage: View {
     @ObservedObject var store: PlayerStore
     let accent: Color
     let caption: String
+    let followsPlayback: Bool
     let position: Double
     let seek: (Double) -> Void
     var previewURL: URL? = nil
     let loadOnSelection: Bool
+    @State private var preferPlain = false
     private struct TranslationRequest: Equatable {
         let revision: Int
         let block: Int
@@ -437,7 +456,9 @@ struct PodcastTranscriptPage: View {
 
     var body: some View {
         let settings = store.settings
-        let positionMs = position.isFinite ? Int64((position + state.alignment.offset(at: position)) * 1000) : 0
+        let positionMs = PodcastTranscriptDisplay.milliseconds(position: position, sectionOffset: state.alignment.offset(at: position))
+        let mode = state.display.mode(hasParagraphs: !state.paragraphs.isEmpty, hasCaption: !caption.isEmpty,
+                                      preferPlain: preferPlain)
         let textScale = CGFloat(settings.lyricsTextScale)
         let alignment: Alignment = settings.lyricsCentered ? .center : .leading
         let textAlign: TextAlignment = settings.lyricsCentered ? .center : .leading
@@ -449,6 +470,10 @@ struct PodcastTranscriptPage: View {
                     .foregroundColor(.white.opacity(0.88))
                     .lineLimit(1)
                 Spacer()
+                if !state.display.lines.isEmpty && !state.paragraphs.isEmpty {
+                    Button(preferPlain ? "Đọc theo" : "Toàn văn") { preferPlain.toggle() }
+                        .font(.caption.weight(.semibold)).frame(minHeight: 44)
+                }
                 if state.loading {
                     HStack(spacing: 6) {
                         ProgressView().tint(accent).scaleEffect(0.75)
@@ -474,20 +499,20 @@ struct PodcastTranscriptPage: View {
             .padding(.top, 8)
             .padding(.bottom, 4)
 
-            if !state.lyrics.lines.isEmpty && state.paragraphs.isEmpty {
-                let effective = max(0, positionMs + Int64(state.alignment.manualMs))
-                let block = (state.lyrics.activeLineIndex(at: effective) ?? 0) / 6
+            if mode == .timed {
+                let index = state.display.activeIndex(at: positionMs + Int64(state.alignment.manualMs))
+                let block = (index ?? 0) / 6
                 let request = settings.lyricsTranslateLang == "vi" && !state.loading
                     ? TranslationRequest(revision: state.revision, block: block) : nil
                 KaraokeLyricsView(store: store, transcript: .init(
                     lyrics: state.lyrics, positionMs: positionMs, accent: accent,
                     seek: { seek(state.alignment.seekTime(for: $0, from: position)) },
-                    offsetMs: state.alignment.manualMs, adjustOffset: state.adjustOffset
-                ))
+                    offsetMs: state.alignment.manualMs, adjustOffset: state.adjustOffset, activeIndex: index
+                ), followsPlayback: followsPlayback)
                 .task(id: request) {
                     if let request { await state.translate(block: request.block, using: store.lyricsEngine) }
                 }
-            } else if !state.paragraphs.isEmpty {
+            } else if mode == .paragraphs {
                 ScrollView {
                     LazyVStack(alignment: alignment.horizontal, spacing: 18) {
                         ForEach(state.paragraphs.indices, id: \.self) { index in
@@ -500,7 +525,7 @@ struct PodcastTranscriptPage: View {
                     .padding(24)
                 }
                 .id(episode.id)
-            } else if !caption.isEmpty {
+            } else if mode == .liveCaption {
                 ScrollView(showsIndicators: false) {
                     Text(caption)
                         .font(.system(size: 20 * textScale, weight: settings.lyricsBold ? .semibold : .regular))
@@ -544,7 +569,18 @@ struct PodcastTranscriptPage: View {
                     .padding(.horizontal, 24)
                 }
             }
+            if mode != .timed {
+                if mode == .paragraphs {
+                    Text("Văn bản không có mốc thời gian. Hiệu ứng áp dụng cho lời đồng bộ.")
+                        .font(.caption).foregroundStyle(.secondary)
+                        .padding(.horizontal, 16)
+                }
+                LyricsControlStrip(store: store, accent: accent, offset: state.alignment.manualMs,
+                                   offsetLimit: 120000, timedControlsEnabled: false, adjustOffset: { _ in })
+                    .padding(.horizontal, 16).padding(.vertical, 8)
+            }
         }
+        .onChange(of: episode.id) { _ in preferPlain = false }
         .task(id: loadOnSelection ? episode.id : nil) {
             guard loadOnSelection else { return }
             await state.load(for: episode, podcasts: podcasts, previewURL: previewURL)

@@ -149,6 +149,26 @@ final class SpotifyPlaylistLoadingTests: XCTestCase {
         }
     }
 
+    func testIndependentSpotifyRequestBudgets() async {
+        let busy: [SpotifyRequestCooldown.Intent: Int] = [.browse: 1, .search: 1]
+        XCTAssertFalse(SpotifyRequestCooldown.hasCapacity(for: .browse, active: busy))
+        XCTAssertTrue(SpotifyRequestCooldown.hasCapacity(for: .background, active: busy))
+        XCTAssertFalse(SpotifyRequestCooldown.hasCapacity(for: .suggestion, active: [.background: 1]))
+        XCTAssertTrue(SpotifyRequestCooldown.hasCapacity(for: .playback, active: [.suggestion: 1, .browse: 1]))
+    }
+
+    func testEpisodeRecoveryHonorsQuotaAndLongestHostDelay() async {
+        let gate = SpotifyRequestCooldown()
+        let now = Date(timeIntervalSince1970: 2000)
+        _ = await gate.limited(host: "a", retryAfter: "15", now: now)
+        _ = await gate.limited(host: "b", retryAfter: "25", now: now)
+        let deadline = await gate.retryDate(for: ["a", "b"], now: now)
+        XCTAssertEqual(deadline, now.addingTimeInterval(25))
+        _ = await gate.limited(host: "a", retryAfter: "30", now: now, quota: true)
+        let blocked = await gate.retryDate(for: ["a", "b"], now: now)
+        XCTAssertNil(blocked)
+    }
+
     func testRetryAfterBlocksRepeatRequestsUntilDeadline() async throws {
         let cooldown = SpotifyRequestCooldown()
         let now = Date(timeIntervalSince1970: 1_000)
@@ -161,7 +181,7 @@ final class SpotifyPlaylistLoadingTests: XCTestCase {
             XCTFail("A request was allowed before the Retry-After deadline")
         } catch let error as NSError {
             XCTAssertEqual(error.code, 429)
-            XCTAssertTrue(error.localizedDescription.contains("1 giây"))
+            XCTAssertFalse(error.localizedDescription.contains("giây"))
         }
         try await cooldown.check(host: "another-host.example", now: now)
         try await cooldown.check(host: host, now: now.addingTimeInterval(75))

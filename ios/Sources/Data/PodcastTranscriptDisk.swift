@@ -1,7 +1,7 @@
 import Foundation
 
 enum TranscriptFailure: Int {
-    case invalid = 1, temporary, restricted, offline
+    case invalid = 1, temporary, restricted, authentication, limited, quota, offline
 
     init?(_ error: Error) {
         let ns = error as NSError
@@ -17,7 +17,9 @@ enum TranscriptFailure: Int {
         } else {
             switch ns.code {
             case 404, 410: return nil
-            case 401, 403: self = .restricted
+            case 401: self = .authentication
+            case 403: self = .restricted
+            case 429: self = ns.userInfo["quota"] as? Bool == true ? .quota : .limited
             case 408, 500...599: self = .temporary
             default: self = .invalid
             }
@@ -27,6 +29,8 @@ enum TranscriptFailure: Int {
     var message: String {
         switch self {
         case .offline: return "Mất kết nối mạng. Ứng dụng sẽ thử lại khi có mạng."
+        case .authentication: return "Chưa thể xác thực để tải lời podcast."
+        case .limited, .quota: return "Lời podcast tạm thời không khả dụng."
         case .restricted: return "Không thể truy cập lời của tập này."
         case .temporary: return "Tạm thời không kết nối được đến máy chủ. Hãy thử lại."
         case .invalid: return "Không đọc được dữ liệu lời podcast. Hãy thử lại."

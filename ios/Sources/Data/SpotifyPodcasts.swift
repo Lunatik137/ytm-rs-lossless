@@ -211,8 +211,10 @@ struct PodcastPlaybackProgress: Equatable {
     let buffering: Bool
 
     func estimatedPosition(after elapsed: TimeInterval) -> Double {
-        let delta = paused || buffering ? 0 : min(max(elapsed, 0), 1.25)
-        return min(Double(durationMs) / 1_000, Double(positionMs) / 1_000 + delta)
+        let delta = paused || buffering || !elapsed.isFinite ? 0 : min(max(elapsed, 0), 1.25)
+        let position = Double(max(0, positionMs)) / 1_000 + delta
+        // An embed can report a valid playhead before it reports a duration.
+        return durationMs > 0 ? min(Double(durationMs) / 1_000, position) : position
     }
 
     var canStartAutomaticPiP: Bool { !paused && !buffering && durationMs > positionMs }
@@ -264,13 +266,15 @@ struct SpotifyPodcastListeningEntry: Codable, Identifiable {
     }
 }
 
-struct SpotifyPodcastPage<Item> {
-    let items: [Item]
-    let nextOffset: Int?
-}
+extension SpotifyPodcastPage where Item == SpotifyPodcastEpisode {
+    static func localItems(showID: String, sources: [[Item]]) -> [Item] {
+        var seen = Set<String>()
+        return Array(sources.joined().filter {
+            $0.show?.id == showID && SpotifyPodcastPayload.id($0.id, type: "episode") != nil && seen.insert($0.id).inserted
+        }.sorted { $0.releaseDate > $1.releaseDate }.prefix(20))
+    }
 
-extension SpotifyPodcastPage: Codable where Item: Codable {}
-extension SpotifyPodcastPage: Sendable where Item: Sendable {}
+}
 
 enum SpotifyPodcastPayload {
     static func id(_ raw: String?, type: String) -> String? {

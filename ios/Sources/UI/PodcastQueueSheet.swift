@@ -25,6 +25,8 @@ struct PodcastQueueContent: View {
     let onSelect: (SpotifyPodcastEpisode) -> Void
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var pageRequest = 0
+    @State private var retriedOffset: Int?
     @State private var lift: QueueLift?
     @State private var savingEpisode: SpotifyPodcastEpisode?
     private let stride: CGFloat = 68
@@ -59,12 +61,17 @@ struct PodcastQueueContent: View {
                 LazyVStack(spacing: 0) {
                     ForEach(Array(podcasts.playbackQueue.upcoming.enumerated()), id: \.element.id) { index, episode in
                         row(episode, index: index)
+                            .task {
+                                guard !podcasts.playbackQueueFailed, lift == nil,
+                                      index == podcasts.playbackQueue.upcoming.count - 4 else { return }
+                                pageRequest += 1
+                            }
                     }
                     if podcasts.loadingPlaybackQueue {
                         ProgressView().padding(12)
                     } else if podcasts.playbackQueueOffset != nil {
                         Button(podcasts.playbackQueueFailed ? "Thử tải lại" : "Xem thêm tập") {
-                            Task { await podcasts.loadPlaybackQueue() }
+                            pageRequest += 1
                         }
                         .font(.subheadline.bold())
                         .frame(minHeight: 44)
@@ -77,6 +84,19 @@ struct PodcastQueueContent: View {
                 .padding(.bottom, 12)
             }
             .scrollDisabled(lift != nil)
+            .task(id: pageRequest) {
+                if pageRequest > 0 { await podcasts.loadPlaybackQueue() }
+            }
+            .task(id: podcasts.playbackQueueFailed) {
+                guard podcasts.playbackQueueFailed, let offset = podcasts.playbackQueueOffset,
+                      retriedOffset != offset, await SpotifyRequestCooldown.shared.waitForEpisodeRetry(),
+                      podcasts.playbackQueueOffset == offset else { return }
+                retriedOffset = offset
+                pageRequest += 1
+            }
+            .onReceive(podcasts.transcriptReconnected) { _ in
+                if podcasts.playbackQueueFailed { pageRequest += 1 }
+            }
         }
         .buttonStyle(.plain)
         .sheet(item: $savingEpisode) { episode in
@@ -127,7 +147,7 @@ struct PodcastQueueContent: View {
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 4) {
                 Text(episode.title).font(.subheadline.weight(current ? .bold : .medium)).lineLimit(1)
-                    .foregroundStyle(current ? palette.accent : .white)
+                    .foregroundStyle(.white)
                 Text(episode.show?.title ?? "Podcast").font(.caption).foregroundStyle(.secondary).lineLimit(1)
             }
             Spacer(minLength: 0)

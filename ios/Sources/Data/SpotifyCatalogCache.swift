@@ -58,7 +58,13 @@ actor SpotifyCatalogCache {
         }
     }
 
+    private func validKey(_ key: String) -> Bool {
+        !key.isEmpty && key != "." && key != ".." && key.utf8.count <= 255
+            && !key.contains("/") && !key.contains("\\") && !key.utf8.contains(0)
+    }
+
     func read<T: Decodable>(_ type: T.Type, group: Group, key: String, age: TimeInterval, now: Date = .now) -> T? {
+        guard validKey(key), age >= 0 else { return nil }
         let url = directory.appendingPathComponent(group.rawValue).appendingPathComponent(key)
         let entry: Entry
         if let cached = memory[group]?[key] {
@@ -86,7 +92,7 @@ actor SpotifyCatalogCache {
     }
 
     func write<T: Encodable>(_ value: T, group: Group, key: String, revision: Int) {
-        guard revision == self.revision(group), let data = try? JSONEncoder().encode(value),
+        guard validKey(key), revision == self.revision(group), let data = try? JSONEncoder().encode(value),
               !data.isEmpty, data.count <= diskLimit else { return }
         let folder = directory.appendingPathComponent(group.rawValue)
         let url = folder.appendingPathComponent(key)
@@ -102,10 +108,18 @@ actor SpotifyCatalogCache {
             var entries: [(URL, Int, Date)] = []
             for file in urls where file.lastPathComponent != key {
                 let info = try file.resourceValues(forKeys: keys)
-                entries.append((file, info.fileSize ?? 0, info.contentAccessDate ?? .distantPast))
+                let lastRead = max(info.contentAccessDate ?? .distantPast,
+                                   memory[group]?[file.lastPathComponent]?.accessed ?? .distantPast)
+                entries.append((file, info.fileSize ?? 0, lastRead))
             }
-            for (index, item) in entries.sorted(by: { $0.2 > $1.2 }).enumerated() {
-                if total + item.1 > diskLimit || index >= 255 {
+            // Once a recent entry no longer fits, evict it and every older
+            // one instead of keeping a smaller, less recently used item.
+            var evictRemaining = false
+            for (index, item) in entries.sorted(by: {
+                $0.2 == $1.2 ? $0.0.lastPathComponent < $1.0.lastPathComponent : $0.2 > $1.2
+            }).enumerated() {
+                if evictRemaining || total + item.1 > diskLimit || index >= 255 {
+                    evictRemaining = true
                     try? files.removeItem(at: item.0)
                 } else {
                     total += item.1

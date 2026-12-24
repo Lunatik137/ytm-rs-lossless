@@ -24,7 +24,7 @@ private struct PodcastEpisodePlayback: View {
     @Environment(\.scenePhase) private var scenePhase
     @StateObject private var controls = PodcastEmbedControls()
     @State private var muted = false
-    @State private var reportedAt = Date.now
+    @State private var reportedAt = ProcessInfo.processInfo.systemUptime
     @State private var liveProgress: PodcastPlaybackProgress?
     private var progress: PodcastPlaybackProgress? {
         if let saved = store.pendingPodcastResume {
@@ -70,7 +70,7 @@ private struct PodcastEpisodePlayback: View {
             enterPiP: { controls.requestPictureInPicture(manual: true) },
             transcriptControls: controls,
             transcriptPosition: {
-                progress?.estimatedPosition(after: controls.intermission ? 0 : Date.now.timeIntervalSince(reportedAt)) ?? 0
+                progress?.estimatedPosition(after: controls.intermission ? 0 : ProcessInfo.processInfo.systemUptime - reportedAt) ?? 0
             },
             playback: {
                 PodcastPlaybackSnapshot(position: Double(progress?.positionMs ?? 0) / 1_000,
@@ -101,7 +101,7 @@ private struct PodcastEpisodePlayback: View {
                             controls.setPlaying(true)
                         }
                         let previous = liveProgress
-                        reportedAt = .now
+                        reportedAt = ProcessInfo.processInfo.systemUptime
                         liveProgress = update
                         store.updatePodcastTime(episode, position: Double(update.positionMs) / 1_000,
                                                 duration: Double(update.durationMs) / 1_000,
@@ -305,7 +305,7 @@ struct PodcastPlaybackLayout<Media: View, Transport: View>: View {
                 if !videoFullscreen && !minimized {
                     header.padding(.horizontal, 16).padding(.vertical, 6)
                         .contentShape(Rectangle())
-                        .simultaneousGesture(dismissSwipe(allowed: true))
+                        .simultaneousGesture(headerDismissSwipe)
                 }
                 HStack(spacing: 0) {
                     pages(fullSize: bounds.size)
@@ -336,9 +336,6 @@ struct PodcastPlaybackLayout<Media: View, Transport: View>: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .modifier(pageSwipe(width: bounds.size.width))
-            .modifier(PlayerMinimizeSwipe(enabled: !minimized && !videoFullscreen && selectedTab == .player) {
-                store.podcastMinimized = true
-            })
             .onPreferenceChange(PodcastSwipeExclusions.self) {
                 exclusions.frames = $0
             }
@@ -430,8 +427,10 @@ struct PodcastPlaybackLayout<Media: View, Transport: View>: View {
         .preferredColorScheme(.dark)
         .tint(.white)
         .buttonStyle(.plain)
-        .task {
-            if store.spotifyPodcasts.playbackQueueOffset == 0 { await store.spotifyPodcasts.loadPlaybackQueue() }
+        .task(id: episode.id) {
+            if store.spotifyPodcasts.playbackQueueOffset == 0 {
+                await store.spotifyPodcasts.loadPlaybackQueue()
+            }
         }
         .fullScreenCover(item: $relatedShorts, onDismiss: finishShorts) { selection in
             SpotifyPodcastShorts(store: store, selection: selection) { destination in
@@ -490,7 +489,7 @@ struct PodcastPlaybackLayout<Media: View, Transport: View>: View {
                         TimelineView(.animation(minimumInterval: 0.08, paused: selectedTab != .transcript)) { _ in
                             PodcastTranscriptPage(
                                 episode: episode, podcasts: store.spotifyPodcasts, state: transcript,
-                                store: store, accent: palette.accent, caption: caption,
+                                store: store, accent: palette.accent, caption: caption, followsPlayback: selectedTab == .transcript,
                                 position: transcriptPosition?() ?? playback().position,
                                 seek: seek, previewURL: transcriptPreview, loadOnSelection: selectedTab == .transcript && (!hasEmbeddedPlayer || transcriptPreview != nil)
                             )
@@ -545,13 +544,14 @@ struct PodcastPlaybackLayout<Media: View, Transport: View>: View {
         }
     }
 
-    private func dismissSwipe(allowed: Bool) -> some Gesture {
+    // Only the fixed header owns vertical dismissal. Both directions in the page belong to its ScrollView.
+    private var headerDismissSwipe: some Gesture {
         DragGesture(minimumDistance: 10, coordinateSpace: .global)
             .updating($dismissActive) { _, active, _ in active = true }
             .onChanged { value in
                 guard !minimized, !videoFullscreen else { return }
                 let direction = PlayerSurfaceSwipe.podcastDirection(locked: swipeMode, translation: value.translation,
-                                                                    atTop: allowed)
+                                                                    atTop: true)
                 if direction != swipeMode { swipeMode = direction }
                 if direction == .dismiss && !reduceMotion {
                     dismissMotion.track(max(0, value.translation.height))
@@ -578,7 +578,6 @@ struct PodcastPlaybackLayout<Media: View, Transport: View>: View {
             ScrollView {
                 VStack(spacing: 0) {
                     playerMedia(fullSize: fullSize)
-                        .simultaneousGesture(dismissSwipe(allowed: playerAtTop))
                         .id("podcastPlayerTop")
                         .background {
                             GeometryReader { proxy in
@@ -597,7 +596,8 @@ struct PodcastPlaybackLayout<Media: View, Transport: View>: View {
                             actions
                             PodcastPlaybackDetails(
                                 podcasts: store.spotifyPodcasts, episode: episode, transcript: transcript,
-                                caption: caption, cardColor: cardColor,
+                                caption: caption, cardColor: cardColor, accent: palette.accent, settings: store.settings,
+                                readPosition: { transcriptPosition?() ?? playback().position },
                                 onSave: { choosingPlaylist = true }, onTranscript: { selectTab(.transcript) },
                                 onShow: { show in
                                     store.podcastMinimized = true
