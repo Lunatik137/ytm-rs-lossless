@@ -52,14 +52,24 @@ enum PodcastPreviewTranscription {
                                           start: Double, length: Double) async throws -> URL? {
         guard totalDuration > 0, start >= 0, length > 0 else { return nil }
         var probe = URLRequest(url: url, timeoutInterval: 8)
-        probe.setValue("bytes=0-0", forHTTPHeaderField: "Range")
-        let (_, probeResp) = try await URLSession.shared.data(for: probe)
+        probe.setValue("bytes=0-15", forHTTPHeaderField: "Range")
+        let (headData, probeResp) = try await URLSession.shared.data(for: probe)
         guard let http = probeResp as? HTTPURLResponse, http.statusCode == 206,
               let contentRange = http.value(forHTTPHeaderField: "Content-Range"),
               let totalStr = contentRange.split(separator: "/").last,
               let totalBytes = Int64(totalStr), totalBytes > 0 else { return nil }
-        let bytesPerSec = Double(totalBytes) / totalDuration
-        let startByte = max(Int64(0), Int64((start * bytesPerSec).rounded(.down)))
+        let audioOffset: Int64 = {
+            guard headData.count >= 10, headData.prefix(3) == Data("ID3".utf8) else { return 0 }
+            let size = (Int64(headData[6] & 0x7F) << 21)
+                | (Int64(headData[7] & 0x7F) << 14)
+                | (Int64(headData[8] & 0x7F) << 7)
+                | Int64(headData[9] & 0x7F)
+            let totalHeader = 10 + size
+            return totalHeader < totalBytes ? totalHeader : 0
+        }()
+        let audioBytes = max(Int64(1), totalBytes - audioOffset)
+        let bytesPerSec = Double(audioBytes) / totalDuration
+        let startByte = min(totalBytes - 1, audioOffset + max(Int64(0), Int64((start * bytesPerSec).rounded(.down))))
         let wantedBytes = min(Int64(2_400_000), max(Int64(65_536), Int64(((length + 1.5) * bytesPerSec).rounded(.up))))
         let endByte = min(totalBytes - 1, startByte + wantedBytes - 1)
         guard endByte > startByte else { return nil }
