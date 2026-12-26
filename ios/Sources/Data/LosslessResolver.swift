@@ -283,17 +283,36 @@ final class LosslessResolver {
         let query = LosslessMatching.buildQueries(track).first ?? track.title
         let res = try await ytm.search(query)
         let expectedMs = Int64(track.effectiveDurationSec) * 1000
-        let best = res.tracks.filter { candidate in
+        let eligible = res.tracks.filter { candidate in
             let ms = Int64(candidate.effectiveDurationSec) * 1000
-            return !PlaybackDuration.isInflated(ms, relativeTo: expectedMs)
-        }.max { a, b in
-            LosslessMatching.scoreMatch(target: track, candTitle: a.title, candArtist: a.artist, candDurSec: a.effectiveDurationSec)
-                < LosslessMatching.scoreMatch(target: track, candTitle: b.title, candArtist: b.artist, candDurSec: b.effectiveDurationSec)
+            if expectedMs > 0 && ms > 0 {
+                if PlaybackDuration.isInflated(ms, relativeTo: expectedMs) { return false }
+                if abs(ms - expectedMs) > 20_000 { return false }
+            }
+            return true
         }
-        guard let found = best else {
-            throw NSError(domain: "LosslessResolver", code: -5, userInfo: [NSLocalizedDescriptionKey: "Không tìm thấy trên YouTube Music: '\(track.title)'"])
+        let scored = eligible.map { candidate in
+            (candidate, LosslessMatching.scoreMatch(
+                target: track,
+                candTitle: candidate.title,
+                candArtist: candidate.artist,
+                candDurSec: candidate.effectiveDurationSec
+            ))
         }
-        return found.id
+        if let strict = scored.filter({ $0.1 >= 0.75 }).max(by: { $0.1 < $1.1 }) {
+            return strict.0.id
+        }
+        // Fallback for YouTube uploads whose channel name differs from the credited artist:
+        // still require an exact normalized title match and close duration.
+        let primaryArtist = LosslessMatching.norm(LosslessMatching.firstArtist(track.artist))
+        let expectedTitle = LosslessMatching.recordingTitle(track.title, primaryArtist: primaryArtist)
+        if let titleOnly = eligible.first(where: { cand in
+            let candTitle = LosslessMatching.recordingTitle(cand.title, primaryArtist: primaryArtist)
+            return !expectedTitle.isEmpty && candTitle == expectedTitle
+        }) {
+            return titleOnly.id
+        }
+        throw NSError(domain: "LosslessResolver", code: -5, userInfo: [NSLocalizedDescriptionKey: "Không tìm thấy bản ghi khớp trên YouTube Music: '\(track.title)'"])
     }
 
     // MARK: - Providers
@@ -338,7 +357,7 @@ final class LosslessResolver {
                 let dur = LosslessMatching.normalizeDurationSec(JsonSafe.int(obj["duration"]) ?? 0)
                 let candIsrc = JsonSafe.string(obj["isrc"])
                 let sc = LosslessMatching.scoreMatch(target: track, candTitle: fullTitle, candArtist: artist, candDurSec: dur, candIsrc: candIsrc)
-                if sc >= 0.56 {
+                if sc >= 0.75 {
                     let catBits = JsonSafe.int(obj["maximum_bit_depth"]) ?? 16
                     let catRateKhz = JsonSafe.double(obj["maximum_sampling_rate"]) ?? 44.1
                     let catRateHz = catRateKhz < 1000.0 ? Int(catRateKhz * 1000.0) : Int(catRateKhz)
@@ -419,15 +438,18 @@ final class LosslessResolver {
                         ?? ""
                     guard !id.isEmpty, seenIds.insert(id).inserted else { continue }
                     let title = JsonSafe.string(obj["title"]) ?? ""
+                    let artistsJoined = JsonSafe.dictArray(obj["artists"])
+                        .compactMap { JsonSafe.string($0["name"]) }
+                        .joined(separator: ", ")
                     let artist = JsonSafe.string(obj["artist"])
-                        ?? JsonSafe.dictArray(obj["artists"]).first.flatMap { JsonSafe.string($0["name"]) }
+                        ?? (!artistsJoined.isEmpty ? artistsJoined : nil)
                         ?? (JsonSafe.array(obj["artistNames"])?.compactMap { JsonSafe.string($0) }.joined(separator: ", "))
                         ?? JsonSafe.string(obj["artistName"])
                         ?? ""
                     let dur = LosslessMatching.normalizeDurationSec(JsonSafe.int(obj["duration"]) ?? JsonSafe.int(obj["duration_sec"]) ?? 0)
                     let candIsrc = JsonSafe.string(obj["isrc"])
                     let sc = LosslessMatching.scoreMatch(target: track, candTitle: title, candArtist: artist, candDurSec: dur, candIsrc: candIsrc)
-                    if sc >= 0.54 { rankedAll.append((id, sc, dur)) }
+                    if sc >= 0.75 { rankedAll.append((id, sc, dur)) }
                 }
                 if rankedAll.contains(where: { $0.1 >= 0.90 }) { break }
             }
@@ -563,7 +585,7 @@ final class LosslessResolver {
                 let artists = artistList.compactMap { JsonSafe.string($0["name"]) }.joined(separator: ", ")
                 let durSec = LosslessMatching.normalizeDurationSec(JsonSafe.int(obj["dt"]) ?? JsonSafe.int(obj["duration"]) ?? 0)
                 let sc = LosslessMatching.scoreMatch(target: track, candTitle: title, candArtist: artists, candDurSec: durSec)
-                if sc >= 0.56 { rankedAll.append((id, sc, durSec)) }
+                if sc >= 0.75 { rankedAll.append((id, sc, durSec)) }
             }
             if rankedAll.contains(where: { $0.1 >= 0.88 }) { break }
         }
@@ -585,7 +607,7 @@ final class LosslessResolver {
                     let title = JsonSafe.string(obj["name"]) ?? ""
                     let artists = (JsonSafe.array(obj["artist"])?.compactMap { JsonSafe.string($0) }.joined(separator: ", ")) ?? ""
                     let sc = LosslessMatching.scoreMatch(target: track, candTitle: title, candArtist: artists, candDurSec: 0)
-                    if sc >= 0.56 { rankedAll.append((id, sc, 0)) }
+                    if sc >= 0.75 { rankedAll.append((id, sc, 0)) }
                 }
                 if rankedAll.contains(where: { $0.1 >= 0.88 }) { break }
             }
@@ -708,7 +730,7 @@ final class LosslessResolver {
             let singers = JsonSafe.dictArray(obj["singer"]).compactMap { JsonSafe.string($0["name"]) }.joined(separator: ", ")
             let durSec = LosslessMatching.normalizeDurationSec(JsonSafe.int(obj["interval"]) ?? 0)
             let sc = LosslessMatching.scoreMatch(target: track, candTitle: fullTitle, candArtist: singers, candDurSec: durSec)
-            if sc >= 0.56 && (best == nil || sc > best!.3) {
+            if sc >= 0.75 && (best == nil || sc > best!.3) {
                 best = (mid, mediaMid, durSec, sc)
             }
         }
@@ -827,11 +849,7 @@ final class LosslessResolver {
                 let primaryList = JsonSafe.dictArray(JsonSafe.dict(more?["artistMap"])?["primary_artists"])
                     .compactMap { JsonSafe.string($0["name"]) }
                     .joined(separator: ", ")
-                let artist = !primaryList.isEmpty ? primaryList : (
-                    JsonSafe.string(obj["primary_artists"])
-                        ?? JsonSafe.string(obj["subtitle"])?.components(separatedBy: " - ").first
-                        ?? ""
-                )
+                let artist = !primaryList.isEmpty ? primaryList : (JsonSafe.string(obj["primary_artists"]) ?? "")
                 let durSec = LosslessMatching.normalizeDurationSec(
                     JsonSafe.int(more?["duration"]) ?? JsonSafe.int(obj["duration"]) ?? 0
                 )
@@ -839,7 +857,7 @@ final class LosslessResolver {
                     || (JsonSafe.bool(more?["320kbps"]) == true)
                     || (JsonSafe.string(obj["320kbps"])?.lowercased() == "true")
                 let sc = LosslessMatching.scoreMatch(target: track, candTitle: title, candArtist: artist, candDurSec: durSec)
-                if sc >= 0.62 && (best == nil || sc > best!.3) {
+                if sc >= 0.75 && (best == nil || sc > best!.3) {
                     best = (encUrl, is320, durSec, sc)
                 }
             }
@@ -892,7 +910,7 @@ final class LosslessResolver {
             let title = JsonSafe.string(obj["name"]) ?? ""
             let artists = (JsonSafe.array(obj["artist"])?.compactMap { JsonSafe.string($0) }.joined(separator: ", ")) ?? ""
             let sc = LosslessMatching.scoreMatch(target: track, candTitle: title, candArtist: artists, candDurSec: 0)
-            return sc >= 0.62 ? (id, sc) : nil
+            return sc >= 0.75 ? (id, sc) : nil
         }.max { $0.1 < $1.1 }
 
         guard let bestId = best?.0,
@@ -1043,60 +1061,62 @@ enum LosslessMatching {
         candDurSec: Int,
         candIsrc: String? = nil
     ) -> Double {
-        if let tIsrc = target.isrc, !tIsrc.isEmpty,
-           let cIsrc = candIsrc, !cIsrc.isEmpty,
-           tIsrc.compare(cIsrc, options: .caseInsensitive) == .orderedSame {
-            return 1.0
-        }
-
-        let tTarget = norm(stripFeaturing(cleanTitle(target.title)))
-        let tCand = norm(stripFeaturing(cleanTitle(candTitle)))
-        guard !tTarget.isEmpty, !tCand.isEmpty else { return 0.0 }
-
-        let titleScore: Double
-        if tTarget == tCand {
-            titleScore = 1.0
-        } else if tCand.contains(tTarget) || tTarget.contains(tCand) {
-            titleScore = 0.88
-        } else {
-            let w1 = Set(tTarget.split(separator: " ").map(String.init).filter { !$0.isEmpty })
-            let w2 = Set(tCand.split(separator: " ").map(String.init).filter { !$0.isEmpty })
-            let inter = Double(w1.intersection(w2).count)
-            let union = Double(max(w1.union(w2).count, 1))
-            titleScore = (inter / union) * 0.82
-        }
-        if titleScore < 0.50 { return 0.0 }
-
-        var artistPoolRaw: [String] = []
-        if !target.artist.isEmpty { artistPoolRaw.append(target.artist) }
-        let feat = extractFeaturedArtist(target.title)
-        if !feat.isEmpty { artistPoolRaw.append(feat) }
-        let artistPool = artistPoolRaw.map { norm(firstArtist($0)) }.filter { !$0.isEmpty }
-
-        let aCand = norm(candArtist)
-        let artistScore: Double
-        if artistPool.isEmpty || aCand.isEmpty {
-            artistScore = 0.55
-        } else if artistPool.contains(where: { aCand.contains($0) || $0.contains(aCand) }) {
-            artistScore = 1.0
-        } else {
-            let cTokens = Set(aCand.split(separator: " ").map(String.init).filter { $0.count >= 2 })
-            let tTokens = Set(artistPool.flatMap { $0.split(separator: " ").map(String.init) }.filter { $0.count >= 2 })
-            artistScore = cTokens.intersection(tTokens).isEmpty ? 0.10 : 0.72
+        if let tIsrc = target.isrc?.trimmingCharacters(in: .whitespacesAndNewlines), !tIsrc.isEmpty,
+           let cIsrc = candIsrc?.trimmingCharacters(in: .whitespacesAndNewlines), !cIsrc.isEmpty {
+            return tIsrc.compare(cIsrc, options: .caseInsensitive) == .orderedSame ? 1.0 : 0.0
         }
 
         let targetDur = target.effectiveDurationSec
         let normCandDur = normalizeDurationSec(candDurSec)
-        var durPenalty = 0.0
-        if targetDur > 0 && normCandDur > 0 {
-            let diff = abs(targetDur - normCandDur)
-            if diff <= 3 { durPenalty = 0.0 }
-            else if diff <= 10 { durPenalty = 0.08 }
-            else if diff <= 16 { durPenalty = 0.25 }
-            else { durPenalty = 0.55 }
+        let durationDiff: Int? = (targetDur > 0 && normCandDur > 0) ? abs(targetDur - normCandDur) : nil
+        if let durationDiff, durationDiff > 10 {
+            return 0.0
         }
 
-        return min(max(titleScore * 0.65 + artistScore * 0.35 - durPenalty, 0.0), 1.0)
+        let primaryArtist = norm(firstArtist(target.artist))
+        let tTarget = recordingTitle(target.title, primaryArtist: primaryArtist)
+        let tCand = recordingTitle(candTitle, primaryArtist: primaryArtist)
+        guard !tTarget.isEmpty, tTarget == tCand else { return 0.0 }
+
+        guard !primaryArtist.isEmpty else { return 0.0 }
+        let primaryCompact = primaryArtist.replacingOccurrences(of: " ", with: "")
+        let candCredits = splitArtists(candArtist).map { norm(stripTopicSuffix($0)) }.filter { !$0.isEmpty }
+        let artistMatches = candCredits.contains { credit in
+            if credit == primaryArtist { return true }
+            let creditCompact = credit.replacingOccurrences(of: " ", with: "")
+            return primaryCompact.count >= 4 && creditCompact == primaryCompact
+        }
+        guard artistMatches else { return 0.0 }
+
+        switch durationDiff {
+        case nil: return 0.80
+        case 0...3: return 0.97
+        default: return 0.90
+        }
+    }
+
+    static func recordingTitle(_ raw: String, primaryArtist: String) -> String {
+        var cleaned = stripFeaturing(cleanTitle(raw))
+        if !primaryArtist.isEmpty, let dash = cleaned.range(of: " - ") {
+            let prefix = norm(String(cleaned[..<dash.lowerBound]))
+            if prefix == primaryArtist {
+                cleaned = String(cleaned[dash.upperBound...])
+            }
+        }
+        return norm(cleaned)
+    }
+
+    private static func stripTopicSuffix(_ raw: String) -> String {
+        replaceRegex(raw, pattern: #"\s+-\s+topic$"#, with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    static func splitArtists(_ raw: String) -> [String] {
+        let normalizedSeps = replaceRegex(raw, pattern: #"(?i)\s*(?:,|;|、|&|\bfeat\.?|\bft\.?|\bfeaturing\b|\bvà\b)\s*"#, with: "\n")
+        return normalizedSeps
+            .components(separatedBy: "\n")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
     }
 
     static func normalizeDurationSec(_ raw: Int) -> Int {
@@ -1128,7 +1148,7 @@ enum LosslessMatching {
         return firstArtist(inside)
     }
 
-    private static func firstArtist(_ a: String) -> String {
+    static func firstArtist(_ a: String) -> String {
         for sep in [",", "&", "feat.", "ft.", " và "] {
             if let r = a.range(of: sep, options: .caseInsensitive) {
                 return String(a[..<r.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)

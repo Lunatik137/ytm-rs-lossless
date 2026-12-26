@@ -486,7 +486,7 @@ struct PodcastPlaybackLayout<Media: View, Transport: View>: View {
                     }
                     .modifier(pagePosition(.next, width: bounds.size.width))
                     if selectedTab != .player {
-                        TimelineView(.animation(minimumInterval: 0.08, paused: selectedTab != .transcript)) { _ in
+                        TimelineView(.animation(minimumInterval: 0.05, paused: selectedTab != .transcript)) { _ in
                             PodcastTranscriptPage(
                                 episode: episode, podcasts: store.spotifyPodcasts, state: transcript,
                                 store: store, accent: palette.accent, caption: caption, followsPlayback: selectedTab == .transcript,

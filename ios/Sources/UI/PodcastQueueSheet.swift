@@ -84,6 +84,12 @@ struct PodcastQueueContent: View {
                 .padding(.bottom, 12)
             }
             .scrollDisabled(lift != nil)
+            .task(id: current.id) {
+                guard !podcasts.loadingPlaybackQueue,
+                      podcasts.playbackQueue.upcoming.isEmpty,
+                      podcasts.playbackQueueOffset != nil else { return }
+                await podcasts.loadPlaybackQueue()
+            }
             .task(id: pageRequest) {
                 if pageRequest > 0 { await podcasts.loadPlaybackQueue() }
             }

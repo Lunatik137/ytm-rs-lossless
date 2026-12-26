@@ -144,9 +144,10 @@ enum MySpoti {
     }
 
     static func resolve(_ track: TrackItem, losslessOnly: Bool) async throws -> ResolvedAudio? {
+        let artists = LosslessMatching.splitArtists(track.artist)
         let fields: Fields = [
             "id": .text(track.id), "title": .text(track.title), "artist": .text(track.artist),
-            "artists": .list(track.artist.isEmpty ? [] : [.text(track.artist)]),
+            "artists": .list(artists.map(Value.text)),
             "album": track.album.map(Value.text) ?? .null,
             "duration_ms": track.effectiveDurationSec > 0 ? .number(track.effectiveDurationSec * 1000) : .null,
             "isrc": track.isrc.map(Value.text) ?? .null, "explicit": .bool(track.explicit),
@@ -156,6 +157,10 @@ enum MySpoti {
             "track": .object(fields), "lossless_only": .bool(losslessOnly)
         ])
         guard let stream, let url = URL(string: stream.url) else { return nil }
+        let expectedMs = Int64(track.effectiveDurationSec) * 1000
+        if expectedMs > 0, let actualMs = stream.durationMs, actualMs > 0, abs(actualMs - expectedMs) > 12_000 {
+            return nil
+        }
         let headers = stream.headers.reduce(into: [String: String]()) { result, pair in
             guard pair.count == 2 else { return }
             result[pair[0]] = pair[1]

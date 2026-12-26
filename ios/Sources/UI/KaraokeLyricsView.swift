@@ -335,9 +335,7 @@ struct KaraokeLyricsView: View {
             let textAlign: TextAlignment = settings.lyricsCentered ? .center : .leading
 
             VStack(alignment: settings.lyricsCentered ? .center : .leading, spacing: 4) {
-                if transcript != nil && line.words.isEmpty && (isActive || isJustPast) {
-                    PodcastTimedLineText(line: line, active: isActive, accent: accent, settings: settings)
-                } else if isActive || isJustPast {
+                if isActive || isJustPast {
                     ActiveKaraokeWordsView(
                         line: line,
                         effectivePosMs: effectivePosMs,
@@ -515,12 +513,8 @@ struct PodcastReadAlongLine: View {
     let settings: AppSettings
 
     var body: some View {
-        if line.words.isEmpty {
-            PodcastTimedLineText(line: line, active: true, accent: accent, settings: settings)
-        } else {
-            ActiveKaraokeWordsView(line: line, effectivePosMs: positionMs, isActive: true,
-                                   isWordSynced: true, accent: accent, settings: settings)
-        }
+        ActiveKaraokeWordsView(line: line, effectivePosMs: positionMs, isActive: true,
+                               isWordSynced: !line.words.isEmpty, accent: accent, settings: settings)
     }
 }
 
