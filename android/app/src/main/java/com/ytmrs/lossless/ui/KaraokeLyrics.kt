@@ -310,22 +310,27 @@ fun KaraokeLyricsView(
                             } else {
                                 val isActive = idx == activeIdx
                                 val isPrevLine = idx == activeIdx - 1
-                                val dist = if (activeIdx < 0) idx else abs(idx - activeIdx)
+                                val effNow = currentEffectivePosMs()
+                                val isJustPast = activeIdx > idx && (effNow - line.endMs) in 0L..500L
+                                val focusIdx = if (activeIdx >= 0) activeIdx else 0
+                                val dist = abs(idx - focusIdx)
 
-                                // PC soften_neighbors distance ladder (clear when user scrolls manually)
+                                // Continuous deep-blur & opacity ladder matching iOS KaraokeLyricsView across gaps
                                 val targetAlpha = when {
                                     isActive -> 1f
+                                    isJustPast -> 0.65f
                                     userScrolledAway -> 0.80f
-                                    !settings.lyricsDimDistant -> 0.60f
-                                    dist == 1 -> 0.62f
-                                    dist == 2 -> 0.40f
+                                    !settings.lyricsDimDistant -> 0.78f
+                                    dist == 0 -> 0.78f
+                                    dist == 1 -> 0.72f
+                                    dist == 2 -> 0.56f
+                                    dist == 3 -> 0.42f
+                                    dist == 4 -> 0.30f
                                     else -> 0.22f
                                 }
-                                // Keep active & adjacent line crisp without per-frame RenderEffect blur thrashing
                                 val staticBlurDp = when {
-                                    isActive || userScrolledAway || !settings.lyricsBlurDistant || dist <= 1 -> 0f
-                                    dist == 2 -> 1.5f
-                                    else -> 2.4f
+                                    isActive || isJustPast || userScrolledAway || !settings.lyricsBlurDistant || dist <= 1 -> 0f
+                                    else -> ((dist - 1) * 0.9f).coerceAtMost(3.2f)
                                 }
 
                                 val lineEase = remember { CubicBezierEasing(0.22f, 1f, 0.36f, 1f) }

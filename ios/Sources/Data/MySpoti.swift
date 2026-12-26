@@ -110,6 +110,7 @@ enum MySpoti {
     }
 
     private struct Stream: Decodable, Sendable {
+        let id: String?
         let url: String
         let name: String
         let codec: String
@@ -132,6 +133,20 @@ enum MySpoti {
         return snapshot
     }
 
+    static func nctStatus() async throws -> Bool {
+        let connected: Bool? = try await execute("nct_status", [:])
+        return connected == true
+    }
+
+    static func nctLogin(account: String, password: String) async throws -> Bool {
+        let connected: Bool? = try await execute("nct_login", ["account": .text(account), "password": .text(password)])
+        return connected == true
+    }
+
+    static func nctLogout() async throws {
+        let _: Bool? = try await execute("nct_logout", [:])
+    }
+
     static func pendingAuth() async throws -> Challenge? {
         try await execute("auth_pending", [:])
     }
@@ -143,7 +158,7 @@ enum MySpoti {
         ])
     }
 
-    static func resolve(_ track: TrackItem, losslessOnly: Bool) async throws -> ResolvedAudio? {
+    static func resolve(_ track: TrackItem, losslessOnly: Bool, provider: AudioSourceId? = nil) async throws -> ResolvedAudio? {
         let artists = LosslessMatching.splitArtists(track.artist)
         let fields: Fields = [
             "id": .text(track.id), "title": .text(track.title), "artist": .text(track.artist),
@@ -154,7 +169,8 @@ enum MySpoti {
             "ahead": .bool(false), "again": .bool(false), "test": .bool(false)
         ]
         let stream: Stream? = try await execute("resolve", [
-            "track": .object(fields), "lossless_only": .bool(losslessOnly)
+            "track": .object(fields), "lossless_only": .bool(losslessOnly),
+            "extension_id": provider.map { .text($0.rawValue) } ?? .null
         ])
         guard let stream, let url = URL(string: stream.url) else { return nil }
         let expectedMs = Int64(track.effectiveDurationSec) * 1000
@@ -168,7 +184,7 @@ enum MySpoti {
         return ResolvedAudio(
             url: stream.url, codec: stream.codec.uppercased(), lossless: stream.lossless,
             bitDepth: stream.bitDepth, sampleRate: stream.sampleRate, bitrateKbps: stream.bitrateKbps,
-            sourceLabel: stream.name, sourceId: .MYSPOTI, durationMs: stream.durationMs ?? 0,
+            sourceLabel: stream.name, sourceId: stream.id == AudioSourceId.NCT.rawValue ? .NCT : .MYSPOTI, durationMs: stream.durationMs ?? 0,
             isHls: url.pathExtension.lowercased() == "m3u8", streamHost: url.host, httpHeaders: headers
         )
     }

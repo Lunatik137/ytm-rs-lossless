@@ -880,6 +880,9 @@ class PlaybackService : MediaSessionService() {
     override fun onCreate() {
         super.onCreate()
         val http = OkHttpClient.Builder()
+            .addNetworkInterceptor { chain ->
+                chain.proceed(com.ytmrs.lossless.data.nctMediaRequest(chain.request()))
+            }
             .followRedirects(true)
             .followSslRedirects(true)
             .connectTimeout(20, TimeUnit.SECONDS)

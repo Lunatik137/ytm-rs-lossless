@@ -10,6 +10,7 @@ use std::sync::Mutex;
 use crate::jam::normalize_code as normalize;
 
 static PENDING: Mutex<Vec<String>> = Mutex::new(Vec::new());
+static PENDING_PLAYLISTS: Mutex<Vec<std::path::PathBuf>> = Mutex::new(Vec::new());
 /// A plain later launch asked for the window (see `forward_show`).
 static SHOW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// What a plain later launch sends instead of a code.
@@ -73,6 +74,23 @@ pub fn push(code: String) {
 /// Codes received since the last call, oldest first.
 pub fn take() -> Vec<String> {
     std::mem::take(&mut *PENDING.lock().unwrap())
+}
+
+/// First `.spotubeplaylist` path in CLI args (file association / drag-onto-exe launch).
+pub fn playlist_file_from_args() -> Option<std::path::PathBuf> {
+    std::env::args_os().skip(1).find_map(|a| {
+        let p = std::path::PathBuf::from(a);
+        let ext_ok = p.extension().is_some_and(|e| e.eq_ignore_ascii_case("spotubeplaylist"));
+        (ext_ok && p.is_file()).then_some(p)
+    })
+}
+
+pub fn push_playlist_file(path: std::path::PathBuf) {
+    PENDING_PLAYLISTS.lock().unwrap().push(path);
+}
+
+pub fn take_playlist_files() -> Vec<std::path::PathBuf> {
+    std::mem::take(&mut *PENDING_PLAYLISTS.lock().unwrap())
 }
 
 /// Whether a later launch asked for the window since the last call.

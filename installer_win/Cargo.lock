@@ -835,7 +835,7 @@ dependencies = [
 
 [[package]]
 name = "ytm-rs-installer"
-version = "0.5.12"
+version = "0.5.14"
 dependencies = [
  "anyhow",
  "directories",

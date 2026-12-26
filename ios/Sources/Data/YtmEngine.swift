@@ -159,69 +159,44 @@ final class YtmEngine {
             "query": q, "params": "EgWKAQIIAWoQEAMQBBAJEAoQBRAREBAQFQ%3D%3D"
         ])
         async let videoPage = try? searchVideos(q)
-        let generalRoot = try? await callWebRemix("search", body: ["query": q])
-        let songRoot = await songPage
-        let videoResults = await videoPage
-        guard generalRoot != nil || songRoot != nil || videoResults != nil else {
-            try Task.checkCancellation()
-            throw URLError(.badServerResponse)
+        async let artists = searchCards(q, filter: "EgWKAQIgAWoQEAMQBBAJEAoQBRAREBAQFQ%3D%3D", kind: "artist")
+        async let albums = searchCards(q, filter: "EgWKAQIYAWoQEAMQBBAJEAoQBRAREBAQFQ%3D%3D", kind: "album")
+        async let playlists = searchCards(q, filter: "EgeKAQQoADgBahIQAxAEEAkQDhAKEAUQERAQEBU%3D", kind: "playlist")
+        async let community = searchCards(q, filter: "EgeKAQQoAEABahIQAxAEEAkQDhAKEAUQERAQEBU%3D", kind: "playlist")
+        let root = await songPage
+        var songs = parseSearchSongs(root ?? [:])
+        var overview: [String: Any]?
+        if songs.isEmpty {
+            overview = try? await callWebRemix("search", body: ["query": q])
+            songs = parseSearchSongs(overview ?? [:])
         }
-        var songTracks: [TrackItem] = []
-        if let songRoot {
-            collectAllTracks(songRoot, into: &songTracks)
+        let (videoRows, artistRows, albumRows, playlistRows, communityRows) =
+            await (videoPage, artists, albums, playlists, community)
+        try Task.checkCancellation()
+        if root == nil && overview == nil && videoRows == nil && artistRows.isEmpty && albumRows.isEmpty &&
+            playlistRows.isEmpty && communityRows.isEmpty { throw URLError(.badServerResponse) }
+        var shelves: [ShelfItem] = []
+        if let overview { collectShelves(overview, into: &shelves) }
+        func cards(_ rows: [CardItem], _ kind: String) -> [CardItem] {
+            rows.isEmpty ? deduplicateCards(shelves.flatMap { $0.cards }.filter { $0.kind == kind }, limit: Int.max) : rows
         }
-        let videos = videoResults ?? []
-        let root = generalRoot ?? [:]
+        return SearchResponse(query: q, tracks: songs, videos: videoRows ?? [],
+                              albums: cards(albumRows, "album"), artists: cards(artistRows, "artist"),
+                              playlists: cards(playlistRows, "playlist"), community: communityRows)
+    }
+
+    func parseSearchSongs(_ root: [String: Any]) -> [TrackItem] {
+        var rows: [TrackItem] = []
+        collectCardShelfTracks(root, into: &rows)
+        collectAllTracks(root, into: &rows)
+        return deduplicateTracks(rows)
+    }
+
+    private func searchCards(_ query: String, filter: String, kind: String) async -> [CardItem] {
+        guard let root = try? await callWebRemix("search", body: ["query": query, "params": filter]) else { return [] }
         var shelves: [ShelfItem] = []
         collectShelves(root, into: &shelves)
-
-        var topHits: [TrackItem] = []
-        collectCardShelfTracks(root, into: &topHits)
-
-        var tracks: [TrackItem] = topHits
-        var albums: [CardItem] = []
-        var playlists: [CardItem] = []
-
-        for shelf in shelves {
-            let tLower = shelf.title.lowercased()
-            for tr in shelf.tracks {
-                if tLower.contains("album") {
-                    albums.append(CardItem(title: tr.title, subtitle: tr.artist, thumb: tr.thumb, kind: "album", id: tr.id))
-                } else if tLower.contains("playlist") {
-                    playlists.append(CardItem(title: tr.title, subtitle: tr.artist, thumb: tr.thumb, kind: "playlist", id: tr.id))
-                } else if !tLower.contains("artist") && !tr.id.isEmpty && !tr.id.hasPrefix("UC") && !tr.id.hasPrefix("MPRE") && !tr.id.hasPrefix("VL") {
-                    tracks.append(tr)
-                }
-            }
-            for c in shelf.cards {
-                switch c.kind.lowercased() {
-                case "album":
-                    albums.append(c)
-                case "playlist":
-                    playlists.append(c)
-                case "song", "video":
-                    if let tr = c.track { tracks.append(tr) }
-                default:
-                    break
-                }
-            }
-        }
-
-        if tracks.isEmpty {
-            collectAllTracks(root, into: &tracks)
-        }
-
-        let videoIDs = Set(videos.map(\.id))
-        let songs = deduplicateTracks(songTracks.isEmpty ? tracks.filter { !videoIDs.contains($0.id) } : songTracks, limit: 25)
-        let songIDs = Set(songs.map(\.id))
-        return SearchResponse(
-            query: q,
-            tracks: songs,
-            videos: deduplicateTracks(videos.filter { !songIDs.contains($0.id) }, limit: 12),
-            albums: deduplicateCards(albums, limit: 15),
-            artists: parseArtistSearchPage(root).artists,
-            playlists: deduplicateCards(playlists, limit: 15)
-        )
+        return deduplicateCards(shelves.flatMap { $0.cards }.filter { $0.kind == kind }, limit: Int.max)
     }
 
     func searchArtists(_ query: String, continuation: String? = nil) async throws -> ArtistSearchPage {
@@ -276,7 +251,7 @@ final class YtmEngine {
         ])
         var tracks: [TrackItem] = []
         collectAllTracks(root, into: &tracks)
-        return deduplicateTracks(tracks, limit: 20).map { track in
+        return deduplicateTracks(tracks).map { track in
             var video = track
             video.youtubeVideoOnly = true
             return video
@@ -999,14 +974,18 @@ final class YtmEngine {
         let playButton = JsonSafe.dict(JsonSafe.dict(overlay?["content"])?["musicPlayButtonRenderer"])
         let playWatch = JsonSafe.dict(JsonSafe.dict(playButton?["playNavigationEndpoint"])?["watchEndpoint"])
         let rowWatch = JsonSafe.dict(JsonSafe.dict(r["navigationEndpoint"])?["watchEndpoint"])
+        let titleWatch = JsonSafe.dictArray(JsonSafe.dict(col0)?["runs"]).compactMap {
+            JsonSafe.dict(JsonSafe.dict($0["navigationEndpoint"])?["watchEndpoint"])
+        }.first { !(JsonSafe.string($0["videoId"]) ?? "").isEmpty }
         let videoId = JsonSafe.string(JsonSafe.dict(r["playlistItemData"])?["videoId"])
+            ?? JsonSafe.string(titleWatch?["videoId"])
             ?? JsonSafe.string(playWatch?["videoId"])
             ?? JsonSafe.string(rowWatch?["videoId"])
 
         if let vid = videoId, !vid.isEmpty {
             let durSec = parseDurationFromSub(subRaw) ?? parseDurationFromFixed(JsonSafe.array(r["fixedColumns"]))
             let artist = cleanArtistSub(subRaw)
-            let exactVideo = [playWatch, rowWatch].contains {
+            let exactVideo = [playWatch, titleWatch, rowWatch].contains {
                 JsonSafe.string($0?["videoId"]) == vid && isVideoRecording($0)
             }
             return (TrackItem(id: vid, title: title, artist: artist, thumb: thumb, durationSec: durSec,

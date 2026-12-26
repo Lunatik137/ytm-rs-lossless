@@ -474,6 +474,12 @@ fun HomeScreen(state: AppUiState, vm: PlayerViewModel) {
 
 @Composable
 fun SearchScreen(state: AppUiState, vm: PlayerViewModel) {
+    val uri = androidx.compose.ui.platform.LocalUriHandler.current
+    fun openResult(card: CardItem) {
+        if (card.kind == "show" || card.kind == "episode") {
+            uri.openUri("https://open.spotify.com/${card.kind}/${card.id}")
+        } else vm.openSearchHit(card)
+    }
     val accent = rememberAnimatedPalette(state.artworkPalette).primary
     val focusManager = LocalFocusManager.current
     val keyboardController = LocalSoftwareKeyboardController.current
@@ -623,15 +629,20 @@ fun SearchScreen(state: AppUiState, vm: PlayerViewModel) {
                     items(state.suggest.hits) { hit ->
                         InstantHitRow(hit) {
                             dismissKeyboard()
-                            vm.openSearchHit(hit)
+                            openResult(hit)
                         }
                     }
                 }
             } else {
                 val res = state.searchResults
-                if (res.tracks.isNotEmpty()) {
-                    item { SectionHeader("Bài hát") }
-                    itemsIndexed(res.tracks) { idx, t ->
+                if (res.top.isNotEmpty()) {
+                    item { SectionHeader("Kết quả hàng đầu") }
+                    items(res.top) { hit -> InstantHitRow(hit) { dismissKeyboard(); openResult(hit) } }
+                }
+                fun androidx.compose.foundation.lazy.LazyListScope.tracks(title: String, rows: List<TrackItem>, queue: List<TrackItem> = rows, offset: Int = 0) {
+                    if (rows.isEmpty()) return
+                    item { SectionHeader(title) }
+                    itemsIndexed(rows) { idx, t ->
                         TrackRow(
                             track = t,
                             highlight = state.currentTrack?.id == t.id,
@@ -658,37 +669,24 @@ fun SearchScreen(state: AppUiState, vm: PlayerViewModel) {
                             }
                         ) {
                             dismissKeyboard()
-                            vm.playFromSearch(res.tracks, idx)
+                            vm.playFromSearch(queue, idx + offset)
                         }
                     }
                 }
-                if (res.artists.isNotEmpty()) {
-                    item { SectionHeader("Nghệ sĩ") }
-                    item {
-                        CardShelfRow(res.artists) {
-                            dismissKeyboard()
-                            vm.openCard(it)
-                        }
-                    }
+                fun androidx.compose.foundation.lazy.LazyListScope.cards(title: String, rows: List<CardItem>) {
+                    if (rows.isEmpty()) return
+                    item { SectionHeader(title) }
+                    item { CardShelfRow(rows) { dismissKeyboard(); openResult(it) } }
                 }
-                if (res.albums.isNotEmpty()) {
-                    item { SectionHeader("Album") }
-                    item {
-                        CardShelfRow(res.albums) {
-                            dismissKeyboard()
-                            vm.openCard(it)
-                        }
-                    }
-                }
-                if (res.playlists.isNotEmpty()) {
-                    item { SectionHeader("Playlist") }
-                    item {
-                        CardShelfRow(res.playlists) {
-                            dismissKeyboard()
-                            vm.openCard(it)
-                        }
-                    }
-                }
+                tracks("Bài hát", res.tracks.take(4), res.tracks)
+                cards("Nghệ sĩ", res.artists)
+                cards("Album", res.albums)
+                tracks("Video nhạc", res.videos)
+                tracks("Bài hát khác", res.tracks.drop(4), res.tracks, 4)
+                cards("Playlist", res.playlists)
+                cards("Playlist cộng đồng", res.community)
+                cards("Podcast", res.shows)
+                cards("Tập podcast", res.episodes)
             }
         }
     }
@@ -809,6 +807,59 @@ fun LibraryScreen(state: AppUiState, vm: PlayerViewModel) {
         if (playlists.isNotEmpty()) {
             item { SectionHeader("Playlist") }
             item { CardShelfRow(playlists) { vm.openCard(it) } }
+        }
+
+        // Personal Playlists (.spotubeplaylist) section
+        item {
+            LaunchedEffect(state.platform) { vm.refreshPersonalPlaylists() }
+            Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    val ctx = androidx.compose.ui.platform.LocalContext.current
+                    val importLauncher = androidx.activity.compose.rememberLauncherForActivityResult(
+                        androidx.activity.result.contract.ActivityResultContracts.OpenDocument()
+                    ) { uri ->
+                        if (uri != null) {
+                            runCatching {
+                                ctx.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                            }.getOrNull()?.let { vm.importSpotubePlaylistBytes(it) }
+                        }
+                    }
+                    Text("Playlist cá nhân", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 16.sp, modifier = Modifier.weight(1f))
+                    TextButton(onClick = { importLauncher.launch(arrayOf("application/json", "application/octet-stream", "*/*")) }) {
+                        Text("Nhập", color = AppColors.SpotifyGreen, fontSize = 12.sp)
+                    }
+                    TextButton(onClick = { vm.togglePersonalPinnedOnly() }) {
+                        Text(if (state.personalPinnedOnly) "Đã ghim" else "Tất cả", color = AppColors.SpotifyGreen, fontSize = 12.sp)
+                    }
+                    TextButton(onClick = { vm.openCreatePersonalPlaylist() }) {
+                        Text("+ Tạo", color = AppColors.SpotifyGreen, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                    }
+                }
+                if (state.personalPlaylists.isNotEmpty()) {
+                    state.personalPlaylists.forEach { pl ->
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = Color.White.copy(alpha = 0.06f),
+                            modifier = Modifier.fillMaxWidth().clickable { vm.openPersonalPlaylist(pl.id) }
+                        ) {
+                            Row(Modifier.padding(10.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                                PersonalCoverImage(pl.cover, Modifier.size(48.dp).clip(RoundedCornerShape(8.dp)))
+                                Column(Modifier.weight(1f)) {
+                                    Text(
+                                        (if (pl.id in state.personalPinnedIds) "★ " else "") + pl.title,
+                                        color = Color.White,
+                                        fontWeight = FontWeight.SemiBold,
+                                        fontSize = 14.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(pl.itemSummary, color = AppColors.TextSecondary, fontSize = 12.sp)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         if (state.downloadedTracks.isNotEmpty()) {

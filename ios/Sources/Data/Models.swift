@@ -44,12 +44,14 @@ enum AudioSourceId: String, Codable, CaseIterable, Hashable, Identifiable {
     case JIOSAAVN = "jiosaavn"
     case YOUTUBE = "youtube"
     case OFFLINE = "offline"
+    case NCT = "nct.flow.lossless"
     case MYSPOTI = "myspoti"
 
     var id: String { rawValue }
 
     var label: String {
         switch self {
+        case .NCT: return "NCT Flow · Lossless"
         case .MYSPOTI: return "MySpoti"
         case .AUTO: return "Tự động (Lossless ưu tiên)"
         case .QOBUZ_HIRES: return "Qobuz Hi-Res (24-bit FLAC)"
@@ -188,6 +190,7 @@ struct SearchResponse: Codable, Hashable {
     var albums: [CardItem] = []
     var artists: [CardItem] = []
     var playlists: [CardItem] = []
+    var community: [CardItem]?
     var podcasts: SpotifyPodcastMatches?
 
     var musicOnly: SearchResponse {

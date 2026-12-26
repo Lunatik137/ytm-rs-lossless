@@ -145,8 +145,18 @@ pub struct SpotifyLibrary {
     pub playlists: Vec<SpotifyCard>,
 }
 
+#[derive(Clone, Debug)]
+pub enum SearchHit {
+    Song(SpotifyTrack),
+    Music(SpotifyCard),
+    Spoken { title: String, subtitle: String, art: Option<String>, url: String },
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct SpotifySearchResults {
+    pub top: Vec<SearchHit>,
+    pub shows: Vec<SearchHit>,
+    pub episodes: Vec<SearchHit>,
     pub query: String,
     pub tracks: Vec<SpotifyTrack>,
     pub albums: Vec<SpotifyCard>,
@@ -818,10 +828,11 @@ impl SpotifyService {
         }
 
         // REST fallback only if Pathfinder search yielded nothing.
-        if out.tracks.is_empty() && out.albums.is_empty() && out.artists.is_empty() && out.playlists.is_empty() {
+        if out.tracks.is_empty() && out.albums.is_empty() && out.artists.is_empty() && out.playlists.is_empty() && out.shows.is_empty() && out.episodes.is_empty() && out.top.is_empty() {
             let encoded: String = url::form_urlencoded::byte_serialize(q.as_bytes()).collect();
-            let url = format!("https://api.spotify.com/v1/search?q={encoded}&type=track,album,artist,playlist&limit=15");
+            let url = format!("https://api.spotify.com/v1/search?q={encoded}&type=track,artist,album,playlist,show,episode&limit=10&market=VN&best_match=true");
             if let Ok(v) = self.web_get_raw(&client, &url).await {
+                parse_search_extras(&mut out, &v, true);
                 out.tracks = v["tracks"]["items"]
                     .as_array()
                     .into_iter()
@@ -849,9 +860,100 @@ impl SpotifyService {
             }
         }
 
+        if out.top.is_empty() {
+            if let Some(artist) = out.artists.first().filter(|a| a.title.to_lowercase() == q.to_lowercase()) {
+                out.top.push(SearchHit::Music(artist.clone()));
+            } else if let Some(song) = out.tracks.first() {
+                out.top.push(SearchHit::Song(song.clone()));
+            }
+        }
         self.remember_tracks(&out.tracks);
         self.refresh_contains(&out.tracks).await;
         Ok(out)
+    }
+
+    /// Official Spotify lyrics (`color-lyrics/v2/track/<id>`).
+    /// Returns `Ok(Some((is_line_synced, lines)))` where each line is `(start_ms, end_ms, words)`.
+    pub async fn track_lyrics(&self, track_id: &str) -> Result<Option<(bool, Vec<(i32, i32, String)>)>> {
+        if !self.has_cookie() {
+            return Ok(None);
+        }
+        let clean_id = track_id
+            .trim()
+            .strip_prefix("sp:")
+            .unwrap_or_else(|| track_id.trim());
+        let clean_id = clean_id
+            .strip_prefix("spotify:track:")
+            .unwrap_or(clean_id);
+        if clean_id.len() != 22 || !clean_id.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            return Ok(None);
+        }
+        let url = format!(
+            "https://spclient.wg.spotify.com/color-lyrics/v2/track/{clean_id}?format=json&vocalRemoval=false&market=from_token"
+        );
+        let parse_ms = |v: &Value| -> i32 {
+            v.as_i64()
+                .or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+                .unwrap_or(0)
+                .clamp(0, i32::MAX as i64) as i32
+        };
+        let mut resp = None;
+        for refresh in [false, true] {
+            let (client, _) = self.connect(refresh).await?;
+            let r = client
+                .http
+                .get(&url)
+                .bearer_auth(&client.access_token)
+                .header("Client-Token", &client.client_token)
+                .header("Spotify-App-Version", &client.client_version)
+                .header("Accept", "application/json")
+                .timeout(Duration::from_secs(6))
+                .send()
+                .await?;
+            if r.status() == reqwest::StatusCode::UNAUTHORIZED && !refresh {
+                continue;
+            }
+            if r.status() == reqwest::StatusCode::NOT_FOUND {
+                return Ok(None);
+            }
+            resp = Some(r.error_for_status()?.json::<Value>().await?);
+            break;
+        }
+        let Some(root) = resp else { return Ok(None) };
+        let Some(lyrics_obj) = root.get("lyrics").and_then(Value::as_object) else {
+            return Ok(None);
+        };
+        let sync_type = lyrics_obj
+            .get("syncType")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_ascii_uppercase();
+        let Some(raw_lines) = lyrics_obj.get("lines").and_then(Value::as_array) else {
+            return Ok(None);
+        };
+        let mut lines = Vec::with_capacity(raw_lines.len());
+        let mut any_timed = false;
+        for entry in raw_lines {
+            let text = entry
+                .get("words")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .trim();
+            if text.is_empty() || text == "♪" || text == "♫" {
+                continue;
+            }
+            let start_ms = entry.get("startTimeMs").map(parse_ms).unwrap_or(0);
+            let end_ms = entry.get("endTimeMs").map(parse_ms).unwrap_or(0);
+            if start_ms > 0 {
+                any_timed = true;
+            }
+            lines.push((start_ms, if end_ms > start_ms { end_ms } else { 0 }, text.to_owned()));
+        }
+        if lines.is_empty() {
+            return Ok(None);
+        }
+        let synced = sync_type == "LINE_SYNCED" || any_timed;
+        Ok(Some((synced, lines)))
     }
 
     /// Live search suggestions for the Spotify search box: query completions + instant top hits
@@ -2305,33 +2407,69 @@ fn parse_pathfinder_artist(id: &str, v: &Value) -> Option<SpotifyArtistPage> {
     })
 }
 
+fn search_items(group: &Value) -> impl Iterator<Item = &Value> {
+    group["itemsV2"].as_array().filter(|a| !a.is_empty()).or_else(|| group["items"].as_array())
+        .into_iter().flatten().map(|row| {
+            ["itemV2", "item", "entity"].iter().find_map(|k| row.get(*k).filter(|v| v.is_object())).unwrap_or(row)
+        })
+}
+
+fn search_data(item: &Value) -> &Value {
+    let raw = item.get("data").unwrap_or(item);
+    raw.get("track").or_else(|| raw.get("artist")).unwrap_or(raw)
+}
+
+fn search_uri(item: &Value) -> Option<&str> {
+    item["uri"].as_str().or_else(|| item["_uri"].as_str()).or_else(|| search_data(item)["uri"].as_str())
+}
+
+fn parse_search_extras(out: &mut SpotifySearchResults, root: &Value, rest: bool) {
+    let parse = |item: &Value| -> Option<SearchHit> {
+        let data = search_data(item);
+        let uri = search_uri(item);
+        let kind = uri.and_then(|u| u.split(':').nth(1)).or_else(|| data["type"].as_str())
+            .or_else(|| data["__typename"].as_str())?.to_ascii_lowercase();
+        match kind.as_str() {
+            "show" | "podcast" | "episode" | "podcast_episode" => {
+                let id = uri.and_then(|u| u.rsplit(':').next()).or_else(|| data["id"].as_str())?;
+                if id.is_empty() || !id.bytes().all(|b| b.is_ascii_alphanumeric()) { return None; }
+                let episode = kind.contains("episode");
+                let path = if episode { "episode" } else { "show" };
+                let subtitle = data["publisher"]["name"].as_str().or_else(|| data["publisher"].as_str())
+                    .or_else(|| data["podcastV2"]["data"]["name"].as_str())
+                    .or_else(|| data["showOrAudiobook"]["data"]["name"].as_str())
+                    .or_else(|| data["show"]["name"].as_str())
+                    .unwrap_or(if episode { "Episode" } else { "Podcast" });
+                Some(SearchHit::Spoken {
+                    title: data["name"].as_str()?.to_owned(), subtitle: subtitle.to_owned(),
+                    art: pick_pf_sources(&data["coverArt"]["sources"]).or_else(|| pick_web_image(&data["images"])),
+                    url: format!("https://open.spotify.com/{path}/{id}"),
+                })
+            }
+            "track" if rest => parse_web_track(data).map(SearchHit::Song),
+            "track" => parse_pathfinder_track_with_uri(data, uri).map(SearchHit::Song),
+            "artist" if rest => parse_web_artist_card(data).map(SearchHit::Music),
+            "album" if rest => parse_web_album_card(data).map(SearchHit::Music),
+            "playlist" if rest => parse_web_playlist_card(data).map(SearchHit::Music),
+            _ => parse_pf_card_wrapper(item).map(SearchHit::Music),
+        }
+    };
+    out.top = search_items(&root[if rest { "best_match" } else { "topResultsV2" }]).filter_map(parse).collect();
+    out.shows = search_items(root.get("podcasts").unwrap_or(&root["shows"])).filter_map(parse).collect();
+    out.episodes = search_items(root.get("episodesV2").unwrap_or(&root["episodes"])).filter_map(parse).collect();
+}
+
 fn parse_pathfinder_search(query: &str, v: &Value) -> SpotifySearchResults {
+    let s = &v["data"]["searchV2"];
     let mut out = SpotifySearchResults {
         query: query.to_owned(),
+        tracks: search_items(&s["tracksV2"]).filter_map(|row| parse_pathfinder_track_with_uri(search_data(row), search_uri(row))).collect(),
+        albums: search_items(&s["albumsV2"]).filter_map(parse_pf_card_wrapper).collect(),
+        artists: search_items(&s["artists"]).filter_map(parse_pf_card_wrapper).collect(),
+        playlists: search_items(&s["playlists"]).filter_map(parse_pf_card_wrapper).collect(),
         ..Default::default()
     };
-    let sv2 = &v["data"]["searchV2"];
-    for it in sv2["tracksV2"]["items"].as_array().into_iter().flatten() {
-        let uri = it["item"]["data"]["uri"].as_str();
-        if let Some(t) = parse_pathfinder_track_with_uri(&it["item"]["data"], uri) {
-            out.tracks.push(t);
-        }
-    }
-    for it in sv2["albumsV2"]["items"].as_array().into_iter().flatten() {
-        if let Some(card) = parse_pf_card_wrapper(it) {
-            out.albums.push(card);
-        }
-    }
-    for it in sv2["artists"]["items"].as_array().into_iter().flatten() {
-        if let Some(card) = parse_pf_card_wrapper(it) {
-            out.artists.push(card);
-        }
-    }
-    for it in sv2["playlists"]["items"].as_array().into_iter().flatten() {
-        if let Some(card) = parse_pf_card_wrapper(it) {
-            out.playlists.push(card);
-        }
-    }
+    parse_search_extras(&mut out, s, false);
     out
 }
 
@@ -2527,8 +2665,10 @@ fn parse_pf_card_wrapper(wrapper: &Value) -> Option<SpotifyCard> {
         wrapper
     };
     let data = if content["data"].is_object() { &content["data"] } else { content };
+    let data = data.get("artist").filter(|v| v.is_object()).unwrap_or(data);
     let uri = wrapper["uri"]
         .as_str()
+        .or_else(|| wrapper["_uri"].as_str())
         .or_else(|| content["uri"].as_str())
         .or_else(|| data["uri"].as_str())?;
 
@@ -2895,6 +3035,18 @@ mod tests {
     }
 
     #[test]
+    fn spotify_search_keeps_mixed_top_hits_and_spoken_sections() {
+        let show = json!({"itemV2":{"_uri":"spotify:show:abc123","data":{"name":"Example show"}}});
+        let episode = json!({"entity":{"uri":"spotify:episode:def456","data":{"name":"Intro"}}});
+        let page = parse_pathfinder_search("example", &json!({"data":{"searchV2":{
+            "topResultsV2":{"itemsV2":[show, episode]}, "podcasts":{"items":[show]}, "episodesV2":{"items":[episode]}
+        }}}));
+        assert_eq!(page.top.len(), 2);
+        assert!(matches!(&page.shows[0], SearchHit::Spoken { url, .. } if url == "https://open.spotify.com/show/abc123"));
+        assert!(matches!(&page.episodes[0], SearchHit::Spoken { url, .. } if url == "https://open.spotify.com/episode/def456"));
+    }
+
+    #[test]
     fn spotify_suggestions_builds_terms_and_deduped_top_hits() {
         let res = SpotifySearchResults {
             query: "daft".into(),
@@ -2925,6 +3077,7 @@ mod tests {
                 tracks_count: None,
             }],
             playlists: Vec::new(),
+            ..Default::default()
         };
         let top = vec![spotify_card_to_hit(&res.artists[0])];
         let (terms, hits) = build_spotify_suggestions("daft", &res, top);

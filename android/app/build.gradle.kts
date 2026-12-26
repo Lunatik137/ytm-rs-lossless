@@ -5,7 +5,17 @@ plugins {
     id("org.jetbrains.kotlin.plugin.serialization")
 }
 
+val extensionAssets = layout.buildDirectory.dir("generated/extensionAssets")
+val syncExtensionCatalog by tasks.registering(Sync::class) {
+    from(rootProject.file("../src/ext/builtin_store.json"))
+    into(extensionAssets)
+}
+
 android {
+    sourceSets.getByName("main").assets.srcDir(extensionAssets)
+    // The literal below is also read by the release workflow before Gradle starts.
+    val cargoVersion = rootProject.file("../Cargo.toml").readLines()
+        .first { it.startsWith("version = ") }.substringAfter('"').substringBefore('"')
     namespace = "com.ytmrs.lossless"
     compileSdk = 35
 
@@ -21,8 +31,9 @@ android {
             "android.intent.category.DEFAULT" else "android.intent.category.LAUNCHER"
         minSdk = 26
         targetSdk = 35
-        versionCode = 53
-        versionName = "0.5.12"
+        versionCode = 55
+        versionName = "0.5.14"
+        check(versionName == cargoVersion) { "Run python scripts/sync-version.py before packaging" }
     }
 
     val releaseKeystorePath = System.getenv("ANDROID_KEYSTORE_PATH")
@@ -86,6 +97,8 @@ android {
     }
 }
 
+tasks.named("preBuild") { dependsOn(syncExtensionCatalog) }
+
 dependencies {
     val composeBom = platform("androidx.compose:compose-bom:2024.12.01")
     implementation(composeBom)
@@ -106,6 +119,7 @@ dependencies {
     implementation("androidx.media3:media3-session:$media3")
     implementation("androidx.media3:media3-datasource-okhttp:$media3")
 
+    implementation("org.mozilla:rhino:1.7.15")
     // Networking & JSON
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.7.3")
@@ -118,4 +132,5 @@ dependencies {
 
     // Unit testing
     testImplementation("junit:junit:4.13.2")
+    testImplementation("org.json:json:20240303")
 }

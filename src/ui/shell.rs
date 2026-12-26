@@ -770,6 +770,7 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
                         }
                     }
                 }
+                super::personal_playlists::render_sidebar_section(app, ui, &mut go_to, a, t);
             });
             return;
         }
@@ -920,6 +921,7 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
                 Some((playlist_id, t)) => app.add_to_playlist(playlist_id, &[t], crate::ytm::Duplicates::Ask),
                 None => {}
             }
+            super::personal_playlists::render_sidebar_section(app, ui, &mut go_to, a, t);
         });
     });
     ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
@@ -1387,10 +1389,10 @@ pub fn top_bar(app: &mut App, ui: &mut Ui) {
                     app.spotify_ui.suggest = Default::default();
                     app.suggest_due = None;
                 } else {
-                    app.suggest_due = Some(now + 0.22);
+                    app.suggest_due = Some(now + 0.14);
                 }
             } else {
-                app.suggest_due = Some(now + 0.22);
+                app.suggest_due = Some(now + 0.14);
                 if app.search_text.trim().is_empty() {
                     app.suggestions = Default::default();
                 }

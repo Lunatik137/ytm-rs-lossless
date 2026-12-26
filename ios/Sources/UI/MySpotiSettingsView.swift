@@ -18,6 +18,13 @@ struct MySpotiSettingsView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             VStack(alignment: .leading, spacing: 10) {
+                if let nct = snapshot.entries.first(where: { $0.id == AudioSourceId.NCT.rawValue }),
+                   !snapshot.installed.contains(where: { $0.id == nct.id }) {
+                    Button("Cài NCT Flow · Lossless") { pendingInstall = nct }
+                        .buttonStyle(.borderedProminent)
+                    Text("Sau khi cài, mở NCT Flow trong Đã cài đặt để đăng nhập NhacCuaTui.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
                 Text("Kho extension").font(.headline)
                 TextField("URL repo hoặc catalog", text: $repoURL)
                     .keyboardType(.URL)

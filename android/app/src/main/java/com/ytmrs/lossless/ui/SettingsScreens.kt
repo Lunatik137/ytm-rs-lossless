@@ -1,6 +1,9 @@
 package com.ytmrs.lossless.ui
 
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.border
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -26,10 +29,19 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.LinkAnnotation
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextLinkStyles
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.withLink
+import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.launch
 import com.ytmrs.lossless.BuildConfig
 import com.ytmrs.lossless.R
 import com.ytmrs.lossless.data.*
@@ -37,6 +49,144 @@ import com.ytmrs.lossless.player.AppUiState
 import com.ytmrs.lossless.player.PlayerViewModel
 import com.ytmrs.lossless.update.AppUpdateState
 import com.ytmrs.lossless.update.AppUpdater
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun NctAccount(vm: PlayerViewModel) {
+    val scope = rememberCoroutineScope()
+    var show by remember { mutableStateOf(false) }
+    var busy by remember { mutableStateOf(false) }
+    var connected by remember { mutableStateOf(vm.nctConnected) }
+    val gold = Color(0xFFF2CE86)
+    AccountTile(
+        name = "NCT Flow",
+        subtitle = if (connected) "Đã đăng nhập · NhacCuaTui" else "Đăng nhập để nghe nhạc lossless",
+        signedIn = connected, accent = Color(0xFF966326),
+        onSignIn = { show = true },
+        onSignOut = {
+            if (!busy) {
+                busy = true
+                scope.launch {
+                    try { vm.disconnectNct(); connected = vm.nctConnected } finally { busy = false }
+                }
+            }
+        }
+    )
+    if (show) {
+        var account by remember { mutableStateOf("") }
+        var password by remember { mutableStateOf("") }
+        var failed by remember { mutableStateOf(false) }
+        var phone by remember { mutableStateOf(true) }
+        var consent by remember { mutableStateOf(false) }
+        val uri = LocalUriHandler.current
+        val cream = Color(0xFFF9E8B9)
+        val muted = Color(0xFFCABFAE)
+        val field = Color(0xFF1D1A17)
+        val login = if (phone) nctPhoneLogin(account) else account.trim().takeIf { it.isNotBlank() }
+        val valid = !busy && consent && login != null && password.isNotEmpty()
+        ModalBottomSheet(
+            onDismissRequest = { if (!busy) show = false },
+            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+            containerColor = Color(0xFF28221E), contentColor = Color.White,
+            dragHandle = null
+        ) {
+            Column(Modifier.fillMaxWidth().background(Brush.verticalGradient(listOf(Color(0xFF28221E), Color(0xFF131211))))
+                .imePadding().verticalScroll(rememberScrollState()).padding(horizontal = 22.dp, vertical = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                Box(Modifier.align(Alignment.CenterHorizontally).size(42.dp, 4.dp).background(Color(0xFF7A664C), CircleShape))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    IconButton(enabled = !busy, onClick = { show = false }) {
+                        Icon(Icons.AutoMirrored.Rounded.ArrowBack, "Quay lại")
+                    }
+                    Text("Đăng nhập bằng mật khẩu", fontSize = 21.sp, fontWeight = FontWeight.Bold)
+                }
+                Text("Spotube dùng tiện ích NCT Flow để đăng nhập bằng số điện thoại, email hoặc tên đăng nhập NhacCuaTui.",
+                    color = muted, fontSize = 14.sp)
+                Row(Modifier.fillMaxWidth().background(Color(0xFF342E28), RoundedCornerShape(14.dp))
+                    .border(1.dp, Color(0xFF695841), RoundedCornerShape(14.dp)).padding(3.dp)) {
+                    listOf(true to "SĐT", false to "Email / tên đăng nhập").forEach { (mode, label) ->
+                        val active = phone == mode
+                        Box(Modifier.weight(1f).heightIn(min = 42.dp).clip(RoundedCornerShape(11.dp))
+                            .background(if (active) cream else Color.Transparent)
+                            .clickable(enabled = !busy) { phone = mode; failed = false }.padding(4.dp),
+                            contentAlignment = Alignment.Center) {
+                            Text(label, fontSize = 13.sp, color = if (active) field else muted, fontWeight = FontWeight.SemiBold)
+                        }
+                    }
+                }
+                val colors = OutlinedTextFieldDefaults.colors(focusedBorderColor = gold, cursorColor = gold,
+                    focusedContainerColor = field, unfocusedContainerColor = field, focusedTextColor = Color.White,
+                    unfocusedTextColor = Color.White, unfocusedBorderColor = Color(0xFF504331))
+                OutlinedTextField(account, { account = it; failed = false }, Modifier.fillMaxWidth(), enabled = !busy,
+                    singleLine = true, colors = colors, shape = RoundedCornerShape(18.dp),
+                    keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(keyboardType = if (phone)
+                        androidx.compose.ui.text.input.KeyboardType.Phone else androidx.compose.ui.text.input.KeyboardType.Email),
+                    leadingIcon = {
+                        Row(Modifier.padding(start = 14.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Icon(Icons.Rounded.Person, null, tint = muted)
+                            if (phone) Text("  +84", fontWeight = FontWeight.Bold, color = Color.White)
+                            Box(Modifier.padding(start = 12.dp).size(1.dp, 20.dp).background(Color(0xFF695841)))
+                        }
+                    },
+                    placeholder = { Text(if (phone) "Số điện thoại" else "Email hoặc tên đăng nhập", color = muted) })
+                OutlinedTextField(password, { password = it; failed = false }, Modifier.fillMaxWidth(), enabled = !busy,
+                    singleLine = true, colors = colors, shape = RoundedCornerShape(18.dp),
+                    leadingIcon = {
+                        Row(Modifier.padding(start = 14.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Icon(Icons.Rounded.Lock, null, tint = muted)
+                            Box(Modifier.padding(start = 12.dp).size(1.dp, 20.dp).background(Color(0xFF695841)))
+                        }
+                    },
+                    visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation(),
+                    keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(keyboardType = androidx.compose.ui.text.input.KeyboardType.Password),
+                    placeholder = { Text("Mật khẩu NCT", color = muted) })
+                if (failed) Text("Không thể đăng nhập. Kiểm tra kết nối và tài khoản NCT.", color = Color(0xFFFFAB91))
+                else if (phone && account.isNotBlank() && login == null) Text("Nhập 9 chữ số sau +84.", color = muted)
+                Button(modifier = Modifier.fillMaxWidth().height(54.dp).clip(CircleShape)
+                    .background(Brush.linearGradient(listOf(cream, Color(0xFFBF9343))), alpha = if (valid) 1f else .55f),
+                    colors = ButtonDefaults.buttonColors(containerColor = Color.Transparent, contentColor = field,
+                        disabledContainerColor = Color.Transparent, disabledContentColor = Color.White),
+                    enabled = valid, onClick = {
+                        val id = login ?: return@Button
+                        busy = true
+                        scope.launch {
+                            try {
+                                connected = vm.connectNct(id, password)
+                                failed = !connected
+                                show = !connected
+                            } finally { password = ""; busy = false }
+                        }
+                    }) { Text(if (busy) "Đang kết nối…" else "Đăng nhập", fontWeight = FontWeight.Bold, fontSize = 17.sp) }
+                TextButton(modifier = Modifier.align(Alignment.End), onClick = { uri.openUri("https://mid.nhaccuatui.com/quen-mat-khau") }) {
+                    Text("Quên mật khẩu", color = muted)
+                }
+                val linkStyles = TextLinkStyles(SpanStyle(color = gold, textDecoration = TextDecoration.Underline))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Box(Modifier.size(36.dp).toggleable(consent, enabled = !busy, role = Role.Checkbox,
+                        onValueChange = { consent = it }), contentAlignment = Alignment.CenterStart) {
+                        Box(Modifier.size(18.dp).border(1.5.dp, if (consent) gold else muted, CircleShape)
+                            .background(if (consent) gold else Color.Transparent, CircleShape),
+                            contentAlignment = Alignment.Center) {
+                            if (consent) Icon(Icons.Rounded.Check, null, Modifier.size(15.dp), tint = field)
+                        }
+                    }
+                    Text(buildAnnotatedString {
+                        append("Tôi đã đọc, hiểu rõ và tự nguyện đồng ý với các điều khoản về việc thu thập, xử lý dữ liệu cá nhân, quyền và nghĩa vụ được quy định trong ")
+                        withLink(LinkAnnotation.Url("https://www.nhaccuatui.com/privacy-policy", linkStyles)) {
+                            append("Chính sách quyền riêng tư")
+                        }
+                        append(" và ")
+                        withLink(LinkAnnotation.Url("https://www.nhaccuatui.com/terms-of-use", linkStyles)) {
+                            append("Điều khoản sử dụng")
+                        }
+                        append(", cũng như các chính sách khác do NCT ban hành")
+                    }, color = muted, fontSize = 12.sp, lineHeight = 16.sp)
+                }
+                Spacer(Modifier.height(18.dp))
+            }
+        }
+    }
+}
 
 private data class SettingsCategory(
     val id: String,
@@ -53,7 +203,7 @@ private val CATEGORIES = listOf(
     SettingsCategory("lyrics", "Nghe nhạc", "Lời bài hát (Karaoke)", "Cỡ chữ, word-sync, glow, mờ chiều sâu, độ trễ, dịch tự động", "lyrics karaoke glow blur wave translation offset font", Icons.Rounded.Lyrics),
     SettingsCategory("themes", "Giao diện", "Chủ đề & Đổi màu động", "Đổi màu theo ảnh bìa, nền Mesh Kawarp, 6 preset", "theme color dynamic kawarp amoled mesh", Icons.Rounded.Palette),
     SettingsCategory("appearance", "Giao diện", "Hiển thị & Biểu tượng", "Badge chất lượng, giữ sáng màn hình, icon Warp", "appearance keep screen icon warp badge", Icons.Rounded.Tune),
-    SettingsCategory("accounts", "Tài khoản & Nguồn", "Tài khoản & Nguồn nhạc", "Google YT Music, Spotify, Qobuz 24-bit, Monochrome, NetEase", "account login google spotify qobuz monochrome netease jiosaavn", Icons.Rounded.AccountCircle),
+    SettingsCategory("accounts", "Tài khoản & Nguồn", "Tài khoản & Nguồn nhạc", "Google YT Music, Spotify, NCT Flow, Qobuz, Monochrome, NetEase", "account login google spotify nct nhaccuatui qobuz monochrome netease jiosaavn", Icons.Rounded.AccountCircle),
     SettingsCategory("app", "Ứng dụng", "Tải xuống, Cập nhật & Thông tin", "Nhạc offline, kiểm tra cập nhật, xóa cache, phiên bản ${BuildConfig.VERSION_NAME}", "downloads update version storage cache history clear about", Icons.Rounded.Storage)
 )
 
@@ -643,10 +793,13 @@ private fun SettingsDetailView(
                             onSignIn = { vm.openLogin(PlatformMode.SPOTIFY) },
                             onSignOut = { vm.signOutSpotify() }
                         )
+                        Spacer(Modifier.height(10.dp))
+                        NctAccount(vm)
                     }
                     item {
                         SettingsLabel("Nguồn phát Lossless / HQ")
-                        ToggleTile("Qobuz Hi-Res (24-bit / 96kHz FLAC)", "Nguồn Hi-Res ưu tiên hàng đầu như PC (hỗ trợ SECRET...)", s.sourceQobuzHiRes, accent) { v ->
+                        Spacer(Modifier.height(8.dp))
+                        ToggleTile("Qobuz Hi-Res (24-bit / 96kHz FLAC)", "Nguồn Hi-Res khi NCT không có FLAC", s.sourceQobuzHiRes, accent) { v ->
                             vm.updateSettings { it.copy(sourceQobuzHiRes = v) }
                         }
                         Spacer(Modifier.height(8.dp))

@@ -166,6 +166,7 @@ final class LosslessResolver {
 
     private func pickBestLossless(from items: [ResolvedAudio]) -> ResolvedAudio? {
         items.filter { $0.lossless }.max { a, b in
+            if (a.sourceId == .NCT) != (b.sourceId == .NCT) { return b.sourceId == .NCT }
             let ab = (a.bitDepth ?? 16) >= 24 ? 2 : 1
             let bb = (b.bitDepth ?? 16) >= 24 ? 2 : 1
             if ab != bb { return ab < bb }
@@ -226,6 +227,9 @@ final class LosslessResolver {
 
         do {
             switch sourceId {
+            case .NCT:
+                resolved = try await MySpoti.resolve(track, losslessOnly: losslessOnly, provider: .NCT)
+                if resolved == nil { errorMessage = "Cài và đăng nhập NCT Flow trong kho MySpoti, hoặc thử bài khác." }
             case .MYSPOTI:
                 resolved = try await MySpoti.resolve(track, losslessOnly: losslessOnly)
             case .QOBUZ_HIRES:

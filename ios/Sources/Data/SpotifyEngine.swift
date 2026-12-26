@@ -1120,7 +1120,7 @@ final class SpotifyEngine {
         }
         try Task.checkCancellation()
         if let s = JsonSafe.dict(JsonSafe.dict(pf?["data"])?["searchV2"]),
-           ["tracksV2", "artists", "albumsV2", "playlists", "episodes", "podcasts", "topResultsV2"].contains(where: { JsonSafe.dict(s[$0]) != nil }) {
+           ["tracksV2", "artists", "albumsV2", "playlists", "episodes", "episodesV2", "podcasts", "shows", "topResultsV2"].contains(where: { JsonSafe.dict(s[$0]) != nil }) {
             func track(_ item: [String: Any]) -> TrackItem? {
                 let raw = JsonSafe.dict(item["data"]) ?? item
                 let data = JsonSafe.dict(raw["track"]) ?? raw
@@ -1157,20 +1157,20 @@ final class SpotifyEngine {
             .init(name: "q", value: q),
             .init(name: "type", value: "track,artist,album,playlist,show,episode"),
             .init(name: "limit", value: String(min(limit, 10))),
-            .init(name: "market", value: Locale.current.region?.identifier ?? "VN"),
+            .init(name: "market", value: "VN"),
             .init(name: "best_match", value: "true")
         ])
         let v = try await webApiGet(url.absoluteString)
         func albumCard(_ o: [String: Any]) -> CardItem? {
             guard let id = JsonSafe.string(o["id"]), let name = JsonSafe.string(o["name"]) else { return nil }
             let art = JsonSafe.dictArray(o["artists"]).compactMap { JsonSafe.string($0["name"]) }.joined(separator: ", ")
-            let thumb = JsonSafe.dictArray(o["images"]).first.flatMap { JsonSafe.string($0["url"]) }
+            let thumb = pickPfCoverSources(o["images"])
             return CardItem(title: name, subtitle: art.isEmpty ? "Album" : art, thumb: thumb, kind: "album", id: id)
         }
         func playlistCard(_ o: [String: Any]) -> CardItem? {
             guard let id = JsonSafe.string(o["id"]), let name = JsonSafe.string(o["name"]) else { return nil }
             let owner = JsonSafe.string(JsonSafe.dict(o["owner"])?["display_name"]) ?? "Spotify"
-            let thumb = JsonSafe.dictArray(o["images"]).first.flatMap { JsonSafe.string($0["url"]) }
+            let thumb = pickPfCoverSources(o["images"])
             return CardItem(title: name, subtitle: owner, thumb: thumb, kind: "playlist", id: id)
         }
         let top = SpotifySearchItems.items(v["best_match"]).compactMap { item -> SpotifySearchHit? in
@@ -2132,7 +2132,7 @@ final class SpotifyEngine {
             for o in JsonSafe.dictArray(page["items"]) {
                 guard let id = JsonSafe.string(o["id"]), let name = JsonSafe.string(o["name"]) else { continue }
                 let owner = JsonSafe.string(JsonSafe.dict(o["owner"])?["display_name"]) ?? "Spotify"
-                let thumb = JsonSafe.dictArray(o["images"]).first.flatMap { JsonSafe.string($0["url"]) }
+                let thumb = pickPfCoverSources(o["images"])
                 playlists.append(CardItem(title: name, subtitle: owner, thumb: thumb, kind: "playlist", id: id,
                                           spotifyOwnerID: SpotifyPlaylistPayload(o).ownerID))
             }
@@ -2175,7 +2175,7 @@ final class SpotifyEngine {
             }
             let v = try await webApiGet("https://api.spotify.com/v1/albums/\(cleanId)")
             let title = JsonSafe.string(v["name"]) ?? fallbackTitle
-            let thumb = JsonSafe.dictArray(v["images"]).first.flatMap { JsonSafe.string($0["url"]) } ?? fallbackThumb
+            let thumb = pickPfCoverSources(v["images"]) ?? fallbackThumb
             let artLine = JsonSafe.dictArray(v["artists"]).compactMap { JsonSafe.string($0["name"]) }.joined(separator: ", ")
             let tracks = JsonSafe.dictArray(JsonSafe.dict(v["tracks"])?["items"]).compactMap { o -> TrackItem? in
                 guard let tid = JsonSafe.string(o["id"]), let tname = JsonSafe.string(o["name"]) else { return nil }
@@ -2233,7 +2233,7 @@ final class SpotifyEngine {
             let v = try await webApiGet("https://api.spotify.com/v1/playlists/\(cleanId)")
             let title = JsonSafe.string(v["name"]) ?? fallbackTitle
             let owner = JsonSafe.string(JsonSafe.dict(v["owner"])?["display_name"]) ?? "Spotify"
-            let thumb = JsonSafe.dictArray(v["images"]).first.flatMap { JsonSafe.string($0["url"]) } ?? fallbackThumb
+            let thumb = pickPfCoverSources(v["images"]) ?? fallbackThumb
             let content = SpotifyPlaylistPayload(v)
             guard content.rows != nil || content.isKnownEmpty else { throw URLError(.badServerResponse) }
             let tracks = (content.rows ?? []).compactMap(JsonSafe.dict)
@@ -2508,7 +2508,7 @@ final class SpotifyEngine {
     private func parseRestArtistCard(_ artist: [String: Any]) -> CardItem? {
         guard let id = JsonSafe.string(artist["id"]), !id.isEmpty,
               let name = JsonSafe.string(artist["name"]), !name.isEmpty else { return nil }
-        let thumb = JsonSafe.dictArray(artist["images"]).first.flatMap { JsonSafe.string($0["url"]) }
+        let thumb = pickPfCoverSources(artist["images"])
         return CardItem(title: name, subtitle: "Nghệ sĩ", thumb: thumb, kind: "artist", id: id, round: true)
     }
 
@@ -2537,7 +2537,7 @@ final class SpotifyEngine {
         let artist = JsonSafe.dictArray(o["artists"]).compactMap { JsonSafe.string($0["name"]) }.joined(separator: ", ")
         let albumObj = JsonSafe.dict(o["album"])
         let albumName = JsonSafe.string(albumObj?["name"])
-        let thumb = JsonSafe.dictArray(albumObj?["images"]).first.flatMap { JsonSafe.string($0["url"]) }
+        let thumb = pickPfCoverSources(albumObj?["images"])
         let durSec = JsonSafe.int64(o["duration_ms"]).map { Int(($0 + 500) / 1000) }
         let isrc = JsonSafe.string(JsonSafe.dict(o["external_ids"])?["isrc"])
         return TrackItem(

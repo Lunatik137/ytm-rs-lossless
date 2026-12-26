@@ -46,12 +46,14 @@ pub enum Provider {
     BLyricsSynced,
     UnisonSynced,
     BinimumSynced,
+    SpotifySynced,
     LrclibSynced,
     LegatoSynced,
     NeteaseSynced,
     OriginalRetimed,
     UnisonPlain,
     LrclibPlain,
+    SpotifyPlain,
     NeteasePlain,
     YoutubePlain,
     /// Musixmatch lyrics a downloaded song kept from when it was a source. Never asked
@@ -70,7 +72,7 @@ pub enum SyncKind {
 }
 
 impl Provider {
-    pub const ALL: [Provider; 17] = [
+    pub const ALL: [Provider; 19] = [
         Provider::BLyricsRich,
         Provider::UnisonRich,
         Provider::BinimumRich,
@@ -80,12 +82,14 @@ impl Provider {
         Provider::BLyricsSynced,
         Provider::UnisonSynced,
         Provider::BinimumSynced,
+        Provider::SpotifySynced,
         Provider::LrclibSynced,
         Provider::LegatoSynced,
         Provider::NeteaseSynced,
         Provider::OriginalRetimed,
         Provider::UnisonPlain,
         Provider::LrclibPlain,
+        Provider::SpotifyPlain,
         Provider::NeteasePlain,
         Provider::YoutubePlain,
     ];
@@ -102,12 +106,14 @@ impl Provider {
             Provider::BLyricsSynced => "bLyrics-synced",
             Provider::UnisonSynced => "unison-synced",
             Provider::BinimumSynced => "binimum-synced",
+            Provider::SpotifySynced => "spotify-synced",
             Provider::LrclibSynced => "lrclib-synced",
             Provider::LegatoSynced => "legato-synced",
             Provider::NeteaseSynced => "netease-synced",
             Provider::OriginalRetimed => "original-retimed",
             Provider::UnisonPlain => "unison-plain",
             Provider::LrclibPlain => "lrclib-plain",
+            Provider::SpotifyPlain => "spotify-plain",
             Provider::NeteasePlain => "netease-plain",
             Provider::YoutubePlain => "yt-lyrics",
             Provider::MusixmatchSaved => "musixmatch-saved",
@@ -137,6 +143,7 @@ impl Provider {
             // Named by where they come from, as LRCLib through the same API is: Better
             // Lyrics' names for them don't say it (#507).
             Provider::PortatoRich => "QQ Music (Portato)",
+            Provider::SpotifySynced | Provider::SpotifyPlain => "Spotify",
             Provider::LrclibSynced | Provider::LrclibPlain => "LRCLib",
             Provider::LegatoSynced => "KuGou (Legato)",
             Provider::NeteaseWord | Provider::NeteaseSynced | Provider::NeteasePlain => "NetEase Cloud Music",
@@ -162,12 +169,13 @@ impl Provider {
             Provider::BLyricsSynced
             | Provider::UnisonSynced
             | Provider::BinimumSynced
+            | Provider::SpotifySynced
             | Provider::LrclibSynced
             | Provider::LegatoSynced
             | Provider::NeteaseSynced
             | Provider::OriginalRetimed
             | Provider::MusixmatchSaved => SyncKind::Line,
-            Provider::UnisonPlain | Provider::LrclibPlain | Provider::NeteasePlain | Provider::YoutubePlain => SyncKind::Unsynced,
+            Provider::UnisonPlain | Provider::LrclibPlain | Provider::SpotifyPlain | Provider::NeteasePlain | Provider::YoutubePlain => SyncKind::Unsynced,
         }
     }
 }
@@ -515,7 +523,7 @@ impl Client {
     /// for incremental updates).
     #[allow(dead_code)]
     pub async fn fetch(&self, q: &Query<'_>, youtube: impl Future<Output = anyhow::Result<Option<String>>>) -> anyhow::Result<LyricsSet> {
-        self.fetch_streaming(q, youtube, |_| {}).await
+        self.fetch_streaming(q, youtube, async { Ok(vec![]) }, |_| {}).await
     }
 
     /// Parallel + progressive SSE lyrics fetcher with fast-first delivery and adaptive provider
@@ -524,6 +532,7 @@ impl Client {
         &self,
         q: &Query<'_>,
         youtube: impl Future<Output = anyhow::Result<Option<String>>>,
+        spotify: impl Future<Output = anyhow::Result<Vec<Lyrics>>>,
         mut on_update: impl FnMut(LyricsSet),
     ) -> anyhow::Result<LyricsSet> {
         let netease_on = NETEASE_ENABLED.load(Ordering::Relaxed);
@@ -542,6 +551,7 @@ impl Client {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Vec<Lyrics>>();
         let tx_stream = tx.clone();
         let tx_unison = tx.clone();
+        let tx_spotify = tx.clone();
         let tx_lrclib = tx.clone();
         let tx_yt = tx.clone();
         let tx_netease = tx.clone();
@@ -569,6 +579,21 @@ impl Client {
                 Err(e) => {
                     self.record_lane("unison", t0.elapsed().as_millis() as u64, false);
                     log::info!("unison: {e:#}");
+                }
+            }
+        };
+        let f_spotify = async {
+            let t0 = std::time::Instant::now();
+            match spotify.await {
+                Ok(s) => {
+                    self.record_lane("spotify", t0.elapsed().as_millis() as u64, !s.is_empty());
+                    if !s.is_empty() {
+                        let _ = tx_spotify.send(s);
+                    }
+                }
+                Err(e) => {
+                    self.record_lane("spotify", t0.elapsed().as_millis() as u64, false);
+                    log::info!("spotify lyrics: {e:#}");
                 }
             }
         };
@@ -653,7 +678,7 @@ impl Client {
         };
 
         tokio::join!(
-            async { tokio::join!(f_stream, f_unison, f_lrclib, f_yt, f_netease); },
+            async { tokio::join!(f_stream, f_unison, f_spotify, f_lrclib, f_yt, f_netease); },
             consumer
         );
 
@@ -746,46 +771,97 @@ impl Client {
     }
 
     /// NetEase Cloud Music: the recording `netease_matches` picks, then its lyrics in every
-    /// timing it has, with its translation and romanization.
+    /// timing it has, with its translation and romanization. Tries up to 3 ranked candidates
+    /// (skipping credit-only or empty sheets) and falls back to title-only search when needed.
     async fn fetch_netease(&self, q: &Query<'_>) -> anyhow::Result<Vec<Lyrics>> {
-        let (Some(duration), false) = (q.duration, q.main_artist.trim().is_empty()) else { return Ok(vec![]) };
+        let Some(duration) = q.duration.filter(|d| *d > 0) else { return Ok(vec![]) };
         let duration = duration.saturating_mul(1000);
-        // Searched by the title before its translation: "孤勇者 - Warrior of the Darkness"
-        // finds nothing.
-        let query = format!("{} {}", netease_base(q.bare_song).as_deref().unwrap_or(q.bare_song), q.main_artist);
+        let song_ms = duration.min(i32::MAX as u32) as i32;
+        let base_title = netease_base(q.bare_song).unwrap_or_else(|| q.bare_song.to_owned());
+        if base_title.trim().is_empty() {
+            return Ok(vec![]);
+        }
         let get = |path: &str| self.http.get(format!("{NETEASE}{path}")).header(reqwest::header::REFERER, NETEASE)
             .header(reqwest::header::USER_AGENT, "Mozilla/5.0").timeout(Duration::from_secs(4));
-        // `cloudsearch` lists artists' and songs' other names too ("Jay Chou" for 周杰伦).
-        let found: Value = get("/api/cloudsearch/pc").query(&[("s", query.as_str()), ("type", "1"), ("limit", "10")])
-            .send().await?.error_for_status()?.json().await?;
         let lyrics = |id: u64| async move {
             let lyrics: Value = get("/api/song/lyric/v1").query(&[("id", id.to_string().as_str()), ("lv", "-1"), ("tv", "-1"), ("rv", "-1"), ("yv", "-1")])
                 .send().await?.error_for_status()?.json().await?;
-            anyhow::Ok(netease_lyrics(&lyrics, duration.min(i32::MAX as u32) as i32))
+            anyhow::Ok(netease_lyrics(&lyrics, song_ms))
         };
-        let mut ids = netease_matches(&found["result"]["songs"], q.bare_song, q.main_artist, duration).into_iter();
-        let Some(id) = ids.next() else { return Ok(vec![]) };
-        let mut first = lyrics(id).await?;
         let word = |l: &Lyrics| l.provider == Provider::NeteaseWord;
-        // A single can have its lyrics line by line where the album has each word timed
-        // ("Lemon"): up to two more releases are asked for those, both at once. Only their
-        // word timing is taken, so this release's lines and translation stay.
-        if !first.iter().any(word) {
-            let (a, b) = (ids.next(), ids.next());
-            let ask = |id: Option<u64>| async move { if let Some(id) = id { Some(lyrics(id).await) } else { None } };
-            let (a, b) = tokio::join!(ask(a), ask(b));
-            for other in [a, b].into_iter().flatten() {
-                match other {
-                    Ok(other) if other.iter().any(word) => {
-                        first.extend(other.into_iter().filter(word));
-                        break;
+
+        // Primary query: "<title> <artist>" (when artist is known).
+        if !q.main_artist.trim().is_empty() {
+            let query = format!("{base_title} {}", q.main_artist);
+            let found: Value = get("/api/cloudsearch/pc").query(&[("s", query.as_str()), ("type", "1"), ("limit", "10")])
+                .send().await?.error_for_status()?.json().await?;
+            let ids = netease_matches(&found["result"]["songs"], q.bare_song, q.main_artist, duration);
+            let mut first = Vec::new();
+            let mut remaining = Vec::new();
+            let mut tried = 0usize;
+            for id in ids {
+                if first.is_empty() && tried < 3 {
+                    tried += 1;
+                    match lyrics(id).await {
+                        Ok(got) if got.iter().any(usable) => first = got,
+                        Ok(_) => {}
+                        Err(e) => log::info!("NetEase: candidate {id}: {e:#}"),
                     }
-                    Ok(_) => {}
-                    Err(e) => log::info!("NetEase: another release's lyrics: {e:#}"),
+                } else if !first.is_empty() && remaining.len() < 2 {
+                    remaining.push(id);
                 }
             }
+            if !first.is_empty() {
+                if !first.iter().any(word) && !remaining.is_empty() {
+                    let (a, b) = (remaining.first().copied(), remaining.get(1).copied());
+                    let ask = |id: Option<u64>| async move { if let Some(id) = id { Some(lyrics(id).await) } else { None } };
+                    let (a, b) = tokio::join!(ask(a), ask(b));
+                    for other in [a, b].into_iter().flatten() {
+                        match other {
+                            Ok(other) if other.iter().any(word) => {
+                                first.extend(other.into_iter().filter(word));
+                                break;
+                            }
+                            Ok(_) => {}
+                            Err(e) => log::info!("NetEase: another release's lyrics: {e:#}"),
+                        }
+                    }
+                }
+                return Ok(first);
+            }
         }
-        Ok(first)
+
+        // Secondary fallback: title-only search requiring exact normalized title match within 15 s.
+        let want_title = netease_norm(&base_title);
+        let found: Value = get("/api/cloudsearch/pc").query(&[("s", base_title.as_str()), ("type", "1"), ("limit", "8")])
+            .send().await?.error_for_status()?.json().await?;
+        let mut fallback: Vec<(u64, u64)> = found["result"]["songs"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|song| {
+                let id = song["id"].as_u64()?;
+                let len = song["dt"].as_u64().or_else(|| song["duration"].as_u64())?;
+                let delta = len.abs_diff(u64::from(duration));
+                if delta > 15_000 {
+                    return None;
+                }
+                let names = netease_names(song);
+                if !names.iter().any(|n| *n == want_title) {
+                    return None;
+                }
+                Some((delta, id))
+            })
+            .collect();
+        fallback.sort_by_key(|&(delta, id)| (delta, id));
+        for (_, id) in fallback.into_iter().take(3) {
+            match lyrics(id).await {
+                Ok(got) if got.iter().any(usable) => return Ok(got),
+                Ok(_) => {}
+                Err(e) => log::info!("NetEase fallback candidate {id}: {e:#}"),
+            }
+        }
+        Ok(vec![])
     }
 
     async fn fetch_unison(&self, q: &Query<'_>) -> anyhow::Result<Vec<Lyrics>> {
@@ -802,14 +878,23 @@ impl Client {
         Ok(from_unison(&v["data"], q.video_id, q.duration.unwrap_or(0) as i32 * 1000))
     }
 
-    /// LRCLib's best match by bare title and first artist: within 3 s of the song's length
-    /// (names alone could be a cover's), synced lyrics over plain, then the closest.
+    /// LRCLib's best match by bare title and first artist (preferring <= 3 s, fallback <= 12 s),
+    /// then by bare title alone when artists differ across platforms.
     async fn fetch_lrclib(&self, q: &Query<'_>) -> anyhow::Result<Vec<Lyrics>> {
-        if q.bare_song.is_empty() || q.main_artist.is_empty() || q.duration.is_none_or(|d| d == 0) {
+        let Some(dur_s) = q.duration.filter(|d| *d > 0) else { return Ok(vec![]) };
+        if q.bare_song.is_empty() {
             return Ok(vec![]);
         }
-        let hits = self.search_lrclib(q.bare_song, q.main_artist).await?;
-        Ok(from_lrclib(&hits, q.duration.unwrap_or(0) as i32 * 1000))
+        let dur_ms = (dur_s as i32).saturating_mul(1000);
+        if !q.main_artist.is_empty() {
+            let hits = self.search_lrclib(q.bare_song, q.main_artist).await?;
+            let found = from_lrclib(&hits, dur_ms);
+            if !found.is_empty() {
+                return Ok(found);
+            }
+        }
+        let hits = self.search_lrclib_title(q.bare_song).await?;
+        Ok(from_lrclib_relaxed(&hits, q.bare_song, dur_ms))
     }
 
     async fn search_lrclib(&self, title: &str, artist: &str) -> anyhow::Result<Vec<Value>> {
@@ -817,6 +902,19 @@ impl Client {
             .get(LRCLIB_SEARCH)
             .query(&[("track_name", title), ("artist_name", artist)])
             // LRCLib asks clients to say who they are.
+            .header(reqwest::header::USER_AGENT, concat!("ytm-rs/", env!("CARGO_PKG_VERSION"), " (https://github.com/grapedjuice/ytm-rs)"))
+            .timeout(self.lane_timeout("lrclib", Duration::from_secs(5)))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?)
+    }
+
+    async fn search_lrclib_title(&self, title: &str) -> anyhow::Result<Vec<Value>> {
+        Ok(self.http
+            .get(LRCLIB_SEARCH)
+            .query(&[("track_name", title)])
             .header(reqwest::header::USER_AGENT, concat!("ytm-rs/", env!("CARGO_PKG_VERSION"), " (https://github.com/grapedjuice/ytm-rs)"))
             .timeout(self.lane_timeout("lrclib", Duration::from_secs(5)))
             .send()
@@ -1204,15 +1302,72 @@ fn netease_lyrics(value: &Value, song_ms: i32) -> Vec<Lyrics> {
     out
 }
 
+/// Convert Spotify `color-lyrics/v2/track/<id>` lines into finalized `Lyrics` entries.
+pub fn from_spotify_lyrics(synced: bool, raw_lines: &[(i32, i32, String)], song_ms: i32) -> Vec<Lyrics> {
+    let cleaned: Vec<(i32, i32, String)> = raw_lines
+        .iter()
+        .filter_map(|(s, e, t)| {
+            let text = t.trim();
+            if text.is_empty() || text == "♪" || text == "♫" {
+                None
+            } else {
+                Some((*s, *e, text.to_owned()))
+            }
+        })
+        .collect();
+    if cleaned.is_empty() {
+        return vec![];
+    }
+    if synced {
+        let mut timed = Vec::with_capacity(cleaned.len() + 4);
+        if let Some((first_start, _, _)) = cleaned.first()
+            && *first_start >= 3500
+        {
+            timed.push(Line { start: 0, dur: *first_start, instrumental: true, ..Default::default() });
+        }
+        for i in 0..cleaned.len() {
+            let (start, end, ref text) = cleaned[i];
+            let next_start = cleaned.get(i + 1).map(|x| x.0);
+            let effective_end = if end > start {
+                end
+            } else if let Some(ns) = next_start.filter(|ns| *ns > start) {
+                ns
+            } else if song_ms > start {
+                song_ms
+            } else {
+                start + 3600
+            };
+            timed.push(Line {
+                start: start.max(0),
+                dur: (effective_end - start.max(0)).max(0),
+                text: text.clone(),
+                ..Default::default()
+            });
+            if let Some(ns) = next_start
+                && ns - effective_end > 5000
+            {
+                timed.push(Line { start: effective_end, dur: ns - effective_end, instrumental: true, ..Default::default() });
+            }
+        }
+        if let Some(l) = Lyrics::new(Provider::SpotifySynced, timed, None, vec![]) {
+            return vec![l];
+        }
+    }
+    let plain = cleaned.into_iter().map(|(_, _, text)| Line { text, ..Default::default() }).collect();
+    Lyrics::new(Provider::SpotifyPlain, plain, None, vec![]).into_iter().collect()
+}
+
 /// The best of LRCLib's search hits for a song `dur_ms` long.
+/// Prefers hits within 3 s; if none exist, accepts the closest match within 12 s.
 fn from_lrclib(hits: &[Value], dur_ms: i32) -> Vec<Lyrics> {
     let off = |h: &Value| h["duration"].as_f64().map_or(i32::MAX, |d| ((d * 1000.0) as i32 - dur_ms).abs());
     let text = |h: &Value, k: &str| h[k].as_str().filter(|t| !t.trim().is_empty()).map(str::to_owned);
-    let Some(best) = hits
-        .iter()
-        .filter(|h| h["instrumental"] != true && off(h) <= 3000)
-        .min_by_key(|h| (text(h, "syncedLyrics").is_none(), off(h)))
-    else {
+    let pick = |limit: i32| {
+        hits.iter()
+            .filter(|h| h["instrumental"] != true && off(h) <= limit)
+            .min_by_key(|h| (text(h, "syncedLyrics").is_none(), off(h)))
+    };
+    let Some(best) = pick(3000).or_else(|| pick(12_000)) else {
         return vec![];
     };
     let mut out = Vec::new();
@@ -1223,6 +1378,20 @@ fn from_lrclib(hits: &[Value], dur_ms: i32) -> Vec<Lyrics> {
         out.extend(Lyrics::new(Provider::LrclibPlain, parse_plain(&t), None, vec![]));
     }
     out
+}
+
+/// Title-only LRCLib fallback: requires exact normalized title match and duration within 12 s.
+fn from_lrclib_relaxed(hits: &[Value], bare_title: &str, dur_ms: i32) -> Vec<Lyrics> {
+    let want = lrclib_name(bare_title);
+    if want.is_empty() {
+        return vec![];
+    }
+    let filtered: Vec<Value> = hits
+        .iter()
+        .filter(|h| h["trackName"].as_str().is_some_and(|t| lrclib_name(t) == want))
+        .cloned()
+        .collect();
+    from_lrclib(&filtered, dur_ms)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2724,5 +2893,40 @@ Two");
         assert_eq!(bl.sync, Sync::Word);
         assert!(bl.lines.iter().any(|l| l.timed_roman.len() > 3));
         assert_eq!(bl.songwriters, vec!["野田洋次郎"]);
+    }
+
+    #[test]
+    fn spotify_lyrics_builds_synced_gaps_and_plain_fallback() {
+        let lines = vec![
+            (4000, 7000, "First line".to_owned()),
+            (0, 0, "♪".to_owned()),
+            (13_000, 16_000, "Second line".to_owned()),
+        ];
+        let synced = from_spotify_lyrics(true, &lines, 20_000);
+        assert_eq!(synced.len(), 1);
+        assert_eq!(synced[0].provider, Provider::SpotifySynced);
+        assert_eq!(synced[0].sync, Sync::Line);
+        assert_eq!(synced[0].lines.iter().filter(|l| l.instrumental).count(), 2);
+        assert_eq!(synced[0].lines.iter().filter(|l| !l.instrumental).count(), 2);
+
+        let plain = from_spotify_lyrics(false, &lines, 20_000);
+        assert_eq!(plain.len(), 1);
+        assert_eq!(plain[0].provider, Provider::SpotifyPlain);
+        assert_eq!(plain[0].sync, Sync::None);
+        assert_eq!(plain[0].lines.len(), 2);
+    }
+
+    #[test]
+    fn lrclib_relaxed_fallback_matches_exact_title_within_12s() {
+        let hits: Vec<Value> = serde_json::from_value(serde_json::json!([
+            { "trackName": "Other Song", "duration": 180.0, "syncedLyrics": "[00:01.00]wrong" },
+            { "trackName": "Tìm Em", "duration": 189.0, "syncedLyrics": "[00:01.00]matched" },
+        ]))
+        .unwrap();
+        let got = from_lrclib_relaxed(&hits, "tìm em", 180_000);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].provider, Provider::LrclibSynced);
+        assert_eq!(got[0].lines.iter().find(|l| !l.instrumental).unwrap().text, "matched");
+        assert!(from_lrclib_relaxed(&hits, "tìm em", 160_000).is_empty());
     }
 }

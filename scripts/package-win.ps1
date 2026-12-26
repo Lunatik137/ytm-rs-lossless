@@ -11,6 +11,8 @@ param(
 
 $ErrorActionPreference = "Stop"
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
+python (Join-Path $RepoRoot "scripts/sync-version.py")
+if ($LASTEXITCODE -ne 0) { throw "Version sync failed" }
 $DistDir = Join-Path $RepoRoot "dist"
 $Version = (Select-String -Path (Join-Path $RepoRoot "Cargo.toml") -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches.Groups[1].Value
 

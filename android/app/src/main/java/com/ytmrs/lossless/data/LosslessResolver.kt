@@ -76,7 +76,8 @@ internal fun streamCacheDeadline(url: String, resolvedAt: Long): Long {
 class LosslessResolver(
     private val ytm: YtmEngine,
     private val downloads: DownloadManager,
-    baseHttp: OkHttpClient
+    baseHttp: OkHttpClient,
+    private val nct: NctFlow? = null
 ) {
     private val fastHttp = baseHttp.newBuilder()
         .connectTimeout(4000, TimeUnit.MILLISECONDS)
@@ -134,12 +135,17 @@ class LosslessResolver(
             }
         }
 
+        if (track.youtubeVideoOnly) {
+            return@withContext resolveNetwork(track, settings, AudioSourceId.YOUTUBE, t0)
+        }
+
         val key = CacheKey(
             track.id, track.title, track.artist, track.effectiveDurationSec, track.isrc,
             preferredSource,
             settings.qualityMode,
             settings.pinnedSource,
             listOf(
+                nct?.connected == true,
                 settings.sourceQobuzHiRes,
                 settings.sourceMonochrome,
                 settings.sourceNetease,
@@ -242,6 +248,7 @@ class LosslessResolver(
 
         // 3. Parallel race across Qobuz Hi-Res (24-bit), Monochrome (Tidal), NetEase, QQ Music, JioSaavn + YTM Direct
         coroutineScope {
+            val nctJob = if (nct?.connected == true) async { probeSingleSource(track, AudioSourceId.NCT) } else null
             val qobuzJob = if (settings.sourceQobuzHiRes) async { probeSingleSource(track, AudioSourceId.QOBUZ_HIRES) } else null
             val monoJob = if (settings.sourceMonochrome) async { probeSingleSource(track, AudioSourceId.MONOCHROME) } else null
             val neteaseJob = if (settings.sourceNetease) async { probeSingleSource(track, AudioSourceId.NETEASE) } else null
@@ -261,6 +268,22 @@ class LosslessResolver(
             val losslessDeadline = t0 + 2600L
             val hqDeadline = t0 + 3200L
             fun budget(deadline: Long): Long = (deadline - System.currentTimeMillis()).coerceAtLeast(1L)
+
+            // Let the other lookups run concurrently, but give NCT first choice for lossless.
+            nctJob?.let { job ->
+                val waitMs = budget(losslessDeadline)
+                val pair = withTimeoutOrNull(waitMs) { job.await() }
+                    ?: (null to ResolveTraceEntry(AudioSourceId.NCT, "NCT Flow", waitMs, false, "Timeout"))
+                if (!job.isCompleted) job.cancel()
+                record(pair)
+                val audio = pair.first
+                if (audio?.lossless == true) {
+                    listOfNotNull(qobuzJob, monoJob, neteaseJob, qqJob, saavnJob, ytmJob).forEach {
+                        if (it.isCompleted) record(runCatching { it.getCompleted() }.getOrNull()) else it.cancel()
+                    }
+                    return@coroutineScope ResolveResult(audio, collected.toList(), trace, System.currentTimeMillis() - t0)
+                }
+            }
 
             // Fast path: return immediately when Qobuz Hi-Res resolves verified 24-bit FLAC
             val qobuzRes = qobuzJob?.let { j ->
@@ -362,6 +385,7 @@ class LosslessResolver(
     }
 
     private fun sourceTierPriority(id: AudioSourceId): Int = when (id) {
+        AudioSourceId.NCT -> 6
         AudioSourceId.QOBUZ_HIRES -> 5
         AudioSourceId.MONOCHROME -> 4
         AudioSourceId.NETEASE -> 3
@@ -374,6 +398,7 @@ class LosslessResolver(
     suspend fun probeAllSources(track: TrackItem, settings: AppSettings): ResolveResult = withContext(Dispatchers.IO) {
         val t0 = System.currentTimeMillis()
         val sources = listOf(
+            AudioSourceId.NCT,
             AudioSourceId.QOBUZ_HIRES,
             AudioSourceId.MONOCHROME,
             AudioSourceId.NETEASE,
@@ -385,6 +410,7 @@ class LosslessResolver(
             sources.map { sid ->
                 async {
                     val enabled = when (sid) {
+                        AudioSourceId.NCT -> nct?.connected == true
                         AudioSourceId.QOBUZ_HIRES -> settings.sourceQobuzHiRes
                         AudioSourceId.MONOCHROME -> settings.sourceMonochrome
                         AudioSourceId.NETEASE -> settings.sourceNetease
@@ -404,6 +430,7 @@ class LosslessResolver(
         val candidates = pairs.mapNotNull { it.first }
         val trace = pairs.map { it.second }
         val selected = candidates.filter { it.lossless }.maxWithOrNull(compareBy<ResolvedAudio>(
+            { it.sourceId == AudioSourceId.NCT },
             { it.bitDepth ?: 16 },
             { it.sampleRate ?: 44100 },
             { sourceTierPriority(it.sourceId) }
@@ -424,6 +451,7 @@ class LosslessResolver(
         val t0 = System.currentTimeMillis()
         val result = runCatching {
             when (sourceId) {
+                AudioSourceId.NCT -> nct?.resolve(track)
                 AudioSourceId.QOBUZ_HIRES -> tryQobuzHiRes(track)
                 AudioSourceId.MONOCHROME -> tryMonochromeFlac(track)
                 AudioSourceId.NETEASE -> tryNeteaseLosslessOrHq(track)

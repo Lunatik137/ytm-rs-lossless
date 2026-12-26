@@ -32,6 +32,7 @@ mod offline_playlists;
 mod pace;
 mod pages;
 mod palette;
+mod personal_playlists;
 mod playback;
 mod queue;
 mod ratings;
@@ -108,6 +109,7 @@ pub enum Page {
     SpotifyPlaylist(String),
     SpotifyAlbum(String),
     SpotifyArtist(String),
+    PersonalPlaylist(String),
 }
 
 #[derive(Clone, Copy, PartialEq, Hash, Debug)]
@@ -528,6 +530,7 @@ pub struct App {
     // navigation
     platform: Platform,
     spotify_ui: spotify::SpotifyUiState,
+    personal_playlists: personal_playlists::PersonalPlaylistsState,
     yt_last_page: Page,
     sp_last_page: Page,
     yt_search_text: String,
@@ -1134,6 +1137,7 @@ impl App {
             crate::transfer::Transfer::new(backend.data_dir(), Arc::new(move || b.wake()))
         };
         let hotkeys = hotkeys::State::new(backend.data_dir());
+        let personal_playlists = personal_playlists::PersonalPlaylistsState::load(backend.data_dir());
         let mut app = Self {
             backend,
             audio,
@@ -1178,6 +1182,7 @@ impl App {
                 recent_searches: sp_recent,
                 ..Default::default()
             },
+            personal_playlists,
             yt_last_page: Page::Home,
             sp_last_page: Page::SpotifyHome,
             yt_search_text: String::new(),
@@ -1802,7 +1807,7 @@ impl App {
                     self.spotify_ui.record_search(q);
                 }
             }
-            Page::Library(LibTab::Downloads) | Page::Settings | Page::Transfer => {}
+            Page::PersonalPlaylist(_) | Page::Library(LibTab::Downloads) | Page::Settings | Page::Transfer => {}
             Page::Home | Page::Explore | Page::Mood(_) | Page::Library(_) | Page::Search(_) | Page::Album(_) | Page::Playlist(_) | Page::Artist(_) | Page::Jam => {
                 self.platform = Platform::YouTube;
                 self.yt_last_page = self.page.clone();
@@ -1934,6 +1939,7 @@ impl App {
             Page::SpotifyPlaylist(id) => self.spotify_ui.collection.as_ref().is_some_and(|c| c.is_playlist && &c.id == id),
             Page::SpotifyAlbum(id) => self.spotify_ui.collection.as_ref().is_some_and(|c| !c.is_playlist && &c.id == id),
             Page::SpotifyArtist(id) => self.spotify_ui.artist.as_ref().is_some_and(|a| &a.id == id),
+            Page::PersonalPlaylist(_) => true,
             _ => false,
         };
         let coming = self.page_list().is_some_and(|id| self.lists.loading(id));
@@ -2680,6 +2686,10 @@ impl eframe::App for App {
         theme::set_mode(&ctx, bar_light);
         self.draw_dialog(&ctx);
         spotify::render_dialogs(self, &ctx);
+        personal_playlists::render_dialogs(self, &ctx);
+        for pl_path in crate::deeplink::take_playlist_files() {
+            personal_playlists::import_from_path(self, &pl_path);
+        }
         palette::show(self, &ctx);
         hotkeys::capture_dialog(self, &ctx);
         notes::card(self, &ctx);

@@ -28,6 +28,7 @@ class DownloadManager internal constructor(
     )
 
     private val transferClient = http.newBuilder()
+        .addNetworkInterceptor { chain -> chain.proceed(nctMediaRequest(chain.request())) }
         .readTimeout(20, java.util.concurrent.TimeUnit.SECONDS)
         .connectTimeout(15, java.util.concurrent.TimeUnit.SECONDS)
         .build()
@@ -182,6 +183,9 @@ class DownloadManager internal constructor(
             }
             if (ext == "flac") check(validFlac(tmp)) { "Dữ liệu không phải FLAC" }
             coroutineContext.ensureActive()
+            runCatching { SpotifyArtwork.embed(tmp, ext, track.thumb, http) }
+            coroutineContext.ensureActive()
+            if (cancelledIds.contains(track.id)) throw CancellationException("Đã hủy")
             onBytes(tmp.length(), tmp.length())
             withContext(kotlinx.coroutines.NonCancellable) {
                 java.nio.file.Files.move(tmp.toPath(), target.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING)

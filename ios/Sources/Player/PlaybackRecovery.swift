@@ -11,7 +11,7 @@ struct PlaybackRecovery {
                        youtubeOnly: Bool) -> Attempt? {
         let canSwitch = pinnedSource == .AUTO && !(youtubeOnly && failedSource == .YOUTUBE)
         failedSources.insert(failedSource)
-        if attempts == 0, failedSource != .MYSPOTI || !canSwitch {
+        if attempts == 0, (failedSource != .MYSPOTI && failedSource != .NCT) || !canSwitch {
             attempts += 1
             return Attempt(preferredSource: failedSource)
         }
