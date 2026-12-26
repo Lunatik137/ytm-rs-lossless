@@ -159,30 +159,69 @@ final class YtmEngine {
             "query": q, "params": "EgWKAQIIAWoQEAMQBBAJEAoQBRAREBAQFQ%3D%3D"
         ])
         async let videoPage = try? searchVideos(q)
-        async let artists = searchCards(q, filter: "EgWKAQIgAWoQEAMQBBAJEAoQBRAREBAQFQ%3D%3D", kind: "artist")
-        async let albums = searchCards(q, filter: "EgWKAQIYAWoQEAMQBBAJEAoQBRAREBAQFQ%3D%3D", kind: "album")
-        async let playlists = searchCards(q, filter: "EgeKAQQoADgBahIQAxAEEAkQDhAKEAUQERAQEBU%3D", kind: "playlist")
-        async let community = searchCards(q, filter: "EgeKAQQoAEABahIQAxAEEAkQDhAKEAUQERAQEBU%3D", kind: "playlist")
-        let root = await songPage
-        var songs = parseSearchSongs(root ?? [:])
-        var overview: [String: Any]?
-        if songs.isEmpty {
-            overview = try? await callWebRemix("search", body: ["query": q])
-            songs = parseSearchSongs(overview ?? [:])
+        let generalRoot = try? await callWebRemix("search", body: ["query": q])
+        let songRoot = await songPage
+        let videoResults = await videoPage
+        guard generalRoot != nil || songRoot != nil || videoResults != nil else {
+            try Task.checkCancellation()
+            throw URLError(.badServerResponse)
         }
-        let (videoRows, artistRows, albumRows, playlistRows, communityRows) =
-            await (videoPage, artists, albums, playlists, community)
-        try Task.checkCancellation()
-        if root == nil && overview == nil && videoRows == nil && artistRows.isEmpty && albumRows.isEmpty &&
-            playlistRows.isEmpty && communityRows.isEmpty { throw URLError(.badServerResponse) }
+        var songTracks: [TrackItem] = []
+        if let songRoot {
+            collectAllTracks(songRoot, into: &songTracks)
+        }
+        let videos = videoResults ?? []
+        let root = generalRoot ?? [:]
         var shelves: [ShelfItem] = []
-        if let overview { collectShelves(overview, into: &shelves) }
-        func cards(_ rows: [CardItem], _ kind: String) -> [CardItem] {
-            rows.isEmpty ? deduplicateCards(shelves.flatMap { $0.cards }.filter { $0.kind == kind }, limit: Int.max) : rows
+        collectShelves(root, into: &shelves)
+
+        var topHits: [TrackItem] = []
+        collectCardShelfTracks(root, into: &topHits)
+
+        var tracks: [TrackItem] = topHits
+        var albums: [CardItem] = []
+        var playlists: [CardItem] = []
+
+        for shelf in shelves {
+            let tLower = shelf.title.lowercased()
+            for tr in shelf.tracks {
+                if tLower.contains("album") {
+                    albums.append(CardItem(title: tr.title, subtitle: tr.artist, thumb: tr.thumb, kind: "album", id: tr.id))
+                } else if tLower.contains("playlist") {
+                    playlists.append(CardItem(title: tr.title, subtitle: tr.artist, thumb: tr.thumb, kind: "playlist", id: tr.id))
+                } else if !tLower.contains("artist") && !tr.id.isEmpty && !tr.id.hasPrefix("UC") && !tr.id.hasPrefix("MPRE") && !tr.id.hasPrefix("VL") {
+                    tracks.append(tr)
+                }
+            }
+            for c in shelf.cards {
+                switch c.kind.lowercased() {
+                case "album":
+                    albums.append(c)
+                case "playlist":
+                    playlists.append(c)
+                case "song", "video":
+                    if let tr = c.track { tracks.append(tr) }
+                default:
+                    break
+                }
+            }
         }
-        return SearchResponse(query: q, tracks: songs, videos: videoRows ?? [],
-                              albums: cards(albumRows, "album"), artists: cards(artistRows, "artist"),
-                              playlists: cards(playlistRows, "playlist"), community: communityRows)
+
+        if tracks.isEmpty {
+            collectAllTracks(root, into: &tracks)
+        }
+
+        let videoIDs = Set(videos.map(\.id))
+        let songs = deduplicateTracks(songTracks.isEmpty ? tracks.filter { !videoIDs.contains($0.id) } : songTracks, limit: 25)
+        let songIDs = Set(songs.map(\.id))
+        return SearchResponse(
+            query: q,
+            tracks: songs,
+            videos: deduplicateTracks(videos.filter { !songIDs.contains($0.id) }, limit: 12),
+            albums: deduplicateCards(albums, limit: 15),
+            artists: parseArtistSearchPage(root).artists,
+            playlists: deduplicateCards(playlists, limit: 15)
+        )
     }
 
     func parseSearchSongs(_ root: [String: Any]) -> [TrackItem] {
@@ -190,13 +229,6 @@ final class YtmEngine {
         collectCardShelfTracks(root, into: &rows)
         collectAllTracks(root, into: &rows)
         return deduplicateTracks(rows)
-    }
-
-    private func searchCards(_ query: String, filter: String, kind: String) async -> [CardItem] {
-        guard let root = try? await callWebRemix("search", body: ["query": query, "params": filter]) else { return [] }
-        var shelves: [ShelfItem] = []
-        collectShelves(root, into: &shelves)
-        return deduplicateCards(shelves.flatMap { $0.cards }.filter { $0.kind == kind }, limit: Int.max)
     }
 
     func searchArtists(_ query: String, continuation: String? = nil) async throws -> ArtistSearchPage {
@@ -1241,6 +1273,7 @@ extension YtmEngine {
     func videoCaptions(for videoID: String, songDurMs: Int64) async -> (lines: [LyricLine], isManual: Bool) {
         guard videoID.range(of: #"^[A-Za-z0-9_-]{11}$"#, options: .regularExpression) != nil,
               let playerURL = URL(string: "https://www.youtube.com/youtubei/v1/player?prettyPrint=false") else { return ([], false) }
+        let androidUA = "com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip"
         let payload: [String: Any] = [
             "context": [
                 "client": [
@@ -1253,11 +1286,11 @@ extension YtmEngine {
             "videoId": videoID
         ]
         guard let body = try? JSONSerialization.data(withJSONObject: payload) else { return ([], false) }
-        var req = URLRequest(url: playerURL, timeoutInterval: 6)
+        var req = URLRequest(url: playerURL, timeoutInterval: 8)
         req.httpMethod = "POST"
         req.httpBody = body
         req.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")
-        req.setValue("Mozilla/5.0", forHTTPHeaderField: "User-Agent")
+        req.setValue(androidUA, forHTTPHeaderField: "User-Agent")
         guard let (pData, pResp) = try? await session.data(for: req),
               let pCode = (pResp as? HTTPURLResponse)?.statusCode, (200...299).contains(pCode),
               let root = JsonSafe.parseObject(pData),
@@ -1279,34 +1312,123 @@ extension YtmEngine {
         for track in ranked.prefix(2) {
             let isManual = (track["kind"] as? String) != "asr"
             guard let base = track["baseUrl"] as? String,
-                  var parts = URLComponents(string: base),
-                  parts.scheme == "https" else { continue }
-            var items = (parts.queryItems ?? []).filter { $0.name != "fmt" }
-            items.append(URLQueryItem(name: "fmt", value: "json3"))
-            parts.queryItems = items
-            guard let url = parts.url else { continue }
-            var cReq = URLRequest(url: url, timeoutInterval: 6)
+                  let url = URL(string: base), url.scheme == "https" else { continue }
+            var cReq = URLRequest(url: url, timeoutInterval: 8)
             cReq.httpShouldHandleCookies = false
+            cReq.setValue(androidUA, forHTTPHeaderField: "User-Agent")
             guard let (cData, cResp) = try? await session.data(for: cReq),
                   let cCode = (cResp as? HTTPURLResponse)?.statusCode, (200...299).contains(cCode),
-                  let cObj = JsonSafe.parseObject(cData) else { continue }
-            let lines = Self.parseYouTubeJson3Captions(cObj, songDurMs: songDurMs)
+                  !cData.isEmpty else { continue }
+
+            let lines: [LyricLine]
+            if let cObj = JsonSafe.parseObject(cData) {
+                lines = Self.parseYouTubeJson3Captions(cObj, songDurMs: songDurMs)
+            } else if let xmlText = String(data: cData, encoding: .utf8), xmlText.contains("<timedtext") || xmlText.contains("<transcript") {
+                lines = Self.parseYouTubeXmlCaptions(cData, songDurMs: songDurMs)
+            } else {
+                let cues = SpotifyEngine.parsePodcastTranscript(data: cData, durationMs: Int(songDurMs))
+                let raw = cues.map { LyricLine(startMs: Int64(($0.start * 1000).rounded()), endMs: Int64(($0.end * 1000).rounded()), text: $0.text) }
+                lines = LyricsParser.finalizeLines(raw, songDurMs: songDurMs)
+            }
             if lines.contains(where: { !$0.instrumental }) { return (lines, isManual) }
         }
         return ([], false)
+    }
+
+    private struct CaptionToken {
+        let text: String
+        let startMs: Int64
+        let endMs: Int64
+    }
+
+    private static func parseYouTubeXmlCaptions(_ data: Data, songDurMs: Int64) -> [LyricLine] {
+        final class Parser: NSObject, XMLParserDelegate {
+            var tokens: [CaptionToken] = []
+            private var inP = false
+            private var pStart: Int64 = 0
+            private var pDur: Int64 = 0
+            private var inS = false
+            private var sOffset: Int64 = 0
+            private var sText = ""
+            private var pText = ""
+            private var pSegs: [(text: String, startMs: Int64)] = []
+
+            func parser(_ parser: XMLParser, didStartElement elementName: String, namespaceURI: String?,
+                        qualifiedName qName: String?, attributes attributeDict: [String: String] = [:]) {
+                if elementName == "p" {
+                    inP = true
+                    pStart = Int64(attributeDict["t"] ?? "") ?? 0
+                    pDur = Int64(attributeDict["d"] ?? "") ?? 0
+                    pText = ""
+                    pSegs = []
+                } else if elementName == "text" {
+                    inP = true
+                    pStart = Int64(((Double(attributeDict["start"] ?? "") ?? 0) * 1000).rounded())
+                    pDur = Int64(((Double(attributeDict["dur"] ?? "") ?? 0) * 1000).rounded())
+                    pText = ""
+                    pSegs = []
+                } else if inP && elementName == "s" {
+                    inS = true
+                    sOffset = max(0, Int64(attributeDict["t"] ?? "") ?? 0)
+                    sText = ""
+                }
+            }
+
+            func parser(_ parser: XMLParser, foundCharacters string: String) {
+                if inS { sText += string }
+                else if inP { pText += string }
+            }
+
+            func parser(_ parser: XMLParser, didEndElement elementName: String, namespaceURI: String?, qualifiedName qName: String?) {
+                if elementName == "s" && inS {
+                    inS = false
+                    let cleaned = YtmEngine.cleanCaptionText(sText)
+                    if !cleaned.isEmpty {
+                        for part in cleaned.split(whereSeparator: \.isWhitespace) {
+                            pSegs.append((String(part), pStart + sOffset))
+                        }
+                    }
+                } else if (elementName == "p" || elementName == "text") && inP {
+                    inP = false
+                    if pSegs.isEmpty {
+                        let cleaned = YtmEngine.cleanCaptionText(pText)
+                        if !cleaned.isEmpty {
+                            for part in cleaned.split(whereSeparator: \.isWhitespace) {
+                                pSegs.append((String(part), pStart))
+                            }
+                        }
+                    }
+                    guard !pSegs.isEmpty else { return }
+                    let span = max(Int64(250), pDur > 0 ? pDur : Int64(pSegs.count) * 280)
+                    for (idx, item) in pSegs.enumerated() {
+                        let wStart = (item.startMs > pStart || idx == 0)
+                            ? item.startMs
+                            : pStart + (span * Int64(idx)) / Int64(pSegs.count)
+                        let wEnd: Int64
+                        if idx + 1 < pSegs.count, pSegs[idx + 1].startMs > wStart {
+                            wEnd = pSegs[idx + 1].startMs
+                        } else {
+                            wEnd = max(wStart + 120, pStart + (span * Int64(idx + 1)) / Int64(pSegs.count))
+                        }
+                        if let last = tokens.last, last.text == item.text, abs(last.startMs - wStart) < 120 { continue }
+                        tokens.append(CaptionToken(text: item.text, startMs: wStart, endMs: wEnd))
+                    }
+                }
+            }
+        }
+        let delegate = Parser()
+        let xml = XMLParser(data: data)
+        xml.shouldResolveExternalEntities = false
+        xml.delegate = delegate
+        _ = xml.parse()
+        return reflowCaptionTokens(delegate.tokens, songDurMs: songDurMs)
     }
 
     private static func parseYouTubeJson3Captions(_ root: [String: Any], songDurMs: Int64) -> [LyricLine] {
         let events = JsonSafe.dictArray(root["events"])
         guard !events.isEmpty else { return [] }
 
-        struct TimedToken {
-            let text: String
-            let startMs: Int64
-            let endMs: Int64
-        }
-
-        var tokens: [TimedToken] = []
+        var tokens: [CaptionToken] = []
         for (idx, event) in events.enumerated() {
             guard let eventStart = JsonSafe.int64(event["tStartMs"]), eventStart >= 0 else { continue }
             let segs = JsonSafe.dictArray(event["segs"])
@@ -1348,14 +1470,18 @@ extension YtmEngine {
                 if let last = tokens.last, last.text == item.text, abs(last.startMs - wStart) < 120 {
                     continue
                 }
-                tokens.append(TimedToken(text: item.text, startMs: wStart, endMs: wEnd))
+                tokens.append(CaptionToken(text: item.text, startMs: wStart, endMs: wEnd))
             }
         }
-        guard tokens.count >= 2 else { return [] }
-        tokens.sort { $0.startMs < $1.startMs }
+        return reflowCaptionTokens(tokens, songDurMs: songDurMs)
+    }
+
+    private static func reflowCaptionTokens(_ input: [CaptionToken], songDurMs: Int64) -> [LyricLine] {
+        guard input.count >= 2 else { return [] }
+        let tokens = input.sorted { $0.startMs < $1.startMs }
 
         var rawLines: [LyricLine] = []
-        var bucket: [TimedToken] = []
+        var bucket: [CaptionToken] = []
         var bucketChars = 0
 
         func flushBucket() {

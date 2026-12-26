@@ -30,10 +30,10 @@ final class LyricsEngine {
 
         let unisonTask = Task { await withTimeout(6.0) { await self.fetchUnison(track: track, cleanTitle: cleanTitle, cleanArtist: cleanArtist) } }
         let spotifyTask = Task { await withTimeout(6.0) { await self.fetchSpotify(track: track) } }
-        let nctTask = Task { await withTimeout(6.0) { await self.fetchNct(track: track, cleanTitle: cleanTitle, cleanArtist: cleanArtist) } }
+        let nctTask = Task { await withTimeout(8.0) { await self.fetchNct(track: track, cleanTitle: cleanTitle, cleanArtist: cleanArtist) } }
         let neteaseTask = Task { await withTimeout(6.0) { await self.fetchNetease(track: track, cleanTitle: cleanTitle, cleanArtist: cleanArtist) } }
         let lrclibTask = Task { await withTimeout(6.0) { await self.fetchLrclib(track: track, cleanTitle: cleanTitle, cleanArtist: cleanArtist) } }
-        let ytmTask = Task { await withTimeout(6.0) { await self.fetchYouTubeMusic(track) } }
+        let ytmTask = Task { await withTimeout(8.0) { await self.fetchYouTubeMusic(track) } }
 
         var candidates = [
             await unisonTask.value,
@@ -62,7 +62,6 @@ final class LyricsEngine {
             let synthesized = LyricsParser.synthesizePlainLines(plain, songDurMs: songDurMs)
             if !synthesized.isEmpty {
                 best.lines = synthesized
-                best.badgeTag = "Tự căn nhịp"
             }
         }
         return best
@@ -229,10 +228,11 @@ final class LyricsEngine {
     }
 
     private static func extractNctLrcUrl(from html: String) -> String? {
+        let normalized = html.replacingOccurrences(of: "\\/", with: "/")
         let pattern = #"https://lyric\.nct\.vn/[^"'\s<>]+\.lrc"#
         guard let regex = try? NSRegularExpression(pattern: pattern, options: .caseInsensitive) else { return nil }
-        let ns = html as NSString
-        guard let match = regex.firstMatch(in: html, range: NSRange(location: 0, length: ns.length)) else { return nil }
+        let ns = normalized as NSString
+        guard let match = regex.firstMatch(in: normalized, range: NSRange(location: 0, length: ns.length)) else { return nil }
         return ns.substring(with: match.range)
     }
 
@@ -377,10 +377,12 @@ final class LyricsEngine {
         }
         getUrls.append(baseGetUrl)
 
+        var fallbackPlain: LyricsResponse?
         for url in getUrls {
             if let obj = await requestJsonObject(url) {
                 let parsed = parseLrclibObject(obj, songDurMs: songDurMs)
-                if !parsed.lines.isEmpty || !(parsed.plain ?? "").isEmpty { return parsed }
+                if !parsed.lines.isEmpty { return parsed }
+                if fallbackPlain == nil, !(parsed.plain ?? "").isEmpty { fallbackPlain = parsed }
             }
         }
 
@@ -421,10 +423,11 @@ final class LyricsEngine {
             }
             if let best = best {
                 let parsed = parseLrclibObject(best, songDurMs: songDurMs)
-                if !parsed.lines.isEmpty || !(parsed.plain ?? "").isEmpty { return parsed }
+                if !parsed.lines.isEmpty { return parsed }
+                if fallbackPlain == nil, !(parsed.plain ?? "").isEmpty { fallbackPlain = parsed }
             }
         }
-        return nil
+        return fallbackPlain
     }
 
     private func parseLrclibObject(_ obj: [String: Any], songDurMs: Int64) -> LyricsResponse {

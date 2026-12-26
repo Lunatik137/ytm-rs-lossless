@@ -233,7 +233,7 @@ final class PodcastPlaybackTranscript: ObservableObject {
             retry = 240
             return
         }
-        let immediateInitial = alignment.points.isEmpty && !accepted && abs(shift - previous) >= 0.5 && abs(shift - previous) <= 15
+        let immediateInitial = alignment.points.isEmpty && !accepted && abs(shift - previous) >= 0.5 && abs(shift - previous) <= 180
         guard accepted || immediateInitial || abs(shift - previous) < 0.3 else { return }
         if accepted || immediateInitial {
             if let gap = controls?.interruptedRange, start >= gap.upperBound, start - gap.upperBound < 60,
