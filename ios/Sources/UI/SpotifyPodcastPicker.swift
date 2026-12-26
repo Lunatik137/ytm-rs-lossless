@@ -5,7 +5,7 @@ struct SpotifyPodcastPicker: View {
         let term: String
         let retry: Int
 
-        var canSearch: Bool { term.count >= 2 }
+        var canSearch: Bool { !term.isEmpty }
     }
 
     @ObservedObject var podcasts: SpotifyPodcastStore

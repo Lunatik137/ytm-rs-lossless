@@ -40,6 +40,7 @@ final class PodcastPlaybackTranscript: ObservableObject {
     private var publisherAsset: AVURLAsset?
     private var loadedEpisodeID: String?
     private(set) var usingSpeech = false
+    var hasPublisherAudio: Bool { publisherURL != nil }
 
     var needsSpokenText: Bool {
         paragraphs.isEmpty || (paragraphs.count <= 10 && paragraphs.joined().count < 600)
@@ -187,8 +188,10 @@ final class PodcastPlaybackTranscript: ObservableObject {
             }
             if !fetched.paragraphs.isEmpty { paragraphs = fetched.paragraphs }
             if usingSpeech && !cues.isEmpty && needsSpokenText { paragraphs = [] }
-            failure = (cues.isEmpty && paragraphs.isEmpty) ? fetched.failure : nil
+            let canRecognizeFromRSS = publisherURL != nil && PodcastPreviewTranscription.canTranscribe
+            failure = (cues.isEmpty && paragraphs.isEmpty && !canRecognizeFromRSS) ? fetched.failure : nil
         } else {
+            if force { recheck() }
             receive(fetched.cues, for: episode, preview: previewURL != nil)
         }
     }
@@ -206,7 +209,7 @@ final class PodcastPlaybackTranscript: ObservableObject {
     func align(at position: Double, controls: PodcastEmbedControls?, now: () -> Double) async {
         guard !loading, !key.isEmpty, !cues.isEmpty, position.isFinite, position >= 0 else { return }
         let current = revision
-        var retry = 60.0
+        var retry = 12.0
         defer {
             if !Task.isCancelled, current == revision { checkAfter = max(position, now()) + retry }
         }
@@ -235,6 +238,8 @@ final class PodcastPlaybackTranscript: ObservableObject {
             if let gap = controls?.interruptedRange, start >= gap.upperBound, start - gap.upperBound < 60,
                alignment.compensate(gap, confirmedShift: shift) {
                 retry = 240
+            } else if abs(shift - previous) > 4 {
+                alignment.record(position: playhead, offset: shift)
             } else {
                 alignment.transition(at: playhead, to: shift)
             }

@@ -84,7 +84,8 @@ private struct PodcastEpisodePlayback: View {
             let start = store.spotifyPodcasts.listeningHistory.first { $0.id == episode.id }?.resumePositionMs ?? 0
             ZStack {
                 if store.pendingPodcastResume != nil {
-                    AsyncArtworkView(urlString: episode.videoArtwork ?? episode.artwork, cornerRadius: 0, fallbackIcon: "mic")
+                    AsyncArtworkView(urlString: episode.videoArtwork ?? episode.artwork, cornerRadius: 0, fallbackIcon: "mic",
+                                     fallbackURLString: episode.show?.artwork ?? episode.artwork)
                 } else {
                     SpotifyPodcastEmbed(episode: episode, preferVideo: showsVideo,
                                         playingAllowed: !shortsVisible && store.podcastShorts == nil,
@@ -95,7 +96,7 @@ private struct PodcastEpisodePlayback: View {
                         store.spotifyPodcasts.cacheTranscript(cues, for: episode.id)
                     }) { update in
                         guard store.podcastPlaybackEpisode?.id == episode.id else { return }
-                        if !showsVideo, scenePhase == .background, !shortsVisible, store.podcastShorts == nil,
+                        if controls.activeVideo == nil, !shortsVisible, store.podcastShorts == nil,
                            controls.backgroundAudio.shouldResume(update, at: ProcessInfo.processInfo.systemUptime) {
                             controls.continueAudio()
                             controls.setPlaying(true)
@@ -184,7 +185,7 @@ private struct PodcastEpisodePlayback: View {
                 controls.requestPictureInPicture()
             }
             let now = ProcessInfo.processInfo.systemUptime
-            if phase == .active || showsVideo || store.podcastShorts != nil {
+            if phase == .active || controls.activeVideo != nil || store.podcastShorts != nil {
                 controls.backgroundAudio.cancel()
             } else if phase == .inactive {
                 controls.backgroundAudio.prepare(progress, at: now)
@@ -201,6 +202,9 @@ private struct PodcastEpisodePlayback: View {
                   store.podcastPlaybackEpisode?.id == episode.id else { return }
             store.spotifyPodcasts.recordListening(episode, progress: update, force: true)
             store.savePodcastBookmark(episode)
+        }
+        .onChange(of: store.podcastMinimized) { _ in
+            controls.preservePlayback(progress: progress)
         }
         .onChange(of: store.isPlaying) { if $0 { controls.setPlaying(false) } }
         .task(id: timer) {
@@ -275,7 +279,10 @@ struct PodcastPlaybackLayout<Media: View, Transport: View>: View {
 
     private var syncRequest: SyncRequest? {
         let snapshot = playback()
-        guard (selectedTab == .transcript && transcript.needsSpokenText) || (subtitlesEnabled && videoOptions.language.isEmpty), snapshot.playing,
+        let activeForTab = selectedTab == .transcript && transcript.needsSpokenText
+        let activeForSubs = subtitlesEnabled && videoOptions.language.isEmpty
+        let canRunNow = snapshot.playing || (activeForTab && transcript.cues.isEmpty && transcript.hasPublisherAudio)
+        guard (activeForTab || activeForSubs), canRunNow,
               snapshot.position.isFinite, snapshot.position >= transcript.checkAfter,
               transcriptControls?.intermission != true, !transcript.loading, transcript.canSync(episode.id),
               transcriptPreview == nil, PodcastPreviewTranscription.canTranscribe else { return nil }
@@ -374,6 +381,21 @@ struct PodcastPlaybackLayout<Media: View, Transport: View>: View {
         }
         .onChange(of: transcriptControls?.intermission) { active in
             if active == false { transcript.recheck(); syncRevision &+= 1 }
+        }
+        .onChange(of: selectedTab) { tab in
+            let state = playback()
+            if state.playing, state.position.isFinite, state.duration.isFinite {
+                transcriptControls?.preservePlayback(progress: PodcastPlaybackProgress(
+                    positionMs: Int((state.position * 1_000).rounded()),
+                    durationMs: Int((state.duration * 1_000).rounded()),
+                    paused: false,
+                    buffering: false
+                ))
+            }
+            if tab == .transcript, transcript.alignment.points.isEmpty {
+                transcript.recheck()
+                syncRevision &+= 1
+            }
         }
         .task(id: syncRequest) {
             guard syncRequest != nil else { return }
@@ -616,8 +638,9 @@ struct PodcastPlaybackLayout<Media: View, Transport: View>: View {
                 }
                 .frame(maxWidth: videoFullscreen ? .infinity : 760)
                 .frame(maxWidth: .infinity)
+                .background(DisableScrollBounce())
             }
-            .scrollDisabled(videoFullscreen || minimized)
+            .scrollDisabled(videoFullscreen || minimized || swipeMode == .dismiss)
             .coordinateSpace(name: "podcastPlayerScroll")
             .onPreferenceChange(PodcastAtTopKey.self) { playerAtTop = $0 }
             .onChange(of: minimized) { small in
@@ -1070,7 +1093,11 @@ struct PodcastPlaybackLayout<Media: View, Transport: View>: View {
                     else { clipUnavailable = true }
                 } label: { actionIcon("scissors") }
                 .accessibilityLabel("Tạo clip")
-                SpotifyShareButton(url: episode.url, title: episode.title) { actionIcon("square.and.arrow.up") }
+                SpotifyShareButton(url: episode.url, title: episode.title) {
+                    AnimatedShareOutSquareIcon(size: 20, lineWidth: 1.9)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
+                }
                     .accessibilityLabel("Chia sẻ tập")
                 Button { showingQueue = true } label: { actionIcon("line.3.horizontal") }
                     .accessibilityLabel("Hàng chờ")

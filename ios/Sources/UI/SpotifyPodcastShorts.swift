@@ -300,12 +300,18 @@ struct SpotifyPodcastShorts: View {
 
             VStack(spacing: 2) {
                 SpotifyShareButton(url: episode.url, title: episode.title) {
-                    Image(systemName: "square.and.arrow.up").frame(width: 44, height: 44)
+                    AnimatedShareOutSquareIcon(size: 21, lineWidth: 1.95)
+                        .frame(width: 44, height: 44)
                 }
                 .accessibilityLabel("Chia sẻ tập")
 
                 Menu {
                     Toggle("Tự chuyển khi hết video", isOn: $autoAdvance)
+                    Button {
+                        store.spotifyPodcasts.enqueuePlaybackEpisode(episode)
+                    } label: {
+                        Label("Thêm vào danh sách chờ", systemImage: "text.badge.plus")
+                    }
                     Button { openEpisode(episode) } label: { Label("Chi tiết tập", systemImage: "text.alignleft") }
                 } label: {
                     Image(systemName: "ellipsis").frame(width: 44, height: 44)
@@ -431,6 +437,14 @@ struct SpotifyPodcastShorts: View {
             PlaylistActionRow(title: "Phát tập đầy đủ", icon: "play.rectangle") {
                 showingEpisodeActions = false
                 openFullVideo(episode)
+            }
+            let inQueue = store.spotifyPodcasts.playbackQueue.upcoming.contains { $0.id == episode.id }
+            PlaylistActionRow(
+                title: inQueue ? "Đã có trong danh sách chờ" : "Thêm vào danh sách chờ",
+                icon: inQueue ? "checkmark.circle" : "text.badge.plus"
+            ) {
+                store.spotifyPodcasts.enqueuePlaybackEpisode(episode)
+                showingEpisodeActions = false
             }
             PlaylistActionRow(title: "Thêm vào danh sách phát", icon: "plus.circle") {
                 openPlaylistAfterActions = true

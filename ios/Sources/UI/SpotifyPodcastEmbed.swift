@@ -36,10 +36,10 @@ final class PodcastEmbedControls: ObservableObject {
         guard let webView, let audioFrame else { return nil }
         let script = """
         const media = [...document.querySelectorAll('audio,video')].find(m => !m.paused && !m.ended &&
-            Math.abs(m.currentTime - position) < 2 && m.playbackRate === 1);
+            Math.abs(m.currentTime - position) < 2);
         if (!media || media.mediaKeys || media.webkitKeys) return null;
         const start = media.currentTime;
-        if (!media.captureStream || !window.MediaRecorder?.isTypeSupported('audio/mp4')) {
+        if (media.playbackRate !== 1 || !media.captureStream || !window.MediaRecorder?.isTypeSupported('audio/mp4')) {
           return {start, src: media.currentSrc, duration: media.duration};
         }
         const stream = media.captureStream();
@@ -71,13 +71,14 @@ final class PodcastEmbedControls: ObservableObject {
         guard let result = try? await webView.callAsyncJavaScript(script, arguments: ["position": position],
                                                                   in: audioFrame, contentWorld: .page) as? [String: Any],
               !Task.isCancelled, let start = result["start"] as? Double, abs(start - position) < 2 else { return nil }
-        // Only use the active, unprotected CDN asset. Never substitute an episode trailer.
+        // Only use the active, unprotected audio asset. Never substitute an episode trailer.
         if let src = result["src"] as? String, let duration = result["duration"] as? Double,
-           duration.isFinite, duration > start, let url = URL(string: src), url.scheme == "https",
-           url.user == nil, url.password == nil, url.port == nil, let host = url.host?.lowercased(),
-           host.hasSuffix(".scdn.co") || host.hasSuffix(".spotifycdn.com") {
+           duration.isFinite, duration > start, let url = URL(string: src),
+           PublisherTranscript.publicURL(url) {
             let asset = AVURLAsset(url: url)
-            guard let length = try? await asset.load(.duration), abs(length.seconds - duration) < 1,
+            let tolerance = max(3.0, duration * 0.01)
+            guard let length = try? await asset.load(.duration), length.seconds.isFinite,
+                  abs(length.seconds - duration) <= tolerance,
                   !Task.isCancelled, let cues = try? await PodcastPreviewTranscription.cues(
                     for: asset, episodeTitle: title, sampleStart: start, sampleDuration: seconds, onPartial: { _ in }
                   ) else { return nil }
@@ -102,9 +103,15 @@ final class PodcastEmbedControls: ObservableObject {
     var backgroundAudio = PodcastBackgroundPlayback()
 
     func continueAudio() {
-        guard readyVideoMode == false, let webView else { return }
+        guard activeVideo == nil, let webView else { return }
         webView.setAllMediaPlaybackSuspended(false, completionHandler: nil)
         webView.evaluateJavaScript("window.preparePodcastAudio?.();")
+    }
+
+    func preservePlayback(progress: PodcastPlaybackProgress?) {
+        guard activeVideo == nil, let progress, !progress.paused else { return }
+        backgroundAudio.prepare(progress, at: ProcessInfo.processInfo.systemUptime)
+        continueAudio()
     }
 
     func requestPictureInPicture(manual: Bool = false) {
@@ -239,6 +246,22 @@ struct SpotifyPodcastEmbed: UIViewRepresentable {
         webView.loadHTMLString("", baseURL: nil)
     }
 
+    private var mediaMetadataJSON: String {
+        let urls = ArtworkURL.candidates(primary: episode.show?.artwork ?? episode.artwork,
+                                         fallback: episode.artwork)
+        let payload: [String: Any] = [
+            "title": episode.title,
+            "artist": episode.show?.title ?? "Podcast",
+            "album": episode.show?.title ?? "",
+            "artwork": urls.map { ["src": $0.absoluteString, "sizes": "640x640", "type": "image/jpeg"] }
+        ]
+        guard let data = try? JSONSerialization.data(withJSONObject: payload),
+              let json = String(data: data, encoding: .utf8) else { return "null" }
+        return json
+            .replacingOccurrences(of: "\u{2028}", with: "\\u2028")
+            .replacingOccurrences(of: "\u{2029}", with: "\\u2029")
+    }
+
     private var mediaScript: String {
         """
         (() => {
@@ -306,8 +329,35 @@ struct SpotifyPodcastEmbed: UIViewRepresentable {
             media.playsInline = true;
             media.autoPictureInPicture = automaticPiP;
           };
+          const episodeMeta = \(mediaMetadataJSON);
+          const applyMediaSession = media => {
+            try {
+              if (!navigator.mediaSession || !episodeMeta) return;
+              if (typeof MediaMetadata === 'function') {
+                const cur = navigator.mediaSession.metadata;
+                const curSrc = cur?.artwork?.[0]?.src || '';
+                const wantSrc = episodeMeta.artwork?.[0]?.src || '';
+                if (!cur || cur.title !== episodeMeta.title || cur.artist !== episodeMeta.artist || curSrc !== wantSrc) {
+                  navigator.mediaSession.metadata = new MediaMetadata(episodeMeta);
+                }
+              }
+              if (media instanceof HTMLMediaElement) {
+                navigator.mediaSession.playbackState = media.paused ? 'paused' : 'playing';
+                if (typeof navigator.mediaSession.setPositionState === 'function' &&
+                    Number.isFinite(media.duration) && media.duration > 0) {
+                  const pos = Math.min(Math.max(0, media.currentTime || 0), media.duration);
+                  navigator.mediaSession.setPositionState({
+                    duration: media.duration,
+                    playbackRate: media.playbackRate || 1,
+                    position: pos
+                  });
+                }
+              }
+            } catch (_) {}
+          };
           const prepareAudio = () => {
             try { if (navigator.audioSession) navigator.audioSession.type = 'playback'; } catch (_) {}
+            applyMediaSession(current || document.querySelector('audio, video'));
           };
           const inPiP = video => video.webkitPresentationMode === 'picture-in-picture' ||
             document.pictureInPictureElement === video;
@@ -360,17 +410,26 @@ struct SpotifyPodcastEmbed: UIViewRepresentable {
             try { navigator.mediaSession?.setActionHandler('enterpictureinpicture', () => enter()); } catch (_) {}
           }
           window.requestPodcastPiP = enter;
-          document.addEventListener('visibilitychange', () => { if (document.hidden) enter(); });
-          for (const event of ['loadedmetadata','play','playing']) {
+          document.addEventListener('visibilitychange', () => {
+            if (document.hidden) {
+              applyMediaSession(current || document.querySelector('audio, video'));
+              enter();
+            }
+          });
+          for (const event of ['loadedmetadata','play','playing','pause','seeked','durationchange']) {
             document.addEventListener(event, e => {
               const media = e.target;
-              configure(media);
-              if (event === 'playing' && media instanceof HTMLMediaElement) {
+              if (!(media instanceof HTMLMediaElement)) return;
+              if (event === 'loadedmetadata' || event === 'play' || event === 'playing') {
+                configure(media);
+              }
+              applyMediaSession(media);
+              if (event === 'playing' || event === 'play') {
                 window.webkit.messageHandlers.podcastPlayback.postMessage({audioFrame:'\(episode.id)'});
               }
               if (!(media instanceof HTMLVideoElement)) return;
               if (event === 'playing' || !current?.isConnected) current = media;
-              if (pipAllowed) {
+              if (pipAllowed && (event === 'loadedmetadata' || event === 'play' || event === 'playing')) {
                 if (automaticPiP) prepareAudio();
                 window.webkit.messageHandlers.podcastPlayback.postMessage({videoFrame: '\(episode.id)'});
                 if (event === 'playing') window.parent.postMessage({podcastVideoPlaying:true}, 'https://open.spotify.com');

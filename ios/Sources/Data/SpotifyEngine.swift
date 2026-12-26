@@ -626,7 +626,7 @@ final class SpotifyEngine {
             req.setValue("https://open.spotify.com/", forHTTPHeaderField: "Referer")
             req.setValue("vi-VN,vi;q=0.9,en;q=0.8", forHTTPHeaderField: "Accept-Language")
         }
-        if url.path.hasPrefix("/transcript-read-along/") {
+        if url.path.hasPrefix("/transcript-read-along/") || url.path.hasPrefix("/color-lyrics/") {
             req.setValue("application/json", forHTTPHeaderField: "Accept")
         }
         if let jpegBody {
@@ -975,7 +975,7 @@ final class SpotifyEngine {
 
     func suggestions(_ query: String) async throws -> SuggestResponse {
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard q.count >= 2 else { return SuggestResponse() }
+        guard !q.isEmpty else { return SuggestResponse() }
         let catalog = try await SpotifyRequestCooldown.$intent.withValue(.suggestion) {
             try await search(q, suggestion: true)
         }
@@ -1597,6 +1597,44 @@ final class SpotifyEngine {
         }
     }
 
+    func fetchTrackLyrics(trackId: String, durationMs: Int64) async -> LyricsResponse? {
+        guard isSignedIn,
+              let cleanId = SpotifyPodcastPayload.id(trackId, type: "track"),
+              let url = URL(string: "https://spclient.wg.spotify.com/color-lyrics/v2/track/\(cleanId)?format=json&vocalRemoval=false&market=from_token") else {
+            return nil
+        }
+        guard let data = try? await SpotifyRequestCooldown.$intent.withValue(.background, operation: {
+            try await webApiRequest(url)
+        }),
+              let root = JsonSafe.parseObject(data),
+              let lyricsObj = JsonSafe.dict(root["lyrics"]) else {
+            return nil
+        }
+        let syncType = (JsonSafe.string(lyricsObj["syncType"]) ?? "").uppercased()
+        let rawLines = JsonSafe.dictArray(lyricsObj["lines"])
+        guard !rawLines.isEmpty else { return nil }
+
+        var parsed: [LyricLine] = []
+        var plainLines: [String] = []
+        for entry in rawLines {
+            let text = (JsonSafe.string(entry["words"]) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !text.isEmpty, text != "♪", text != "♫" else { continue }
+            plainLines.append(text)
+            let startMs = JsonSafe.int64(entry["startTimeMs"]) ?? 0
+            let endMs = JsonSafe.int64(entry["endTimeMs"]) ?? 0
+            parsed.append(LyricLine(startMs: max(0, startMs), endMs: endMs > startMs ? endMs : 0, text: text))
+        }
+        guard !plainLines.isEmpty else { return nil }
+        let plain = plainLines.joined(separator: "\n")
+        if syncType == "LINE_SYNCED" || parsed.contains(where: { $0.startMs > 0 }) {
+            let finalized = LyricsParser.finalizeLines(parsed, songDurMs: durationMs)
+            if !finalized.isEmpty {
+                return LyricsResponse(lines: finalized, plain: plain, source: "Spotify", isWordSynced: false)
+            }
+        }
+        return LyricsResponse(plain: plain, source: "Spotify")
+    }
+
     func podcastTranscript(for episodeID: String, durationMs: Int = 0,
                            markEstimatedTiming: Bool = false) async throws -> [PodcastPreviewCue] {
         try await transcripts.result(query: "\(episodeID):\(durationMs):\(markEstimatedTiming)",
@@ -1638,8 +1676,13 @@ final class SpotifyEngine {
         // (e.g. episode-transcripts.spotifycdn.com) even when spclient read-along returns HTTP 500.
         if let pf = try? await SpotifyRequestCooldown.$intent.withValue(.background, operation: {
             try await pathfinder("getEpisodeOrChapter", variables: ["uri": "spotify:episode:\(id)"])
-        }) {
+        }), JsonSafe.dict(pf["data"]) != nil {
             let urls = Self.transcriptURLs(in: pf)
+            if urls.isEmpty {
+                // Spotify responded cleanly and confirmed this episode has no read-along transcript.
+                return []
+            }
+            var cdnError: Error?
             for url in urls.prefix(4) {
                 try Task.checkCancellation()
                 do {
@@ -1649,9 +1692,11 @@ final class SpotifyEngine {
                     if !result.isEmpty { return result }
                 } catch {
                     try Task.checkCancellation()
-                    if lastError == nil || SpotifyRequestCooldown.deadline(for: error) != nil { lastError = error }
+                    if cdnError == nil || SpotifyRequestCooldown.deadline(for: error) != nil { cdnError = error }
                 }
             }
+            if let cdnError { throw cdnError }
+            return []
         }
 
         if let lastError { throw lastError }

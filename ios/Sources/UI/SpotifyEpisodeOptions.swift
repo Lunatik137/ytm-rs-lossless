@@ -56,6 +56,14 @@ struct SpotifyEpisodeOptions: View {
                         showing = false
                     }
                 }
+                let inQueue = store.spotifyPodcasts.playbackQueue.upcoming.contains { $0.id == episode.id }
+                PlaylistActionRow(
+                    title: inQueue ? "Đã có trong danh sách chờ" : "Thêm vào danh sách chờ",
+                    icon: inQueue ? "checkmark.circle" : "text.badge.plus"
+                ) {
+                    store.spotifyPodcasts.enqueuePlaybackEpisode(episode)
+                    showing = false
+                }
                 PlaylistActionRow(title: "Thêm vào danh sách phát", icon: "plus.circle") {
                     openPickerAfterDismissal = true
                     showing = false

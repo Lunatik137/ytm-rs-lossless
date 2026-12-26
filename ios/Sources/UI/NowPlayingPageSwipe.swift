@@ -75,6 +75,29 @@ enum PlayerSurfaceSwipe: Equatable {
     }
 }
 
+struct DisableScrollBounce: UIViewRepresentable {
+    func makeUIView(context: Context) -> UIView {
+        let view = UIView()
+        view.isUserInteractionEnabled = false
+        view.backgroundColor = .clear
+        return view
+    }
+
+    func updateUIView(_ uiView: UIView, context: Context) {
+        DispatchQueue.main.async {
+            var current = uiView.superview
+            while let node = current {
+                if let scroll = node as? UIScrollView {
+                    if scroll.bounces { scroll.bounces = false }
+                    if scroll.alwaysBounceVertical { scroll.alwaysBounceVertical = false }
+                    break
+                }
+                current = node.superview
+            }
+        }
+    }
+}
+
 struct PlayerMinimizeSwipe: ViewModifier {
     let enabled: Bool
     let minimize: () -> Void

@@ -270,6 +270,10 @@ final class SpotifyPodcastStore: ObservableObject {
         playbackQueue.move(from: source, to: destination)
     }
 
+    func enqueuePlaybackEpisode(_ episode: SpotifyPodcastEpisode) {
+        playbackQueue.enqueue(episode)
+    }
+
     func takePlaybackEpisode(_ id: String) -> SpotifyPodcastEpisode? {
         playbackQueue.take(id: id)
     }
@@ -310,7 +314,7 @@ final class SpotifyPodcastStore: ObservableObject {
         return podcastSeconds(previewPlayer?.currentTime())
     }
 
-    func startSilentPreview(_ episode: SpotifyPodcastEpisode) {
+    func startSilentPreview(_ episode: SpotifyPodcastEpisode, allowVideo: Bool = true) {
         guard previewID == nil else { return }
         if previewSpeechEpisode?.id != episode.id { stopPreview() }
         let source = refreshedPreviews[episode.id] ?? episode
@@ -319,7 +323,7 @@ final class SpotifyPodcastStore: ObservableObject {
         previewMuted = true
         silentPreviewStart = ProcessInfo.processInfo.systemUptime
         previewPlaying = true
-        if let clip = source.shortVideoURL {
+        if allowVideo, let clip = source.shortVideoURL {
             silentVideoTask = Task { [weak self] in
                 let asset = AVURLAsset(url: clip)
                 guard let track = try? await asset.loadTracks(withMediaType: .video).first,

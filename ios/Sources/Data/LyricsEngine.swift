@@ -3,10 +3,12 @@ import Foundation
 final class LyricsEngine {
     private let http: URLSession
     private let ytm: YtmEngine
+    private let spotify: SpotifyEngine?
 
-    init(session: URLSession, ytm: YtmEngine) {
+    init(session: URLSession, ytm: YtmEngine, spotify: SpotifyEngine? = nil) {
         self.http = session
         self.ytm = ytm
+        self.spotify = spotify
     }
 
     func fetch(track: TrackItem) async -> LyricsResponse {
@@ -14,14 +16,29 @@ final class LyricsEngine {
         let cleanArtist = firstArtist(track.artist)
         guard !cleanTitle.isEmpty else { return LyricsResponse() }
 
-        let unisonTask = Task { await withTimeout(4.5) { await self.fetchUnison(track: track, cleanTitle: cleanTitle, cleanArtist: cleanArtist) } }
-        let neteaseTask = Task { await withTimeout(4.5) { await self.fetchNetease(track: track, cleanTitle: cleanTitle, cleanArtist: cleanArtist) } }
-        let lrclibTask = Task { await withTimeout(4.5) { await self.fetchLrclib(track: track, cleanTitle: cleanTitle, cleanArtist: cleanArtist) } }
-        let ytmTask = Task { await withTimeout(4.5) { await self.fetchYouTubeMusic(track) } }
+        let unisonTask = Task { await withTimeout(6.0) { await self.fetchUnison(track: track, cleanTitle: cleanTitle, cleanArtist: cleanArtist) } }
+        let spotifyTask = Task { await withTimeout(6.0) { await self.fetchSpotify(track: track) } }
+        let neteaseTask = Task { await withTimeout(6.0) { await self.fetchNetease(track: track, cleanTitle: cleanTitle, cleanArtist: cleanArtist) } }
+        let lrclibTask = Task { await withTimeout(6.0) { await self.fetchLrclib(track: track, cleanTitle: cleanTitle, cleanArtist: cleanArtist) } }
+        let ytmTask = Task { await withTimeout(6.0) { await self.fetchYouTubeMusic(track) } }
 
-        let candidates = [await unisonTask.value, await neteaseTask.value, await lrclibTask.value, await ytmTask.value]
+        var candidates = [
+            await unisonTask.value,
+            await spotifyTask.value,
+            await neteaseTask.value,
+            await lrclibTask.value,
+            await ytmTask.value
+        ]
             .compactMap { $0 }
             .filter { !$0.lines.isEmpty || !($0.plain ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+
+        if candidates.isEmpty, track.youtubeVideoID == nil {
+            if let fallbackYtm = await withTimeout(6.0, op: {
+                await self.fetchYouTubeMusicBySearch(track: track, cleanTitle: cleanTitle, cleanArtist: cleanArtist)
+            }), !fallbackYtm.lines.isEmpty || !(fallbackYtm.plain ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                candidates.append(fallbackYtm)
+            }
+        }
 
         guard !candidates.isEmpty else { return LyricsResponse() }
 
@@ -30,8 +47,34 @@ final class LyricsEngine {
         } ?? LyricsResponse()
     }
 
+    private func fetchSpotify(track: TrackItem) async -> LyricsResponse? {
+        guard track.isSpotify, let spotify, spotify.isSignedIn else { return nil }
+        return await spotify.fetchTrackLyrics(trackId: track.spotifyTrackId,
+                                              durationMs: Int64(track.effectiveDurationSec) * 1000)
+    }
+
     private func fetchYouTubeMusic(_ track: TrackItem) async -> LyricsResponse? {
         guard let videoID = track.youtubeVideoID,
+              let text = try? await ytm.lyrics(for: videoID) else { return nil }
+        return LyricsResponse(plain: text, source: "YouTube Music")
+    }
+
+    private func fetchYouTubeMusicBySearch(track: TrackItem, cleanTitle: String, cleanArtist: String) async -> LyricsResponse? {
+        let query = [cleanTitle, cleanArtist].filter { !$0.isEmpty }.joined(separator: " ")
+        guard !query.isEmpty,
+              let response = try? await ytm.search(query) else { return nil }
+        let results = response.tracks + response.videos
+        guard !results.isEmpty else { return nil }
+        let wantTitle = LosslessMatching.norm(cleanTitle)
+        let wantDur = track.effectiveDurationSec
+        let candidate = results.first { item in
+            guard item.youtubeVideoID != nil else { return false }
+            let t = LosslessMatching.norm(stripFeat(cleanTitleForSearch(item.title)))
+            let titleOk = !wantTitle.isEmpty && (t == wantTitle || t.contains(wantTitle) || wantTitle.contains(t))
+            let durOk = wantDur <= 0 || item.effectiveDurationSec <= 0 || abs(item.effectiveDurationSec - wantDur) <= 15
+            return titleOk && durOk
+        }
+        guard let videoID = candidate?.youtubeVideoID,
               let text = try? await ytm.lyrics(for: videoID) else { return nil }
         return LyricsResponse(plain: text, source: "YouTube Music")
     }
@@ -47,6 +90,7 @@ final class LyricsEngine {
         }
         let bias: Int
         if resp.source?.hasPrefix("Unison") == true { bias = 30 }
+        else if resp.source == "Spotify" { bias = 25 }
         else if resp.source?.hasPrefix("NetEase") == true { bias = 20 }
         else if resp.source == "YouTube Music" { bias = 40 }
         else { bias = 10 }
@@ -103,37 +147,53 @@ final class LyricsEngine {
     }
 
     private func fetchNetease(track: TrackItem, cleanTitle: String, cleanArtist: String) async -> LyricsResponse? {
-        let q = [cleanTitle, cleanArtist].filter { !$0.isEmpty }.joined(separator: " ")
-        guard !q.isEmpty,
-              let sUrl = URL(string: "https://music.163.com/api/cloudsearch/pc?s=\(enc(q))&type=1&limit=8") else { return nil }
-        var sReq = URLRequest(url: sUrl)
-        sReq.setValue("https://music.163.com", forHTTPHeaderField: "Referer")
-        sReq.setValue("Mozilla/5.0", forHTTPHeaderField: "User-Agent")
-
-        guard let (sData, sResp) = try? await http.data(for: sReq),
-              let code = (sResp as? HTTPURLResponse)?.statusCode, (200...299).contains(code),
-              let sJson = JsonSafe.parseObject(sData) else { return nil }
-        let songs = JsonSafe.dictArray(JsonSafe.dict(sJson["result"])?["songs"])
-        guard !songs.isEmpty else { return nil }
-
+        let queries = [
+            [cleanTitle, cleanArtist].filter { !$0.isEmpty }.joined(separator: " "),
+            cleanArtist.isEmpty ? "" : cleanTitle
+        ].filter { !$0.isEmpty }
         let wantTitle = LosslessMatching.norm(cleanTitle)
         let wantArtist = LosslessMatching.norm(cleanArtist)
         let wantDurMs = Int64(track.effectiveDurationSec) * 1000
+        var triedIds = Set<String>()
 
-        let bestId = songs.compactMap { s -> (String, Int64)? in
-            guard let id = JsonSafe.string(s["id"]) else { return nil }
-            let t = LosslessMatching.norm(JsonSafe.string(s["name"]) ?? "")
-            let arts = JsonSafe.dictArray(s["ar"] ?? s["artists"]).compactMap { JsonSafe.string($0["name"]) }.joined(separator: " ")
-            let dt = JsonSafe.int64(s["dt"]) ?? 0
-            guard t == wantTitle || t.contains(wantTitle) || wantTitle.contains(t) else { return nil }
-            let durDiff = (wantDurMs > 0 && dt > 0) ? abs(wantDurMs - dt) : 0
-            guard durDiff <= 12_000 else { return nil }
-            let artistBonus: Int64 = (wantArtist.isEmpty || LosslessMatching.norm(arts).contains(wantArtist)) ? 1000 : 0
-            return (id, artistBonus - durDiff)
-        }.max(by: { $0.1 < $1.1 })?.0
+        for (qIdx, q) in queries.enumerated() {
+            guard let sUrl = URL(string: "https://music.163.com/api/cloudsearch/pc?s=\(enc(q))&type=1&limit=8") else { continue }
+            var sReq = URLRequest(url: sUrl)
+            sReq.setValue("https://music.163.com", forHTTPHeaderField: "Referer")
+            sReq.setValue("Mozilla/5.0", forHTTPHeaderField: "User-Agent")
 
-        guard let bestId = bestId,
-              let lUrl = URL(string: "https://music.163.com/api/song/lyric/v1?id=\(bestId)&lv=-1&tv=-1&rv=-1&yv=-1") else { return nil }
+            guard let (sData, sResp) = try? await http.data(for: sReq),
+                  let code = (sResp as? HTTPURLResponse)?.statusCode, (200...299).contains(code),
+                  let sJson = JsonSafe.parseObject(sData) else { continue }
+            let songs = JsonSafe.dictArray(JsonSafe.dict(sJson["result"])?["songs"])
+            guard !songs.isEmpty else { continue }
+
+            let ranked = songs.compactMap { s -> (String, Int64)? in
+                guard let id = JsonSafe.string(s["id"]), !triedIds.contains(id) else { return nil }
+                let t = LosslessMatching.norm(JsonSafe.string(s["name"]) ?? "")
+                let arts = JsonSafe.dictArray(s["ar"] ?? s["artists"]).compactMap { JsonSafe.string($0["name"]) }.joined(separator: " ")
+                let dt = JsonSafe.int64(s["dt"]) ?? 0
+                let exactTitle = t == wantTitle
+                guard exactTitle || (qIdx == 0 && (t.contains(wantTitle) || wantTitle.contains(t))) else { return nil }
+                let durDiff = (wantDurMs > 0 && dt > 0) ? abs(wantDurMs - dt) : 0
+                guard durDiff <= 15_000 else { return nil }
+                let artistBonus: Int64 = (wantArtist.isEmpty || LosslessMatching.norm(arts).contains(wantArtist)) ? 1000 : 0
+                let titleBonus: Int64 = exactTitle ? 500 : 0
+                return (id, artistBonus + titleBonus - durDiff)
+            }.sorted { $0.1 > $1.1 }
+
+            for (songId, _) in ranked.prefix(3) {
+                triedIds.insert(songId)
+                if let resp = await fetchNeteaseLyric(songId: songId, songDurMs: wantDurMs) {
+                    return resp
+                }
+            }
+        }
+        return nil
+    }
+
+    private func fetchNeteaseLyric(songId: String, songDurMs: Int64) async -> LyricsResponse? {
+        guard let lUrl = URL(string: "https://music.163.com/api/song/lyric/v1?id=\(songId)&lv=-1&tv=-1&rv=-1&yv=-1") else { return nil }
         var lReq = URLRequest(url: lUrl)
         lReq.setValue("https://music.163.com", forHTTPHeaderField: "Referer")
         lReq.setValue("Mozilla/5.0", forHTTPHeaderField: "User-Agent")
@@ -144,7 +204,6 @@ final class LyricsEngine {
 
         let yrcRaw = JsonSafe.string(JsonSafe.dict(lyrJson["yrc"])?["lyric"]) ?? ""
         let lrcRaw = JsonSafe.string(JsonSafe.dict(lyrJson["lrc"])?["lyric"]) ?? ""
-        let songDurMs = wantDurMs > 0 ? wantDurMs : 0
 
         if !yrcRaw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             let yrcLines = LyricsParser.parseYrc(yrcRaw, songDurMs: songDurMs)
@@ -155,7 +214,7 @@ final class LyricsEngine {
         }
         if !lrcRaw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             let lines = LyricsParser.finalizeLines(LyricsParser.parseLrc(lrcRaw), songDurMs: songDurMs)
-            if !lines.isEmpty {
+            if lines.contains(where: { !$0.instrumental }) {
                 let plain = lines.filter { !$0.instrumental }.map { $0.text }.joined(separator: "\n")
                 return LyricsResponse(lines: lines, plain: plain, source: "NetEase", isWordSynced: false)
             }
@@ -165,32 +224,58 @@ final class LyricsEngine {
 
     private func fetchLrclib(track: TrackItem, cleanTitle: String, cleanArtist: String) async -> LyricsResponse? {
         let songDurMs = Int64(track.effectiveDurationSec) * 1000
-        var getUrl = "https://lrclib.net/api/get?track_name=\(enc(cleanTitle))"
-        if !cleanArtist.isEmpty { getUrl += "&artist_name=\(enc(cleanArtist))" }
-        if let album = track.album, !album.isEmpty { getUrl += "&album_name=\(enc(album))" }
-        if track.effectiveDurationSec > 0 { getUrl += "&duration=\(track.effectiveDurationSec)" }
+        var baseGetUrl = "https://lrclib.net/api/get?track_name=\(enc(cleanTitle))"
+        if !cleanArtist.isEmpty { baseGetUrl += "&artist_name=\(enc(cleanArtist))" }
+        if track.effectiveDurationSec > 0 { baseGetUrl += "&duration=\(track.effectiveDurationSec)" }
 
-        if let obj = await requestJsonObject(getUrl) {
-            let parsed = parseLrclibObject(obj, songDurMs: songDurMs)
-            if !parsed.lines.isEmpty || !(parsed.plain ?? "").isEmpty { return parsed }
+        var getUrls: [String] = []
+        if let album = track.album, !album.isEmpty {
+            getUrls.append(baseGetUrl + "&album_name=\(enc(album))")
+        }
+        getUrls.append(baseGetUrl)
+
+        for url in getUrls {
+            if let obj = await requestJsonObject(url) {
+                let parsed = parseLrclibObject(obj, songDurMs: songDurMs)
+                if !parsed.lines.isEmpty || !(parsed.plain ?? "").isEmpty { return parsed }
+            }
         }
 
-        let query = [cleanTitle, cleanArtist].filter { !$0.isEmpty }.joined(separator: " ")
-        let searchUrl = "https://lrclib.net/api/search?q=\(enc(query))"
-        if let arr = await requestJsonArray(searchUrl) {
-            let list = arr.compactMap { JsonSafe.dict($0) }
+        let wantTitle = LosslessMatching.norm(cleanTitle)
+        let searchUrls = [
+            "https://lrclib.net/api/search?q=\(enc([cleanTitle, cleanArtist].filter { !$0.isEmpty }.joined(separator: " ")))",
+            cleanArtist.isEmpty ? nil : "https://lrclib.net/api/search?track_name=\(enc(cleanTitle))"
+        ].compactMap { $0 }
+
+        for (idx, searchUrl) in searchUrls.enumerated() {
+            guard let arr = await requestJsonArray(searchUrl) else { continue }
+            let list = arr.compactMap { JsonSafe.dict($0) }.filter { item in
+                let hasText = !(JsonSafe.string(item["syncedLyrics"]) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    || !(JsonSafe.string(item["plainLyrics"]) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                guard hasText else { return false }
+                if idx > 0 {
+                    let t = LosslessMatching.norm(JsonSafe.string(item["trackName"]) ?? "")
+                    return !wantTitle.isEmpty && t == wantTitle
+                }
+                return true
+            }
+            guard !list.isEmpty else { continue }
             let filtered = list.filter { item in
                 let d = Int64((JsonSafe.double(item["duration"]) ?? 0) * 1000.0)
-                return songDurMs <= 0 || d <= 0 || abs(d - songDurMs) <= 8000
+                return songDurMs <= 0 || d <= 0 || abs(d - songDurMs) <= 12_000
             }
-            let best = filtered.min { a, b in
+            let pool = filtered.isEmpty ? (idx == 0 ? list : []) : filtered
+            let best = pool.min { a, b in
                 let sa: Int64 = ((JsonSafe.string(a["syncedLyrics"]) ?? "").isEmpty ? 100_000 : 0)
                     + (songDurMs > 0 ? abs(Int64((JsonSafe.double(a["duration"]) ?? 0) * 1000) - songDurMs) : 0)
                 let sb: Int64 = ((JsonSafe.string(b["syncedLyrics"]) ?? "").isEmpty ? 100_000 : 0)
                     + (songDurMs > 0 ? abs(Int64((JsonSafe.double(b["duration"]) ?? 0) * 1000) - songDurMs) : 0)
                 return sa < sb
-            } ?? list.first
-            if let best = best { return parseLrclibObject(best, songDurMs: songDurMs) }
+            }
+            if let best = best {
+                let parsed = parseLrclibObject(best, songDurMs: songDurMs)
+                if !parsed.lines.isEmpty || !(parsed.plain ?? "").isEmpty { return parsed }
+            }
         }
         return nil
     }
@@ -304,7 +389,9 @@ final class LyricsEngine {
     }
 
     private func enc(_ s: String) -> String {
-        s.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? s
+        var allowed = CharacterSet.urlQueryAllowed
+        allowed.remove(charactersIn: "&+=#?")
+        return s.addingPercentEncoding(withAllowedCharacters: allowed) ?? s
     }
 }
 
