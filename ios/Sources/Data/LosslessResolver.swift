@@ -1088,11 +1088,8 @@ enum LosslessMatching {
         }
         guard artistMatches else { return 0.0 }
 
-        switch durationDiff {
-        case nil: return 0.80
-        case 0...3: return 0.97
-        default: return 0.90
-        }
+        guard let durationDiff else { return 0.80 }
+        return durationDiff <= 3 ? 0.97 : 0.90
     }
 
     static func recordingTitle(_ raw: String, primaryArtist: String) -> String {
