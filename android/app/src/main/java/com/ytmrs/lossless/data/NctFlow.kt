@@ -9,6 +9,7 @@ import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
@@ -33,7 +34,7 @@ class NctFlow(private val app: Context) {
     private val lock = Mutex()
     private val session = AtomicFile(File(app.noBackupFilesDir, "nct-session"))
     private val client = OkHttpClient.Builder().followRedirects(false).followSslRedirects(false)
-        .callTimeout(7, TimeUnit.SECONDS).build()
+        .connectTimeout(8, TimeUnit.SECONDS).callTimeout(15, TimeUnit.SECONDS).build()
     val connected get() = session.baseFile.isFile
 
     private fun key(): SecretKey {
@@ -110,9 +111,21 @@ class NctFlow(private val app: Context) {
         val url = args.getString("url").toHttpUrl()
         require(url.isHttps && url.host in setOf("graph.nct.vn", "flow-api.nct.vn"))
         val request = Request.Builder().url(url)
-        val headers = args.getJSONObject("headers")
-        for (name in headers.keys()) request.header(name, headers.getString(name))
-        if (args.has("body")) request.post(args.getString("body").toRequestBody())
+        val headers = args.optJSONObject("headers")
+        var contentType: String? = null
+        if (headers != null) {
+            for (name in headers.keys()) {
+                val value = headers.getString(name)
+                request.header(name, value)
+                if (name.equals("Content-Type", ignoreCase = true)) {
+                    contentType = value
+                }
+            }
+        }
+        if (args.has("body")) {
+            val bodyText = if (args.isNull("body")) "" else args.getString("body")
+            request.post(bodyText.toRequestBody(contentType?.toMediaTypeOrNull()))
+        }
         val call = client.newCall(request.build())
         return call.execute().use {
             JSONObject().put("ok", it.isSuccessful).put("status", it.code)
@@ -125,18 +138,26 @@ class NctFlow(private val app: Context) {
         return invokeNctScript(source, input, state, ::request)
     }
 
-    suspend fun login(account: String, password: String): Boolean = lock.withLock {
+    suspend fun loginWithError(account: String, password: String): String? = lock.withLock {
         runInterruptible(Dispatchers.IO) {
-            runCatching {
+            try {
                 val state = JSONObject()
                 val result = run(JSONObject().put("kind", "nct_page_login")
                     .put("account", account.trim()).put("pwd", password), state)
-                check(result.optBoolean("ok") && state.has("nctflow_session_v1"))
+                if (!result.optBoolean("ok") || !state.has("nctflow_session_v1")) {
+                    return@runInterruptible result.optString("error").takeIf { it.isNotBlank() }
+                        ?: "Không thể đăng nhập. Kiểm tra kết nối và tài khoản NCT."
+                }
                 save(state)
-                true
-            }.getOrDefault(false)
+                null
+            } catch (e: Exception) {
+                runCatching { android.util.Log.w("NctFlow", "login failed: ${e.javaClass.simpleName}: ${e.message}") }
+                "Không thể đăng nhập (${e.javaClass.simpleName}). Kiểm tra kết nối và thử lại."
+            }
         }
     }
+
+    suspend fun login(account: String, password: String): Boolean = loginWithError(account, password) == null
 
     suspend fun logout() = lock.withLock { runInterruptible(Dispatchers.IO) { session.delete() } }
 

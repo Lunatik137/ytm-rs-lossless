@@ -240,11 +240,16 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     private val losslessResolver = LosslessResolver(ytm, downloadManager, http, nct)
     val nctConnected get() = nct.connected
 
-    suspend fun connectNct(account: String, password: String): Boolean {
-        if (!nct.login(account, password)) return false
-        losslessResolver.clearCache()
-        return true
+    suspend fun connectNctError(account: String, password: String): String? {
+        val error = nct.loginWithError(account, password)
+        if (error == null) {
+            losslessResolver.clearCache()
+        }
+        return error
     }
+
+    suspend fun connectNct(account: String, password: String): Boolean =
+        connectNctError(account, password) == null
 
     suspend fun disconnectNct() {
         nct.logout()

@@ -96,6 +96,27 @@ class MobileSourcesTest {
         assertEquals("fixture", state.getString("last"))
     }
 
+    @Test fun nctScriptHandlesRegExpAndProguardKeepsRhinoReflectionClasses() {
+        val source = """
+            myspoti.provide("message", function(msg) {
+                var trimmed = String(msg.account || "").replace(/^\s+|\s+$/g, "");
+                var matched = /^\+84\d{9}$/.test(trimmed);
+                return { trimmed: trimmed, matched: matched };
+            });
+        """
+        val out = invokeNctScript(
+            source,
+            JSONObject().put("kind", "nct_page_login").put("account", "  +84901234567  "),
+            JSONObject()
+        ) { "" }
+        assertEquals("+84901234567", out.getString("trimmed"))
+        assertTrue(out.getBoolean("matched"))
+
+        val proguard = File("proguard-rules.pro").readText()
+        assertTrue(proguard.contains("-keep class org.mozilla.javascript.jdk18.** { *; }"))
+        assertTrue(proguard.contains("-keep class org.mozilla.javascript.regexp.** { *; }"))
+    }
+
     @Test fun nctProviderResolvesMockCatalogWithoutNetwork() {
         val file = File("../../target/nct-source.js")
         assumeTrue(file.isFile)
