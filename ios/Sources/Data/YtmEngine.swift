@@ -1217,4 +1217,92 @@ extension YtmEngine {
         if audit && unverified { throw URLError(.cannotParseResponse) }
         return []
     }
+
+    func videoCaptions(for videoID: String, songDurMs: Int64) async -> [LyricLine] {
+        guard videoID.range(of: #"^[A-Za-z0-9_-]{11}$"#, options: .regularExpression) != nil,
+              let playerURL = URL(string: "https://www.youtube.com/youtubei/v1/player?prettyPrint=false") else { return [] }
+        let payload: [String: Any] = [
+            "context": [
+                "client": [
+                    "clientName": "ANDROID",
+                    "clientVersion": "20.10.38",
+                    "hl": "vi",
+                    "gl": "VN"
+                ]
+            ],
+            "videoId": videoID
+        ]
+        guard let body = try? JSONSerialization.data(withJSONObject: payload) else { return [] }
+        var req = URLRequest(url: playerURL, timeoutInterval: 6)
+        req.httpMethod = "POST"
+        req.httpBody = body
+        req.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")
+        req.setValue("Mozilla/5.0", forHTTPHeaderField: "User-Agent")
+        guard let (pData, pResp) = try? await session.data(for: req),
+              let pCode = (pResp as? HTTPURLResponse)?.statusCode, (200...299).contains(pCode),
+              let root = JsonSafe.parseObject(pData),
+              let captions = JsonSafe.dict(root["captions"]),
+              let renderer = JsonSafe.dict(captions["playerCaptionsTracklistRenderer"]) else { return [] }
+        let tracks = JsonSafe.dictArray(renderer["captionTracks"])
+        guard !tracks.isEmpty else { return [] }
+
+        let ranked = tracks.sorted { a, b in
+            let aManual = (a["kind"] as? String) != "asr"
+            let bManual = (b["kind"] as? String) != "asr"
+            if aManual != bManual { return aManual }
+            let aVi = (a["languageCode"] as? String)?.lowercased().hasPrefix("vi") == true
+            let bVi = (b["languageCode"] as? String)?.lowercased().hasPrefix("vi") == true
+            if aVi != bVi { return aVi }
+            return false
+        }
+
+        for track in ranked.prefix(2) {
+            guard let base = track["baseUrl"] as? String,
+                  var parts = URLComponents(string: base),
+                  parts.scheme == "https" else { continue }
+            var items = (parts.queryItems ?? []).filter { $0.name != "fmt" }
+            items.append(URLQueryItem(name: "fmt", value: "json3"))
+            parts.queryItems = items
+            guard let url = parts.url else { continue }
+            var cReq = URLRequest(url: url, timeoutInterval: 6)
+            cReq.httpShouldHandleCookies = false
+            guard let (cData, cResp) = try? await session.data(for: cReq),
+                  let cCode = (cResp as? HTTPURLResponse)?.statusCode, (200...299).contains(cCode),
+                  let cObj = JsonSafe.parseObject(cData) else { continue }
+            let lines = Self.parseYouTubeJson3Captions(cObj, songDurMs: songDurMs)
+            if lines.contains(where: { !$0.instrumental }) { return lines }
+        }
+        return []
+    }
+
+    private static func parseYouTubeJson3Captions(_ root: [String: Any], songDurMs: Int64) -> [LyricLine] {
+        let events = JsonSafe.dictArray(root["events"])
+        guard !events.isEmpty else { return [] }
+        var rawLines: [LyricLine] = []
+        for event in events {
+            guard let startMs = JsonSafe.int64(event["tStartMs"]), startMs >= 0 else { continue }
+            let segs = JsonSafe.dictArray(event["segs"])
+            guard !segs.isEmpty else { continue }
+            let rawText = segs.compactMap { JsonSafe.string($0["utf8"]) }.joined()
+            let cleaned = cleanCaptionText(rawText)
+            guard !cleaned.isEmpty else { continue }
+            let durMs = JsonSafe.int64(event["dDurationMs"]) ?? 0
+            let endMs = durMs > 0 ? startMs + durMs : 0
+            if let last = rawLines.last, last.text == cleaned, abs(last.startMs - startMs) < 1200 {
+                continue
+            }
+            rawLines.append(LyricLine(startMs: startMs, endMs: endMs, text: cleaned))
+        }
+        guard rawLines.count >= 2 else { return [] }
+        rawLines.sort { $0.startMs < $1.startMs }
+        return LyricsParser.finalizeLines(rawLines, songDurMs: songDurMs)
+    }
+
+    private static func cleanCaptionText(_ raw: String) -> String {
+        var text = raw.replacingOccurrences(of: "\n", with: " ")
+        text = text.replacingOccurrences(of: #"\[[^\]]*\]"#, with: " ", options: .regularExpression)
+        text = text.replacingOccurrences(of: #"^\s*>>\s*"#, with: "", options: .regularExpression)
+        text = text.replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+        return text.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
 }

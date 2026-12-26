@@ -503,7 +503,8 @@ struct PodcastPlaybackLayout<Media: View, Transport: View>: View {
                 playerPage(fullSize: fullSize)
                     .modifier(pagePosition(.player, width: bounds.size.width))
                 if !minimized && !videoFullscreen {
-                    PodcastQueueContent(store: store, podcasts: store.spotifyPodcasts, current: episode, palette: palette) { item in
+                    PodcastQueueContent(store: store, podcasts: store.spotifyPodcasts, current: episode, palette: palette,
+                                        isVisible: selectedTab == .next) { item in
                         store.playQueuedPodcast(item.id, from: episode.id, audioOnly: audioOnly)
                     }
                     .modifier(pagePosition(.next, width: bounds.size.width))

@@ -30,9 +30,39 @@ enum PodcastPreviewTranscription {
               http.mimeType?.hasPrefix("audio/") == true,
               let source = http.url, source.scheme == "https", !Task.isCancelled else { return nil }
         let asset = AVURLAsset(url: source)
+        let tolerance = max(120.0, Double(episode.durationMs) / 1000 * 0.08)
         guard let length = try? await asset.load(.duration), length.seconds.isFinite,
-              abs(length.seconds - Double(episode.durationMs) / 1000) <= 2, !Task.isCancelled else { return nil }
+              abs(length.seconds - Double(episode.durationMs) / 1000) <= tolerance, !Task.isCancelled else { return nil }
         return asset
+    }
+
+    private static func downloadByteSlice(from url: URL, totalDuration: Double,
+                                          start: Double, length: Double) async throws -> URL? {
+        guard totalDuration > 0, start >= 0, length > 0 else { return nil }
+        var probe = URLRequest(url: url, timeoutInterval: 8)
+        probe.setValue("bytes=0-0", forHTTPHeaderField: "Range")
+        let (_, probeResp) = try await URLSession.shared.data(for: probe)
+        guard let http = probeResp as? HTTPURLResponse, http.statusCode == 206,
+              let contentRange = http.value(forHTTPHeaderField: "Content-Range"),
+              let totalStr = contentRange.split(separator: "/").last,
+              let totalBytes = Int64(totalStr), totalBytes > 0 else { return nil }
+        let bytesPerSec = Double(totalBytes) / totalDuration
+        let startByte = max(Int64(0), Int64((start * bytesPerSec).rounded(.down)))
+        let wantedBytes = min(Int64(2_400_000), max(Int64(65_536), Int64(((length + 1.5) * bytesPerSec).rounded(.up))))
+        let endByte = min(totalBytes - 1, startByte + wantedBytes - 1)
+        guard endByte > startByte else { return nil }
+        var req = URLRequest(url: url, timeoutInterval: 12)
+        req.setValue("bytes=\(startByte)-\(endByte)", forHTTPHeaderField: "Range")
+        let (file, resp) = try await URLSession.shared.download(for: req)
+        guard let sliceHttp = resp as? HTTPURLResponse, [200, 206].contains(sliceHttp.statusCode) else {
+            try? FileManager.default.removeItem(at: file)
+            return nil
+        }
+        let mime = (sliceHttp.mimeType ?? "").lowercased()
+        let ext = mime.contains("mpeg") || url.pathExtension.lowercased() == "mp3" ? "mp3" : "m4a"
+        let local = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + "." + ext)
+        try FileManager.default.moveItem(at: file, to: local)
+        return local
     }
 
     static func cues(for asset: AVAsset, episodeTitle: String, sampleStart: Double? = nil, sampleDuration: Double = 8,
@@ -66,10 +96,20 @@ enum PodcastPreviewTranscription {
             }
         }
         try Task.checkCancellation()
-        // A remote clip may be playable but not exportable. Never download a full episode here.
+        // A remote clip may be playable but not exportable via AVAssetExportSession (common for remote MP3s).
+        // Never download a full episode here: either download a short clip (<= 120s) or a bounded byte slice.
         if export?.status != .completed {
-            guard sampleStart == nil, let source = (asset as? AVURLAsset)?.url, source.scheme == "https",
-                  let duration = try? await asset.load(.duration), duration.seconds > 0, duration.seconds <= 120 else { return [] }
+            guard let source = (asset as? AVURLAsset)?.url, source.scheme == "https",
+                  let duration = try? await asset.load(.duration), duration.seconds.isFinite, duration.seconds > 0 else { return [] }
+            if let sampleStart {
+                guard sampleStart >= 0, sampleStart < duration.seconds, sampleDuration > 0 else { return [] }
+                guard let slice = try? await downloadByteSlice(from: source, totalDuration: duration.seconds,
+                                                               start: sampleStart, length: sampleDuration) else { return [] }
+                defer { try? FileManager.default.removeItem(at: slice) }
+                return try await cues(for: AVURLAsset(url: slice), episodeTitle: episodeTitle,
+                                      existingAuthorizationOnly: existingAuthorizationOnly, onPartial: onPartial)
+            }
+            guard duration.seconds <= 120 else { return [] }
             var request = URLRequest(url: source, timeoutInterval: 12)
             request.setValue("bytes=0-15999999", forHTTPHeaderField: "Range")
             let (file, response) = try await URLSession.shared.download(for: request)

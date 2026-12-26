@@ -16,8 +16,18 @@ final class LyricsEngine {
         let cleanArtist = firstArtist(track.artist)
         guard !cleanTitle.isEmpty else { return LyricsResponse() }
 
+        let songDurMs = Int64(track.effectiveDurationSec) * 1000
+        if track.requiresExactYouTubeVideo, let videoID = track.youtubeVideoID {
+            let subLines = await withTimeout(6.0) { await self.ytm.videoCaptions(for: videoID, songDurMs: songDurMs) } ?? []
+            if subLines.contains(where: { !$0.instrumental }) {
+                let plain = subLines.filter { !$0.instrumental }.map(\.text).joined(separator: "\n")
+                return LyricsResponse(lines: subLines, plain: plain, source: "YouTube Captions", isWordSynced: false, badgeTag: "Phụ đề")
+            }
+        }
+
         let unisonTask = Task { await withTimeout(6.0) { await self.fetchUnison(track: track, cleanTitle: cleanTitle, cleanArtist: cleanArtist) } }
         let spotifyTask = Task { await withTimeout(6.0) { await self.fetchSpotify(track: track) } }
+        let nctTask = Task { await withTimeout(6.0) { await self.fetchNct(track: track, cleanTitle: cleanTitle, cleanArtist: cleanArtist) } }
         let neteaseTask = Task { await withTimeout(6.0) { await self.fetchNetease(track: track, cleanTitle: cleanTitle, cleanArtist: cleanArtist) } }
         let lrclibTask = Task { await withTimeout(6.0) { await self.fetchLrclib(track: track, cleanTitle: cleanTitle, cleanArtist: cleanArtist) } }
         let ytmTask = Task { await withTimeout(6.0) { await self.fetchYouTubeMusic(track) } }
@@ -25,6 +35,7 @@ final class LyricsEngine {
         var candidates = [
             await unisonTask.value,
             await spotifyTask.value,
+            await nctTask.value,
             await neteaseTask.value,
             await lrclibTask.value,
             await ytmTask.value
@@ -32,7 +43,8 @@ final class LyricsEngine {
             .compactMap { $0 }
             .filter { !$0.lines.isEmpty || !($0.plain ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
 
-        if candidates.isEmpty, track.youtubeVideoID == nil {
+        let hasSynced = candidates.contains { $0.lines.contains(where: { !$0.instrumental && $0.startMs > 0 }) }
+        if !hasSynced {
             if let fallbackYtm = await withTimeout(6.0, op: {
                 await self.fetchYouTubeMusicBySearch(track: track, cleanTitle: cleanTitle, cleanArtist: cleanArtist)
             }), !fallbackYtm.lines.isEmpty || !(fallbackYtm.plain ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -40,11 +52,17 @@ final class LyricsEngine {
             }
         }
 
-        guard !candidates.isEmpty else { return LyricsResponse() }
-
-        return candidates.max { a, b in
-            scoreResponse(a) < scoreResponse(b)
-        } ?? LyricsResponse()
+        guard var best = candidates.max(by: { scoreResponse($0) < scoreResponse($1) }) else {
+            return LyricsResponse()
+        }
+        if best.lines.isEmpty, let plain = best.plain {
+            let synthesized = LyricsParser.synthesizePlainLines(plain, songDurMs: songDurMs)
+            if !synthesized.isEmpty {
+                best.lines = synthesized
+                best.badgeTag = "Tự căn nhịp"
+            }
+        }
+        return best
     }
 
     private func fetchSpotify(track: TrackItem) async -> LyricsResponse? {
@@ -54,29 +72,58 @@ final class LyricsEngine {
     }
 
     private func fetchYouTubeMusic(_ track: TrackItem) async -> LyricsResponse? {
-        guard let videoID = track.youtubeVideoID,
-              let text = try? await ytm.lyrics(for: videoID) else { return nil }
-        return LyricsResponse(plain: text, source: "YouTube Music")
+        guard let videoID = track.youtubeVideoID else { return nil }
+        let songDurMs = Int64(track.effectiveDurationSec) * 1000
+        async let captions = ytm.videoCaptions(for: videoID, songDurMs: songDurMs)
+        async let plainLyrics = try? ytm.lyrics(for: videoID)
+        let subLines = await captions
+        if subLines.contains(where: { !$0.instrumental }) {
+            let plain = subLines.filter { !$0.instrumental }.map(\.text).joined(separator: "\n")
+            return LyricsResponse(lines: subLines, plain: plain, source: "YouTube Captions", isWordSynced: false, badgeTag: "Phụ đề")
+        }
+        if let text = await plainLyrics {
+            return LyricsResponse(plain: text, source: "YouTube Music")
+        }
+        return nil
     }
 
     private func fetchYouTubeMusicBySearch(track: TrackItem, cleanTitle: String, cleanArtist: String) async -> LyricsResponse? {
+        if let existingID = track.youtubeVideoID {
+            let subLines = await ytm.videoCaptions(for: existingID, songDurMs: Int64(track.effectiveDurationSec) * 1000)
+            if subLines.contains(where: { !$0.instrumental }) {
+                let plain = subLines.filter { !$0.instrumental }.map(\.text).joined(separator: "\n")
+                return LyricsResponse(lines: subLines, plain: plain, source: "YouTube Captions", isWordSynced: false, badgeTag: "Phụ đề")
+            }
+            return nil
+        }
         let query = [cleanTitle, cleanArtist].filter { !$0.isEmpty }.joined(separator: " ")
         guard !query.isEmpty,
               let response = try? await ytm.search(query) else { return nil }
-        let results = response.tracks + response.videos
+        let results = response.videos + response.tracks
         guard !results.isEmpty else { return nil }
         let wantTitle = LosslessMatching.norm(cleanTitle)
         let wantDur = track.effectiveDurationSec
-        let candidate = results.first { item in
+        let matches = results.filter { item in
             guard item.youtubeVideoID != nil else { return false }
             let t = LosslessMatching.norm(stripFeat(cleanTitleForSearch(item.title)))
             let titleOk = !wantTitle.isEmpty && (t == wantTitle || t.contains(wantTitle) || wantTitle.contains(t))
             let durOk = wantDur <= 0 || item.effectiveDurationSec <= 0 || abs(item.effectiveDurationSec - wantDur) <= 15
             return titleOk && durOk
         }
-        guard let videoID = candidate?.youtubeVideoID,
-              let text = try? await ytm.lyrics(for: videoID) else { return nil }
-        return LyricsResponse(plain: text, source: "YouTube Music")
+        let songDurMs = Int64(track.effectiveDurationSec) * 1000
+        for item in matches.prefix(2) {
+            guard let videoID = item.youtubeVideoID else { continue }
+            let subLines = await ytm.videoCaptions(for: videoID, songDurMs: songDurMs)
+            if subLines.contains(where: { !$0.instrumental }) {
+                let plain = subLines.filter { !$0.instrumental }.map(\.text).joined(separator: "\n")
+                return LyricsResponse(lines: subLines, plain: plain, source: "YouTube Captions", isWordSynced: false, badgeTag: "Phụ đề")
+            }
+        }
+        if let videoID = matches.first?.youtubeVideoID,
+           let text = try? await ytm.lyrics(for: videoID) {
+            return LyricsResponse(plain: text, source: "YouTube Music")
+        }
+        return nil
     }
 
     private func scoreResponse(_ resp: LyricsResponse) -> Int {
@@ -84,17 +131,101 @@ final class LyricsEngine {
         if resp.isWordSynced && resp.lines.contains(where: { !$0.instrumental }) {
             tier = 300
         } else if resp.lines.contains(where: { !$0.instrumental && $0.startMs > 0 }) {
-            tier = 200
+            tier = resp.source == "YouTube Captions" ? 180 : 200
         } else {
             tier = 100
         }
         let bias: Int
         if resp.source?.hasPrefix("Unison") == true { bias = 30 }
         else if resp.source == "Spotify" { bias = 25 }
+        else if resp.source == "NCT" { bias = 22 }
         else if resp.source?.hasPrefix("NetEase") == true { bias = 20 }
         else if resp.source == "YouTube Music" { bias = 40 }
+        else if resp.source == "YouTube Captions" { bias = 15 }
         else { bias = 10 }
         return tier + bias
+    }
+
+    private func fetchNct(track: TrackItem, cleanTitle: String, cleanArtist: String) async -> LyricsResponse? {
+        let wantTitle = LosslessMatching.norm(cleanTitle)
+        let wantArtist = LosslessMatching.norm(cleanArtist)
+        let songDurMs = Int64(track.effectiveDurationSec) * 1000
+        let queries = [
+            [cleanTitle, cleanArtist].filter { !$0.isEmpty }.joined(separator: " "),
+            cleanArtist.isEmpty ? "" : cleanTitle
+        ].filter { !$0.isEmpty }
+        var triedUrls = Set<String>()
+
+        for (qIdx, q) in queries.enumerated() {
+            guard let sUrl = URL(string: "https://www.nhaccuatui.com/ajax/search?q=\(enc(q))") else { continue }
+            var sReq = URLRequest(url: sUrl, timeoutInterval: 6)
+            sReq.setValue("Mozilla/5.0", forHTTPHeaderField: "User-Agent")
+            sReq.setValue("https://www.nhaccuatui.com/", forHTTPHeaderField: "Referer")
+            guard let (sData, sResp) = try? await http.data(for: sReq),
+                  let code = (sResp as? HTTPURLResponse)?.statusCode, (200...299).contains(code),
+                  let root = JsonSafe.parseObject(sData),
+                  let dataObj = JsonSafe.dict(root["data"]) else { continue }
+            let songs = JsonSafe.dictArray(dataObj["song"])
+            guard !songs.isEmpty else { continue }
+
+            let ranked = songs.compactMap { item -> (String, Int)? in
+                guard let urlStr = JsonSafe.string(item["url"]),
+                      urlStr.hasPrefix("https://www.nhaccuatui.com/bai-hat/"),
+                      !triedUrls.contains(urlStr) else { return nil }
+                let rawName = JsonSafe.string(item["name"]) ?? ""
+                let t = LosslessMatching.norm(stripFeat(cleanTitleForSearch(rawName)))
+                guard !wantTitle.isEmpty,
+                      t == wantTitle || (qIdx == 0 && (t.contains(wantTitle) || wantTitle.contains(t))) else { return nil }
+                let lowerRaw = rawName.lowercased()
+                let wantLower = track.title.lowercased()
+                let isRemixMismatch = (lowerRaw.contains("remix") || lowerRaw.contains("live") || lowerRaw.contains("beat") || lowerRaw.contains("cover"))
+                    && !(wantLower.contains("remix") || wantLower.contains("live") || wantLower.contains("beat") || wantLower.contains("cover"))
+                guard !isRemixMismatch else { return nil }
+                let singer = LosslessMatching.norm(JsonSafe.string(item["singer"]) ?? "")
+                let slug = LosslessMatching.norm(urlStr)
+                let artistHit = wantArtist.isEmpty || singer.contains(wantArtist) || slug.contains(wantArtist)
+                let distinctiveTitle = cleanTitle.split(whereSeparator: \.isWhitespace).count >= 4
+                guard artistHit || (t == wantTitle && distinctiveTitle) else { return nil }
+                let score = (t == wantTitle ? 100 : 50) + (artistHit ? 60 : 0)
+                return (urlStr, score)
+            }.sorted { $0.1 > $1.1 }
+
+            for (songUrlStr, _) in ranked.prefix(2) {
+                triedUrls.insert(songUrlStr)
+                guard let pageUrl = URL(string: songUrlStr) else { continue }
+                var pReq = URLRequest(url: pageUrl, timeoutInterval: 6)
+                pReq.setValue("Mozilla/5.0", forHTTPHeaderField: "User-Agent")
+                guard let (pData, pResp) = try? await http.data(for: pReq),
+                      let pCode = (pResp as? HTTPURLResponse)?.statusCode, (200...299).contains(pCode),
+                      let html = String(data: pData, encoding: .utf8),
+                      let lrcUrlStr = Self.extractNctLrcUrl(from: html),
+                      let lrcUrl = URL(string: lrcUrlStr) else { continue }
+                var lReq = URLRequest(url: lrcUrl, timeoutInterval: 6)
+                lReq.setValue("Mozilla/5.0", forHTTPHeaderField: "User-Agent")
+                guard let (lData, lResp) = try? await http.data(for: lReq),
+                      let lCode = (lResp as? HTTPURLResponse)?.statusCode, (200...299).contains(lCode),
+                      let decoded = LyricsParser.decodeNctLrc(lData) else { continue }
+                let parsed = LyricsParser.parseLrc(decoded)
+                guard parsed.count >= 4 else { continue }
+                if songDurMs > 0, let lastStart = parsed.last?.startMs, lastStart > songDurMs + 10_000 {
+                    continue
+                }
+                let lines = LyricsParser.finalizeLines(parsed, songDurMs: songDurMs)
+                if lines.contains(where: { !$0.instrumental }) {
+                    let plain = lines.filter { !$0.instrumental }.map { $0.text }.joined(separator: "\n")
+                    return LyricsResponse(lines: lines, plain: plain, source: "NCT", isWordSynced: false)
+                }
+            }
+        }
+        return nil
+    }
+
+    private static func extractNctLrcUrl(from html: String) -> String? {
+        let pattern = #"https://lyric\.nct\.vn/[^"'\s<>]+\.lrc"#
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: .caseInsensitive) else { return nil }
+        let ns = html as NSString
+        guard let match = regex.firstMatch(in: html, range: NSRange(location: 0, length: ns.length)) else { return nil }
+        return ns.substring(with: match.range)
     }
 
     private func fetchUnison(track: TrackItem, cleanTitle: String, cleanArtist: String) async -> LyricsResponse? {
@@ -176,10 +307,14 @@ final class LyricsEngine {
                 let exactTitle = t == wantTitle
                 guard exactTitle || (qIdx == 0 && (t.contains(wantTitle) || wantTitle.contains(t))) else { return nil }
                 let durDiff = (wantDurMs > 0 && dt > 0) ? abs(wantDurMs - dt) : 0
-                guard durDiff <= 15_000 else { return nil }
-                let artistBonus: Int64 = (wantArtist.isEmpty || LosslessMatching.norm(arts).contains(wantArtist)) ? 1000 : 0
+                guard durDiff <= 10_000 else { return nil }
+                let artistHit = wantArtist.isEmpty || LosslessMatching.norm(arts).contains(wantArtist)
+                let distinctiveTitle = cleanTitle.split(whereSeparator: \.isWhitespace).count >= 4
+                guard artistHit || (exactTitle && distinctiveTitle) else { return nil }
+                let artistBonus: Int64 = artistHit ? 1000 : 0
                 let titleBonus: Int64 = exactTitle ? 500 : 0
-                return (id, artistBonus + titleBonus - durDiff)
+                let tightDurBonus: Int64 = durDiff <= 5_000 ? 300 : 0
+                return (id, artistBonus + titleBonus + tightDurBonus - durDiff)
             }.sorted { $0.1 > $1.1 }
 
             for (songId, _) in ranked.prefix(3) {
@@ -242,6 +377,8 @@ final class LyricsEngine {
         }
 
         let wantTitle = LosslessMatching.norm(cleanTitle)
+        let wantArtist = LosslessMatching.norm(cleanArtist)
+        let distinctiveTitle = cleanTitle.split(whereSeparator: \.isWhitespace).count >= 4
         let searchUrls = [
             "https://lrclib.net/api/search?q=\(enc([cleanTitle, cleanArtist].filter { !$0.isEmpty }.joined(separator: " ")))",
             cleanArtist.isEmpty ? nil : "https://lrclib.net/api/search?track_name=\(enc(cleanTitle))"
@@ -253,16 +390,18 @@ final class LyricsEngine {
                 let hasText = !(JsonSafe.string(item["syncedLyrics"]) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                     || !(JsonSafe.string(item["plainLyrics"]) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 guard hasText else { return false }
+                let t = LosslessMatching.norm(JsonSafe.string(item["trackName"]) ?? "")
+                let a = LosslessMatching.norm(JsonSafe.string(item["artistName"]) ?? "")
+                let artistHit = wantArtist.isEmpty || a.contains(wantArtist) || wantArtist.contains(a)
                 if idx > 0 {
-                    let t = LosslessMatching.norm(JsonSafe.string(item["trackName"]) ?? "")
-                    return !wantTitle.isEmpty && t == wantTitle
+                    return !wantTitle.isEmpty && t == wantTitle && (artistHit || distinctiveTitle)
                 }
-                return true
+                return artistHit || (t == wantTitle && distinctiveTitle)
             }
             guard !list.isEmpty else { continue }
             let filtered = list.filter { item in
                 let d = Int64((JsonSafe.double(item["duration"]) ?? 0) * 1000.0)
-                return songDurMs <= 0 || d <= 0 || abs(d - songDurMs) <= 12_000
+                return songDurMs <= 0 || d <= 0 || abs(d - songDurMs) <= 8_000
             }
             let pool = filtered.isEmpty ? (idx == 0 ? list : []) : filtered
             let best = pool.min { a, b in
@@ -626,6 +765,81 @@ enum LyricsParser {
 
     static func synthesizeWords(text: String, startMs: Int64, endMs: Int64) -> [LyricWord] {
         LyricWord.estimated(text: text, startMs: startMs, endMs: endMs)
+    }
+
+    static func decodeNctLrc(_ data: Data) -> String? {
+        guard !data.isEmpty, let raw = String(data: data, encoding: .utf8) else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.contains("[") && trimmed.contains("]") { return trimmed }
+        let hex = trimmed.filter { !$0.isWhitespace }
+        guard hex.count >= 8, hex.count % 2 == 0 else { return nil }
+        var bytes: [UInt8] = []
+        bytes.reserveCapacity(hex.count / 2)
+        var idx = hex.startIndex
+        while idx < hex.endIndex {
+            let next = hex.index(idx, offsetBy: 2)
+            guard let byte = UInt8(hex[idx..<next], radix: 16) else { return nil }
+            bytes.append(byte)
+            idx = next
+        }
+        let key = Array("Lyr1cjust4nct".utf8)
+        var s = Array(0...255).map { UInt8($0) }
+        var j = 0
+        for i in 0..<256 {
+            j = (j + Int(s[i]) + Int(key[i % key.count])) & 0xFF
+            s.swapAt(i, j)
+        }
+        var out = [UInt8](repeating: 0, count: bytes.count)
+        var i = 0
+        j = 0
+        for k in bytes.indices {
+            i = (i + 1) & 0xFF
+            j = (j + Int(s[i])) & 0xFF
+            s.swapAt(i, j)
+            let t = (Int(s[i]) + Int(s[j])) & 0xFF
+            out[k] = bytes[k] ^ s[t]
+        }
+        return String(bytes: out, encoding: .utf8)
+    }
+
+    static func synthesizePlainLines(_ plain: String, songDurMs: Int64) -> [LyricLine] {
+        let rawRows = plain.replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+            .components(separatedBy: "\n")
+
+        var entries: [(text: String, weight: Double, gapBefore: Double)] = []
+        var pendingGap = 0.0
+        for raw in rawRows {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty {
+                if !entries.isEmpty { pendingGap = min(pendingGap + 18.0, 36.0) }
+                continue
+            }
+            let lower = trimmed.lowercased()
+            if lower.hasPrefix("nguồn:") || lower.hasPrefix("source:") { continue }
+            let weight = 12.0 + Double(min(trimmed.count, 50))
+            entries.append((trimmed, weight, pendingGap))
+            pendingGap = 0.0
+        }
+        guard !entries.isEmpty else { return [] }
+
+        let effectiveDurMs = songDurMs > 10_000 ? songDurMs : max(120_000, Int64(entries.count) * 3_500)
+        let introMs: Int64 = effectiveDurMs > 25_000 ? min(8_000, effectiveDurMs / 18) : 0
+        let outroMs: Int64 = effectiveDurMs > 25_000 ? effectiveDurMs - min(6_000, effectiveDurMs / 24) : effectiveDurMs
+        let spanMs = max(Int64(entries.count) * 1_000, outroMs - introMs)
+        let totalWeight = max(1.0, entries.reduce(0.0) { $0 + $1.weight + $1.gapBefore })
+
+        var cursor = 0.0
+        var built: [LyricLine] = []
+        built.reserveCapacity(entries.count)
+        for item in entries {
+            cursor += item.gapBefore
+            let startMs = introMs + Int64((Double(spanMs) * (cursor / totalWeight)).rounded())
+            cursor += item.weight
+            let endMs = max(startMs + 600, introMs + Int64((Double(spanMs) * (cursor / totalWeight)).rounded()))
+            built.append(LyricLine(startMs: startMs, endMs: min(endMs, effectiveDurMs), text: item.text))
+        }
+        return finalizeLines(built, songDurMs: effectiveDurMs)
     }
 
     private static func extractXmlAttr(_ attrs: String, localName: String) -> String? {

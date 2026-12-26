@@ -416,6 +416,20 @@ struct SpotifyPodcastEmbed: UIViewRepresentable {
               enter();
             }
           });
+          let lastMediaTimeReport = 0;
+          document.addEventListener('timeupdate', e => {
+            const media = e.target;
+            if (!(media instanceof HTMLMediaElement) || media.paused || media.ended) return;
+            if (!Number.isFinite(media.currentTime) || !Number.isFinite(media.duration) || media.duration <= 0) return;
+            const now = performance.now();
+            if (now - lastMediaTimeReport < 180) return;
+            lastMediaTimeReport = now;
+            window.webkit.messageHandlers.podcastPlayback.postMessage({
+              mediaTimeID: '\(episode.id)',
+              positionMs: Math.round(media.currentTime * 1000),
+              durationMs: Math.round(media.duration * 1000)
+            });
+          }, true);
           for (const event of ['loadedmetadata','play','playing','pause','seeked','durationchange']) {
             document.addEventListener(event, e => {
               const media = e.target;
@@ -706,6 +720,14 @@ struct SpotifyPodcastEmbed: UIViewRepresentable {
                 } else if message.frameInfo.securityOrigin.host == "open.spotify.com",
                           let id = body["audioFrame"] as? String, uri == "spotify:episode:" + id {
                     controls?.audioFrame = message.frameInfo
+                } else if message.frameInfo.securityOrigin.host == "open.spotify.com",
+                          let id = body["mediaTimeID"] as? String, uri == "spotify:episode:" + id,
+                          let pos = body["positionMs"] as? Int, let dur = body["durationMs"] as? Int,
+                          pos >= 0, dur > 0 {
+                    if !paused, controls?.intermission != true, native?.active != true {
+                        positionMs = pos
+                        onProgress(.init(positionMs: pos, durationMs: dur, paused: false, buffering: false))
+                    }
                 } else if message.frameInfo.securityOrigin.host == "open.spotify.com",
                           let id = body["captionID"] as? String, uri == "spotify:episode:" + id,
                           let onCaptions, JSONSerialization.isValidJSONObject(body),
