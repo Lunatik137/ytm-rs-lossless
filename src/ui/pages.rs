@@ -806,7 +806,7 @@ fn search(app: &mut App, ui: &mut Ui, q: &str, now: f64) {
     ui.add_space(8.0);
     // Top result: the first artist when the query names one, otherwise the first song.
     let top_card = |ui: &mut Ui, acts: &mut Vec<Action>| {
-        if let Some(top) = r.artists.first().filter(|a| a.title.eq_ignore_ascii_case(q.trim())) {
+        if let Some(top) = r.artists.first().filter(|a| a.title.to_lowercase() == q.trim().to_lowercase()) {
             top_result(ui, top, false, false, acts);
         } else if let Some(t) = tracks.first().copied() {
             let c = Card {
@@ -936,7 +936,7 @@ fn search(app: &mut App, ui: &mut Ui, q: &str, now: f64) {
 }
 
 /// The videos the search page shows: Show all has the rest.
-const VIDEOS_SHOWN: usize = 10;
+const VIDEOS_SHOWN: usize = 20;
 
 /// What clicking a found song does: picking a transfer match picks it, the one playing
 /// pauses or resumes, any other starts its radio.
@@ -2503,6 +2503,8 @@ fn settings_account(app: &mut App, ui: &mut Ui) {
                 }
             });
         }
+        divider(ui);
+        super::extpages::nct_account(app, ui);
     });
     if busy && !filtering() {
         ui.add_space(6.0);

@@ -97,6 +97,9 @@ enum Request {
         id: String,
         key: String,
     },
+    NctStatus,
+    NctLogin { account: String, password: String },
+    NctLogout,
     AuthPending,
     AuthFinish {
         id: String,
@@ -107,6 +110,8 @@ enum Request {
         track: ExtTrackInput,
         #[serde(default)]
         lossless_only: bool,
+        #[serde(default)]
+        extension_id: Option<String>,
     },
 }
 
@@ -156,6 +161,7 @@ impl Core {
         if let Request::Resolve {
             mut track,
             lossless_only,
+            extension_id,
         } = request
         {
             if matches!(manager.source_mode(), SourceMode::NativeOnly)
@@ -167,6 +173,13 @@ impl Core {
             return self.runtime.block_on(async {
                 let resolve = async {
                     let mut excluded = Vec::new();
+                    if let Some(id) = extension_id {
+                        let installed = manager.snapshots();
+                        if !installed.iter().any(|e| e.id == id && e.enabled) {
+                            return Value::Null;
+                        }
+                        excluded.extend(installed.into_iter().filter(|e| e.id != id).map(|e| e.id));
+                    }
                     loop {
                         let timeout = Duration::from_secs(8);
                         let (stream, _) = if lossless_only {
@@ -185,7 +198,7 @@ impl Core {
                         if let Ok(url) = url {
                             let headers = if url.scheme() == "file" { Vec::new() } else { stream.headers };
                             return json!({
-                                "url": url.as_str(), "name": stream.ext_name,
+                                "url": url.as_str(), "name": stream.ext_name, "id": stream.ext_id,
                                 "codec": stream.codec, "lossless": stream.lossless,
                                 "bitDepth": stream.bit_depth, "sampleRate": stream.sample_rate,
                                 "bitrateKbps": stream.bitrate_kbps, "durationMs": stream.duration_ms,
@@ -204,6 +217,11 @@ impl Core {
             .lock()
             .map_err(|_| anyhow::anyhow!("extension update interrupted"))?;
         match request {
+            Request::NctStatus => return Ok(json!(manager.nct_connected())),
+            Request::NctLogin { account, password } => {
+                return Ok(json!(self.runtime.block_on(manager.nct_account(Some((account, password))))?));
+            }
+            Request::NctLogout => return Ok(json!(self.runtime.block_on(manager.nct_account(None))?)),
             Request::Snapshot => {}
             Request::AddRepo { url } => {
                 self.runtime.block_on(manager.add_store_repo(&url))?;
@@ -291,6 +309,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn nct_account_checks_provider_before_login() {
+        let dir = std::env::temp_dir().join(format!("myspoti-nct-test-{}", std::process::id()));
+        let ext = dir.join("extensions/nct.flow.lossless");
+        std::fs::create_dir_all(&ext).unwrap();
+        std::fs::write(ext.join("manifest.json"),
+            r#"{"id":"nct.flow.lossless","name":"NCT","provides":["audio.source"]}"#).unwrap();
+        std::fs::write(ext.join("main.js"), "myspoti.provide('message', function(){ return {ok:true,account:{loggedIn:true}}; });").unwrap();
+        let core = Core::new(&dir).unwrap();
+        assert_eq!(core.execute(Request::NctStatus).unwrap(), false);
+        let request = serde_json::from_str(r#"{"action":"nct_login","account":"test","password":"mock"}"#).unwrap();
+        assert!(core.execute(request).unwrap_err().to_string().contains("version mismatch"));
+        // Exercise guest logout offline when the reviewed provider fixture is available.
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/nct-source.js");
+        if fixture.exists() {
+            std::fs::copy(fixture, ext.join("main.js")).unwrap();
+            core.manager.reload_from_disk();
+            assert_eq!(core.execute(Request::NctLogout).unwrap(), false);
+        }
+        drop(core);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn bridge_resolves_audio_from_installed_javascript_and_respects_disable() {
         let dir = std::env::temp_dir().join(format!("myspoti-bridge-test-{}", std::process::id()));
         let ext = dir.join("extensions/test.ios");
@@ -313,6 +354,17 @@ mod tests {
         )
         .unwrap();
 
+        let nct = dir.join("extensions/nct.flow.lossless");
+        std::fs::create_dir_all(&nct).unwrap();
+        std::fs::write(nct.join("manifest.json"),
+            r#"{"id":"nct.flow.lossless","name":"Z NCT","provides":["audio.source"]}"#).unwrap();
+        std::fs::write(nct.join("main.js"), r#"
+            myspoti.provide("audio.source", function(track) {
+                if (track.title !== "Test track" || track.allowLossyFallback) return null;
+                return {url:"https://example.com/nct.flac", codec:"FLAC", lossless:true, bitDepth:16};
+            });
+        "#).unwrap();
+
         let core = Core::new(&dir).unwrap();
         let request = r#"{
             "action":"resolve","track":{
@@ -320,11 +372,23 @@ mod tests {
                 "isrc":"USRC17607839","ahead":false,"again":false,"test":false
             }
         }"#;
+        let first = core.execute(serde_json::from_str(request).unwrap()).unwrap();
+        assert_eq!(first["id"], "nct.flow.lossless");
+        let mut other: Value = serde_json::from_str(request).unwrap();
+        other["extension_id"] = json!("test.ios");
+        assert_eq!(core.execute(serde_json::from_value(other).unwrap()).unwrap()["id"], "test.ios");
+        core.execute(Request::Enable { id: "nct.flow.lossless".into(), enabled: false }).unwrap();
         let stream = core
             .execute(serde_json::from_str(request).unwrap())
             .unwrap();
         assert_eq!(stream["url"], "https://example.com/test.flac");
         assert_eq!(stream["bitDepth"], 24);
+        assert_eq!(stream["id"], "test.ios");
+        let mut pinned: Value = serde_json::from_str(request).unwrap();
+        pinned["extension_id"] = json!("nct.flow.lossless");
+        assert!(core.execute(serde_json::from_value(pinned.clone()).unwrap()).unwrap().is_null());
+        pinned["extension_id"] = json!("test.ios");
+        assert_eq!(core.execute(serde_json::from_value(pinned).unwrap()).unwrap()["id"], "test.ios");
         assert_eq!(stream["headers"], json!([["X-Extension", "ios"]]));
         core.execute(Request::Enable {
             id: "test.ios".into(),

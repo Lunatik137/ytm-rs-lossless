@@ -19,6 +19,23 @@ enum ArtworkURL {
         return parts.url
     }
 
+    static func spotifyVariants(_ url: URL, pixels: Int) -> [URL] {
+        guard url.scheme == "https" else { return [url] }
+        let path = url.pathComponents
+        if url.host == "mosaic.scdn.co", path.count > 2, ["60", "300", "640"].contains(path[1]) {
+            let size = pixels <= 64 ? "60" : pixels <= 300 ? "300" : "640"
+            let scaled = url.absoluteString.replacingOccurrences(of: "mosaic.scdn.co/" + path[1] + "/", with: "mosaic.scdn.co/" + size + "/")
+            return [URL(string: scaled), url].compactMap { $0 }
+        }
+        guard url.host == "i.scdn.co", path.count == 3, path[1] == "image",
+              path[2].hasPrefix("ab67616d0000"), path[2].count > 16,
+              ["4851", "1e02", "b273", "82c1"].contains(String(path[2].dropFirst(12).prefix(4))),
+              path[2].dropFirst(16).allSatisfy({ $0.isHexDigit }) else { return [url] }
+        let suffix = String(path[2].dropFirst(16))
+        let sizes = pixels >= 544 ? ["82c1", "b273"] : [pixels <= 64 ? "4851" : pixels <= 300 ? "1e02" : "b273"]
+        return sizes.compactMap { URL(string: "https://i.scdn.co/image/ab67616d0000" + $0 + suffix) } + [url]
+    }
+
     static func candidates(primary: String?, fallback: String?) -> [URL] {
         let smaller = fallback?.replacingOccurrences(of: "/hqdefault.jpg", with: "/mqdefault.jpg")
         var seen = Set<URL>()
@@ -49,6 +66,9 @@ actor ArtworkLoader {
 
     func image(from candidates: [URL], maximumPixels: Int) async -> UIImage? {
         guard !Task.isCancelled else { return nil }
+        var seen = Set<URL>()
+        let candidates = candidates.flatMap { ArtworkURL.spotifyVariants($0, pixels: maximumPixels) }
+            .filter { seen.insert($0).inserted }
         for url in candidates {
             if let cached = decoded.object(forKey: "\(maximumPixels)|\(url.absoluteString)" as NSString) { return cached }
         }

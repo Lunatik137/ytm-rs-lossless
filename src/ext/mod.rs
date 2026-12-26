@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 
 use runtime::{AuthUiState, ExtLogEntry, ExtShared, ExtWorker};
 
+pub const NCT: &str = "nct.flow.lossless";
 pub const PLAY_EXT_WAIT: Duration = Duration::from_secs(20);
 pub const PINNED_EXT_WAIT: Duration = Duration::from_secs(24);
 pub const PREFETCH_EXT_WAIT: Duration = Duration::from_secs(22);
@@ -427,6 +428,54 @@ impl ExtManager {
         (self.wake)();
     }
 
+    pub fn nct_connected(&self) -> bool {
+        self.extensions.read().unwrap().iter().any(|e| {
+            e.manifest.id == NCT && e.worker.shared.storage.lock().unwrap().contains_key("nctflow_session_v1")
+        })
+    }
+
+    pub async fn nct_account(self: &Arc<Self>, login: Option<(String, String)>) -> anyhow::Result<bool> {
+        use sha2::{Digest, Sha256};
+        let installed = self.extensions.read().unwrap().iter().any(|e| e.manifest.id == NCT);
+        if !installed {
+            if login.is_none() {
+                return Ok(false);
+            }
+            let entry = store::builtin_catalog().into_iter().find(|e| e.id == NCT)
+                .ok_or_else(|| anyhow::anyhow!("NCT Flow unavailable"))?;
+            self.install_store_entry(&entry).await?;
+        }
+        let (worker, enabled) = self.extensions.read().unwrap().iter()
+            .find(|e| e.manifest.id == NCT).map(|e| (e.worker.clone(), e.enabled))
+            .ok_or_else(|| anyhow::anyhow!("NCT Flow missing"))?;
+        // Only the reviewed provider may receive account input, even if a custom store reuses its ID.
+        let digest = format!("{:x}", Sha256::digest(worker.shared.script.as_bytes()));
+        anyhow::ensure!(digest == "d0bc33ffa5b335b1451d179f5d653eb82c27191a52267374f3ff8d393b67b918",
+            "NCT Flow version mismatch");
+        let signing_in = login.is_some();
+        let payload = match login {
+            Some((account, pwd)) => serde_json::json!({"kind":"nct_page_login","account":account,"pwd":pwd}),
+            None => serde_json::json!({"kind":"nct_page_logout"}),
+        };
+        if !enabled {
+            worker.start();
+        }
+        let response = worker.dispatch_with_options("message", payload.to_string(), Duration::from_secs(22), false).await;
+        let ok = response.ok().flatten().and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+            .is_some_and(|v| v["ok"] == true && v["account"]["loggedIn"] == signing_in);
+        if !enabled {
+            if ok && signing_in {
+                self.set_enabled(NCT, true);
+            } else {
+                worker.stop();
+            }
+        }
+        anyhow::ensure!(ok, "NCT account request failed");
+        self.source_epoch.fetch_add(1, Ordering::AcqRel);
+        (self.wake)();
+        Ok(signing_in)
+    }
+
     pub async fn install_store_entry(self: &Arc<Self>, entry: &store::StoreEntry) -> anyhow::Result<String> {
         let id = store::download_and_install(&self.http, entry, &self.exts_dir).await?;
         self.reload_from_disk();
@@ -485,6 +534,7 @@ impl ExtManager {
             }
         }
 
+        loaded.sort_by_key(|e| e.manifest.id != NCT);
         for ext in &loaded {
             if ext.enabled {
                 ext.worker.start();
@@ -916,8 +966,52 @@ impl ExtManager {
             return (stream_opt, vec![step]);
         }
 
+        let mut base_payload = serde_json::json!({
+            "uri": format!("ytm:track:{}", track.id),
+            "id": track.id,
+            "videoId": track.id,
+            "title": track.title,
+            "artist": track.artist,
+            "artists": track.artists,
+            "album": track.album.as_deref().unwrap_or(""),
+            "durationMs": track.duration_ms.unwrap_or(0),
+            "duration_ms": track.duration_ms.unwrap_or(0),
+            "isrc": track.isrc,
+            "explicit": track.explicit,
+            "ahead": track.ahead,
+            "again": track.again,
+            "test": track.test,
+            "quality": track.quality.as_deref().unwrap_or("hi-res"),
+            "allowLossyFallback": false,
+        });
+        let payload_strict = base_payload.to_string();
+        base_payload["allowLossyFallback"] = serde_json::json!(true);
+        let payload_lossy = base_payload.to_string();
+        let payload_for = |ext_id: &str, version: &str| -> (String, bool) {
+            let eff_lossy = effective_allow_lossy(ext_id, version, allow_lossy);
+            let s = if eff_lossy { payload_lossy.clone() } else { payload_strict.clone() };
+            (s, eff_lossy)
+        };
+
         let mut initial_trace: Vec<ResolveTraceStep> = Vec::new();
         let mut initial_best_lossy: Option<(ResolvedExtStream, usize)> = None;
+
+        // NCT gets one strict lossless attempt before built-ins and the hedged extension race.
+        if matches!(mode, SourceMode::Auto) && !is_excluded(NCT) {
+            let nct = self.extensions.read().unwrap().iter()
+                .find(|e| e.enabled && e.manifest.id == NCT && e.manifest.supports_hook("audio.source"))
+                .map(|e| (e.manifest.name.clone(), e.worker.clone()));
+            if let Some((name, worker)) = nct {
+                let (stream, step) = self.evaluate_candidate(
+                    NCT.into(), name, worker, payload_strict.clone(), track,
+                    timeout.min(Duration::from_millis(2600)), track.ahead, false,
+                ).await;
+                initial_trace.push(step);
+                if let Some(audio) = stream.filter(|s| s.lossless) {
+                    return (Some(audio), initial_trace);
+                }
+            }
+        }
 
         if matches!(mode, SourceMode::Auto) && self.builtin_lossless_enabled.load(Ordering::Acquire) {
             let http = crate::proxy::http();
@@ -934,10 +1028,10 @@ impl ExtManager {
                     self.health.record_miss(&step.ext_id, step.elapsed_ms, &step.outcome);
                 }
             }
+            initial_trace.extend(builtin_trace);
             if let Some(stream) = builtin_lossless {
-                return (Some(stream), builtin_trace);
+                return (Some(stream), initial_trace);
             }
-            initial_trace = builtin_trace;
             if let Some(hq) = builtin_hq {
                 let idx = initial_trace
                     .iter()
@@ -961,7 +1055,7 @@ impl ExtManager {
                     .iter()
                     .enumerate()
                     .filter(|(_, e)| {
-                        e.enabled && e.manifest.supports_hook("audio.source") && !is_excluded(&e.manifest.id)
+                        e.enabled && e.manifest.id != NCT && e.manifest.supports_hook("audio.source") && !is_excluded(&e.manifest.id)
                     })
                     .map(|(idx, e)| (e.manifest.id.clone(), idx, (e.manifest.name.clone(), e.worker.clone())))
                     .collect(),
@@ -1005,33 +1099,6 @@ impl ExtManager {
             track.ahead,
             track.isrc.as_deref().unwrap_or("-")
         );
-
-        let mut base_payload = serde_json::json!({
-            "uri": format!("ytm:track:{}", track.id),
-            "id": track.id,
-            "videoId": track.id,
-            "title": track.title,
-            "artist": track.artist,
-            "artists": track.artists,
-            "album": track.album.as_deref().unwrap_or(""),
-            "durationMs": track.duration_ms.unwrap_or(0),
-            "duration_ms": track.duration_ms.unwrap_or(0),
-            "isrc": track.isrc,
-            "explicit": track.explicit,
-            "ahead": track.ahead,
-            "again": track.again,
-            "test": track.test,
-            "quality": track.quality.as_deref().unwrap_or("hi-res"),
-            "allowLossyFallback": false,
-        });
-        let payload_strict = base_payload.to_string();
-        base_payload["allowLossyFallback"] = serde_json::json!(true);
-        let payload_lossy = base_payload.to_string();
-        let payload_for = |ext_id: &str, version: &str| -> (String, bool) {
-            let eff_lossy = effective_allow_lossy(ext_id, version, allow_lossy);
-            let s = if eff_lossy { payload_lossy.clone() } else { payload_strict.clone() };
-            (s, eff_lossy)
-        };
 
         // Single candidate or non-hedged path runs straight through.
         if !prefs.hedged_lookup || candidates.len() <= 1 || !matches!(mode, SourceMode::Auto) {

@@ -474,6 +474,12 @@ fun HomeScreen(state: AppUiState, vm: PlayerViewModel) {
 
 @Composable
 fun SearchScreen(state: AppUiState, vm: PlayerViewModel) {
+    val uri = androidx.compose.ui.platform.LocalUriHandler.current
+    fun openResult(card: CardItem) {
+        if (card.kind == "show" || card.kind == "episode") {
+            uri.openUri("https://open.spotify.com/${card.kind}/${card.id}")
+        } else vm.openSearchHit(card)
+    }
     val accent = rememberAnimatedPalette(state.artworkPalette).primary
     val focusManager = LocalFocusManager.current
     val keyboardController = LocalSoftwareKeyboardController.current
@@ -623,15 +629,20 @@ fun SearchScreen(state: AppUiState, vm: PlayerViewModel) {
                     items(state.suggest.hits) { hit ->
                         InstantHitRow(hit) {
                             dismissKeyboard()
-                            vm.openSearchHit(hit)
+                            openResult(hit)
                         }
                     }
                 }
             } else {
                 val res = state.searchResults
-                if (res.tracks.isNotEmpty()) {
-                    item { SectionHeader("Bài hát") }
-                    itemsIndexed(res.tracks) { idx, t ->
+                if (res.top.isNotEmpty()) {
+                    item { SectionHeader("Kết quả hàng đầu") }
+                    items(res.top) { hit -> InstantHitRow(hit) { dismissKeyboard(); openResult(hit) } }
+                }
+                fun androidx.compose.foundation.lazy.LazyListScope.tracks(title: String, rows: List<TrackItem>, queue: List<TrackItem> = rows, offset: Int = 0) {
+                    if (rows.isEmpty()) return
+                    item { SectionHeader(title) }
+                    itemsIndexed(rows) { idx, t ->
                         TrackRow(
                             track = t,
                             highlight = state.currentTrack?.id == t.id,
@@ -658,37 +669,24 @@ fun SearchScreen(state: AppUiState, vm: PlayerViewModel) {
                             }
                         ) {
                             dismissKeyboard()
-                            vm.playFromSearch(res.tracks, idx)
+                            vm.playFromSearch(queue, idx + offset)
                         }
                     }
                 }
-                if (res.artists.isNotEmpty()) {
-                    item { SectionHeader("Nghệ sĩ") }
-                    item {
-                        CardShelfRow(res.artists) {
-                            dismissKeyboard()
-                            vm.openCard(it)
-                        }
-                    }
+                fun androidx.compose.foundation.lazy.LazyListScope.cards(title: String, rows: List<CardItem>) {
+                    if (rows.isEmpty()) return
+                    item { SectionHeader(title) }
+                    item { CardShelfRow(rows) { dismissKeyboard(); openResult(it) } }
                 }
-                if (res.albums.isNotEmpty()) {
-                    item { SectionHeader("Album") }
-                    item {
-                        CardShelfRow(res.albums) {
-                            dismissKeyboard()
-                            vm.openCard(it)
-                        }
-                    }
-                }
-                if (res.playlists.isNotEmpty()) {
-                    item { SectionHeader("Playlist") }
-                    item {
-                        CardShelfRow(res.playlists) {
-                            dismissKeyboard()
-                            vm.openCard(it)
-                        }
-                    }
-                }
+                tracks("Bài hát", res.tracks.take(4), res.tracks)
+                cards("Nghệ sĩ", res.artists)
+                cards("Album", res.albums)
+                tracks("Video nhạc", res.videos)
+                tracks("Bài hát khác", res.tracks.drop(4), res.tracks, 4)
+                cards("Playlist", res.playlists)
+                cards("Playlist cộng đồng", res.community)
+                cards("Podcast", res.shows)
+                cards("Tập podcast", res.episodes)
             }
         }
     }

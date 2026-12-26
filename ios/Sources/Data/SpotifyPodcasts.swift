@@ -288,7 +288,7 @@ enum SpotifyPodcastPayload {
         let data = JsonSafe.dict(raw["data"]) ?? raw
         let type = JsonSafe.string(data["type"]) ?? JsonSafe.string(data["__typename"])
         if let type, !["show", "podcast"].contains(type.lowercased()) { return nil }
-        guard let id = id(uri ?? JsonSafe.string(raw["_uri"]) ?? JsonSafe.string(data["uri"]) ?? JsonSafe.string(data["id"]),
+        guard let id = id(uri ?? JsonSafe.string(raw["_uri"]) ?? JsonSafe.string(raw["uri"]) ?? JsonSafe.string(data["uri"]) ?? JsonSafe.string(data["id"]),
                           type: "show"),
               let title = JsonSafe.string(data["name"]), !title.isEmpty else { return nil }
         let publisher = JsonSafe.string(JsonSafe.dict(data["publisher"])?["name"])
@@ -311,7 +311,7 @@ enum SpotifyPodcastPayload {
         let data = JsonSafe.dict(raw["data"]) ?? raw
         let type = JsonSafe.string(data["type"]) ?? JsonSafe.string(data["__typename"])
         if let type, !["episode", "podcast_episode"].contains(type.lowercased()) { return nil }
-        guard let id = id(uri ?? JsonSafe.string(raw["_uri"]) ?? JsonSafe.string(data["uri"]) ?? JsonSafe.string(data["id"]),
+        guard let id = id(uri ?? JsonSafe.string(raw["_uri"]) ?? JsonSafe.string(raw["uri"]) ?? JsonSafe.string(data["uri"]) ?? JsonSafe.string(data["id"]),
                           type: "episode"),
               let title = JsonSafe.string(data["name"]), !title.isEmpty else { return nil }
         let series = JsonSafe.dict(data["showOrAudiobook"]) ?? JsonSafe.dict(data["show"]) ?? JsonSafe.dict(data["podcastV2"])

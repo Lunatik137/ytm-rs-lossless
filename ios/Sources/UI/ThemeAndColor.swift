@@ -406,7 +406,8 @@ struct AsyncArtworkView: View {
         GeometryReader { bounds in
             let urls = ArtworkURL.candidates(primary: urlString, fallback: fallbackURLString)
             let displayedPixels = max(bounds.size.width, bounds.size.height) * displayScale
-            let maximumPixels = [160, 320, 640, 1024].first { CGFloat($0) >= displayedPixels } ?? 1024
+            let largeSpotify = displayedPixels >= 544 && urls.first?.host == "i.scdn.co"
+            let maximumPixels = largeSpotify ? 1500 : ([160, 320, 640, 1024].first { CGFloat($0) >= displayedPixels } ?? 1024)
             let request = ArtworkRequest(urls: urls, maximumPixels: maximumPixels,
                                          isActive: scenePhase == .active, refreshGeneration: refreshGeneration)
             Group {

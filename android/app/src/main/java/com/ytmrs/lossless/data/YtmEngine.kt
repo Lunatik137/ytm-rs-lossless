@@ -1,6 +1,8 @@
 package com.ytmrs.lossless.data
 
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
@@ -62,6 +64,9 @@ class YtmEngine(private val http: OkHttpClient) {
 
         fun upscaleThumb(url: String?, px: Int = 720): String? {
             if (url.isNullOrBlank()) return url
+            if (url.startsWith("https://i.scdn.co/") || url.startsWith("https://mosaic.scdn.co/") || url.startsWith("spotify:image:")) {
+                return SpotifyArtwork.variants(url, px.coerceAtMost(500)).firstOrNull()
+            }
             if (url.contains("googleusercontent.com") || url.contains("ggpht.com")) {
                 val eq = url.lastIndexOf('=')
                 if (eq > 0) {
@@ -232,6 +237,41 @@ class YtmEngine(private val http: OkHttpClient) {
         )
     }
 
+    // Match the independent first-page shelves in src/ytm.rs. A failed shelf must not hide the rest.
+    suspend fun searchResults(query: String): SearchResponse = coroutineScope {
+        val q = query.trim()
+        if (q.isEmpty()) return@coroutineScope SearchResponse()
+        fun page(filter: String) = async(Dispatchers.IO) {
+            runCatching {
+                val root = callWebRemix("search", buildJsonObject { put("query", q); put("params", filter) })
+                val shelves = mutableListOf<ShelfItem>()
+                collectShelves(root, shelves)
+                shelves
+            }.onFailure { ensureActive() }.getOrDefault(emptyList())
+        }
+        val songs = async { runCatching { search(q, songsOnly = true) }.onFailure { ensureActive() } }
+        val videos = page("EgWKAQIQAWoQEAMQBBAJEAoQBRAREBAQFQ%3D%3D")
+        val artists = page("EgWKAQIgAWoQEAMQBBAJEAoQBRAREBAQFQ%3D%3D")
+        val albums = page("EgWKAQIYAWoQEAMQBBAJEAoQBRAREBAQFQ%3D%3D")
+        val playlists = page("EgeKAQQoADgBahIQAxAEEAkQDhAKEAUQERAQEBU%3D")
+        val community = page("EgeKAQQoAEABahIQAxAEEAkQDhAKEAUQERAQEBU%3D")
+        val songsPage = songs.await().getOrNull()
+        val fallback = if (songsPage?.tracks.isNullOrEmpty()) runCatching { search(q) }.onFailure { ensureActive() } else null
+        val tracks = songsPage?.tracks.orEmpty().ifEmpty { fallback?.getOrNull()?.tracks.orEmpty() }
+        fun List<ShelfItem>.cardsOf(kind: String) = flatMap { it.cards }.filter { it.kind == kind }.distinctBy { it.id }
+        val artistRows = artists.await().cardsOf("artist").ifEmpty { fallback?.getOrNull()?.artists.orEmpty() }
+        val top = artistRows.firstOrNull()?.takeIf { it.title.equals(q, true) }
+            ?: tracks.firstOrNull()?.let { CardItem(it.title, it.artist, it.thumb, "song", it.id, track = it) }
+        val result = SearchResponse(query = q, tracks = tracks, top = listOfNotNull(top), artists = artistRows,
+            videos = videos.await().flatMap { it.tracks }.distinctBy { it.id }.map { it.copy(youtubeVideoOnly = true) },
+            albums = albums.await().cardsOf("album").ifEmpty { fallback?.getOrNull()?.albums.orEmpty() },
+            playlists = playlists.await().cardsOf("playlist").ifEmpty { fallback?.getOrNull()?.playlists.orEmpty() },
+            community = community.await().cardsOf("playlist"))
+        if (songsPage == null && fallback?.isFailure == true && result.videos.isEmpty() && result.artists.isEmpty() &&
+            result.albums.isEmpty() && result.playlists.isEmpty() && result.community.isEmpty()) fallback.getOrThrow()
+        result
+    }
+
     suspend fun search(query: String, songsOnly: Boolean = false): SearchResponse = withContext(Dispatchers.IO) {
         val q = query.trim()
         if (q.isEmpty()) return@withContext SearchResponse()
@@ -242,6 +282,11 @@ class YtmEngine(private val http: OkHttpClient) {
                 if (songsOnly) put("params", "EgWKAQIIAWoQEAMQBBAJEAoQBRAREBAQFQ%3D%3D")
             }
         )
+        if (songsOnly) {
+            val songs = mutableListOf<TrackItem>()
+            collectAllTracks(root, songs)
+            return@withContext SearchResponse(query = q, tracks = songs.distinctBy { it.id })
+        }
         val shelves = mutableListOf<ShelfItem>()
         collectShelves(root, shelves)
 
@@ -865,7 +910,11 @@ class YtmEngine(private val http: OkHttpClient) {
         val subRaw = runsText(col1)
         val thumb = lastThumb(r["thumbnail"])
 
-        val videoId = r["playlistItemData"]?.objOrNull?.get("videoId")?.primOrNull?.contentOrNull
+        val videoId = r["playlistItemData"]?.objOrNull?.get("videoId")?.primOrNull?.contentOrNull?.takeIf { it.isNotBlank() }
+            ?: col0?.objOrNull?.get("runs")?.arrOrNull?.firstNotNullOfOrNull { run ->
+                run.objOrNull?.get("navigationEndpoint")?.objOrNull?.get("watchEndpoint")?.objOrNull
+                    ?.get("videoId")?.primOrNull?.contentOrNull?.takeIf { it.isNotBlank() }
+            }
             ?: r["overlay"]?.objOrNull?.get("musicItemThumbnailOverlayRenderer")?.objOrNull
                 ?.get("content")?.objOrNull?.get("musicPlayButtonRenderer")?.objOrNull
                 ?.get("playNavigationEndpoint")?.objOrNull?.get("watchEndpoint")?.objOrNull

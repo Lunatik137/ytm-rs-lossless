@@ -81,8 +81,8 @@
                                "webview.page"
                            ],
                            "files": {
-                               "manifest.json": "https://raw.githubusercontent.com/vtungo7/ytm-rs-extensions/main/extensions/nct.flow.lossless/manifest.json",
-                               "main.js": "https://raw.githubusercontent.com/vtungo7/ytm-rs-extensions/main/extensions/nct.flow.lossless/main.js"
+                               "manifest.json": "https://raw.githubusercontent.com/vtungo7/ytm-rs-extensions/976d9c30530fccbe21903e5b73853710b728b5ac/extensions/nct.flow.lossless/manifest.json",
+                               "main.js": "https://raw.githubusercontent.com/vtungo7/ytm-rs-extensions/976d9c30530fccbe21903e5b73853710b728b5ac/extensions/nct.flow.lossless/main.js"
                            }
                        }
                    ]

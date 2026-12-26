@@ -115,6 +115,7 @@ fun SourceSwitcherSheet(
                 ) {
                     val orderedSources = buildList {
                         add(AudioSourceId.AUTO)
+                        add(AudioSourceId.NCT)
                         add(AudioSourceId.QOBUZ_HIRES)
                         add(AudioSourceId.MONOCHROME)
                         add(AudioSourceId.NETEASE)
@@ -151,6 +152,7 @@ fun SourceSwitcherSheet(
                                 probed.sizeBytes?.let { append(" · ${fmtSizeMb(it)}") }
                                 trace?.elapsedMs?.let { append(" · ${it}ms") }
                             }
+                            src == AudioSourceId.NCT && !vm.nctConnected -> "Đăng nhập NCT Flow trong Cài đặt → Tài khoản & Nguồn nhạc"
                             state.probingSources && trace == null -> "Đang kiểm tra chất lượng..."
                             trace != null -> trace.outcome
                             else -> "Chạm để chuyển ngay sang nguồn này"
@@ -193,7 +195,7 @@ fun SourceSwitcherSheet(
                                                     color = accent.copy(alpha = 0.24f)
                                                 ) {
                                                     Text(
-                                                        text = if ((probed.bitDepth ?: 16) >= 24) "HI-RES 24b" else "FLAC",
+                                                        text = if (probed.sourceId == AudioSourceId.NCT) probed.bitDepth?.let { "FLAC $it-bit" } ?: "FLAC" else if ((probed.bitDepth ?: 16) >= 24) "HI-RES 24b" else "FLAC",
                                                         color = palette.glow,
                                                         fontSize = 10.sp,
                                                         fontWeight = FontWeight.Bold,
@@ -775,6 +777,7 @@ fun TrackDetailSheet(
                             }
                             val chips = listOf(
                                 AudioSourceId.AUTO to "Tự động",
+                                AudioSourceId.NCT to "NCT Flow",
                                 AudioSourceId.QOBUZ_HIRES to "Qobuz 24b",
                                 AudioSourceId.MONOCHROME to "Monochrome",
                                 AudioSourceId.NETEASE to "NetEase",

@@ -10,7 +10,7 @@ use crate::backend::Req;
 use crate::model::{Thumb, Track};
 use crate::spotify::{
     SpotifyArtistPage, SpotifyCard, SpotifyCardKind, SpotifyCollection, SpotifyHome,
-    SpotifyLibrary, SpotifySearchResults, SpotifyTrack,
+    SearchHit, SpotifyLibrary, SpotifySearchResults, SpotifyTrack,
 };
 use crate::theme::{self, icon};
 
@@ -380,10 +380,11 @@ pub fn render_search(app: &mut App, ui: &mut Ui, q: &str) {
         return;
     };
 
+    render_search_hits(app, ui, crate::tr!("nav-top-result"), &res.top);
     if !res.tracks.is_empty() {
         section_label(ui, crate::tr!("nav-songs"), None);
         ui.add_space(6.0);
-        render_track_list(app, ui, &res.tracks, true);
+        render_track_list(app, ui, &res.tracks[..res.tracks.len().min(4)], true);
         ui.add_space(16.0);
     }
     if !res.artists.is_empty() {
@@ -398,11 +399,53 @@ pub fn render_search(app: &mut App, ui: &mut Ui, q: &str) {
         render_card_shelf(app, ui, &res.albums);
         ui.add_space(16.0);
     }
+    if res.tracks.len() > 4 {
+        section_label(ui, crate::tr!("nav-more-songs"), None);
+        render_track_list(app, ui, &res.tracks[4..], true);
+        ui.add_space(16.0);
+    }
     if !res.playlists.is_empty() {
         section_label(ui, crate::tr!("nav-playlists"), None);
         ui.add_space(6.0);
         render_card_shelf(app, ui, &res.playlists);
     }
+    render_search_hits(app, ui, crate::tr!("nav-podcasts"), &res.shows);
+    render_search_hits(app, ui, crate::tr!("nav-episodes"), &res.episodes);
+}
+
+fn render_search_hits(app: &mut App, ui: &mut Ui, title: &str, hits: &[SearchHit]) {
+    if hits.is_empty() { return; }
+    section_label(ui, title, None);
+    egui::ScrollArea::horizontal().id_salt(("spotify-search-hits", title)).show(ui, |ui| {
+        ui.horizontal(|ui| {
+            for hit in hits {
+                let (name, sub, art) = match hit {
+                    SearchHit::Song(t) => (&t.title, t.artist_line(), &t.art),
+                    SearchHit::Music(c) => (&c.title, c.subtitle.clone(), &c.art),
+                    SearchHit::Spoken { title, subtitle, art, .. } => (title, subtitle.clone(), art),
+                };
+                let (rect, response) = ui.allocate_exact_size(vec2(154.0, 206.0), Sense::click());
+                let response = named(response, name).on_hover_cursor(egui::CursorIcon::PointingHand);
+                ui.painter().rect_filled(rect, 12.0, theme::glass(if response.hovered() { 0.10 } else { 0.04 }));
+                let cover = Rect::from_min_size(rect.min + vec2(10.0, 10.0), vec2(134.0, 134.0));
+                paint_cover(ui, cover, &thumbs_for(art), 8.0, 1.0);
+                text_at(ui, cover.left_bottom() + vec2(0.0, 8.0), name, theme::semibold(13.5), theme::text(), 134.0);
+                text_at(ui, cover.left_bottom() + vec2(0.0, 26.0), &sub, theme::regular(11.5), theme::text_dim(), 134.0);
+                if response.clicked() {
+                    match hit {
+                        SearchHit::Song(track) => play_spotify_single_radio(app, track),
+                        SearchHit::Music(card) => app.actions.push(Action::Go(match &card.kind {
+                            SpotifyCardKind::Artist(id) => Page::SpotifyArtist(id.clone()),
+                            SpotifyCardKind::Album(id) => Page::SpotifyAlbum(id.clone()),
+                            SpotifyCardKind::Playlist(id) => Page::SpotifyPlaylist(id.clone()),
+                        })),
+                        SearchHit::Spoken { url, .. } => ui.ctx().open_url(egui::OpenUrl::new_tab(url)),
+                    }
+                }
+            }
+        });
+    });
+    ui.add_space(16.0);
 }
 
 pub fn render_collection(app: &mut App, ui: &mut Ui, id: &str, is_playlist: bool) {

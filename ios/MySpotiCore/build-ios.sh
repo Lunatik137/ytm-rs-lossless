@@ -3,6 +3,7 @@ set -euo pipefail
 
 cd "$(dirname "$0")"
 core_dir="$PWD"
+python3 ../../scripts/sync-version.py
 export CARGO_TARGET_DIR="$core_dir/target"
 export IPHONEOS_DEPLOYMENT_TARGET=16.0
 export LIBCLANG_PATH="${LIBCLANG_PATH:-$(xcode-select -p)/Toolchains/XcodeDefault.xctoolchain/usr/lib}"

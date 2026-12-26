@@ -2,6 +2,17 @@ import XCTest
 @testable import YtmRsLossless
 
 final class ArtistSearchTests: XCTestCase {
+    func testYouTubeSearchIncludesRowsWithOnlyTitleWatchLinks() {
+        let engine = YtmEngine(session: .shared)
+        let rows: [[String: Any]] = ["first", "second", "third", "first"].map { id in
+            let run: [String: Any] = ["text": "Tìm em", "navigationEndpoint": ["watchEndpoint": ["videoId": id]]]
+            let column: [String: Any] = ["musicResponsiveListItemFlexColumnRenderer": ["text": ["runs": [run]]]]
+            return ["musicResponsiveListItemRenderer": ["flexColumns": [column]]]
+        }
+        let songs = engine.parseSearchSongs(["musicShelfRenderer": ["contents": rows]])
+        XCTAssertEqual(songs.map(\.id), ["first", "second", "third"])
+    }
+
     func testLocalSpotifyMatchesWithoutAccentsAndDeduplicates() {
         let song = TrackItem(id: "sp:1", title: "Tìm Em", artist: "Bảo Anh", spotify: true)
         let artist = CardItem(title: "Bảo Anh", kind: "artist", id: "artist")

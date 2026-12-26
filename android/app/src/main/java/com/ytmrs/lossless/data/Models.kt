@@ -23,6 +23,7 @@ enum class AudioQualityMode {
 @Serializable
 enum class AudioSourceId(val key: String, val label: String) {
     AUTO("auto", "Tự động (Lossless ưu tiên)"),
+    NCT("nct.flow.lossless", "NCT Flow · Lossless"),
     QOBUZ_HIRES("qobuz_hires", "Qobuz Hi-Res (24-bit FLAC)"),
     MONOCHROME("monochrome", "Monochrome (Tidal FLAC)"),
     NETEASE("netease", "NetEase (FLAC / 320k)"),
@@ -45,7 +46,8 @@ data class TrackItem(
     val spotify: Boolean = false,
     val isrc: String? = null,
     @SerialName("local_path") val localPath: String? = null,
-    val playlistEntryId: String? = null
+    val playlistEntryId: String? = null,
+    val youtubeVideoOnly: Boolean = false
 ) {
     val effectiveDurationSec: Int
         get() = durationSec ?: duration ?: 0
@@ -99,7 +101,12 @@ data class SearchResponse(
     val tracks: List<TrackItem> = emptyList(),
     val albums: List<CardItem> = emptyList(),
     val artists: List<CardItem> = emptyList(),
-    val playlists: List<CardItem> = emptyList()
+    val playlists: List<CardItem> = emptyList(),
+    val top: List<CardItem> = emptyList(),
+    val videos: List<TrackItem> = emptyList(),
+    val community: List<CardItem> = emptyList(),
+    val shows: List<CardItem> = emptyList(),
+    val episodes: List<CardItem> = emptyList()
 )
 
 @Serializable

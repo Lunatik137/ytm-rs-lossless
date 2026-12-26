@@ -47,8 +47,8 @@ targets:
       path: Resources/Info.plist
       properties:
         CFBundleDisplayName: Spotube
-        CFBundleShortVersionString: "0.5.13"
-        CFBundleVersion: "64"
+        CFBundleShortVersionString: "$(MARKETING_VERSION)"
+        CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
         NSSpeechRecognitionUsageDescription: Spotube xử lý giọng nói trong podcast trên thiết bị để hiển thị và đồng bộ lời với âm thanh.
         UTExportedTypeDeclarations:
           - UTTypeIdentifier: com.ytmrs.lossless.playlist

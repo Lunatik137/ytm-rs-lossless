@@ -142,9 +142,10 @@ final class DownloadManager: NSObject, URLSessionDataDelegate {
             throw NSError(domain: "DownloadManager", code: -1, userInfo: [NSLocalizedDescriptionKey: "URL không hợp lệ"])
         }
 
-        if remoteUrl.isFileURL && audio.sourceId == .MYSPOTI {
+        if remoteUrl.isFileURL && (audio.sourceId == .MYSPOTI || audio.sourceId == .NCT) {
             do {
                 try fm.copyItem(at: remoteUrl, to: partUrl)
+                await SpotifyPicture.embed(track: track, file: partUrl, format: ext)
                 try Task.checkCancellation()
                 try fm.moveItem(at: partUrl, to: finalUrl)
             } catch {
@@ -198,6 +199,7 @@ final class DownloadManager: NSObject, URLSessionDataDelegate {
             self.cancel(trackId: track.id)
         }
 
+        await SpotifyPicture.embed(track: track, file: finalUrl, format: ext)
         let previous = localFile(trackId: track.id)
         var item = track
         item.localPath = finalUrl.path

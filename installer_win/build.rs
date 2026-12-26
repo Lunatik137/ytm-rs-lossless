@@ -10,7 +10,8 @@ fn main() {
             .set_icon("../assets/icon/icon.ico")
             .set("ProductName", "Spotube Setup")
             .set("FileDescription", "Spotube Setup")
-            .set_manifest(MANIFEST)
+            .set_manifest(&MANIFEST.replace("@VERSION@", &format!("{}.{}.{}.0",
+                env!("CARGO_PKG_VERSION_MAJOR"), env!("CARGO_PKG_VERSION_MINOR"), env!("CARGO_PKG_VERSION_PATCH"))))
             .compile()
             .expect("failed to embed installer icon/manifest");
     }
@@ -18,7 +19,7 @@ fn main() {
 
 const MANIFEST: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0" xmlns:asmv3="urn:schemas-microsoft-com:asm.v3">
-  <assemblyIdentity version="0.4.5.0" processorArchitecture="*" name="ytm-rs-exp.Setup" type="win32"/>
+  <assemblyIdentity version="@VERSION@" processorArchitecture="*" name="ytm-rs-exp.Setup" type="win32"/>
   <dependency>
     <dependentAssembly>
       <assemblyIdentity type="win32" name="Microsoft.Windows.Common-Controls" version="6.0.0.0" processorArchitecture="*" publicKeyToken="6595b64144ccf1df" language="*"/>

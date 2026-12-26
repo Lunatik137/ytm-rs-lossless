@@ -33,6 +33,13 @@ pub enum ExtSettingsTab {
 #[derive(Default)]
 pub struct ExtUiState {
     pub tab: ExtSettingsTab,
+    nct_open: bool,
+    nct_email: bool,
+    nct_consent: bool,
+    nct_account: String,
+    nct_password: String,
+    nct_pending: Option<Receiver<bool>>,
+    nct_failed: bool,
     pub expanded: HashSet<String>,
     pub drafts: HashMap<(String, String), String>,
     pub reveal_secrets: HashSet<(String, String)>,
@@ -48,6 +55,209 @@ pub struct ExtUiState {
     pub store_loading: bool,
     pub store_installing_id: Option<String>,
     pub store_error: Option<String>,
+}
+
+fn nct_login_screen(
+    ctx: &egui::Context,
+    state: &mut ExtUiState,
+    busy: bool,
+    submission: &mut Option<(String, String)>,
+) -> egui::ModalResponse<()> {
+    let gold = Color32::from_rgb(250, 231, 180);
+    let muted = Color32::from_rgb(204, 192, 173);
+    let dark = Color32::from_rgb(30, 26, 22);
+    let edge = Color32::from_rgb(89, 76, 60);
+    let screen = ctx.content_rect();
+    let compact = screen.height() < 560.0;
+    let id = egui::Id::unique("nct_sign_in");
+    egui::Modal::new(id)
+        .area(egui::Modal::default_area(id).default_size(screen.size()))
+        .frame(egui::Frame::NONE.fill(Color32::from_rgb(36, 31, 27))
+            .inner_margin(if compact { 14 } else { 22 }).corner_radius(24).stroke((1.0, edge)))
+        .show(ctx, |ui| {
+            ui.set_width((screen.width() - 68.0).clamp(240.0, 420.0));
+            ui.visuals_mut().override_text_color = Some(Color32::from_rgb(255, 249, 235));
+            ui.visuals_mut().hyperlink_color = gold;
+            ui.visuals_mut().selection.bg_fill = edge;
+            ui.spacing_mut().item_spacing = vec2(8.0, if compact { 5.0 } else { 10.0 });
+            ui.add_enabled_ui(!busy, |ui| {
+                ui.horizontal(|ui| {
+                    if widgets::icon_button(ui, icon::CHEVRON_LEFT, 20.0, "Quay lại", false).clicked() {
+                        state.nct_open = false;
+                    }
+                    ui.label(RichText::new("Đăng nhập bằng mật khẩu").font(theme::semibold(20.0)));
+                });
+                ui.label(RichText::new("Spotube dùng tiện ích NCT Flow để đăng nhập bằng tài khoản NhacCuaTui của bạn.").color(muted));
+                egui::Frame::NONE.inner_margin(3).corner_radius(12).fill(Color32::from_rgb(51, 45, 38))
+                    .stroke((1.0, edge)).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 0.0;
+                        let width = ui.available_width() / 2.0;
+                        for (email, title) in [(false, "SĐT"), (true, "Email / tên đăng nhập")] {
+                            let active = state.nct_email == email;
+                            let tab = egui::Button::new(RichText::new(title).color(if active { dark } else { muted }))
+                                .fill(if active { gold } else { Color32::TRANSPARENT })
+                                .stroke(egui::Stroke::NONE).corner_radius(10);
+                            if ui.add_sized([width, 36.0], tab).clicked() {
+                                state.nct_email = email;
+                                state.nct_failed = false;
+                            }
+                        }
+                    });
+                });
+                let field = |ui: &mut Ui, value: &mut String, hint: &str, secret: bool, prefix: bool| {
+                    egui::Frame::NONE.fill(dark).corner_radius(14).stroke((1.0, edge))
+                        .inner_margin(egui::Margin::symmetric(14, if compact { 6 } else { 10 })).show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            let (rect, _) = ui.allocate_exact_size(vec2(18.0, 22.0), Sense::hover());
+                            let c = rect.center();
+                            if secret {
+                                ui.painter().circle_stroke(c - vec2(0.0, 3.0), 4.0, (2.0, muted));
+                                ui.painter().rect_filled(Rect::from_center_size(c + vec2(0.0, 3.0), vec2(13.0, 10.0)), 2, muted);
+                            } else {
+                                widgets::icon_at(ui, c, icon::USER, 17.0, muted);
+                            }
+                            if prefix { ui.label(RichText::new("+84").strong()); }
+                            ui.separator();
+                            ui.add(egui::TextEdit::singleline(value).frame(egui::Frame::NONE)
+                                .font(theme::regular(16.0)).password(secret).hint_text(RichText::new(hint).color(muted))
+                                .desired_width(ui.available_width()))
+                        }).inner
+                    }).inner
+                };
+                let phone = !state.nct_email;
+                field(ui, &mut state.nct_account, if phone { "Số điện thoại" } else { "Email hoặc tên đăng nhập" }, false, phone);
+                let password = field(ui, &mut state.nct_password, "Mật khẩu NCT", true, false);
+                let account = state.nct_account.trim();
+                let number: String = account.chars().filter(|c| !c.is_whitespace() && !"-().".contains(*c)).collect();
+                let local = number.strip_prefix("+84").or_else(|| number.strip_prefix("84").filter(|s| s.len() >= 9)).unwrap_or(&number);
+                let local = if local.len() == 10 { local.strip_prefix('0').unwrap_or(local) } else { local };
+                let invalid = phone && (local.len() != 9 || !local.bytes().all(|b| b.is_ascii_digit()));
+                if invalid && !account.is_empty() {
+                    ui.label(RichText::new("Nhập số Việt Nam gồm 9 chữ số sau +84.").color(muted));
+                } else if state.nct_failed {
+                    ui.colored_label(Color32::LIGHT_RED, "Kiểm tra tài khoản, kết nối và phiên bản NCT Flow.");
+                }
+                let valid = !invalid && !account.is_empty() && !state.nct_password.is_empty() && state.nct_consent;
+                let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 46.0), if valid { Sense::click() } else { Sense::hover() });
+                let left = if valid { gold } else { Color32::from_rgb(171, 151, 104) };
+                let right = if valid { Color32::from_rgb(204, 158, 67) } else { Color32::from_rgb(138, 111, 62) };
+                let band = rect.shrink2(vec2(23.0, 0.0));
+                ui.painter().circle_filled(band.left_center(), 23.0, left);
+                ui.painter().circle_filled(band.right_center(), 23.0, right);
+                super::shell::hgradient(ui.painter(), band, left, right);
+                ui.painter().text(rect.center(), Align2::CENTER_CENTER, if busy { "Đang kết nối…" } else { "Đăng nhập" }, theme::semibold(16.0), dark);
+                if valid && (response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+                    || password.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
+                    let login = if phone { format!("+84{local}") } else { account.to_owned() };
+                    *submission = Some((login, std::mem::take(&mut state.nct_password)));
+                }
+                ui.horizontal(|ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.hyperlink_to("Quên mật khẩu", "https://mid.nhaccuatui.com/quen-mat-khau");
+                    });
+                });
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut state.nct_consent, "");
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(3.0, 1.0);
+                        ui.visuals_mut().override_text_color = Some(muted);
+                        ui.label(RichText::new("Tôi đã đọc, hiểu rõ và tự nguyện đồng ý với các điều khoản về việc thu thập, xử lý dữ liệu cá nhân, quyền và nghĩa vụ được quy định trong").size(12.0));
+                        ui.horizontal_wrapped(|ui| {
+                            ui.hyperlink_to(RichText::new("Chính sách quyền riêng tư").size(12.0).color(gold).underline(), "https://www.nhaccuatui.com/privacy-policy");
+                            ui.label(RichText::new("và").size(12.0));
+                            ui.hyperlink_to(RichText::new("Điều khoản sử dụng,").size(12.0).color(gold).underline(), "https://www.nhaccuatui.com/terms-of-use");
+                        });
+                        ui.label(RichText::new("cũng như các chính sách khác do NCT ban hành").size(12.0));
+                    });
+                });
+            });
+        })
+}
+
+#[test]
+fn nct_login_fits_window_without_scrolling() {
+    for [w, h] in [crate::MIN_SIZE, [1366.0, 720.0], [1920.0, 1080.0]] {
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx, "", &[]);
+        theme::install_style(&ctx);
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(w, h));
+        let mut state = ExtUiState { nct_open: true, nct_failed: true, ..Default::default() };
+        for email in [false, true] {
+            state.nct_email = email;
+            let mut rect = Rect::NOTHING;
+            for _ in 0..3 {
+                let input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+                ctx.run_ui(input, |ui| {
+                    rect = nct_login_screen(ui.ctx(), &mut state, false, &mut None).response.rect;
+                }).textures_delta.clear();
+            }
+            assert!(screen.shrink(4.0).contains_rect(rect), "{rect:?} outside {screen:?}");
+            assert!(rect.center().distance(screen.center()) < 2.0, "{rect:?} off center");
+        }
+    }
+}
+
+pub(super) fn nct_account(app: &mut App, ui: &mut Ui) {
+    let manager = app.backend.ext().clone();
+    let connected = manager.nct_connected();
+    let state = &mut app.ext_ui;
+    if let Some(rx) = &state.nct_pending {
+        match rx.try_recv() {
+            Err(crossbeam_channel::TryRecvError::Empty) => {}
+            result => {
+                state.nct_pending = None;
+                state.nct_failed = !matches!(result, Ok(true));
+                if !state.nct_failed {
+                    state.nct_open = false;
+                    state.nct_account.clear();
+                }
+            }
+        }
+    }
+    let busy = state.nct_pending.is_some();
+    let mut request = None;
+    let subtitle = if connected { "Đã đăng nhập · NhacCuaTui" } else { "Đăng nhập để ưu tiên bản FLAC trên NhacCuaTui" };
+    setting_row(ui, "NCT Flow", Some(subtitle), |ui| {
+        if busy {
+            widgets::loader(ui);
+        } else if connected {
+            if pill(ui, "Đăng xuất", None, false).clicked() {
+                request = Some(None);
+            }
+        } else if pill(ui, "Đăng nhập", Some(icon::CIRCLE_USER), true).clicked() {
+            state.nct_open = true;
+            state.nct_email = false;
+            state.nct_consent = false;
+            state.nct_failed = false;
+        }
+    });
+    if state.nct_failed && !state.nct_open {
+        ui.label("Không thể cập nhật tài khoản NCT Flow.");
+    }
+    if state.nct_open {
+        let mut submission = None;
+        let modal = nct_login_screen(ui.ctx(), state, busy, &mut submission);
+        if let Some(login) = submission {
+            request = Some(Some(login));
+        }
+        if !busy && modal.should_close() { state.nct_open = false; }
+        if !state.nct_open {
+            state.nct_password.clear();
+            state.nct_account.clear();
+            state.nct_failed = false;
+        }
+    }
+    if let Some(login) = request {
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        state.nct_pending = Some(rx);
+        state.nct_failed = false;
+        let ctx = ui.ctx().clone();
+        app.backend.spawn(async move {
+            let _ = tx.send(manager.nct_account(login).await.is_ok());
+            ctx.request_repaint();
+        });
+    }
 }
 
 pub fn settings(app: &mut App, ui: &mut Ui) {
@@ -113,6 +323,15 @@ pub fn settings(app: &mut App, ui: &mut Ui) {
                     ui.close();
                 }
                 widgets::menu_divider(ui);
+                if let Some(s) = snaps.iter().find(|s| s.id == crate::ext::NCT) {
+                    let is_pinned = matches!(&mode, SourceMode::Pinned { id } if *id == s.id);
+                    let lbl = s.name.clone();
+                    if option_row(ui, &lbl, is_pinned).clicked() {
+                        let enable_id = (!s.enabled).then(|| s.id.clone());
+                        new_mode = Some((SourceMode::Pinned { id: s.id.clone() }, enable_id));
+                        ui.close();
+                    }
+                }
                 for spec in crate::ext::native_lossless::BUILTIN_SOURCES {
                     let is_pinned = matches!(&mode, SourceMode::Pinned { id } if id == spec.id);
                     if option_row(ui, spec.label, is_pinned).clicked() {
@@ -120,7 +339,7 @@ pub fn settings(app: &mut App, ui: &mut Ui) {
                         ui.close();
                     }
                 }
-                if !snaps.is_empty() {
+                if snaps.iter().any(|s| s.id != crate::ext::NCT) {
                     widgets::menu_divider(ui);
                     ui.horizontal(|ui| {
                         ui.add_space(10.0);
@@ -130,7 +349,7 @@ pub fn settings(app: &mut App, ui: &mut Ui) {
                                 .color(theme::text_dim()),
                         );
                     });
-                    for s in &snaps {
+                    for s in snaps.iter().filter(|s| s.id != crate::ext::NCT) {
                         let is_pinned = matches!(&mode, SourceMode::Pinned { id } if *id == s.id);
                         let lbl = format!("#{} {}", s.rank, s.name);
                         if option_row(ui, &lbl, is_pinned).clicked() {
@@ -1044,6 +1263,17 @@ pub fn source_chip(app: &mut App, ui: &mut Ui, center_y: f32, right_x: f32) -> O
                 ui.close();
             }
             widgets::menu_divider(ui);
+            if let Some(s) = snaps.iter().find(|s| s.id == crate::ext::NCT) {
+                let pinned = matches!(&mode, SourceMode::Pinned { id } if *id == s.id);
+                let label = s.name.clone();
+                if option_row(ui, &label, pinned).clicked() {
+                    if !s.enabled {
+                        ext_mgr.set_enabled(&s.id, true);
+                    }
+                    app.hot_switch_stream_mode(SourceMode::Pinned { id: s.id.clone() });
+                    ui.close();
+                }
+            }
             for spec in crate::ext::native_lossless::BUILTIN_SOURCES {
                 let pinned = matches!(&mode, SourceMode::Pinned { id } if id == spec.id);
                 if option_row(ui, spec.short_label, pinned).clicked() {
@@ -1051,9 +1281,9 @@ pub fn source_chip(app: &mut App, ui: &mut Ui, center_y: f32, right_x: f32) -> O
                     ui.close();
                 }
             }
-            if !snaps.is_empty() {
+            if snaps.iter().any(|s| s.id != crate::ext::NCT) {
                 widgets::menu_divider(ui);
-                for s in &snaps {
+                for s in snaps.iter().filter(|s| s.id != crate::ext::NCT) {
                     let pinned = matches!(&mode, SourceMode::Pinned { id } if *id == s.id);
                     let label = format!("#{} {}", s.rank, s.name);
                     if option_row(ui, &label, pinned).clicked() {

@@ -224,7 +224,21 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     private val ytm = YtmEngine(http)
     private val spotify = SpotifyEngine(http, prefs)
     private val downloadManager = DownloadManager(app, http)
-    private val losslessResolver = LosslessResolver(ytm, downloadManager, http)
+    private val nct = NctFlow(app)
+    private val losslessResolver = LosslessResolver(ytm, downloadManager, http, nct)
+    val nctConnected get() = nct.connected
+
+    suspend fun connectNct(account: String, password: String): Boolean {
+        if (!nct.login(account, password)) return false
+        losslessResolver.clearCache()
+        return true
+    }
+
+    suspend fun disconnectNct() {
+        nct.logout()
+        losslessResolver.clearCache()
+        updateSettings { it.copy(pinnedSource = it.pinnedSource?.takeUnless { id -> id == AudioSourceId.NCT }) }
+    }
     private val lyricsEngine = LyricsEngine(http, ytm, app.cacheDir)
 
     private val _ui = MutableStateFlow(AppUiState(
@@ -358,6 +372,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     init {
+        viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) { runCatching { nct.reconcileCache() } }
         restorePreferencesAndCaches()
         connectivity.registerDefaultNetworkCallback(radioNetworkCallback)
         connectController()
@@ -1887,7 +1902,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         searchJob = viewModelScope.launch {
             runCatching {
                 when (mode) {
-                    PlatformMode.YOUTUBE -> ytm.search(q)
+                    PlatformMode.YOUTUBE -> ytm.searchResults(q)
                     PlatformMode.SPOTIFY -> spotify.search(q)
                 }
             }.onSuccess { res ->
@@ -2146,6 +2161,10 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun switchActiveSource(sourceId: AudioSourceId) {
+        if (sourceId == AudioSourceId.NCT && !nctConnected) {
+            _ui.update { it.copy(statusMessage = "Đăng nhập NCT Flow trong Cài đặt → Tài khoản & Nguồn nhạc") }
+            return
+        }
         when (sourceId) {
             AudioSourceId.AUTO -> setPlaybackSourceMode(AudioQualityMode.AUTO_LOSSLESS, null)
             AudioSourceId.YOUTUBE -> setPlaybackSourceMode(AudioQualityMode.YTM_ONLY, null)

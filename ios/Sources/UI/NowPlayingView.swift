@@ -950,7 +950,7 @@ struct SourceSwitcherSheet: View {
                                 Text("Tự động (Lossless ưu tiên)")
                                     .font(.system(size: 15, weight: .semibold))
                                     .foregroundColor(.white)
-                                Text("Qobuz Hi-Res -> Monochrome -> NetEase -> QQ Music -> JioSaavn -> YouTube")
+                                Text("MySpoti / NCT Flow -> Qobuz Hi-Res -> Monochrome -> NetEase -> QQ Music -> JioSaavn -> YouTube")
                                     .font(.system(size: 12))
                                     .foregroundColor(AppColors.textSecondary)
                             }
@@ -964,7 +964,7 @@ struct SourceSwitcherSheet: View {
                 }
 
                 Section("Nguồn khả dụng") {
-                    let allSources: [AudioSourceId] = [.QOBUZ_HIRES, .MONOCHROME, .NETEASE, .QQ_MUSIC, .JIOSAAVN, .YOUTUBE]
+                    let allSources: [AudioSourceId] = [.NCT, .MYSPOTI, .QOBUZ_HIRES, .MONOCHROME, .NETEASE, .QQ_MUSIC, .JIOSAAVN, .YOUTUBE]
                     ForEach(allSources) { sid in
                         let cand = store.availableSources.first { $0.sourceId == sid }
                         let trace = store.resolveTrace.first { $0.sourceId == sid }
@@ -1135,8 +1135,11 @@ struct TrackDetailSheet: View {
                 Section("Thông tin luồng phát") {
                     detailRow("Trạng thái", active != nil ? active!.qualityBadge() : "Chưa phát")
                     detailRow("Nguồn", active?.sourceLabel ?? track.sourceTag)
+                    if let bits = active?.bitDepth, bits > 0 {
+                        detailRow("Bit depth", "\(bits)-bit")
+                    }
                     if let sr = active?.sampleRate, sr > 0 {
-                        detailRow("Tần số / Bit", "\(active?.bitDepth ?? 16)-bit / \(sr) Hz")
+                        detailRow("Tần số", "\(sr) Hz")
                     }
                     if let sz = active?.sizeBytes, sz > 0 {
                         detailRow("Dung lượng", String(format: "%.2f MB", Double(sz) / 1_048_576.0))

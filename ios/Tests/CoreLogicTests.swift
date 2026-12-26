@@ -4,6 +4,30 @@ import Combine
 @testable import YtmRsLossless
 
 final class CoreLogicTests: XCTestCase {
+    func testSpotifyArtworkUsesMasterThenHDThenOriginal() throws {
+        let original = try XCTUnwrap(URL(string: "https://i.scdn.co/image/ab67616d00001e02abc123"))
+        XCTAssertEqual(ArtworkURL.spotifyVariants(original, pixels: 1500).map { $0.lastPathComponent },
+                       ["ab67616d000082c1abc123", "ab67616d0000b273abc123", original.lastPathComponent])
+        let other = try XCTUnwrap(URL(string: "https://example.org/image/ab67616d00001e02abc123"))
+        XCTAssertEqual(ArtworkURL.spotifyVariants(other, pixels: 1500), [other])
+        XCTAssertEqual(AudioSourceId.NCT.rawValue, "nct.flow.lossless")
+    }
+
+    func testEmbeddedFlacPictureKeepsAudio() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: url) }
+        var data = Data("fLaC".utf8)
+        data.append(contentsOf: [128, 0, 0, 34])
+        data.append(Data(repeating: 0, count: 34))
+        data.append(contentsOf: [1, 2, 3])
+        try data.write(to: url)
+        try SpotifyPicture.insert(Data([4, 5]), width: 1, height: 1, file: url, format: "flac")
+        let updated = try Data(contentsOf: url)
+        XCTAssertEqual(updated[42], 134)
+        XCTAssertEqual(updated[45], 44)
+        XCTAssertEqual(Array(updated.suffix(5)), [4, 5, 1, 2, 3])
+    }
+
     @MainActor
     func testRepeatedTabSwitchesOnlyPublishChangesAndKeepOneEntryPerTab() {
         let navigation = MainNavigation()

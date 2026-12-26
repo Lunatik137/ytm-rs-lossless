@@ -18,7 +18,7 @@ private let SETTINGS_CATEGORIES: [SettingsCategory] = {
         SettingsCategory(id: "themes", group: "Giao diện", title: "Chủ đề & Đổi màu động", subtitle: "Đổi màu theo ảnh bìa, nền Mesh Kawarp, 6 preset", keywords: "theme color dynamic kawarp amoled mesh", systemIcon: "paintpalette.fill"),
         SettingsCategory(id: "appearance", group: "Giao diện", title: "Hiển thị & Biểu tượng", subtitle: "Badge chất lượng, giữ sáng màn hình, icon Warp", keywords: "appearance keep screen icon warp badge", systemIcon: "slider.horizontal.3"),
         SettingsCategory(id: "accounts", group: "Tài khoản & Nguồn", title: "Tài khoản & Nguồn nhạc", subtitle: "Google YT Music, Spotify, Qobuz 24-bit, Monochrome, NetEase", keywords: "account login google spotify qobuz monochrome netease jiosaavn", systemIcon: "person.crop.circle.fill"),
-        SettingsCategory(id: "myspoti", group: "Tài khoản & Nguồn", title: "Kho MySpoti", subtitle: "Thêm kho và quản lý extension nguồn phát", keywords: "myspoti extension plugin repo", systemIcon: "puzzlepiece.extension"),
+        SettingsCategory(id: "myspoti", group: "Tài khoản & Nguồn", title: "Kho MySpoti", subtitle: "NCT Flow, thêm kho và quản lý tiện ích nguồn phát", keywords: "myspoti extension plugin repo nct nhaccuatui lossless", systemIcon: "puzzlepiece.extension"),
         SettingsCategory(id: "app", group: "Ứng dụng", title: "Tải xuống, Bộ nhớ & Thông tin", subtitle: "Nhạc offline, xoá cache, lịch sử, phiên bản 0.4.6", keywords: "downloads storage cache history clear about version", systemIcon: "internaldrive.fill")
     ]
 #if DEBUG
@@ -157,6 +157,10 @@ private struct SettingsDetailView: View {
     let section: String
     @ObservedObject var store: PlayerStore
     @State private var showSourceOrder = false
+    @State private var nctConnected = false
+    @State private var showNct = false
+    @State private var nctBusy = false
+    @State private var nctError = false
 
     var body: some View {
         let s = store.settings
@@ -439,8 +443,30 @@ private struct SettingsDetailView: View {
                             onSignOut: { store.signOutSpotify() }
                         )
 
+                        accountTile(
+                            name: "NCT Flow",
+                            subtitle: nctConnected ? "Đã đăng nhập · NhacCuaTui" : "Đăng nhập bằng tài khoản NhacCuaTui",
+                            signedIn: nctConnected,
+                            accent: Color(red: 0.95, green: 0.81, blue: 0.53),
+                            onSignIn: { nctError = false; showNct = true },
+                            onSignOut: {
+                                nctBusy = true
+                                Task {
+                                    defer { nctBusy = false }
+                                    do {
+                                        try await MySpoti.nctLogout()
+                                        nctConnected = false
+                                        nctError = false
+                                    } catch { nctError = true }
+                                }
+                            }
+                        )
+                        .disabled(nctBusy)
+                        .task { nctConnected = (try? await MySpoti.nctStatus()) ?? false }
+                        if nctError { Text("Không thể đăng xuất NCT Flow.").foregroundStyle(.red) }
+
                         sectionLabel("Nguồn phát Lossless / HQ")
-                        toggleTile("Qobuz Hi-Res (24-bit / 96kHz FLAC)", "Nguồn Hi-Res ưu tiên hàng đầu như PC", isOn: s.sourceQobuzHiRes, accent: accent) { v in store.updateSettings { $0.sourceQobuzHiRes = v } }
+                        toggleTile("Qobuz Hi-Res (24-bit / 96kHz FLAC)", "Nguồn Hi-Res khi NCT không có FLAC", isOn: s.sourceQobuzHiRes, accent: accent) { v in store.updateSettings { $0.sourceQobuzHiRes = v } }
                         toggleTile("Monochrome FLAC (24-bit / 16-bit)", "Nguồn Tidal FLAC ưu tiên tiếp theo", isOn: s.sourceMonochrome, accent: accent) { v in store.updateSettings { $0.sourceMonochrome = v } }
                         toggleTile("NetEase FLAC / MP3 320k", "Nguồn lossless & 320kbps đa vùng", isOn: s.sourceNetease, accent: accent) { v in store.updateSettings { $0.sourceNetease = v } }
                         toggleTile("QQ Music (FLAC / 320k)", "Nguồn FLAC 16-bit & 320k từ QQ Music", isOn: s.sourceQqMusic, accent: accent) { v in store.updateSettings { $0.sourceQqMusic = v } }
@@ -510,6 +536,11 @@ private struct SettingsDetailView: View {
                 .padding(.horizontal, 16)
                 .padding(.bottom, 12)
             }
+        }
+        .sheet(isPresented: $showNct) {
+            NctLoginSheet(connected: $nctConnected)
+                .presentationDetents([.fraction(0.74), .large])
+                .presentationDragIndicator(.visible)
         }
         .sheet(isPresented: $showSourceOrder) {
             NavigationStack {
@@ -794,5 +825,129 @@ private struct LoginWKWebView: UIViewRepresentable {
             guard google.contains(where: { $0.name == "SAPISID" || $0.name == "__Secure-3PAPISID" }) else { return nil }
             return google.map { "\($0.name)=\($0.value)" }.joined(separator: "; ")
         }
+    }
+}
+
+private struct NctLoginSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @Binding var connected: Bool
+    @State private var account = ""
+    @State private var password = ""
+    @State private var busy = false
+    @State private var failed = false
+    private let gold = Color(red: 0.95, green: 0.81, blue: 0.53)
+    @State private var phone = true
+    @State private var consent = false
+    private let cream = Color(red: 0.98, green: 0.91, blue: 0.72)
+    private let muted = Color(red: 0.8, green: 0.75, blue: 0.68)
+    private let ink = Color(red: 0.11, green: 0.1, blue: 0.09)
+
+    private var username: String {
+        if !phone { return account.trimmingCharacters(in: .whitespacesAndNewlines) }
+        var number = account.filter { !$0.isWhitespace && !"-().".contains($0) }
+        if number.hasPrefix("+84") { number.removeFirst(3) }
+        else if number.count >= 11 && number.hasPrefix("84") { number.removeFirst(2) }
+        if number.count == 10 && number.hasPrefix("0") { number.removeFirst() }
+        guard number.count == 9, number.utf8.allSatisfy({ (48...57).contains($0) }) else { return "" }
+        return "+84" + number
+    }
+
+    private var valid: Bool { consent && !username.isEmpty && !password.isEmpty && !busy }
+
+    private func tab(_ title: String, isPhone: Bool) -> some View {
+        Button {
+            phone = isPhone
+            failed = false
+        } label: {
+            Text(title).font(.subheadline.weight(.semibold)).minimumScaleFactor(0.8).lineLimit(1)
+                .frame(maxWidth: .infinity, minHeight: 42)
+                .foregroundStyle(phone == isPhone ? ink : muted)
+                .background(phone == isPhone ? cream : Color.clear, in: RoundedRectangle(cornerRadius: 11))
+                .contentShape(Rectangle())
+        }
+        .accessibilityAddTraits(phone == isPhone ? .isSelected : [])
+    }
+
+    private func field<Content: View>(_ symbol: String, prefix: Bool = false, @ViewBuilder content: () -> Content) -> some View {
+        HStack(spacing: 12) {
+            Image(systemName: symbol).foregroundStyle(muted).frame(width: 18)
+            if prefix { Text("+84").fontWeight(.semibold) }
+            Rectangle().fill(gold.opacity(0.35)).frame(width: 1, height: 22)
+            content()
+        }
+        .padding(.horizontal, 18).frame(minHeight: 56)
+        .background(ink, in: RoundedRectangle(cornerRadius: 17))
+        .overlay(RoundedRectangle(cornerRadius: 17).stroke(gold.opacity(0.18)))
+    }
+
+    private func submit() {
+        guard valid else { return }
+        let id = username
+        busy = true
+        failed = false
+        Task {
+            defer { password = ""; busy = false }
+            do {
+                connected = try await MySpoti.nctLogin(account: id, password: password)
+                if connected { dismiss() } else { failed = true }
+            } catch { failed = true }
+        }
+    }
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 15) {
+                HStack(spacing: 18) {
+                    Button { dismiss() } label: {
+                        Image(systemName: "chevron.left").font(.title3.bold()).frame(width: 32, height: 44)
+                    }.accessibilityLabel("Quay lại")
+                    Text("Đăng nhập bằng mật khẩu").font(.title2.bold()).minimumScaleFactor(0.8)
+                }
+                Text("Spotube dùng tiện ích NCT Flow để đăng nhập bằng số điện thoại, email hoặc tên đăng nhập NhacCuaTui.")
+                    .font(.subheadline).foregroundStyle(muted)
+                HStack(spacing: 0) {
+                    tab("SĐT", isPhone: true)
+                    tab("Email / tên đăng nhập", isPhone: false)
+                }
+                .padding(3).background(.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 14))
+                .overlay(RoundedRectangle(cornerRadius: 14).stroke(gold.opacity(0.3)))
+                field("person.fill", prefix: phone) {
+                    TextField(phone ? "Số điện thoại" : "Email hoặc tên đăng nhập", text: $account)
+                        .keyboardType(phone ? .phonePad : .emailAddress)
+                        .textContentType(.username).textInputAutocapitalization(.never).autocorrectionDisabled()
+                        .id(phone)
+                }
+                field("lock.fill") {
+                    SecureField("Mật khẩu NCT", text: $password).textContentType(.password)
+                        .submitLabel(.go).onSubmit(submit)
+                }
+                if phone && !account.isEmpty && username.isEmpty {
+                    Text("Nhập 9 chữ số sau +84.").font(.footnote).foregroundStyle(muted)
+                } else if failed {
+                    Text("Kiểm tra tài khoản, kết nối và phiên bản NCT Flow.").font(.footnote).foregroundStyle(.orange)
+                }
+                Button(action: submit) {
+                    Text(busy ? "Đang kết nối…" : "Đăng nhập").bold()
+                        .frame(maxWidth: .infinity, minHeight: 56).foregroundStyle(ink)
+                        .background(LinearGradient(colors: [cream, Color(red: 0.78, green: 0.6, blue: 0.25)],
+                            startPoint: .topLeading, endPoint: .bottomTrailing), in: Capsule())
+                }.disabled(!valid).opacity(valid ? 1 : 0.62)
+                Link("Quên mật khẩu", destination: URL(string: "https://mid.nhaccuatui.com/quen-mat-khau")!)
+                    .font(.subheadline).foregroundStyle(muted).frame(maxWidth: .infinity, alignment: .trailing)
+                HStack(spacing: 10) {
+                    Button { consent.toggle() } label: {
+                        Image(systemName: consent ? "checkmark.circle.fill" : "circle")
+                            .font(.title3).foregroundStyle(gold).frame(width: 32, height: 44)
+                    }.accessibilityLabel("Đồng ý với các chính sách của NCT")
+                        .accessibilityValue(consent ? "Đã chọn" : "Chưa chọn")
+                    Text("Tôi đã đọc, hiểu rõ và tự nguyện đồng ý với các điều khoản về việc thu thập, xử lý dữ liệu cá nhân, quyền và nghĩa vụ được quy định trong [Chính sách quyền riêng tư](https://www.nhaccuatui.com/privacy-policy) và [Điều khoản sử dụng](https://www.nhaccuatui.com/terms-of-use), cũng như các chính sách khác do NCT ban hành")
+                        .font(.footnote).foregroundStyle(muted)
+                }
+            }
+            .buttonStyle(.plain).padding(24).disabled(busy)
+        }
+        .tint(gold).preferredColorScheme(.dark).interactiveDismissDisabled(busy)
+        .background(LinearGradient(colors: [Color(red: 0.16, green: 0.135, blue: 0.12), Color(white: 0.07)],
+            startPoint: .top, endPoint: .bottom).ignoresSafeArea())
     }
 }

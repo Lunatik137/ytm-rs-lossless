@@ -621,26 +621,19 @@ struct SearchScreen: View {
 
     @ViewBuilder
     private func submittedResults(_ res: SearchResponse) -> some View {
-        let options: String.CompareOptions = [.anchored, .caseInsensitive, .diacriticInsensitive]
-        let startsWithQuery: (TrackItem) -> Bool = { $0.title.range(of: res.query, options: options) != nil }
-        let preferVideo = res.videos.contains(where: startsWithQuery) && !res.tracks.contains(where: startsWithQuery)
-        if let top = res.spotifyTop, !top.isEmpty {
+        let top = primaryResults(res)
+        if !top.isEmpty {
             SectionHeaderView(title: "Kết quả hàng đầu")
             ForEach(Array(top.enumerated()), id: \.offset) { _, hit in topResult(hit) }
         }
-        if res.spotifyTop?.isEmpty != false && res.tracks.isEmpty && res.videos.isEmpty && res.artists.isEmpty && res.albums.isEmpty && res.playlists.isEmpty {
-            if res.podcasts?.isEmpty != false {
+        if top.isEmpty && res.tracks.isEmpty && res.videos.isEmpty && res.artists.isEmpty && res.albums.isEmpty &&
+            res.playlists.isEmpty && res.community?.isEmpty != false && res.podcasts?.isEmpty != false {
+            if !store.loadingSearch && !store.loadingSuggestions {
                 searchHint(store.usingLocalSearch ? "Chưa có kết quả phù hợp trên thiết bị" : "Không tìm thấy kết quả")
             }
         }
-        if preferVideo {
-            resultTracks("Video nhạc", tracks: res.videos)
-        }
         if !res.tracks.isEmpty {
-            resultTracks("Bài hát", tracks: res.tracks, limit: isYouTube ? nil : 5)
-        }
-        if !preferVideo && !res.videos.isEmpty {
-            resultTracks("Video nhạc", tracks: res.videos)
+            resultTracks("Bài hát", tracks: Array(res.tracks.prefix(4)), queue: res.tracks)
         }
         if !res.artists.isEmpty {
             SectionHeaderView(title: "Nghệ sĩ")
@@ -656,6 +649,10 @@ struct SearchScreen: View {
                 store.openCard($0)
             }
         }
+        if !res.videos.isEmpty { resultTracks("Video nhạc", tracks: res.videos) }
+        if res.tracks.count > 4 {
+            resultTracks("Bài hát khác", tracks: Array(res.tracks.dropFirst(4)), queue: res.tracks, offset: 4)
+        }
         if !res.playlists.isEmpty {
             SectionHeaderView(title: "Playlist")
             CardShelfRow(cards: res.playlists) {
@@ -663,10 +660,24 @@ struct SearchScreen: View {
                 store.openCard($0)
             }
         }
+        if let community = res.community, !community.isEmpty {
+            SectionHeaderView(title: "Playlist cộng đồng")
+            CardShelfRow(cards: community) { dismissKeyboard(); store.openCard($0) }
+        }
+    }
+
+    private func primaryResults(_ res: SearchResponse) -> [SpotifySearchHit] {
+        if let hits = res.spotifyTop, !hits.isEmpty { return hits }
+        if let artist = res.artists.first, artist.title.caseInsensitiveCompare(res.query) == .orderedSame {
+            return [.music(artist)]
+        }
+        if let track = res.tracks.first { return [.song(track)] }
+        return []
     }
 
     @ViewBuilder
-    private func resultTracks(_ title: String, tracks: [TrackItem], limit: Int? = nil) -> some View {
+    private func resultTracks(_ title: String, tracks: [TrackItem], limit: Int? = nil,
+                              queue: [TrackItem]? = nil, offset: Int = 0) -> some View {
         HStack {
             SectionHeaderView(title: title)
             if let limit, tracks.count > limit {
@@ -692,7 +703,7 @@ struct SearchScreen: View {
                 }
             ) {
                 dismissKeyboard()
-                store.playFromSearch(tracks, startIndex: idx)
+                store.playFromSearch(queue ?? tracks, startIndex: idx + offset)
             }
         }
     }
@@ -1550,7 +1561,7 @@ private struct SpotifyPodcastSearchResults: View {
         return VStack(alignment: .leading, spacing: 4) {
             if scope != .episodes && !matches.shows.isEmpty {
                 heading("Chương trình podcast", target: .shows)
-                ForEach(matches.shows.prefix(scope == .all ? 2 : 30)) { show in
+                ForEach(matches.shows.prefix(30)) { show in
                     result(title: show.title, subtitle: show.publisher.isEmpty ? "Podcast" : show.publisher,
                            artwork: show.artwork, icon: "chevron.right") {
                         store.openPodcastShow(show)
@@ -1559,7 +1570,7 @@ private struct SpotifyPodcastSearchResults: View {
             }
             if scope != .shows && !matches.episodes.isEmpty {
                 heading("Tập podcast", target: .episodes)
-                ForEach(matches.episodes.prefix(scope == .all ? 2 : 40)) { episode in
+                ForEach(matches.episodes.prefix(40)) { episode in
                     let kind = episode.hasVideo ? "Video" : "Âm thanh"
                     let detail = [kind, episode.show?.title ?? "", episode.releaseDate]
                         .filter { !$0.isEmpty }.joined(separator: " · ")

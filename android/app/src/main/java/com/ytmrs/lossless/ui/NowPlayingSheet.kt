@@ -60,6 +60,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.unit.LayoutDirection
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
+import com.ytmrs.lossless.data.SpotifyArtwork
 import com.ytmrs.lossless.data.ThemePreset
 import com.ytmrs.lossless.data.TrackItem
 import com.ytmrs.lossless.data.TransitionMode
@@ -99,17 +100,27 @@ private fun MixingArtwork(
 ) {
     val context = LocalContext.current
     val shape = RoundedCornerShape(18.dp)
-    val currentRequest = remember(context, current) { ImageRequest.Builder(context).data(current).size(720).build() }
-    val incomingRequest = remember(context, incoming) { ImageRequest.Builder(context).data(incoming).size(720).build() }
+    val covers = remember(current) { SpotifyArtwork.variants(current, 1500) }
+    val nextCovers = remember(incoming) { SpotifyArtwork.variants(incoming, 1500) }
+    var index by remember(current) { mutableIntStateOf(0) }
+    var nextIndex by remember(incoming) { mutableIntStateOf(0) }
+    val currentRequest = remember(context, covers, index) {
+        ImageRequest.Builder(context).data(covers.getOrNull(index)).size(if (covers.size > 1) 1500 else 720).build()
+    }
+    val incomingRequest = remember(context, nextCovers, nextIndex) {
+        ImageRequest.Builder(context).data(nextCovers.getOrNull(nextIndex)).size(if (nextCovers.size > 1) 1500 else 720).build()
+    }
     val p = progress ?: 0f
     val glow = if (reduceMotion) 0f else sin(PI.toFloat() * p).coerceAtLeast(0f)
     val tint = lerp(outgoingColor, incomingColor, p)
     Box(modifier.shadow(24.dp + 12.dp * glow, shape, ambientColor = tint, spotColor = tint)) {
         Box(Modifier.matchParentSize().clip(shape).background(Color(0xFF1A1B22))) {
-            AsyncImage(currentRequest, title, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+            AsyncImage(currentRequest, title, Modifier.fillMaxSize(), contentScale = ContentScale.Crop,
+                onError = { if (index < covers.lastIndex) index++ })
             if (incoming != null && incoming != current) {
                 AsyncImage(
                     incomingRequest,
+                    onError = { if (nextIndex < nextCovers.lastIndex) nextIndex++ },
                     contentDescription = null,
                     contentScale = ContentScale.Crop,
                     modifier = Modifier.fillMaxSize().graphicsLayer {
