@@ -364,6 +364,23 @@ final class CoreLogicTests: XCTestCase {
         )
         XCTAssertGreaterThan(titleScore, 0.90)
         XCTAssertEqual(LosslessMatching.normalizeDurationSec(278_400), 278)
+
+        // Reject same-title tracks by a different artist (even when sharing common Vietnamese tokens like "Anh")
+        let timEm = TrackItem(id: "sp:timem", title: "Tìm Em (feat. Bảo Anh)", artist: "Hngle, Bảo Anh", durationSec: 210)
+        XCTAssertEqual(
+            LosslessMatching.scoreMatch(target: timEm, candTitle: "Tìm Em", candArtist: "Tuấn Anh", candDurSec: 210),
+            0.0,
+            accuracy: 0.001
+        )
+        XCTAssertEqual(
+            LosslessMatching.scoreMatch(target: timEm, candTitle: "Tìm Em", candArtist: "Hngle", candDurSec: 344),
+            0.0,
+            accuracy: 0.001
+        )
+        XCTAssertGreaterThan(
+            LosslessMatching.scoreMatch(target: timEm, candTitle: "Tìm Em", candArtist: "Hngle, Bảo Anh", candDurSec: 211),
+            0.90
+        )
     }
 
     func testLyricsParserLrcYrcAndTtml() {

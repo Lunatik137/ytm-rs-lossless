@@ -234,14 +234,35 @@ final class SpotifyPodcastStore: ObservableObject {
         defer {
             if session == playbackQueueSession { loadingPlaybackQueue = false }
         }
-        do {
-            let page = try await episodes(for: show, offset: offset)
-            guard session == playbackQueueSession, !Task.isCancelled else { return }
-            playbackQueue.append(page.items, videoSession: seed.hasVideo)
-            playbackQueueFailed = page.nextOffset == offset
-            playbackQueueOffset = page.nextOffset.flatMap { $0 >= offset ? $0 : nil }
-        } catch {
-            if session == playbackQueueSession, !Task.isCancelled { playbackQueueFailed = true }
+        var lastError: Error?
+        for attempt in 0...1 {
+            if attempt > 0 {
+                try? await Task.sleep(nanoseconds: 600_000_000)
+                guard session == playbackQueueSession, !Task.isCancelled else { return }
+            }
+            do {
+                let page = try await episodes(for: show, offset: offset)
+                guard session == playbackQueueSession, !Task.isCancelled else { return }
+                playbackQueue.append(page.items, videoSession: seed.hasVideo)
+                playbackQueueFailed = page.nextOffset == offset
+                playbackQueueOffset = page.nextOffset.flatMap { $0 >= offset ? $0 : nil }
+                return
+            } catch {
+                if error is CancellationError || Task.isCancelled { return }
+                lastError = error
+            }
+        }
+        guard session == playbackQueueSession, !Task.isCancelled else { return }
+        if lastError != nil {
+            if playbackQueue.upcoming.isEmpty {
+                let pool = latest + (feed?.episodes ?? [])
+                let sameShow = pool.filter { $0.show?.id == show.id && $0.id != seed.id }
+                let fallback = !sameShow.isEmpty ? sameShow : pool.filter { $0.id != seed.id }
+                if !fallback.isEmpty {
+                    playbackQueue.append(Array(fallback.prefix(15)), videoSession: seed.hasVideo)
+                }
+            }
+            playbackQueueFailed = playbackQueue.upcoming.isEmpty
         }
     }
 

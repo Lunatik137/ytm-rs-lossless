@@ -1205,17 +1205,23 @@ extension YtmEngine {
             if audit { throw URLError(.cannotParseResponse) }
             return []
         }
-        let search = try await callWebRemix("search", body: [
-            "query": show.title + " " + episode.title,
-            "params": "EgWKAQIQAWoQEAMQBBAJEAoQBRAREBAQFQ%3D%3D"
+        let query = show.title + " " + episode.title
+        async let generalSearch = try? callWebRemix("search", body: ["query": query], authenticated: false)
+        async let videoSearch = try? callWebRemix("search", body: [
+            "query": query,
+            "params": "EgWKAQIQAWoQEAMQBBAJEAoQBRAREBAQFQ=="
         ], authenticated: false)
+        let roots = [await generalSearch, await videoSearch].compactMap { $0 }
+        guard !roots.isEmpty else { throw URLError(.cannotLoadFromNetwork) }
         var tracks: [TrackItem] = []
-        collectAllTracks(search, into: &tracks)
-        let candidates = deduplicateTracks(tracks, limit: 12).filter {
+        for root in roots {
+            collectAllTracks(root, into: &tracks)
+        }
+        let candidates = deduplicateTracks(tracks, limit: 16).filter {
             PodcastCaptionMatch.title($0.title, for: episode)
         }
-        var unverified = candidates.count > 2
-        for track in candidates.prefix(2) {
+        var unverified = candidates.count > 4
+        for track in candidates.prefix(4) {
             try Task.checkCancellation()
             let player = try await callWebRemix("player", body: ["videoId": track.id], authenticated: false)
             guard let url = PodcastCaptionMatch.url(player, id: track.id, episode: episode) else { continue }

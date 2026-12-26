@@ -27,6 +27,7 @@ final class SpotifyEngine {
         "queryArtistOverview",
         "queryShowMetadataV2",
         "queryPodcastEpisodes",
+        "getEpisodeOrChapter",
         "fetchLibraryTracks",
         "libraryV3",
         "profileAttributes",
@@ -619,6 +620,12 @@ final class SpotifyEngine {
         let revision = credentials().generation
         var req = URLRequest(url: url)
         req.httpMethod = method
+        if url.host == "spclient.wg.spotify.com" {
+            req.setValue("WebPlayer", forHTTPHeaderField: "app-platform")
+            req.setValue("https://open.spotify.com", forHTTPHeaderField: "Origin")
+            req.setValue("https://open.spotify.com/", forHTTPHeaderField: "Referer")
+            req.setValue("vi-VN,vi;q=0.9,en;q=0.8", forHTTPHeaderField: "Accept-Language")
+        }
         if url.path.hasPrefix("/transcript-read-along/") {
             req.setValue("application/json", forHTTPHeaderField: "Accept")
         }
@@ -1599,17 +1606,61 @@ final class SpotifyEngine {
     }
 
     private func fetchTranscript(_ episodeID: String, durationMs: Int, markEstimatedTiming: Bool) async throws -> [PodcastPreviewCue] {
-        guard let id = SpotifyPodcastPayload.id(episodeID, type: "episode"),
-              let url = URL(string: "https://spclient.wg.spotify.com/transcript-read-along/v2/episode/\(id)?format=json")
-        else { throw URLError(.badURL) }
-        let data: Data
-        do {
-            data = try await SpotifyRequestCooldown.$intent.withValue(.background) {
-                try await webApiRequest(url)
+        guard let id = SpotifyPodcastPayload.id(episodeID, type: "episode") else { throw URLError(.badURL) }
+
+        let candidates = [
+            URL(string: "https://spclient.wg.spotify.com/transcript-read-along/v2/episode/\(id)?format=json"),
+            URL(string: "https://spclient.wg.spotify.com/transcript-read-along/v2/episode/\(id)")
+        ].compactMap { $0 }
+
+        var lastError: Error?
+        var sawNotFound = false
+
+        for url in candidates {
+            try Task.checkCancellation()
+            do {
+                let data = try await SpotifyRequestCooldown.$intent.withValue(.background) {
+                    try await webApiRequest(url)
+                }
+                let cues = try await resolveTranscriptPayload(data: data, durationMs: durationMs,
+                                                              markEstimatedTiming: markEstimatedTiming)
+                if !cues.isEmpty { return cues }
+                if data.isEmpty { sawNotFound = true }
+            } catch let error as NSError where error.domain == "SpotifyEngine" && error.code == 404 {
+                sawNotFound = true
+            } catch {
+                try Task.checkCancellation()
+                lastError = error
             }
-        } catch let error as NSError where error.domain == "SpotifyEngine" && error.code == 404 {
-            return []
         }
+
+        // Fallback: Spotify Web Player Pathfinder `getEpisodeOrChapter` exposes CDN transcript URLs
+        // (e.g. episode-transcripts.spotifycdn.com) even when spclient read-along returns HTTP 500.
+        if let pf = try? await SpotifyRequestCooldown.$intent.withValue(.background, operation: {
+            try await pathfinder("getEpisodeOrChapter", variables: ["uri": "spotify:episode:\(id)"])
+        }) {
+            let urls = Self.transcriptURLs(in: pf)
+            for url in urls.prefix(4) {
+                try Task.checkCancellation()
+                do {
+                    let nested = try await fetchTranscriptData(url)
+                    let result = Self.parsePodcastTranscript(data: nested, durationMs: durationMs,
+                                                             markEstimatedTiming: markEstimatedTiming)
+                    if !result.isEmpty { return result }
+                } catch {
+                    try Task.checkCancellation()
+                    if lastError == nil || SpotifyRequestCooldown.deadline(for: error) != nil { lastError = error }
+                }
+            }
+        }
+
+        if let lastError { throw lastError }
+        if sawNotFound { return [] }
+        return []
+    }
+
+    private func resolveTranscriptPayload(data: Data, durationMs: Int,
+                                          markEstimatedTiming: Bool) async throws -> [PodcastPreviewCue] {
         let cues = Self.parsePodcastTranscript(data: data, durationMs: durationMs,
                                                markEstimatedTiming: markEstimatedTiming)
         if !cues.isEmpty || data.isEmpty { return cues }
@@ -1728,7 +1779,7 @@ final class SpotifyEngine {
                 if let raw = JsonSafe.string(item[key]), let url = URL(string: raw), url.scheme == "https",
                    url.host != nil, url.user == nil, url.password == nil, !urls.contains(url) { urls.append(url) }
             }
-            for key in ["data", "transcript", "transcripts", "items", "variants", "subtitles", "captions"] {
+            for key in ["data", "episodeUnionV2", "episode", "readAlong", "transcript", "transcripts", "items", "variants", "subtitles", "captions"] {
                 if let child = JsonSafe.dict(item[key]) { collect(child, depth: depth + 1) }
                 for child in JsonSafe.dictArray(item[key]) { collect(child, depth: depth + 1) }
             }
