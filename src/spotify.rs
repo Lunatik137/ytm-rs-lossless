@@ -53,15 +53,7 @@ impl SpotifyTrack {
     }
 
     pub fn to_track(&self) -> Track {
-        let thumbs = self
-            .art
-            .iter()
-            .map(|u| Thumb {
-                url: u.clone(),
-                width: 300,
-                height: 300,
-            })
-            .collect();
+        let thumbs = self.art.as_deref().map(spotify_thumbs).unwrap_or_default();
         let artists = self
             .artists
             .iter()
@@ -628,7 +620,7 @@ impl SpotifyService {
                         base::Source::Playlist(id) => Some(SpotifyCard {
                             title: entry.name,
                             subtitle: if entry.owner.is_empty() { "Spotify".into() } else { entry.owner },
-                            art: entry.art,
+                            art: entry.art.map(|u| upgrade_spotify_image(&u)),
                             kind: SpotifyCardKind::Playlist(id),
                             tracks_count: entry.count,
                         }),
@@ -1950,22 +1942,38 @@ async fn load_or_discover_hashes(client: &base::Client, cache_path: &PathBuf) ->
     ops
 }
 
-fn pick_web_image(images: &Value) -> Option<String> {
-    let arr = images.as_array()?;
+pub fn upgrade_spotify_image(url: &str) -> String {
+    crate::model::sized(url, 640)
+}
+
+pub fn spotify_thumbs(url: &str) -> Vec<Thumb> {
+    let small = crate::model::sized(url, 300);
+    let large = crate::model::sized(url, 640);
+    if small != large {
+        vec![
+            Thumb { url: small, width: 300, height: 300 },
+            Thumb { url: large, width: 640, height: 640 },
+        ]
+    } else {
+        vec![Thumb { url: large, width: 640, height: 640 }]
+    }
+}
+
+fn pick_best_image_entry(arr: &[Value]) -> Option<String> {
     arr.iter()
-        .find(|i| i["width"].as_u64().is_some_and(|w| w >= 200))
-        .or_else(|| arr.first())
+        .filter(|i| i["url"].as_str().is_some_and(|u| !u.trim().is_empty()))
+        .max_by_key(|i| i["width"].as_u64().unwrap_or(0))
+        .or_else(|| arr.last())
         .and_then(|i| i["url"].as_str())
-        .map(str::to_owned)
+        .map(upgrade_spotify_image)
+}
+
+fn pick_web_image(images: &Value) -> Option<String> {
+    pick_best_image_entry(images.as_array()?)
 }
 
 fn pick_pf_sources(sources: &Value) -> Option<String> {
-    let arr = sources.as_array()?;
-    arr.iter()
-        .find(|s| s["width"].as_u64().is_some_and(|w| w >= 200))
-        .or_else(|| arr.first())
-        .and_then(|s| s["url"].as_str())
-        .map(str::to_owned)
+    pick_best_image_entry(sources.as_array()?)
 }
 
 fn parse_web_track(v: &Value) -> Option<SpotifyTrack> {
@@ -2990,5 +2998,26 @@ mod tests {
             .expect("cleanup send")
             .error_for_status()
             .expect("cleanup status");
+    }
+
+    #[test]
+    fn picks_highest_resolution_spotify_cover_regardless_of_order() {
+        let sources = serde_json::json!([
+            { "url": "https://i.scdn.co/image/ab67616d00004851f46b9d202509a8f7384b90de", "width": 64 },
+            { "url": "https://i.scdn.co/image/ab67616d00001e02f46b9d202509a8f7384b90de", "width": 300 },
+            { "url": "https://i.scdn.co/image/ab67616d0000b273f46b9d202509a8f7384b90de", "width": 640 }
+        ]);
+        assert_eq!(
+            pick_pf_sources(&sources).as_deref(),
+            Some("https://i.scdn.co/image/ab67616d0000b273f46b9d202509a8f7384b90de")
+        );
+
+        let web_only_300 = serde_json::json!([
+            { "url": "https://i.scdn.co/image/ab67616d00001e02f46b9d202509a8f7384b90de", "width": 300 }
+        ]);
+        assert_eq!(
+            pick_web_image(&web_only_300).as_deref(),
+            Some("https://i.scdn.co/image/ab67616d0000b273f46b9d202509a8f7384b90de")
+        );
     }
 }

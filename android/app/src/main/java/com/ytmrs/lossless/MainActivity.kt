@@ -1,6 +1,7 @@
 package com.ytmrs.lossless
 
 import android.app.Activity
+import android.content.Intent
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
@@ -41,7 +42,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.lifecycle.viewmodel.compose.viewModel
+import androidx.activity.viewModels
 import com.ytmrs.lossless.data.MainTab
 import com.ytmrs.lossless.data.PlatformMode
 import com.ytmrs.lossless.data.ThemePreset
@@ -49,11 +50,30 @@ import com.ytmrs.lossless.player.PlayerViewModel
 import com.ytmrs.lossless.ui.*
 
 class MainActivity : ComponentActivity() {
+    companion object {
+        const val ACTION_NOW_PLAYING = "com.ytmrs.lossless.action.NOW_PLAYING"
+    }
+
+    private val vm: PlayerViewModel by viewModels()
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        handleMediaTap(intent)
+    }
+
+    private fun handleMediaTap(intent: Intent) {
+        if (intent.action == ACTION_NOW_PLAYING &&
+            intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY == 0
+        ) {
+            vm.openFromMediaSession()
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (savedInstanceState == null) handleMediaTap(intent)
         enableEdgeToEdge()
         setContent {
-            val vm: PlayerViewModel = viewModel()
             val state by vm.ui.collectAsState()
             val screenState = rememberSaveableStateHolder()
             val pendingInstallIntent by vm.pendingInstallConfirmIntent.collectAsState()

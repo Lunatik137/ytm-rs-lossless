@@ -113,8 +113,62 @@ pub fn ytimg_max(url: &str) -> Option<String> {
     Some(format!("https://i.ytimg.com/vi/{id}/maxresdefault.jpg"))
 }
 
-/// Ask Google's image CDN for a specific size (`=w226-h226…` / `=s120` suffixes), so
-/// thumbnails are sharp at the size drawn without downloading huge originals.
+/// Spotify CDN high-resolution cover (`~1500×1500`, `ab67616d000082c1…`) from any smaller
+/// Spotify album image variant (`4851`, `1e02`, `b273`). Like [`ytimg_max`], some rare
+/// releases only serve `640×640` (`b273`), so callers paint it as an overlay when ready.
+pub fn scdn_max(url: &str) -> Option<String> {
+    let (prefix, hash) = spotify_album_hash(url)?;
+    if url.contains("ab67616d000082c1") {
+        return None;
+    }
+    Some(format!("{prefix}ab67616d000082c1{hash}"))
+}
+
+fn spotify_album_hash(url: &str) -> Option<(&str, &str)> {
+    const MARKERS: [&str; 4] = [
+        "ab67616d00004851",
+        "ab67616d00001e02",
+        "ab67616d0000b273",
+        "ab67616d000082c1",
+    ];
+    if !url.contains("i.scdn.co/image/") {
+        return None;
+    }
+    for m in MARKERS {
+        if let Some((prefix, rest)) = url.split_once(m)
+            && !rest.is_empty()
+            && !rest.contains('/')
+        {
+            return Some((prefix, rest));
+        }
+    }
+    None
+}
+
+fn spotify_sized(url: &str, px: u32) -> Option<String> {
+    if let Some((prefix, hash)) = spotify_album_hash(url) {
+        let code = if url.contains("ab67616d000082c1") {
+            "ab67616d000082c1"
+        } else if px <= 64 {
+            "ab67616d00004851"
+        } else if px <= 300 {
+            "ab67616d00001e02"
+        } else {
+            "ab67616d0000b273"
+        };
+        return Some(format!("{prefix}{code}{hash}"));
+    }
+    for old_seg in ["mosaic.scdn.co/60/", "mosaic.scdn.co/300/", "mosaic.scdn.co/640/"] {
+        if let Some((prefix, rest)) = url.split_once(old_seg) {
+            let step = if px <= 64 { "60" } else if px <= 300 { "300" } else { "640" };
+            return Some(format!("{prefix}mosaic.scdn.co/{step}/{rest}"));
+        }
+    }
+    None
+}
+
+/// Ask Google's or Spotify's image CDN for a specific size (`=w226-h226…` / `b273` `640×640`),
+/// so thumbnails are sharp at the size drawn without downloading oversized originals for small rows.
 pub fn sized(url: &str, px: u32) -> String {
     if (url.contains("googleusercontent.com") || url.contains("ggpht.com"))
         && let Some(i) = url.rfind('=')
@@ -124,6 +178,9 @@ pub fn sized(url: &str, px: u32) -> String {
         // stretched into the square.
         let crop = square_crop(&url[i + 1..]);
         return format!("{}=w{px}-h{px}{}-l90-rj", &url[..i], if crop { "-p" } else { "" });
+    }
+    if let Some(sp) = spotify_sized(url, px) {
+        return sp;
     }
     url.to_owned()
 }
@@ -140,13 +197,24 @@ fn square_crop(opts: &str) -> bool {
 
 #[cfg(test)]
 mod sized_tests {
-    use super::{sized, ytimg_max};
+    use super::{scdn_max, sized, ytimg_max};
 
     #[test]
     fn a_video_thumbnail_has_a_biggest_size() {
         let listed = "https://i.ytimg.com/vi/3JBKp0YbSEc/hq720.jpg?sqp=-oaymwEKCNUGEN8DIABIWg&rs=AMzJL3mWm";
         assert_eq!(ytimg_max(listed).as_deref(), Some("https://i.ytimg.com/vi/3JBKp0YbSEc/maxresdefault.jpg"));
         assert_eq!(ytimg_max("https://lh3.googleusercontent.com/abc=w544-h544"), None);
+    }
+
+    #[test]
+    fn spotify_covers_upgrade_from_small_and_300px_to_640px_and_1500px() {
+        let u300 = "https://i.scdn.co/image/ab67616d00001e02f46b9d202509a8f7384b90de";
+        assert_eq!(sized(u300, 180), u300);
+        assert_eq!(sized(u300, 544), "https://i.scdn.co/image/ab67616d0000b273f46b9d202509a8f7384b90de");
+        assert_eq!(scdn_max(u300).as_deref(), Some("https://i.scdn.co/image/ab67616d000082c1f46b9d202509a8f7384b90de"));
+
+        let mos60 = "https://mosaic.scdn.co/60/ab67616d00001e02aabb";
+        assert_eq!(sized(mos60, 544), "https://mosaic.scdn.co/640/ab67616d00001e02aabb");
     }
 
     #[test]

@@ -78,7 +78,7 @@ impl RepoSource {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "kebab-case")]
 pub enum StoreDownload {
     Zip {
@@ -90,7 +90,7 @@ pub enum StoreDownload {
     },
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoreEntry {
     pub id: String,
     pub name: String,
@@ -141,6 +141,15 @@ pub fn builtin_catalog() -> Vec<StoreEntry> {
         .unwrap_or_default()
 }
 
+/// Keep archived providers available after an online store refresh.
+pub fn include_missing_builtins(entries: &mut Vec<StoreEntry>) {
+    for item in builtin_catalog() {
+        if !entries.iter().any(|e| e.id == item.id) {
+            entries.push(item);
+        }
+    }
+}
+
 /// Ensures the built-in hidden Store repository and its offline fallback catalog are present.
 pub fn ensure_builtin_catalog(repos: &mut Vec<SavedStoreRepo>, entries: &mut Vec<StoreEntry>) -> bool {
     let mut changed = false;
@@ -152,7 +161,7 @@ pub fn ensure_builtin_catalog(repos: &mut Vec<SavedStoreRepo>, entries: &mut Vec
             existing.hidden = true;
             changed = true;
         }
-        if existing.entry_count == 0 && count > 0 {
+        if existing.entry_count != count && count > 0 {
             existing.entry_count = count;
             changed = true;
         }
@@ -170,8 +179,20 @@ pub fn ensure_builtin_catalog(repos: &mut Vec<SavedStoreRepo>, entries: &mut Vec
         changed = true;
     }
 
+    // Only the bundled catalog owns these records. Leave custom repositories
+    // and installed extension files/settings untouched.
+    if !builtin.is_empty() {
+        let before = entries.len();
+        entries.retain(|e| !is_builtin_repo(&e.repo_url) || builtin.iter().any(|b| b.id == e.id));
+        changed |= entries.len() != before;
+    }
     for item in builtin {
-        if !entries.iter().any(|e| e.id == item.id) {
+        if let Some(old) = entries.iter_mut().find(|e| e.id == item.id && is_builtin_repo(&e.repo_url)) {
+            if *old != item {
+                *old = item;
+                changed = true;
+            }
+        } else if !entries.iter().any(|e| e.id == item.id) {
             entries.push(item);
             changed = true;
         }
@@ -955,7 +976,7 @@ mod tests {
     }
 
     #[test]
-    fn builtin_hidden_store_catalog_seeds_all_four_extensions_cleanly() {
+    fn builtin_hidden_store_catalog_seeds_all_five_extensions_cleanly() {
         assert!(is_builtin_repo(BUILTIN_STORE_REPO));
         assert!(is_builtin_repo("https://github.com/vtungo7/ytm-rs-extensions.git"));
         assert!(is_builtin_repo("vtungo7/ytm-rs-extensions"));
@@ -966,12 +987,33 @@ mod tests {
         assert!(ensure_builtin_catalog(&mut repos, &mut entries));
         assert_eq!(repos.len(), 1);
         assert!(repos[0].hidden);
-        assert_eq!(entries.len(), 4);
+        assert_eq!(entries.len(), 5);
         let ids: Vec<&str> = entries.iter().map(|e| e.id.as_str()).collect();
         assert!(ids.contains(&"audio.lossless.flac"));
         assert!(ids.contains(&"community.spotiflacbridge"));
         assert!(ids.contains(&"aura.eclipse.tigro"));
         assert!(ids.contains(&"codeberg.kotazi_dev.lossless"));
+        assert!(ids.contains(&"nct.flow.lossless"));
+        let mut refreshed = entries.clone();
+        refreshed.retain(|e| !matches!(e.id.as_str(), "community.spotiflacbridge" | "codeberg.kotazi_dev.lossless"));
+        include_missing_builtins(&mut refreshed);
+        assert_eq!(refreshed.len(), 5);
+        assert!(entries.iter().all(|e| refreshed.contains(e)));
+        assert!(!ensure_builtin_catalog(&mut repos, &mut entries));
+
+        let original = entries.clone();
+        repos[0].entry_count = 4;
+        entries[0].description.clear();
+        let mut retired = entries.pop().unwrap();
+        retired.id = "retired".into();
+        entries.push(retired.clone());
+        retired.repo_url = "https://github.com/example/custom".into();
+        entries.push(retired.clone());
+        assert!(ensure_builtin_catalog(&mut repos, &mut entries));
+        assert_eq!(repos[0].entry_count, 5);
+        assert_eq!(entries.len(), 6);
+        assert!(entries.contains(&retired));
+        assert!(original.iter().all(|e| entries.contains(e)));
         assert!(!ensure_builtin_catalog(&mut repos, &mut entries));
     }
 
@@ -981,7 +1023,7 @@ mod tests {
         let http = reqwest::Client::new();
         let src = parse_repo_input(BUILTIN_STORE_REPO).unwrap();
         let entries = fetch_repo_catalog(&http, &src).await.expect("live fetch store catalog failed");
-        assert_eq!(entries.len(), 4);
+        assert!(entries.iter().any(|e| e.id == "nct.flow.lossless"));
 
         let tmp = std::env::temp_dir().join(format!("ytm-store-live-{}", crate::unix_secs()));
         let _ = std::fs::remove_dir_all(&tmp);
@@ -992,6 +1034,13 @@ mod tests {
         assert_eq!(installed_id, "audio.lossless.flac");
         assert!(tmp.join("audio.lossless.flac").join("manifest.json").exists());
         assert!(tmp.join("audio.lossless.flac").join("main.js").exists());
+
+        let catalog = builtin_catalog();
+        for item in &catalog {
+            assert_eq!(download_and_install(&http, item, &tmp).await.unwrap(), item.id);
+            assert!(tmp.join(&item.id).join("manifest.json").is_file());
+            assert!(tmp.join(&item.id).join("main.js").is_file());
+        }
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

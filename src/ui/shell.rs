@@ -758,7 +758,7 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
                         let selected = app.page == Page::SpotifyPlaylist(pid.clone());
                         ui.painter().rect_filled(rect, 8.0, theme::glass(0.05 * h + if selected { 0.08 } else { 0.0 }));
                         let img = Rect::from_center_size(pos2(rect.left() + icon_x, rect.center().y), Vec2::splat(34.0));
-                        let thumbs: Vec<crate::model::Thumb> = pl.art.iter().map(|u| crate::model::Thumb { url: u.clone(), width: 64, height: 64 }).collect();
+                        let thumbs: Vec<crate::model::Thumb> = pl.art.iter().flat_map(|u| crate::spotify::spotify_thumbs(u)).collect();
                         paint_cover(ui, img, &thumbs, theme::thumb_radius(), 1.0);
                         if a > 0.0 {
                             let w = full_w - 58.0;

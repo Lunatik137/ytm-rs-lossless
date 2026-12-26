@@ -31,8 +31,8 @@
                                             "webview.auth"
                                         ],
                            "files":  {
-                                         "manifest.json":  "https://raw.githubusercontent.com/vtungo7/ytm-rs-extensions/main/extensions/community.spotiflacbridge/manifest.json",
-                                         "main.js":  "https://raw.githubusercontent.com/vtungo7/ytm-rs-extensions/main/extensions/community.spotiflacbridge/main.js"
+                                         "manifest.json":  "https://raw.githubusercontent.com/vtungo7/ytm-rs-extensions/c349ad06f6fbdfb402e5714dcc324d4505924387/extensions/community.spotiflacbridge/manifest.json",
+                                         "main.js":  "https://raw.githubusercontent.com/vtungo7/ytm-rs-extensions/c349ad06f6fbdfb402e5714dcc324d4505924387/extensions/community.spotiflacbridge/main.js"
                                      }
                        },
                        {
@@ -65,9 +65,25 @@
                                             "webview.auth"
                                         ],
                            "files":  {
-                                         "manifest.json":  "https://raw.githubusercontent.com/vtungo7/ytm-rs-extensions/main/extensions/codeberg.kotazi_dev.lossless/manifest.json",
-                                         "main.js":  "https://raw.githubusercontent.com/vtungo7/ytm-rs-extensions/main/extensions/codeberg.kotazi_dev.lossless/main.js"
+                                         "manifest.json":  "https://raw.githubusercontent.com/vtungo7/ytm-rs-extensions/c349ad06f6fbdfb402e5714dcc324d4505924387/extensions/codeberg.kotazi_dev.lossless/manifest.json",
+                                         "main.js":  "https://raw.githubusercontent.com/vtungo7/ytm-rs-extensions/c349ad06f6fbdfb402e5714dcc324d4505924387/extensions/codeberg.kotazi_dev.lossless/main.js"
                                      }
+                       },
+                       {
+                           "id": "nct.flow.lossless",
+                           "name": "NCT Flow · Lossless",
+                           "version": "1.2.0",
+                           "author": "local",
+                           "description": "Extension sử dụng NCT Flow (NhacCuaTui) để stream và tải nhạc Lossless FLAC. Yêu cầu đăng nhập tài khoản NCT / NCT VIP cá nhân. Lưu ý: chỉ dùng cho mục đích nghe nhạc cá nhân, học tập và nghiên cứu; không chia sẻ tài khoản/token hoặc phát tán nội dung có bản quyền.",
+                           "provides": [
+                               "audio.source",
+                               "download.source",
+                               "webview.page"
+                           ],
+                           "files": {
+                               "manifest.json": "https://raw.githubusercontent.com/vtungo7/ytm-rs-extensions/main/extensions/nct.flow.lossless/manifest.json",
+                               "main.js": "https://raw.githubusercontent.com/vtungo7/ytm-rs-extensions/main/extensions/nct.flow.lossless/main.js"
+                           }
                        }
                    ]
 }
