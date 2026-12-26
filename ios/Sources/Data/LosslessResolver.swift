@@ -1080,7 +1080,17 @@ enum LosslessMatching {
         let primaryArtist = norm(firstArtist(target.artist))
         let tTarget = recordingTitle(target.title, primaryArtist: primaryArtist)
         let tCand = recordingTitle(candTitle, primaryArtist: primaryArtist)
-        guard !tTarget.isEmpty, tTarget == tCand else { return 0.0 }
+        guard !tTarget.isEmpty, !tCand.isEmpty else { return 0.0 }
+        let exactTitle = tTarget == tCand
+        let subtitleTitleMatch: Bool = {
+            if exactTitle { return true }
+            guard !hasVersionConflict(target.title, candTitle) else { return false }
+            let shorter = tTarget.count <= tCand.count ? tTarget : tCand
+            let longer = tTarget.count <= tCand.count ? tCand : tTarget
+            guard shorter.count >= 6 || shorter.split(separator: " ").count >= 2 else { return false }
+            return longer.hasPrefix(shorter + " ")
+        }()
+        guard subtitleTitleMatch else { return 0.0 }
 
         guard !primaryArtist.isEmpty else { return 0.0 }
         let primaryCompact = primaryArtist.replacingOccurrences(of: " ", with: "")
@@ -1092,16 +1102,35 @@ enum LosslessMatching {
         }
         guard artistMatches else { return 0.0 }
 
-        guard let durationDiff else { return 0.80 }
-        return durationDiff <= 3 ? 0.97 : 0.90
+        guard let durationDiff else { return exactTitle ? 0.80 : 0.76 }
+        if exactTitle {
+            return durationDiff <= 3 ? 0.97 : 0.90
+        }
+        return durationDiff <= 3 ? 0.92 : 0.85
+    }
+
+    private static func hasVersionConflict(_ lhs: String, _ rhs: String) -> Bool {
+        let markers = ["remix", "live", "acoustic", "instrumental", "karaoke", "cover",
+                       "beat", "piano", "lofi", "lo fi", "slowed", "speed up", "sped up",
+                       "mashup", "parody", "nightcore", "8d"]
+        let a = " " + norm(lhs) + " "
+        let b = " " + norm(rhs) + " "
+        for marker in markers {
+            let needle = " " + marker + " "
+            if a.contains(needle) != b.contains(needle) { return true }
+        }
+        return false
     }
 
     static func recordingTitle(_ raw: String, primaryArtist: String) -> String {
         var cleaned = stripFeaturing(cleanTitle(raw))
         if !primaryArtist.isEmpty, let dash = cleaned.range(of: " - ") {
             let prefix = norm(String(cleaned[..<dash.lowerBound]))
+            let suffix = norm(String(cleaned[dash.upperBound...]))
             if prefix == primaryArtist {
                 cleaned = String(cleaned[dash.upperBound...])
+            } else if suffix == primaryArtist {
+                cleaned = String(cleaned[..<dash.lowerBound])
             }
         }
         return norm(cleaned)
@@ -1125,8 +1154,16 @@ enum LosslessMatching {
     }
 
     static func cleanTitle(_ t: String) -> String {
-        var s = replaceRegex(t, pattern: #"\s*\((?:Official|Music|Audio|Video|Lyric|Visualizer|MV).*?\)"#, with: "")
-        s = replaceRegex(s, pattern: #"\s*\[(?:Official|Audio|Video|Lyric|MV).*?\]"#, with: "")
+        var s = t
+        if let pipe = s.range(of: " | ") {
+            let head = String(s[..<pipe.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !head.isEmpty { s = head }
+        }
+        s = replaceRegex(s, pattern: #"\s*\((?:Official|Music|Audio|Video|Lyric|Visualizer|MV|Explicit|Clean|Single Version|Radio Edit|Remastered|Original Soundtrack|Soundtrack|From\s+["“'].*?["”']|Nhạc Phim|OST\b).*?\)"#, with: "")
+        s = replaceRegex(s, pattern: #"\s*\([^)]*(?:\bOST\b|Original Soundtrack|Soundtrack|Nhạc Phim|Remastered)[^)]*\)"#, with: "")
+        s = replaceRegex(s, pattern: #"\s*\[(?:Official|Audio|Video|Lyric|MV|Explicit|Clean|OST\b|Nhạc Phim).*?\]"#, with: "")
+        s = replaceRegex(s, pattern: #"\s*\[[^\]]*(?:\bOST\b|Original Soundtrack|Soundtrack|Nhạc Phim)[^\]]*\]"#, with: "")
+        s = replaceRegex(s, pattern: #"\s+[-–—]\s+(?:Original\s+(?:Motion\s+Picture\s+)?Soundtrack|Soundtrack|From\s+["“']|From\s+The\b|Theme\s+From\b|Nhạc\s+Phim\b|OST\b|Single\s+Version\b|Radio\s+Edit\b|Remastered\b).*$"#, with: "")
         return s.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 

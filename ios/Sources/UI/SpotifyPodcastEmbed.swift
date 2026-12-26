@@ -139,8 +139,9 @@ final class PodcastEmbedControls: ObservableObject {
     }
 
     func seek(to seconds: Int) {
-        if let activeVideo { activeVideo.seek(seconds); return }
-        webView?.evaluateJavaScript("window.podcast?.seek(\(seconds));")
+        let clamped = max(0, seconds)
+        if let activeVideo { activeVideo.seek(clamped); return }
+        webView?.evaluateJavaScript("window.podcast?.seek(\(clamped));")
     }
 
     func playClip(from start: Int, to end: Int) {

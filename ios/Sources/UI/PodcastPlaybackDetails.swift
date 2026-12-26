@@ -233,12 +233,13 @@ final class PodcastPlaybackTranscript: ObservableObject {
             retry = 240
             return
         }
-        guard accepted || abs(shift - previous) < 0.3 else { return }
-        if accepted {
+        let immediateInitial = alignment.points.isEmpty && !accepted && abs(shift - previous) >= 0.5 && abs(shift - previous) <= 15
+        guard accepted || immediateInitial || abs(shift - previous) < 0.3 else { return }
+        if accepted || immediateInitial {
             if let gap = controls?.interruptedRange, start >= gap.upperBound, start - gap.upperBound < 60,
                alignment.compensate(gap, confirmedShift: shift) {
                 retry = 240
-            } else if abs(shift - previous) > 4 {
+            } else if abs(shift - previous) > 4 || immediateInitial {
                 alignment.record(position: playhead, offset: shift)
             } else {
                 alignment.transition(at: playhead, to: shift)

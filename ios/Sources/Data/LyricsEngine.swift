@@ -18,10 +18,11 @@ final class LyricsEngine {
 
         let songDurMs = Int64(track.effectiveDurationSec) * 1000
         if track.requiresExactYouTubeVideo, let videoID = track.youtubeVideoID {
-            let subLines = await withTimeout(6.0) { await self.ytm.videoCaptions(for: videoID, songDurMs: songDurMs) } ?? []
-            if subLines.contains(where: { !$0.instrumental }) {
-                let plain = subLines.filter { !$0.instrumental }.map(\.text).joined(separator: "\n")
-                return LyricsResponse(lines: subLines, plain: plain, source: "YouTube Captions", isWordSynced: false, badgeTag: "Phụ đề")
+            let cap = await withTimeout(6.0) { await self.ytm.videoCaptions(for: videoID, songDurMs: songDurMs) } ?? ([], false)
+            if cap.lines.contains(where: { !$0.instrumental }) {
+                let plain = cap.lines.filter { !$0.instrumental }.map(\.text).joined(separator: "\n")
+                let src = cap.isManual ? "YouTube Captions Manual" : "YouTube Captions"
+                return LyricsResponse(lines: cap.lines, plain: plain, source: src, isWordSynced: false)
             }
         }
 
@@ -76,10 +77,11 @@ final class LyricsEngine {
         let songDurMs = Int64(track.effectiveDurationSec) * 1000
         async let captions = ytm.videoCaptions(for: videoID, songDurMs: songDurMs)
         async let plainLyrics = try? ytm.lyrics(for: videoID)
-        let subLines = await captions
-        if subLines.contains(where: { !$0.instrumental }) {
-            let plain = subLines.filter { !$0.instrumental }.map(\.text).joined(separator: "\n")
-            return LyricsResponse(lines: subLines, plain: plain, source: "YouTube Captions", isWordSynced: false, badgeTag: "Phụ đề")
+        let cap = await captions
+        if cap.lines.contains(where: { !$0.instrumental }) {
+            let plain = cap.lines.filter { !$0.instrumental }.map(\.text).joined(separator: "\n")
+            let src = cap.isManual ? "YouTube Captions Manual" : "YouTube Captions"
+            return LyricsResponse(lines: cap.lines, plain: plain, source: src, isWordSynced: false)
         }
         if let text = await plainLyrics {
             return LyricsResponse(plain: text, source: "YouTube Music")
@@ -89,10 +91,11 @@ final class LyricsEngine {
 
     private func fetchYouTubeMusicBySearch(track: TrackItem, cleanTitle: String, cleanArtist: String) async -> LyricsResponse? {
         if let existingID = track.youtubeVideoID {
-            let subLines = await ytm.videoCaptions(for: existingID, songDurMs: Int64(track.effectiveDurationSec) * 1000)
-            if subLines.contains(where: { !$0.instrumental }) {
-                let plain = subLines.filter { !$0.instrumental }.map(\.text).joined(separator: "\n")
-                return LyricsResponse(lines: subLines, plain: plain, source: "YouTube Captions", isWordSynced: false, badgeTag: "Phụ đề")
+            let cap = await ytm.videoCaptions(for: existingID, songDurMs: Int64(track.effectiveDurationSec) * 1000)
+            if cap.lines.contains(where: { !$0.instrumental }) {
+                let plain = cap.lines.filter { !$0.instrumental }.map(\.text).joined(separator: "\n")
+                let src = cap.isManual ? "YouTube Captions Manual" : "YouTube Captions"
+                return LyricsResponse(lines: cap.lines, plain: plain, source: src, isWordSynced: false)
             }
             return nil
         }
@@ -113,10 +116,11 @@ final class LyricsEngine {
         let songDurMs = Int64(track.effectiveDurationSec) * 1000
         for item in matches.prefix(2) {
             guard let videoID = item.youtubeVideoID else { continue }
-            let subLines = await ytm.videoCaptions(for: videoID, songDurMs: songDurMs)
-            if subLines.contains(where: { !$0.instrumental }) {
-                let plain = subLines.filter { !$0.instrumental }.map(\.text).joined(separator: "\n")
-                return LyricsResponse(lines: subLines, plain: plain, source: "YouTube Captions", isWordSynced: false, badgeTag: "Phụ đề")
+            let cap = await ytm.videoCaptions(for: videoID, songDurMs: songDurMs)
+            if cap.lines.contains(where: { !$0.instrumental }) {
+                let plain = cap.lines.filter { !$0.instrumental }.map(\.text).joined(separator: "\n")
+                let src = cap.isManual ? "YouTube Captions Manual" : "YouTube Captions"
+                return LyricsResponse(lines: cap.lines, plain: plain, source: src, isWordSynced: false)
             }
         }
         if let videoID = matches.first?.youtubeVideoID,
@@ -131,7 +135,9 @@ final class LyricsEngine {
         if resp.isWordSynced && resp.lines.contains(where: { !$0.instrumental }) {
             tier = 300
         } else if resp.lines.contains(where: { !$0.instrumental && $0.startMs > 0 }) {
-            tier = resp.source == "YouTube Captions" ? 180 : 200
+            if resp.source == "YouTube Captions Manual" { tier = 250 }
+            else if resp.source == "YouTube Captions" { tier = 180 }
+            else { tier = 200 }
         } else {
             tier = 100
         }
@@ -141,7 +147,7 @@ final class LyricsEngine {
         else if resp.source == "NCT" { bias = 22 }
         else if resp.source?.hasPrefix("NetEase") == true { bias = 20 }
         else if resp.source == "YouTube Music" { bias = 40 }
-        else if resp.source == "YouTube Captions" { bias = 15 }
+        else if resp.source?.hasPrefix("YouTube Captions") == true { bias = 15 }
         else { bias = 10 }
         return tier + bias
     }

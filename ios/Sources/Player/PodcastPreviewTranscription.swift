@@ -12,7 +12,19 @@ enum PodcastPreviewTranscription {
         #if compiler(>=6.2)
         if #available(iOS 26.0, *) { return true }
         #endif
-        return SFSpeechRecognizer.authorizationStatus() == .authorized
+        let status = SFSpeechRecognizer.authorizationStatus()
+        return status == .authorized || status == .notDetermined
+    }
+
+    private static func ensureSpeechAuthorization() async -> Bool {
+        let status = SFSpeechRecognizer.authorizationStatus()
+        if status == .authorized { return true }
+        guard status == .notDetermined else { return false }
+        return await withCheckedContinuation { continuation in
+            SFSpeechRecognizer.requestAuthorization { result in
+                continuation.resume(returning: result == .authorized)
+            }
+        }
     }
 
     static func publisherAsset(_ url: URL, episode: SpotifyPodcastEpisode) async -> AVURLAsset? {
@@ -59,10 +71,28 @@ enum PodcastPreviewTranscription {
             return nil
         }
         let mime = (sliceHttp.mimeType ?? "").lowercased()
-        let ext = mime.contains("mpeg") || url.pathExtension.lowercased() == "mp3" ? "mp3" : "m4a"
+        let isMp3 = mime.contains("mpeg") || url.pathExtension.lowercased() == "mp3"
+        let ext = isMp3 ? "mp3" : "m4a"
         let local = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + "." + ext)
-        try FileManager.default.moveItem(at: file, to: local)
+        if isMp3, let raw = try? Data(contentsOf: file), let aligned = alignMp3FrameStart(raw) {
+            try? FileManager.default.removeItem(at: file)
+            try aligned.write(to: local, options: .completeFileProtection)
+        } else {
+            try FileManager.default.moveItem(at: file, to: local)
+        }
         return local
+    }
+
+    private static func alignMp3FrameStart(_ data: Data) -> Data? {
+        guard data.count > 4 else { return nil }
+        if data.prefix(3) == Data("ID3".utf8) { return data }
+        let limit = min(data.count - 2, 8192)
+        for i in 0..<limit {
+            if data[i] == 0xFF, (data[i + 1] & 0xE0) == 0xE0, (data[i + 1] & 0x06) != 0 {
+                return i == 0 ? data : data.subdata(in: i..<data.count)
+            }
+        }
+        return data
     }
 
     static func cues(for asset: AVAsset, episodeTitle: String, sampleStart: Double? = nil, sampleDuration: Double = 8,
@@ -130,7 +160,7 @@ enum PodcastPreviewTranscription {
            !lines.isEmpty { return lines }
         #endif
         try Task.checkCancellation()
-        guard SFSpeechRecognizer.authorizationStatus() == .authorized else { return [] }
+        guard existingAuthorizationOnly ? canTranscribeWithoutNewPermission : (await ensureSpeechAuthorization()) else { return [] }
         let locales = SFSpeechRecognizer.supportedLocales().filter { $0.language.languageCode == code }
         let preferred = Locale.current.language.languageCode == code ? Locale.current : Locale(identifier: language)
         guard let recognizer = ([preferred] + locales.sorted { $0.identifier < $1.identifier } + [Locale.current, Locale(identifier: "en-US")])

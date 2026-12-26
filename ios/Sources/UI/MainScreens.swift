@@ -621,19 +621,28 @@ struct SearchScreen: View {
 
     @ViewBuilder
     private func submittedResults(_ res: SearchResponse) -> some View {
-        let top = primaryResults(res)
-        if !top.isEmpty {
+        let options: String.CompareOptions = [.anchored, .caseInsensitive, .diacriticInsensitive]
+        let startsWithQuery: (TrackItem) -> Bool = { $0.title.range(of: res.query, options: options) != nil }
+        let preferVideo = res.videos.contains(where: startsWithQuery) && !res.tracks.contains(where: startsWithQuery)
+        if !isYouTube, let top = res.spotifyTop, !top.isEmpty {
             SectionHeaderView(title: "Kết quả hàng đầu")
             ForEach(Array(top.enumerated()), id: \.offset) { _, hit in topResult(hit) }
         }
-        if top.isEmpty && res.tracks.isEmpty && res.videos.isEmpty && res.artists.isEmpty && res.albums.isEmpty &&
-            res.playlists.isEmpty && res.community?.isEmpty != false && res.podcasts?.isEmpty != false {
+        if (isYouTube || res.spotifyTop?.isEmpty != false) && res.tracks.isEmpty && res.videos.isEmpty &&
+            res.artists.isEmpty && res.albums.isEmpty && res.playlists.isEmpty &&
+            res.community?.isEmpty != false && res.podcasts?.isEmpty != false {
             if !store.loadingSearch && !store.loadingSuggestions {
                 searchHint(store.usingLocalSearch ? "Chưa có kết quả phù hợp trên thiết bị" : "Không tìm thấy kết quả")
             }
         }
+        if preferVideo {
+            resultTracks("Video nhạc", tracks: res.videos)
+        }
         if !res.tracks.isEmpty {
-            resultTracks("Bài hát", tracks: Array(res.tracks.prefix(4)), queue: res.tracks)
+            resultTracks("Bài hát", tracks: res.tracks, limit: isYouTube ? nil : 5)
+        }
+        if !preferVideo && !res.videos.isEmpty {
+            resultTracks("Video nhạc", tracks: res.videos)
         }
         if !res.artists.isEmpty {
             SectionHeaderView(title: "Nghệ sĩ")
@@ -649,10 +658,6 @@ struct SearchScreen: View {
                 store.openCard($0)
             }
         }
-        if !res.videos.isEmpty { resultTracks("Video nhạc", tracks: res.videos) }
-        if res.tracks.count > 4 {
-            resultTracks("Bài hát khác", tracks: Array(res.tracks.dropFirst(4)), queue: res.tracks, offset: 4)
-        }
         if !res.playlists.isEmpty {
             SectionHeaderView(title: "Playlist")
             CardShelfRow(cards: res.playlists) {
@@ -666,18 +671,8 @@ struct SearchScreen: View {
         }
     }
 
-    private func primaryResults(_ res: SearchResponse) -> [SpotifySearchHit] {
-        if let hits = res.spotifyTop, !hits.isEmpty { return hits }
-        if let artist = res.artists.first, artist.title.caseInsensitiveCompare(res.query) == .orderedSame {
-            return [.music(artist)]
-        }
-        if let track = res.tracks.first { return [.song(track)] }
-        return []
-    }
-
     @ViewBuilder
-    private func resultTracks(_ title: String, tracks: [TrackItem], limit: Int? = nil,
-                              queue: [TrackItem]? = nil, offset: Int = 0) -> some View {
+    private func resultTracks(_ title: String, tracks: [TrackItem], limit: Int? = nil) -> some View {
         HStack {
             SectionHeaderView(title: title)
             if let limit, tracks.count > limit {
@@ -703,7 +698,7 @@ struct SearchScreen: View {
                 }
             ) {
                 dismissKeyboard()
-                store.playFromSearch(queue ?? tracks, startIndex: idx + offset)
+                store.playFromSearch(tracks, startIndex: idx)
             }
         }
     }
