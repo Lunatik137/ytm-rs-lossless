@@ -124,40 +124,59 @@ final class PublisherTranscript: NSObject, XMLParserDelegate, URLSessionTaskDele
         guard let show = episode.show, !show.title.isEmpty, episode.releaseDate.count >= 10 else {
             return .init(hasUnverifiedSources: audit)
         }
-        guard let feedData = try await feedData(show, session: session, strict: false) else {
+        let feeds = try await feedURLs(show, session: session, strict: false)
+        guard !feeds.isEmpty else {
             return .init(hasUnverifiedSources: unverified)
         }
         var best: [PodcastPreviewCue] = []
-        let transcriptLinks = transcriptURLs(feedData)
-        unverified = unverified || (audit && (!matchedItem || skippedTranscript || transcriptLinks.count > 3))
-        for link in transcriptLinks.prefix(3) {
-            guard let data = try? await fetch(link) else {
+        var bestParagraphs: [String] = []
+        var fallbackAudio: URL?
+        for feedURL in feeds {
+            guard let feedData = try? await downloadFeed(feedURL, session: session) else {
                 try Task.checkCancellation()
                 unverified = unverified || audit
                 continue
             }
-            let cues = SpotifyEngine.parsePodcastTranscript(data: data, durationMs: episode.durationMs,
-                                                           markEstimatedTiming: audit)
-            unverified = unverified || (audit && cues.isEmpty)
-            best = TranscriptQuality.choose(best, over: cues, duration: duration)
-            if TranscriptQuality.coverage(best, duration: duration) >= 0.8 { break }
+            let transcriptLinks = transcriptURLs(feedData)
+            if fallbackAudio == nil, let audio = matchedAudio { fallbackAudio = audio }
+            unverified = unverified || (audit && (!matchedItem || skippedTranscript || transcriptLinks.count > 3))
+            for link in transcriptLinks.prefix(3) {
+                guard let data = try? await fetch(link) else {
+                    try Task.checkCancellation()
+                    unverified = unverified || audit
+                    continue
+                }
+                let cues = SpotifyEngine.parsePodcastTranscript(data: data, durationMs: episode.durationMs,
+                                                               markEstimatedTiming: audit)
+                unverified = unverified || (audit && cues.isEmpty)
+                best = TranscriptQuality.choose(best, over: cues, duration: duration)
+                if TranscriptQuality.coverage(best, duration: duration) >= 0.8 { break }
+            }
+            if best.isEmpty, bestParagraphs.isEmpty, let matchedText, let data = try? await fetch(matchedText),
+               data.count <= 2_000_000, let text = String(data: data, encoding: .utf8),
+               !text.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("<") {
+                bestParagraphs = text.split(whereSeparator: \.isNewline).map(String.init)
+            }
+            unverified = unverified || (audit && best.isEmpty && matchedText != nil && bestParagraphs.isEmpty)
+            if !best.isEmpty && (duration <= 0 || TranscriptQuality.coverage(best, duration: duration) >= 0.8) {
+                break
+            }
         }
-        var paragraphs: [String] = []
-        if best.isEmpty, let matchedText, let data = try? await fetch(matchedText),
-           data.count <= 2_000_000, let text = String(data: data, encoding: .utf8),
-           !text.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("<") {
-            paragraphs = text.split(whereSeparator: \.isNewline).map(String.init)
-        }
-        unverified = unverified || (audit && best.isEmpty && matchedText != nil && paragraphs.isEmpty)
-        return .init(cues: best, paragraphs: paragraphs, audioURL: matchedAudio, hasUnverifiedSources: unverified)
+        return .init(cues: best, paragraphs: best.isEmpty ? bestParagraphs : [], audioURL: fallbackAudio,
+                     hasUnverifiedSources: unverified)
     }
 
     private func feedData(_ show: SpotifyPodcastShow, session: URLSession, strict: Bool) async throws -> Data? {
+        guard let url = try await feedURLs(show, session: session, strict: strict).first else { return nil }
+        return try await downloadFeed(url, session: session)
+    }
+
+    private func feedURLs(_ show: SpotifyPodcastShow, session: URLSession, strict: Bool) async throws -> [URL] {
         var query = URLComponents(string: "https://itunes.apple.com/search")
         query?.queryItems = [URLQueryItem(name: "term", value: show.title),
                              URLQueryItem(name: "entity", value: "podcast"),
                              URLQueryItem(name: "limit", value: "8")]
-        guard let url = query?.url else { return nil }
+        guard let url = query?.url else { return [] }
         let (directory, reply) = try await session.data(from: url)
         guard let http = reply as? HTTPURLResponse, http.statusCode == 200,
               directory.count < 2_000_000 else { throw URLError(.badServerResponse) }
@@ -167,13 +186,29 @@ final class PublisherTranscript: NSObject, XMLParserDelegate, URLSessionTaskDele
         let results = entries.filter {
             Self.normalized($0["collectionName"] as? String ?? "") == Self.normalized(show.title)
         }
-        let chosen = results.first {
+        let exactPublisher = results.filter {
             !show.publisher.isEmpty && Self.normalized($0["artistName"] as? String ?? "") == Self.normalized(show.publisher)
-        } ?? (!strict && results.count == 1 ? results.first : nil)
-        guard let feed = chosen?["feedUrl"] as? String, let feedURL = URL(string: feed) else {
-            if !results.isEmpty { throw URLError(.cannotParseResponse) }
-            return nil
         }
+        let ordered: [[String: Any]]
+        if strict {
+            ordered = exactPublisher
+        } else {
+            ordered = exactPublisher + results.filter { item in
+                let feed = item["feedUrl"] as? String ?? ""
+                return !exactPublisher.contains { ($0["feedUrl"] as? String) == feed }
+            }
+        }
+        var seen = Set<URL>()
+        let urls = ordered.compactMap { item -> URL? in
+            guard let feed = item["feedUrl"] as? String, let feedURL = URL(string: feed),
+                  Self.publicURL(feedURL), seen.insert(feedURL).inserted else { return nil }
+            return feedURL
+        }
+        if urls.isEmpty, !results.isEmpty, strict { throw URLError(.cannotParseResponse) }
+        return Array(urls.prefix(3))
+    }
+
+    private func downloadFeed(_ feedURL: URL, session: URLSession) async throws -> Data {
         try Task.checkCancellation()
         guard Self.publicURL(feedURL) else { throw URLError(.badURL) }
         // Long-running shows can exceed the size limit. Parse complete items in the bounded prefix.
@@ -283,7 +318,12 @@ final class PublisherTranscript: NSObject, XMLParserDelegate, URLSessionTaskDele
         guard let published = formatter.date(from: date.trimmingCharacters(in: .whitespacesAndNewlines)) else { return }
         formatter.timeZone = TimeZone(secondsFromGMT: 0)
         formatter.dateFormat = "yyyy-MM-dd"
-        guard formatter.string(from: published) == String(episode.releaseDate.prefix(10)) else { return }
+        let publishedDay = formatter.string(from: published)
+        let expectedDay = String(episode.releaseDate.prefix(10))
+        if publishedDay != expectedDay {
+            guard let expectedDate = formatter.date(from: expectedDay),
+                  abs(published.timeIntervalSince(expectedDate)) <= 86_400 * 1.5 else { return }
+        }
         let parts = length.trimmingCharacters(in: .whitespacesAndNewlines).components(separatedBy: ":")
         let values = parts.compactMap { Double($0) }
         if values.count == parts.count, (1...3).contains(values.count),

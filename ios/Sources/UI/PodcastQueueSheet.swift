@@ -22,11 +22,12 @@ struct PodcastQueueContent: View {
     @ObservedObject var podcasts: SpotifyPodcastStore
     let current: SpotifyPodcastEpisode
     let palette: ArtworkPalette
+    var isVisible: Bool = true
     let onSelect: (SpotifyPodcastEpisode) -> Void
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var pageRequest = 0
-    @State private var retriedOffset: Int?
+    @State private var retryAttempts = 0
     @State private var lift: QueueLift?
     @State private var savingEpisode: SpotifyPodcastEpisode?
     private let stride: CGFloat = 68
@@ -85,23 +86,39 @@ struct PodcastQueueContent: View {
             }
             .scrollDisabled(lift != nil)
             .task(id: current.id) {
-                guard !podcasts.loadingPlaybackQueue,
+                retryAttempts = 0
+                guard isVisible, !podcasts.loadingPlaybackQueue,
                       podcasts.playbackQueue.upcoming.isEmpty,
                       podcasts.playbackQueueOffset != nil else { return }
+                await podcasts.loadPlaybackQueue()
+            }
+            .task(id: isVisible) {
+                guard isVisible, !podcasts.loadingPlaybackQueue,
+                      podcasts.playbackQueueOffset != nil,
+                      podcasts.playbackQueue.upcoming.isEmpty || podcasts.playbackQueueFailed else { return }
+                retryAttempts = 0
                 await podcasts.loadPlaybackQueue()
             }
             .task(id: pageRequest) {
                 if pageRequest > 0 { await podcasts.loadPlaybackQueue() }
             }
             .task(id: podcasts.playbackQueueFailed) {
-                guard podcasts.playbackQueueFailed, let offset = podcasts.playbackQueueOffset,
-                      retriedOffset != offset, await SpotifyRequestCooldown.shared.waitForEpisodeRetry(),
+                guard isVisible, podcasts.playbackQueueFailed,
+                      let offset = podcasts.playbackQueueOffset,
+                      retryAttempts < 3 else { return }
+                if !(await SpotifyRequestCooldown.shared.waitForEpisodeRetry()) {
+                    try? await Task.sleep(for: .seconds(retryAttempts == 0 ? 1.5 : 3.0))
+                }
+                guard !Task.isCancelled, isVisible, podcasts.playbackQueueFailed,
                       podcasts.playbackQueueOffset == offset else { return }
-                retriedOffset = offset
+                retryAttempts += 1
                 pageRequest += 1
             }
             .onReceive(podcasts.transcriptReconnected) { _ in
-                if podcasts.playbackQueueFailed { pageRequest += 1 }
+                if podcasts.playbackQueueFailed {
+                    retryAttempts = 0
+                    pageRequest += 1
+                }
             }
         }
         .buttonStyle(.plain)

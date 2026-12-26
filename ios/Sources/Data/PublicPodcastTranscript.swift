@@ -59,6 +59,17 @@ enum PublicPodcastTranscript {
         return reading
     }
 
+    private static func sameOrAdjacentDay(_ lhs: String, _ rhs: String) -> Bool {
+        let a = String(lhs.prefix(10)), b = String(rhs.prefix(10))
+        if a == b { return true }
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)
+        formatter.dateFormat = "yyyy-MM-dd"
+        guard let da = formatter.date(from: a), let db = formatter.date(from: b) else { return false }
+        return abs(da.timeIntervalSince(db)) <= 86_400
+    }
+
     static func parsePodScripts(_ html: String, episode: SpotifyPodcastEpisode) -> Reading {
         func matches(_ value: Any?, _ expected: String) -> Bool {
             guard let value = value as? String, !expected.isEmpty else { return false }
@@ -72,7 +83,7 @@ enum PublicPodcastTranscript {
               let metadata = JsonSafe.dict(root["episode"]),
               let show = episode.show?.title, matches(JsonSafe.dict(root["podcast"])?["title"], show),
               matches(metadata["title"], episode.title), let date = metadata["release_date"] as? String,
-              episode.releaseDate.count >= 10, date.prefix(10) == episode.releaseDate.prefix(10)
+              episode.releaseDate.count >= 10, sameOrAdjacentDay(date, episode.releaseDate)
         else { return Reading() }
 
         var lines: [PodcastPreviewCue] = []
@@ -125,7 +136,7 @@ enum PublicPodcastTranscript {
             let trim = CharacterSet.whitespacesAndNewlines
             return publisher.trimmingCharacters(in: trim).caseInsensitiveCompare(show.trimmingCharacters(in: trim)) == .orderedSame &&
                 name.trimmingCharacters(in: trim).caseInsensitiveCompare(title.trimmingCharacters(in: trim)) == .orderedSame &&
-                published.prefix(10) == date.prefix(10)
+                sameOrAdjacentDay(published, date)
         }
         guard verified else { return [] }
 

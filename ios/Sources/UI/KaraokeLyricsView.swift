@@ -233,11 +233,20 @@ struct KaraokeLyricsView: View {
     }
 
     private func header(_ lyrics: LyricsResponse) -> some View {
-        HStack {
+        HStack(spacing: 8) {
             Text(lyricsSourceTitle(lyrics))
                 .font(.system(size: 13.5, weight: .semibold))
                 .foregroundColor(.white.opacity(0.88))
                 .lineLimit(1)
+            if let tag = lyrics.badgeTag, !tag.isEmpty {
+                Text(tag)
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundColor(.white.opacity(0.82))
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(Capsule().fill(Color.white.opacity(0.12)))
+                    .lineLimit(1)
+            }
             Spacer()
             if store.translatingLyrics {
                 HStack(spacing: 6) {
@@ -388,8 +397,7 @@ struct KaraokeLyricsView: View {
     }
 
     private func lyricsSourceTitle(_ lyr: LyricsResponse) -> String {
-        guard let src = lyr.source, !src.isEmpty else { return "Lời bài hát" }
-        return "Lời bài hát · \(src)"
+        "Lời bài hát"
     }
 
 }

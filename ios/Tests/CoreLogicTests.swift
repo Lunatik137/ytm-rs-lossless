@@ -430,6 +430,13 @@ final class CoreLogicTests: XCTestCase {
         XCTAssertEqual(ttmlLines.count, 1)
         XCTAssertEqual(ttmlLines[0].agent, "v2")
         XCTAssertEqual(ttmlLines[0].words.count, 2)
+
+        let plainLines = LyricsParser.synthesizePlainLines("Dòng một\nDòng hai\n\nDòng ba\nNguồn: LyricFind", songDurMs: 180_000)
+        XCTAssertEqual(plainLines.filter { !$0.instrumental }.count, 3)
+        XCTAssertTrue(plainLines.filter { !$0.instrumental }.allSatisfy { !$0.words.isEmpty && $0.endMs > $0.startMs })
+
+        let plainNct = LyricsParser.decodeNctLrc(Data("[00:05.00]Xin chào\n[00:09.00]Thế giới".utf8))
+        XCTAssertEqual(LyricsParser.parseLrc(plainNct ?? "").count, 2)
     }
 
     func testResolvedAudioQualityBadge() {

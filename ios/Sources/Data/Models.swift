@@ -383,10 +383,12 @@ struct LyricsResponse: Codable, Hashable {
     var plain: String? = nil
     var source: String? = nil
     var isWordSynced: Bool = false
+    var badgeTag: String? = nil
 
     enum CodingKeys: String, CodingKey {
         case lines, plain, source
         case isWordSynced = "is_word_synced"
+        case badgeTag = "badge_tag"
     }
 
     func activeLineIndex(at positionMs: Int64) -> Int? {

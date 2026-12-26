@@ -255,7 +255,17 @@ final class SpotifyPodcastStore: ObservableObject {
         guard session == playbackQueueSession, !Task.isCancelled else { return }
         if lastError != nil {
             if playbackQueue.upcoming.isEmpty {
-                let pool = latest + (feed?.episodes ?? [])
+                if let rssItems = try? await PublisherTranscript(show: show).episodes(),
+                   !rssItems.isEmpty, session == playbackQueueSession, !Task.isCancelled {
+                    let filtered = rssItems.filter { $0.id != seed.id }
+                    if !filtered.isEmpty {
+                        playbackQueue.append(Array(filtered.prefix(20)), videoSession: seed.hasVideo)
+                    }
+                }
+            }
+            guard session == playbackQueueSession, !Task.isCancelled else { return }
+            if playbackQueue.upcoming.isEmpty {
+                let pool = latest + (feed?.episodes ?? []) + (feed?.videos ?? []) + listeningHistory.map(\.episode)
                 let sameShow = pool.filter { $0.show?.id == show.id && $0.id != seed.id }
                 let fallback = !sameShow.isEmpty ? sameShow : pool.filter { $0.id != seed.id }
                 if !fallback.isEmpty {
