@@ -1203,24 +1203,44 @@ extension YtmEngine {
         for track in candidates.prefix(4) {
             try Task.checkCancellation()
             let player = try await callWebRemix("player", body: ["videoId": track.id], authenticated: false)
-            guard let url = PodcastCaptionMatch.url(player, id: track.id, episode: episode) else { continue }
-            var request = URLRequest(url: url, timeoutInterval: 8)
-            request.httpShouldHandleCookies = false
-            let (data, response) = try await session.data(for: request)
-            guard (response as? HTTPURLResponse)?.statusCode == 200, data.count <= 8_000_000,
-                  response.url?.scheme == "https", response.url?.host == url.host,
-                  data.starts(with: Data("WEBVTT".utf8)) else { unverified = true; continue }
-            let lines = SpotifyEngine.parsePodcastTranscript(data: data, durationMs: episode.durationMs)
-            if !lines.isEmpty { return lines }
-            unverified = true
+            if let url = PodcastCaptionMatch.url(player, id: track.id, episode: episode) {
+                var request = URLRequest(url: url, timeoutInterval: 8)
+                request.httpShouldHandleCookies = false
+                let (data, response) = try await session.data(for: request)
+                if (response as? HTTPURLResponse)?.statusCode == 200, data.count <= 8_000_000,
+                   response.url?.scheme == "https", response.url?.host == url.host,
+                   data.starts(with: Data("WEBVTT".utf8)) {
+                    let lines = SpotifyEngine.parsePodcastTranscript(data: data, durationMs: episode.durationMs)
+                    if !lines.isEmpty { return lines }
+                }
+                unverified = true
+            }
+            if !audit {
+                let durSec = Double(episode.durationMs) / 1000
+                let candDur = Double(track.effectiveDurationSec)
+                let durOk = durSec <= 0 || candDur <= 0 || abs(candDur - durSec) <= max(120, durSec * 0.08)
+                if durOk {
+                    let reflowed = await videoCaptions(for: track.id, songDurMs: Int64(episode.durationMs)).lines
+                    let cues = reflowed.compactMap { line -> PodcastPreviewCue? in
+                        guard !line.instrumental, !line.text.isEmpty, line.endMs > line.startMs else { return nil }
+                        return PodcastPreviewCue(
+                            start: Double(line.startMs) / 1000,
+                            end: Double(line.endMs) / 1000,
+                            text: line.text,
+                            timedWords: line.words
+                        )
+                    }
+                    if !cues.isEmpty { return cues }
+                }
+            }
         }
         if audit && unverified { throw URLError(.cannotParseResponse) }
         return []
     }
 
-    func videoCaptions(for videoID: String, songDurMs: Int64) async -> [LyricLine] {
+    func videoCaptions(for videoID: String, songDurMs: Int64) async -> (lines: [LyricLine], isManual: Bool) {
         guard videoID.range(of: #"^[A-Za-z0-9_-]{11}$"#, options: .regularExpression) != nil,
-              let playerURL = URL(string: "https://www.youtube.com/youtubei/v1/player?prettyPrint=false") else { return [] }
+              let playerURL = URL(string: "https://www.youtube.com/youtubei/v1/player?prettyPrint=false") else { return ([], false) }
         let payload: [String: Any] = [
             "context": [
                 "client": [
@@ -1232,7 +1252,7 @@ extension YtmEngine {
             ],
             "videoId": videoID
         ]
-        guard let body = try? JSONSerialization.data(withJSONObject: payload) else { return [] }
+        guard let body = try? JSONSerialization.data(withJSONObject: payload) else { return ([], false) }
         var req = URLRequest(url: playerURL, timeoutInterval: 6)
         req.httpMethod = "POST"
         req.httpBody = body
@@ -1242,9 +1262,9 @@ extension YtmEngine {
               let pCode = (pResp as? HTTPURLResponse)?.statusCode, (200...299).contains(pCode),
               let root = JsonSafe.parseObject(pData),
               let captions = JsonSafe.dict(root["captions"]),
-              let renderer = JsonSafe.dict(captions["playerCaptionsTracklistRenderer"]) else { return [] }
+              let renderer = JsonSafe.dict(captions["playerCaptionsTracklistRenderer"]) else { return ([], false) }
         let tracks = JsonSafe.dictArray(renderer["captionTracks"])
-        guard !tracks.isEmpty else { return [] }
+        guard !tracks.isEmpty else { return ([], false) }
 
         let ranked = tracks.sorted { a, b in
             let aManual = (a["kind"] as? String) != "asr"
@@ -1257,6 +1277,7 @@ extension YtmEngine {
         }
 
         for track in ranked.prefix(2) {
+            let isManual = (track["kind"] as? String) != "asr"
             guard let base = track["baseUrl"] as? String,
                   var parts = URLComponents(string: base),
                   parts.scheme == "https" else { continue }
@@ -1270,31 +1291,111 @@ extension YtmEngine {
                   let cCode = (cResp as? HTTPURLResponse)?.statusCode, (200...299).contains(cCode),
                   let cObj = JsonSafe.parseObject(cData) else { continue }
             let lines = Self.parseYouTubeJson3Captions(cObj, songDurMs: songDurMs)
-            if lines.contains(where: { !$0.instrumental }) { return lines }
+            if lines.contains(where: { !$0.instrumental }) { return (lines, isManual) }
         }
-        return []
+        return ([], false)
     }
 
     private static func parseYouTubeJson3Captions(_ root: [String: Any], songDurMs: Int64) -> [LyricLine] {
         let events = JsonSafe.dictArray(root["events"])
         guard !events.isEmpty else { return [] }
-        var rawLines: [LyricLine] = []
-        for event in events {
-            guard let startMs = JsonSafe.int64(event["tStartMs"]), startMs >= 0 else { continue }
+
+        struct TimedToken {
+            let text: String
+            let startMs: Int64
+            let endMs: Int64
+        }
+
+        var tokens: [TimedToken] = []
+        for (idx, event) in events.enumerated() {
+            guard let eventStart = JsonSafe.int64(event["tStartMs"]), eventStart >= 0 else { continue }
             let segs = JsonSafe.dictArray(event["segs"])
             guard !segs.isEmpty else { continue }
-            let rawText = segs.compactMap { JsonSafe.string($0["utf8"]) }.joined()
-            let cleaned = cleanCaptionText(rawText)
-            guard !cleaned.isEmpty else { continue }
-            let durMs = JsonSafe.int64(event["dDurationMs"]) ?? 0
-            let endMs = durMs > 0 ? startMs + durMs : 0
-            if let last = rawLines.last, last.text == cleaned, abs(last.startMs - startMs) < 1200 {
-                continue
+            let rawDur = JsonSafe.int64(event["dDurationMs"]) ?? 0
+            let nextEventStart = (idx + 1 < events.count) ? (JsonSafe.int64(events[idx + 1]["tStartMs"]) ?? 0) : 0
+            let eventEnd: Int64 = {
+                if rawDur > 0 { return eventStart + rawDur }
+                if nextEventStart > eventStart { return min(nextEventStart, eventStart + 6_000) }
+                return eventStart + 2_500
+            }()
+
+            var segItems: [(text: String, startMs: Int64)] = []
+            for seg in segs {
+                guard let raw = JsonSafe.string(seg["utf8"]) else { continue }
+                let cleaned = cleanCaptionText(raw)
+                guard !cleaned.isEmpty else { continue }
+                let offset = max(0, JsonSafe.int64(seg["tOffsetMs"]) ?? 0)
+                let start = eventStart + offset
+                for part in cleaned.split(whereSeparator: \.isWhitespace) {
+                    segItems.append((String(part), start))
+                }
             }
-            rawLines.append(LyricLine(startMs: startMs, endMs: endMs, text: cleaned))
+            guard !segItems.isEmpty else { continue }
+            let span = max(Int64(200), eventEnd - eventStart)
+            for (wIdx, item) in segItems.enumerated() {
+                let wStart: Int64
+                if item.startMs > eventStart || wIdx == 0 {
+                    wStart = item.startMs
+                } else {
+                    wStart = eventStart + (span * Int64(wIdx)) / Int64(segItems.count)
+                }
+                let wEnd: Int64
+                if wIdx + 1 < segItems.count, segItems[wIdx + 1].startMs > wStart {
+                    wEnd = segItems[wIdx + 1].startMs
+                } else {
+                    wEnd = max(wStart + 120, eventStart + (span * Int64(wIdx + 1)) / Int64(segItems.count))
+                }
+                if let last = tokens.last, last.text == item.text, abs(last.startMs - wStart) < 120 {
+                    continue
+                }
+                tokens.append(TimedToken(text: item.text, startMs: wStart, endMs: wEnd))
+            }
         }
-        guard rawLines.count >= 2 else { return [] }
-        rawLines.sort { $0.startMs < $1.startMs }
+        guard tokens.count >= 2 else { return [] }
+        tokens.sort { $0.startMs < $1.startMs }
+
+        var rawLines: [LyricLine] = []
+        var bucket: [TimedToken] = []
+        var bucketChars = 0
+
+        func flushBucket() {
+            guard let first = bucket.first, let last = bucket.last else { return }
+            let text = bucket.map(\.text).joined(separator: " ")
+            let startMs = first.startMs
+            let endMs = max(startMs + 300, last.endMs)
+            let words: [LyricWord] = bucket.enumerated().map { idx, tok in
+                let wStart = min(max(startMs, tok.startMs), endMs - 1)
+                let nextStart = idx + 1 < bucket.count ? bucket[idx + 1].startMs : endMs
+                let wEnd = min(endMs, max(wStart + 1, max(tok.endMs, nextStart)))
+                return LyricWord(startMs: wStart, durMs: max(1, wEnd - wStart), text: tok.text)
+            }
+            rawLines.append(LyricLine(startMs: startMs, endMs: endMs, text: text, words: words))
+            bucket.removeAll(keepingCapacity: true)
+            bucketChars = 0
+        }
+
+        for (i, tok) in tokens.enumerated() {
+            if let prev = bucket.last, tok.startMs - prev.endMs >= 750, bucket.count >= 2 {
+                flushBucket()
+            }
+            bucket.append(tok)
+            bucketChars += tok.text.count + (bucket.count > 1 ? 1 : 0)
+
+            let endsSentence = tok.text.last.map { ".!?…".contains($0) } ?? false
+            let endsClause = tok.text.last.map { ",;:".contains($0) } ?? false
+            let remaining = tokens.count - 1 - i
+
+            if endsSentence && bucket.count >= 2 {
+                flushBucket()
+            } else if endsClause && (bucket.count >= 5 || bucketChars >= 28) && remaining != 1 {
+                flushBucket()
+            } else if (bucket.count >= 10 || bucketChars >= 52) && remaining != 1 {
+                flushBucket()
+            }
+        }
+        flushBucket()
+
+        guard !rawLines.isEmpty else { return [] }
         return LyricsParser.finalizeLines(rawLines, songDurMs: songDurMs)
     }
 

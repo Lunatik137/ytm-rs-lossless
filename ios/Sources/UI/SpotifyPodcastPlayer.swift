@@ -26,6 +26,7 @@ private struct PodcastEpisodePlayback: View {
     @State private var muted = false
     @State private var reportedAt = ProcessInfo.processInfo.systemUptime
     @State private var liveProgress: PodcastPlaybackProgress?
+    @State private var seekGuard: (targetMs: Int, until: TimeInterval)?
     private var progress: PodcastPlaybackProgress? {
         if let saved = store.pendingPodcastResume {
             return PodcastPlaybackProgress(positionMs: saved.resumePositionMs, durationMs: saved.durationMs,
@@ -35,14 +36,25 @@ private struct PodcastEpisodePlayback: View {
     }
 
     private func seekPlayback(_ seconds: Double) {
+        let clampedSeconds = max(0, seconds.isFinite ? seconds : 0)
         if let saved = store.pendingPodcastResume {
-            let position = min(max(0, Int(seconds * 1_000)), saved.durationMs)
+            let position = min(Int((clampedSeconds * 1_000).rounded()), saved.durationMs)
             store.pendingPodcastResume = SpotifyPodcastListeningEntry(episode: saved.episode, positionMs: position,
                                                                       durationMs: saved.durationMs)
             let update = PodcastPlaybackProgress(positionMs: position, durationMs: saved.durationMs, paused: true, buffering: false)
             store.spotifyPodcasts.recordListening(episode, progress: update, force: true)
         } else {
-            controls.seek(to: Int(seconds.rounded()))
+            let durationMs = max(liveProgress?.durationMs ?? episode.durationMs, 0)
+            let rawMs = Int((clampedSeconds * 1_000).rounded())
+            let targetMs = durationMs > 0 ? min(rawMs, durationMs) : rawMs
+            let now = ProcessInfo.processInfo.systemUptime
+            seekGuard = (targetMs, now + 1.2)
+            reportedAt = now
+            if let current = liveProgress {
+                liveProgress = PodcastPlaybackProgress(positionMs: targetMs, durationMs: max(current.durationMs, durationMs),
+                                                       paused: current.paused, buffering: current.buffering)
+            }
+            controls.seek(to: Int(clampedSeconds.rounded()))
         }
     }
 
@@ -101,8 +113,16 @@ private struct PodcastEpisodePlayback: View {
                             controls.continueAudio()
                             controls.setPlaying(true)
                         }
+                        let now = ProcessInfo.processInfo.systemUptime
+                        if let activeGuard = seekGuard {
+                            if abs(update.positionMs - activeGuard.targetMs) <= 2_500 || now >= activeGuard.until {
+                                seekGuard = nil
+                            } else {
+                                return
+                            }
+                        }
                         let previous = liveProgress
-                        reportedAt = ProcessInfo.processInfo.systemUptime
+                        reportedAt = now
                         liveProgress = update
                         store.updatePodcastTime(episode, position: Double(update.positionMs) / 1_000,
                                                 duration: Double(update.durationMs) / 1_000,
@@ -1186,18 +1206,35 @@ struct PodcastTransport: View {
     let seek: (Double) -> Void
     let togglePlayback: () -> Void
     @State private var scrubbing: Double?
+    @State private var isEditing = false
+    @State private var pendingSeek: (target: Double, until: TimeInterval)?
 
     var body: some View {
-        let elapsed = min(max(scrubbing ?? position, 0), duration)
+        let now = ProcessInfo.processInfo.systemUptime
+        let heldTarget: Double? = {
+            guard !isEditing, let pending = pendingSeek else { return nil }
+            if abs(position - pending.target) <= 2.5 || now >= pending.until { return nil }
+            return pending.target
+        }()
+        let elapsed = min(max((isEditing ? scrubbing : nil) ?? heldTarget ?? position, 0), max(duration, 0))
         VStack(spacing: 12) {
             VStack(spacing: 3) {
-                Slider(value: Binding(get: { elapsed }, set: { scrubbing = $0 }), in: 0...max(1, duration)) { editing in
-                    if !editing, let scrubbing { move(to: scrubbing); self.scrubbing = nil }
+                Slider(value: Binding(get: { elapsed }, set: { newVal in
+                    scrubbing = newVal
+                }), in: 0...max(1, duration)) { editing in
+                    isEditing = editing
+                    if editing {
+                        if scrubbing == nil { scrubbing = elapsed }
+                    } else if let target = scrubbing {
+                        pendingSeek = (target, ProcessInfo.processInfo.systemUptime + 1.2)
+                        move(to: target)
+                        scrubbing = nil
+                    }
                 }
                 .background {
                     GeometryReader { proxy in
                         Color.clear.preference(key: PodcastSwipeExclusions.self,
-                                               value: .init(scrubber: proxy.frame(in: .global)))
+                                               value: .init(scrubber: proxy.frame(in: .global).insetBy(dx: -18, dy: -18)))
                     }
                 }
                 .accessibilityLabel("Vị trí phát")

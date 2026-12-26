@@ -405,6 +405,31 @@ final class CoreLogicTests: XCTestCase {
             LosslessMatching.scoreMatch(target: timEm, candTitle: "Tìm Em", candArtist: "Hngle, Bảo Anh", candDurSec: 211),
             0.90
         )
+
+        // Match OST / soundtrack / pipe-suffixed titles while still rejecting remix mismatches
+        let ost = TrackItem(
+            id: "sp:dasayviem",
+            title: "Đã Say Vì Em - Original Soundtrack From \"Yêu Trước Ngày Cưới\"",
+            artist: "Song Luân",
+            durationSec: 218
+        )
+        XCTAssertGreaterThan(
+            LosslessMatching.scoreMatch(target: ost, candTitle: "Đã Say Vì Em", candArtist: "Song Luân", candDurSec: 218),
+            0.90
+        )
+        XCTAssertGreaterThan(
+            LosslessMatching.scoreMatch(target: ost, candTitle: "Đã Say Vì Em (Yêu Trước Ngày Cưới OST)", candArtist: "Song Luân - Topic", candDurSec: 219),
+            0.90
+        )
+        XCTAssertGreaterThan(
+            LosslessMatching.scoreMatch(target: ost, candTitle: "Đã Say Vì Em | Song Luân | OST Yêu Trước Ngày Cưới", candArtist: "Song Luân", candDurSec: 218),
+            0.90
+        )
+        XCTAssertEqual(
+            LosslessMatching.scoreMatch(target: ost, candTitle: "Đã Say Vì Em (Remix)", candArtist: "Song Luân", candDurSec: 218),
+            0.0,
+            accuracy: 0.001
+        )
     }
 
     func testLyricsParserLrcYrcAndTtml() {
