@@ -227,6 +227,10 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     private val cacheJson = Json { ignoreUnknownKeys = true; isLenient = true; encodeDefaults = true }
 
     private val http = OkHttpClient.Builder()
+        .dispatcher(okhttp3.Dispatcher().apply {
+            maxRequests = 64
+            maxRequestsPerHost = 12
+        })
         .followRedirects(true)
         .followSslRedirects(true)
         .connectTimeout(12, TimeUnit.SECONDS)
@@ -315,6 +319,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     private var radioRetryAt = 0L
     private var prefetchJob: Job? = null
     private var prefetchedToken: MixPrepareToken? = null
+    private var headScannedToken: MixPrepareToken? = null
     private var prepareRetryAt = 0L
     private var prepareJob: Job? = null
     private var tailScanJob: Job? = null
@@ -405,7 +410,12 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     init {
-        viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) { runCatching { nct.reconcileCache() } }
+        viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            runCatching {
+                nct.reconcileCache()
+                nct.warmUp()
+            }
+        }
         restorePreferencesAndCaches()
         connectivity.registerDefaultNetworkCallback(radioNetworkCallback)
         connectController()
@@ -716,16 +726,17 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         // has healthy headroom above realtime consumption, preventing decoder/ONNX CPU starvation post-handoff.
         val deckHealthy = AutoMixDeckBridge.isActiveDeckHealthyForBackgroundWork()
         val settled = posMs >= 12_000L || (durMs <= 45_000L && posMs >= 4_000L)
-        val inPrefetchWindow = deckHealthy && settled && remMs <= 45_000L &&
-            (mode == TransitionMode.OFF || sequentialAlbum || remMs > AutoMixPlanner.PREPARE_LEAD_MS)
-        if (nextTrack != null && tok != null && inPrefetchWindow && prefetchedToken != tok) {
+        val inUrlPrefetchWindow = deckHealthy && posMs >= 3_000L
+        val inHeadScanWindow = mode == TransitionMode.AUTOMIX && !sequentialAlbum &&
+            deckHealthy && settled && remMs <= 45_000L && remMs > AutoMixPlanner.PREPARE_LEAD_MS
+        if (nextTrack != null && tok != null && (inUrlPrefetchWindow && prefetchedToken != tok || inHeadScanWindow && headScannedToken != tok)) {
+            val needHeadScan = inHeadScanWindow && headScannedToken != tok
+            if (inUrlPrefetchWindow) prefetchedToken = tok
+            if (needHeadScan) headScannedToken = tok
             prefetchJob?.cancel()
-            prefetchedToken = tok
             prefetchJob = viewModelScope.launch {
                 val resolved = runCatching { losslessResolver.resolve(nextTrack, st.settings) }.getOrNull()
-                if (mode == TransitionMode.AUTOMIX && !sequentialAlbum &&
-                    prefetchedToken == tok && _ui.value.queueVersion == tok.queueVersion
-                ) {
+                if (needHeadScan && _ui.value.queueVersion == tok.queueVersion) {
                     resolved?.selected?.let { scanUpcomingHead(it, st.settings.onnxRhythmAnalysis) }
                 }
             }
@@ -1067,6 +1078,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     fun cancelMixState() {
         prefetchJob?.cancel()
         prefetchedToken = null
+        headScannedToken = null
         preparedEdit = null
         prepareRetryAt = 0L
         prepareJob?.cancel()
@@ -2295,6 +2307,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         playJob = viewModelScope.launch {
             if (!keepLyrics) {
                 launch {
+                    delay(180L)
                     runCatching {
                         lyricsEngine.fetchAll(track, _ui.value.settings, lyricsPins[track.id])
                     }.onSuccess { bundle ->
@@ -2366,6 +2379,27 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
                         mc.seekTo(seekToMsOnReady)
                     }
                     mc.play()
+                    if (stream.sourceId == AudioSourceId.NCT && stream.lossless && stream.bitDepth == null) {
+                        launch(kotlinx.coroutines.Dispatchers.IO) {
+                            val fmt = nct.probeFlacFormat(stream.url) ?: return@launch
+                            if (activePlaySeq == mySeq && _ui.value.currentTrack?.id == track.id) {
+                                _ui.update { st ->
+                                    val updated = st.activeAudio?.takeIf { it.url == stream.url }?.copy(
+                                        bitDepth = fmt.bitDepth,
+                                        sampleRate = fmt.sampleRate,
+                                        channels = fmt.channels
+                                    ) ?: return@update st
+                                    st.copy(
+                                        activeAudio = updated,
+                                        qualityBadge = updated.qualityBadge(),
+                                        availableSources = st.availableSources.map {
+                                            if (it.sourceId == AudioSourceId.NCT && it.url == stream.url) updated else it
+                                        }
+                                    )
+                                }
+                            }
+                        }
+                    }
                 }
                 .onFailure { e ->
                     if (activePlaySeq != mySeq) return@onFailure

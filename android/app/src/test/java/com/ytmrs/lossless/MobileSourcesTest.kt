@@ -113,8 +113,27 @@ class MobileSourcesTest {
         assertTrue(out.getBoolean("matched"))
 
         val proguard = File("proguard-rules.pro").readText()
+        assertTrue(proguard.contains("-keep class org.mozilla.javascript.* { *; }"))
         assertTrue(proguard.contains("-keep class org.mozilla.javascript.jdk18.** { *; }"))
         assertTrue(proguard.contains("-keep class org.mozilla.javascript.regexp.** { *; }"))
+    }
+
+    @Test fun nctScriptCacheReusesCompiledScriptAndIsolatesState() {
+        val source = """
+            myspoti.provide("audio-source", function(t) {
+                var count = Number(myspoti.storage.get("count") || 0) + 1;
+                myspoti.storage.set("count", count);
+                return { title: t.title, count: count };
+            });
+        """
+        val state = JSONObject()
+        val first = invokeNctScript(source, JSONObject().put("title", "one"), state) { "" }
+        assertEquals("one", first.getString("title"))
+        assertEquals(1, first.getInt("count"))
+        val second = invokeNctScript(source, JSONObject().put("title", "two"), state) { "" }
+        assertEquals("two", second.getString("title"))
+        assertEquals(2, second.getInt("count"))
+        assertEquals(2, state.getInt("count"))
     }
 
     @Test fun nctProviderResolvesMockCatalogWithoutNetwork() {

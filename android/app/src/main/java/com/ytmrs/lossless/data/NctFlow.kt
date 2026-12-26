@@ -16,12 +16,14 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
 import org.mozilla.javascript.BaseFunction
 import org.mozilla.javascript.Context as JsContext
+import org.mozilla.javascript.Script
 import org.mozilla.javascript.Scriptable
 import org.mozilla.javascript.ScriptableObject
 import java.io.File
 import java.security.KeyStore
 import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.Mac
@@ -75,6 +77,8 @@ class NctFlow(private val app: Context) {
     }
 
     private val cachedScript = File(app.codeCacheDir, "nct-provider/provider.js")
+    @Volatile private var cachedScriptText: String? = null
+    private var cachedState: JSONObject? = null
 
     // This cache contains code only. Never remove the account or the user's settings on upgrade.
     @Synchronized
@@ -84,18 +88,26 @@ class NctFlow(private val app: Context) {
             val entry = catalog.getJSONObject(it)
             entry.getString("id") == AudioSourceId.NCT.key && entry.getString("version") == "1.2.0"
         }
-        if (!supported || !validNctProvider(cachedScript.readBytes())) cachedScript.delete()
+        if (!supported || !validNctProvider(cachedScript.readBytes())) {
+            cachedScriptText = null
+            cachedScript.delete()
+        }
     }
 
     @Synchronized
     private fun script(): String {
+        cachedScriptText?.let { return it }
         val entries = catalog
         val item = (0 until entries.length()).map { entries.getJSONObject(it) }
             .single { it.getString("id") == AudioSourceId.NCT.key }
         check(item.getString("version") == "1.2.0")
         val file = cachedScript
         file.parentFile?.mkdirs()
-        if (file.isFile) file.readBytes().takeIf(::validNctProvider)?.let { return String(it, Charsets.UTF_8) }
+        if (file.isFile) file.readBytes().takeIf(::validNctProvider)?.let {
+            val loaded = String(it, Charsets.UTF_8)
+            cachedScriptText = loaded
+            return loaded
+        }
         val url = item.getJSONObject("files").getString("main.js")
             .replace("/main/", "/976d9c30530fccbe21903e5b73853710b728b5ac/")
         val bytes = client.newCall(Request.Builder().url(url).build()).execute().use {
@@ -104,7 +116,9 @@ class NctFlow(private val app: Context) {
         }
         check(validNctProvider(bytes))
         file.writeBytes(bytes)
-        return String(bytes, Charsets.UTF_8)
+        val loaded = String(bytes, Charsets.UTF_8)
+        cachedScriptText = loaded
+        return loaded
     }
 
     private fun request(args: JSONObject): String {
@@ -138,6 +152,24 @@ class NctFlow(private val app: Context) {
         return invokeNctScript(source, input, state, ::request)
     }
 
+    private fun loadStateLocked(): JSONObject {
+        cachedState?.let { return JSONObject(it.toString()) }
+        val restored = restore()
+        cachedState = JSONObject(restored.toString())
+        return restored
+    }
+
+    suspend fun warmUp() {
+        if (!connected) return
+        lock.withLock {
+            runInterruptible(Dispatchers.IO) {
+                val src = script()
+                precompileNctScript(src)
+                loadStateLocked()
+            }
+        }
+    }
+
     suspend fun loginWithError(account: String, password: String): String? = lock.withLock {
         runInterruptible(Dispatchers.IO) {
             try {
@@ -149,6 +181,7 @@ class NctFlow(private val app: Context) {
                         ?: "Không thể đăng nhập. Kiểm tra kết nối và tài khoản NCT."
                 }
                 save(state)
+                cachedState = JSONObject(state.toString())
                 null
             } catch (e: Exception) {
                 runCatching { android.util.Log.w("NctFlow", "login failed: ${e.javaClass.simpleName}: ${e.message}") }
@@ -159,28 +192,44 @@ class NctFlow(private val app: Context) {
 
     suspend fun login(account: String, password: String): Boolean = loginWithError(account, password) == null
 
-    suspend fun logout() = lock.withLock { runInterruptible(Dispatchers.IO) { session.delete() } }
+    suspend fun logout() = lock.withLock {
+        runInterruptible(Dispatchers.IO) {
+            cachedState = null
+            session.delete()
+        }
+    }
+
+    internal suspend fun probeFlacFormat(rawUrl: String): FlacFormat? = runInterruptible(Dispatchers.IO) {
+        val url = rawUrl.toHttpUrl()
+        if (!url.isHttps || !url.host.endsWith(".nct.vn")) return@runInterruptible null
+        runCatching {
+            val request = Request.Builder().url(url).header("Range", "bytes=0-41").build()
+            val call = client.newCall(nctMediaRequest(request))
+            call.timeout().timeout(800, TimeUnit.MILLISECONDS)
+            call.execute().use { response ->
+                if (response.isSuccessful) flacStreamInfo(response.peekBody(42).bytes()) else null
+            }
+        }.getOrNull()
+    }
 
     suspend fun resolve(track: TrackItem): ResolvedAudio? = lock.withLock {
         if (!connected) return@withLock null
         runInterruptible(Dispatchers.IO) {
-            val state = restore()
+            val state = loadStateLocked()
+            val beforeSession = state.optString("nctflow_session_v1")
+            val beforeDevice = state.optString("nctflow_device_v1")
             val stream = run(JSONObject().put("title", track.title).put("artist", track.artist)
                 .put("durationMs", track.effectiveDurationSec * 1000L).put("allowLossyFallback", true), state)
-            save(state)
+            cachedState = JSONObject(state.toString())
+            if (state.optString("nctflow_session_v1") != beforeSession ||
+                state.optString("nctflow_device_v1") != beforeDevice
+            ) {
+                save(state)
+            }
             val url = stream.optString("url").takeIf { it.isNotEmpty() }?.toHttpUrl() ?: return@runInterruptible null
             require(url.isHttps && url.host.endsWith(".nct.vn"))
             val flac = stream.optString("mimeType") == "audio/flac"
-            // The provider labels FLAC but does not supply bit depth. Only use STREAMINFO.
-            val format = if (!flac) null else runCatching {
-                val request = Request.Builder().url(url).header("Range", "bytes=0-41").build()
-                val call = client.newCall(nctMediaRequest(request))
-                call.timeout().timeout(800, TimeUnit.MILLISECONDS)
-                call.execute().use { response ->
-                    if (response.isSuccessful) flacStreamInfo(response.peekBody(42).bytes()) else null
-                }
-            }.getOrNull()
-            ResolvedAudio(bitDepth = format?.bitDepth, sampleRate = format?.sampleRate, channels = format?.channels,
+            ResolvedAudio(bitDepth = null, sampleRate = null, channels = null,
                 url = url.toString(), codec = if (flac) "FLAC" else "MP3", lossless = flac,
                 bitrateKbps = if (flac) null else if ("320" in stream.optString("source")) 320 else 128,
                 sourceLabel = "NCT Flow", sourceId = AudioSourceId.NCT, streamHost = url.host,
@@ -211,6 +260,39 @@ internal fun validNctProvider(bytes: ByteArray) = MessageDigest.getInstance("SHA
 
 private fun ByteArray.hex() = joinToString("") { "%02x".format(it) }
 
+private class CompiledNctScripts(
+    val source: String,
+    val bridge: Script,
+    val provider: Script,
+    val dispatch: Script
+)
+
+private val compiledNctCache = AtomicReference<CompiledNctScripts?>(null)
+private const val NCT_DISPATCH_EXPR = "JSON.stringify({result: dispatch(JSON.parse(payload)), state: values})"
+
+private fun getCompiledNctScripts(context: JsContext, source: String): CompiledNctScripts {
+    compiledNctCache.get()?.takeIf { it.source == source }?.let { return it }
+    val compiled = CompiledNctScripts(
+        source = source,
+        bridge = context.compileString(NCT_BRIDGE, "bridge", 1, null),
+        provider = context.compileString(source, "NCT", 1, null),
+        dispatch = context.compileString(NCT_DISPATCH_EXPR, "resolve", 1, null)
+    )
+    compiledNctCache.set(compiled)
+    return compiled
+}
+
+internal fun precompileNctScript(source: String) {
+    val context = JsContext.enter()
+    try {
+        context.optimizationLevel = -1
+        context.languageVersion = JsContext.VERSION_ES6
+        getCompiledNctScripts(context, source)
+    } finally {
+        JsContext.exit()
+    }
+}
+
 internal fun invokeNctScript(source: String, input: JSONObject, state: JSONObject, http: (JSONObject) -> String): JSONObject {
     val context = JsContext.enter()
     try {
@@ -237,10 +319,10 @@ internal fun invokeNctScript(source: String, input: JSONObject, state: JSONObjec
         ScriptableObject.putProperty(scope, "host", host)
         ScriptableObject.putProperty(scope, "payload", input.toString())
         ScriptableObject.putProperty(scope, "store", state.toString())
-        context.evaluateString(scope, NCT_BRIDGE, "bridge", 1, null)
-        context.evaluateString(scope, source, "NCT", 1, null)
-        val output = JSONObject(JsContext.toString(context.evaluateString(scope,
-            "JSON.stringify({result: dispatch(JSON.parse(payload)), state: values})", "resolve", 1, null)))
+        val scripts = getCompiledNctScripts(context, source)
+        scripts.bridge.exec(context, scope)
+        scripts.provider.exec(context, scope)
+        val output = JSONObject(JsContext.toString(scripts.dispatch.exec(context, scope)))
         val values = output.getJSONObject("state")
         for (key in values.keys()) state.put(key, values.get(key))
         return output.optJSONObject("result") ?: JSONObject()

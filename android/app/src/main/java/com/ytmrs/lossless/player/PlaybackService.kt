@@ -914,7 +914,7 @@ class PlaybackService : MediaSessionService() {
         )
 
         fun buildLoadControl() = DefaultLoadControl.Builder()
-            .setBufferDurationsMs(15_000, 45_000, 750, 1_500)
+            .setBufferDurationsMs(15_000, 45_000, 250, 750)
             .build()
 
         val deckA = ExoPlayer.Builder(

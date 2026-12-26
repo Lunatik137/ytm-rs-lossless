@@ -2,14 +2,14 @@
 -keep class com.ytmrs.lossless.data.** { *; }
 
 # The NCT host runs Rhino in interpreter mode, with Java access disabled.
-# Preserve the standard JS builtins, RegExp engine, and JDK18 VMBridge Rhino loads by reflection.
--keep class org.mozilla.javascript.Native** { *; }
--keep class org.mozilla.javascript.typedarrays.** { *; }
--keep class org.mozilla.javascript.regexp.** { *; }
+# Preserve the interpreter, AST/parser, builtins, RegExp engine, JSON, and JDK18 VMBridge.
+-keep class org.mozilla.javascript.* { *; }
+-keep class org.mozilla.javascript.ast.** { *; }
 -keep class org.mozilla.javascript.jdk18.** { *; }
 -keep class org.mozilla.javascript.json.** { *; }
--keep class org.mozilla.javascript.VMBridge { *; }
--keep class org.mozilla.javascript.ScriptRuntime { *; }
+-keep class org.mozilla.javascript.regexp.** { *; }
+-keep class org.mozilla.javascript.typedarrays.** { *; }
+-keep class org.mozilla.javascript.v8dtoa.** { *; }
 -dontwarn java.beans.BeanDescriptor
 -dontwarn java.beans.BeanInfo
 -dontwarn java.beans.IntrospectionException
