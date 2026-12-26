@@ -18,7 +18,9 @@ final class LyricsEngine {
 
         let songDurMs = Int64(track.effectiveDurationSec) * 1000
         if track.requiresExactYouTubeVideo, let videoID = track.youtubeVideoID {
-            let cap = await withTimeout(6.0) { await self.ytm.videoCaptions(for: videoID, songDurMs: songDurMs) } ?? ([], false)
+            let cap: (lines: [LyricLine], isManual: Bool) = await withTimeout(6.0) {
+                await self.ytm.videoCaptions(for: videoID, songDurMs: songDurMs)
+            } ?? (lines: [], isManual: false)
             if cap.lines.contains(where: { !$0.instrumental }) {
                 let plain = cap.lines.filter { !$0.instrumental }.map(\.text).joined(separator: "\n")
                 let src = cap.isManual ? "YouTube Captions Manual" : "YouTube Captions"
