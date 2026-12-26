@@ -193,18 +193,19 @@ private struct PodcastQueueRow<Label: View, Options: View>: View {
 
     var body: some View {
         HStack(spacing: 0) {
-            Button(action: onPlay) {
-                label()
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
+            label()
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    if !dragging { onPlay() }
+                }
+                .simultaneousGesture(reorder.gesture(active: $dragging, holdDuration: 0.35))
             options()
             Image(systemName: "line.3.horizontal")
                 .foregroundStyle(.secondary)
                 .frame(width: 38, height: 44)
                 .contentShape(Rectangle())
-                .gesture(reorder.gesture(active: $dragging))
+                .gesture(reorder.gesture(active: $dragging, holdDuration: 0.15))
                 .accessibilityHidden(true)
         }
         .onChange(of: dragging) { if !$0 { reorder.cancel() } }

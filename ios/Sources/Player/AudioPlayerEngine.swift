@@ -16,7 +16,7 @@ final class AudioPlayerEngine {
     private weak var podcastRemote: PodcastRemoteSession?
     private var podcastID: String?
     private var lifecycle = Set<AnyCancellable>()
-    private var inBackground = UIApplication.shared.applicationState == .background
+    private var inBackground = UIApplication.shared.applicationState != .active
     private var nowPlayingInfo: [String: Any]? {
         didSet {
             if inBackground { MPNowPlayingInfoCenter.default().nowPlayingInfo = nowPlayingInfo }
@@ -25,11 +25,12 @@ final class AudioPlayerEngine {
 
     private func observeNowPlayingVisibility() {
         let center = NotificationCenter.default
-        for event in [UIApplication.didEnterBackgroundNotification, UIApplication.willEnterForegroundNotification,
-                      UIApplication.didBecomeActiveNotification] {
+        for event in [UIApplication.willResignActiveNotification, UIApplication.didEnterBackgroundNotification,
+                      UIApplication.willEnterForegroundNotification, UIApplication.didBecomeActiveNotification] {
             center.publisher(for: event).sink { [weak self] _ in
                 guard let self else { return }
                 self.inBackground = event == UIApplication.didEnterBackgroundNotification
+                    || event == UIApplication.willResignActiveNotification
                 if self.inBackground, let timing = self.lastNowPlayingTiming {
                     self.nowPlayingInfo?[MPNowPlayingInfoPropertyElapsedPlaybackTime] =
                         timing.projectedPosition(at: ProcessInfo.processInfo.systemUptime)
@@ -47,13 +48,15 @@ final class AudioPlayerEngine {
         podcastRemote = remote
         podcastID = episode.id
         lastNowPlayingTiming = nil
+        let showTitle = episode.show?.title ?? "Podcast"
         nowPlayingInfo = [
             MPMediaItemPropertyTitle: episode.title,
-            MPMediaItemPropertyArtist: episode.show?.title ?? "Podcast",
+            MPMediaItemPropertyArtist: showTitle,
+            MPMediaItemPropertyAlbumTitle: showTitle,
             MPMediaItemPropertyPlaybackDuration: Double(episode.durationMs) / 1_000,
             MPNowPlayingInfoPropertyPlaybackRate: 0
         ]
-        let urls = ArtworkURL.candidates(primary: episode.artwork, fallback: episode.show?.artwork)
+        let urls = ArtworkURL.candidates(primary: episode.show?.artwork ?? episode.artwork, fallback: episode.artwork)
         artworkTask = Task { [weak self] in
             guard let image = await ArtworkLoader.shared.image(from: urls, maximumPixels: 720),
                   !Task.isCancelled, let self, self.podcastID == episode.id else { return }
@@ -75,6 +78,11 @@ final class AudioPlayerEngine {
     func updatePodcastTime(_ episode: SpotifyPodcastEpisode, position: Double, duration: Double, rate: Float) {
         guard podcastID == episode.id, duration > 0 else { return }
         publishTiming(posSec: position, durSec: duration, rate: rate, force: false)
+        if inBackground, let info = nowPlayingInfo,
+           info[MPMediaItemPropertyArtwork] != nil,
+           MPNowPlayingInfoCenter.default().nowPlayingInfo?[MPMediaItemPropertyArtwork] == nil {
+            MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+        }
     }
 
     private let deckA = AVPlayer()

@@ -107,7 +107,7 @@ struct SpotifyPodcastEpisodeScreen: View {
                 store.playlistEditorTarget = .episode(episode)
             }
             SpotifyShareButton(url: episode.url, title: episode.title) {
-                Image(systemName: "square.and.arrow.up")
+                AnimatedShareOutSquareIcon(size: 20, lineWidth: 1.9)
                     .frame(width: 44, height: 44)
                     .playerGlass(cornerRadius: 14, interactive: true)
             }

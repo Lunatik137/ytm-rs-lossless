@@ -90,7 +90,7 @@ struct TranscriptAlignment: Codable {
         return result
     }
 
-    // Seed with matching word pairs, then allow a missing, inserted or substituted word.
+    // Seed with matching word pairs, then align with bounded insertions, deletions, or substitutions.
     static func match(_ cues: [PodcastPreviewCue], sample: [PodcastPreviewCue], start: Double) -> Double? {
         let heard = Array(words(sample).prefix(48))
         guard heard.count >= 6, Set(heard.map { $0.0 }).count >= 4 else { return nil }
@@ -105,30 +105,63 @@ struct TranscriptAlignment: Codable {
             guard let indices = pairs[full[i-1].0 + " " + full[i].0] else { continue }
             for j in indices { votes[i-j, default: 0] += 1 }
         }
+        let seeds = votes.filter { $0.value >= max(2, heard.count / 6) }
+        guard !seeds.isEmpty, seeds.count <= 256 else { return nil }
+        let band = 3
+        let width = band * 2 + 1
+        let minMatches = max(6, (heard.count * 7 + 9) / 10)
         var scores: [(Int, Double, Int)] = []
-        let seeds = votes.filter { $0.value >= max(2, heard.count / 5) }
-        guard seeds.count <= 256 else { return nil }
         for base in seeds.keys {
-            for split in 0...heard.count {
-                for delta in [-1, 0, 1] where delta != 0 || split == 0 {
-                    var shifts: [Double] = []
-                    for j in heard.indices {
-                        let i = base + j + (j >= split ? delta : 0)
-                        if delta == -1 && j == split { continue }
-                        if full.indices.contains(i), full[i].0 == heard[j].0 {
-                            shifts.append(full[i].1 - heard[j].1 - start)
-                        }
+            let n = heard.count
+            var dp = Array(repeating: Array(repeating: 0, count: width), count: n)
+            var choice = Array(repeating: Array(repeating: Int8(0), count: width), count: n)
+            for j in 0..<n {
+                for k in 0..<width {
+                    let i = base + j + (k - band)
+                    let matched = full.indices.contains(i) && full[i].0 == heard[j].0
+                    var bestVal = (j > 0 ? dp[j - 1][k] : 0) + (matched ? 1 : 0)
+                    var bestOp: Int8 = matched ? 1 : 0
+                    if j > 0, k + 1 < width, dp[j - 1][k + 1] > bestVal {
+                        bestVal = dp[j - 1][k + 1]
+                        bestOp = 2
                     }
-                    guard shifts.count >= 6, shifts.count * 5 >= heard.count * 4 else { continue }
-                    shifts.sort()
-                    let median = shifts[shifts.count / 2]
-                    guard median.isFinite, shifts.filter({ abs($0 - median) <= 1.5 }).count * 4 >= shifts.count * 3 else { continue }
-                    scores.append((shifts.count, median, base))
+                    if k > 0, dp[j][k - 1] > bestVal {
+                        bestVal = dp[j][k - 1]
+                        bestOp = 3
+                    }
+                    dp[j][k] = bestVal
+                    choice[j][k] = bestOp
                 }
             }
+            let bestCount = dp[n - 1][width - 1]
+            guard bestCount >= minMatches else { continue }
+            var shifts: [Double] = []
+            shifts.reserveCapacity(bestCount)
+            var j = n - 1, k = width - 1
+            while j >= 0 && k >= 0 {
+                let op = choice[j][k]
+                if op == 1 {
+                    let i = base + j + (k - band)
+                    shifts.append(full[i].1 - heard[j].1 - start)
+                    j -= 1
+                } else if op == 2 {
+                    j -= 1
+                    k += 1
+                } else if op == 3 {
+                    k -= 1
+                } else {
+                    j -= 1
+                }
+            }
+            guard shifts.count >= minMatches else { continue }
+            shifts.sort()
+            let median = shifts[shifts.count / 2]
+            guard median.isFinite,
+                  shifts.filter({ abs($0 - median) <= 1.8 }).count * 4 >= shifts.count * 3 else { continue }
+            scores.append((shifts.count, median, base))
         }
         guard let best = scores.max(by: { $0.0 < $1.0 }),
-              !scores.contains(where: { $0.0 >= best.0 - 1 && (abs($0.1 - best.1) > 2 || abs($0.2 - best.2) > 2) }) else { return nil }
+              !scores.contains(where: { $0.0 >= best.0 - 1 && (abs($0.1 - best.1) > 2 || abs($0.2 - best.2) > 4) }) else { return nil }
         return abs(best.1) < 0.3 ? 0 : best.1
     }
 

@@ -56,6 +56,14 @@ struct PodcastPlaybackQueue {
         }
     }
 
+    mutating func enqueue(_ episode: SpotifyPodcastEpisode) {
+        if let existing = upcoming.firstIndex(where: { $0.id == episode.id }) {
+            upcoming.remove(at: existing)
+        }
+        excluded.insert(episode.id)
+        upcoming.append(episode)
+    }
+
     mutating func move(from source: Int, to destination: Int) {
         guard source != destination, upcoming.indices.contains(source), upcoming.indices.contains(destination) else { return }
         let episode = upcoming.remove(at: source)

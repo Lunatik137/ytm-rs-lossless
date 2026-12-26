@@ -559,10 +559,8 @@ struct SearchScreen: View {
                                 } else {
                                     filteredMusic(results)
                                 }
-                            } else if store.searchQuery.isEmpty {
+                            } else if store.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                                 searchHint("Nhập từ khóa để tìm kiếm")
-                            } else if !store.searchSubmitted && store.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).count < 2 {
-                                searchHint("Nhập thêm ký tự hoặc bấm Tìm trên bàn phím.")
                             }
                         } else if let results = store.searchResults ?? (isYouTube ? nil : store.suggest.catalog) {
                             submittedResults(results)
@@ -1332,8 +1330,8 @@ struct QueueRowReorder {
     let finish: (CGFloat) -> Void
     let cancel: () -> Void
 
-    func gesture(active: GestureState<Bool>) -> some Gesture {
-        LongPressGesture(minimumDuration: 0.45, maximumDistance: 10)
+    func gesture(active: GestureState<Bool>, holdDuration: Double = 0.35) -> some Gesture {
+        LongPressGesture(minimumDuration: holdDuration, maximumDistance: 10)
             .sequenced(before: DragGesture(minimumDistance: 0, coordinateSpace: .global))
             .updating(active) { value, active, _ in
                 switch value {
@@ -1343,7 +1341,9 @@ struct QueueRowReorder {
             }
             .onChanged { value in
                 switch value {
-                case .first(true): update(0)
+                case .first(true):
+                    UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                    update(0)
                 case .second(true, let drag): update(drag?.translation.height ?? 0)
                 default: break
                 }
@@ -1391,7 +1391,7 @@ struct TrackRowView: View {
                         .frame(width: 36, height: 44)
                         .contentShape(Rectangle())
                         .accessibilityLabel("Kéo để đổi vị trí")
-                        .gesture(queueGesture(queueReorder))
+                        .gesture(queueReorder.gesture(active: $reorderActive, holdDuration: 0.15))
                 }
                 Button(action: onInfo) {
                     VerticalMoreIcon()
@@ -1461,9 +1461,12 @@ struct TrackRowView: View {
 
     @ViewBuilder
     private func playbackGestures<Content: View>(_ content: Content) -> some View {
-        if queueReorder != nil {
-            Button(action: onTap) { content }
-                .buttonStyle(.plain)
+        if let queueReorder {
+            content
+                .onTapGesture {
+                    if !reorderActive { onTap() }
+                }
+                .simultaneousGesture(queueReorder.gesture(active: $reorderActive, holdDuration: 0.35))
         } else {
             content.gesture(
                 LongPressGesture(minimumDuration: 0.5, maximumDistance: 10)
@@ -1476,10 +1479,6 @@ struct TrackRowView: View {
                     }
             )
         }
-    }
-
-    private func queueGesture(_ reorder: QueueRowReorder) -> some Gesture {
-        reorder.gesture(active: $reorderActive)
     }
 }
 
@@ -1543,7 +1542,7 @@ private struct SpotifyPodcastSearchResults: View {
         let primary = (store.searchResults ?? store.suggest.catalog)?.podcasts ?? SpotifyPodcastMatches()
         let waiting = !store.usingLocalSearch && (store.loadingSearch || store.loadingSuggestions)
         let missing = scope == .shows ? primary.shows.isEmpty : primary.episodes.isEmpty
-        let ready = store.searchSubmitted || query.count >= 2
+        let ready = store.searchSubmitted || !query.isEmpty
         let needsLookup = visible && !waiting && ready && !query.isEmpty && scope != .all && missing && !store.usingLocalSearch
         let request = needsLookup ? Request(query: query, scope: scope, session: podcasts.sessionID, retry: retry) : nil
         let matches = needsLookup && completed == request ? fallback : primary

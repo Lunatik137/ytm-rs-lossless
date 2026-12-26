@@ -37,7 +37,7 @@ final class PublisherTranscript: NSObject, XMLParserDelegate, URLSessionTaskDele
         text.lowercased().filter { $0.isLetter || $0.isNumber }
     }
 
-    private static func publicURL(_ url: URL) -> Bool {
+    static func publicURL(_ url: URL) -> Bool {
         guard url.scheme == "https", url.user == nil, url.password == nil,
               url.port == nil || url.port == 443, let host = url.host?.lowercased(),
               host.contains("."), !host.hasSuffix(".local"), !host.contains(":"),

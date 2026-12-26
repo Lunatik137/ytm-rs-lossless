@@ -36,7 +36,7 @@ struct NowPlayingView: View {
                     VStack(spacing: 0) {
                         headerBar
                             .contentShape(Rectangle())
-                            .simultaneousGesture(surfaceSwipe())
+                            .simultaneousGesture(surfaceSwipe(alwaysAllowDismiss: true))
 
                         if let error = store.playbackError {
                             ErrorBannerView(message: error, onRetry: store.togglePlayPause)
@@ -176,17 +176,19 @@ struct NowPlayingView: View {
         }
     }
 
-    private func surfaceSwipe(artworkPageWidth: CGFloat? = nil) -> some Gesture {
+    private func surfaceSwipe(artworkPageWidth: CGFloat? = nil, alwaysAllowDismiss: Bool = false) -> some Gesture {
         let fromArtwork = artworkPageWidth != nil
-        return DragGesture(minimumDistance: 10, coordinateSpace: .named("playerPresentation"))
+        return DragGesture(minimumDistance: 6, coordinateSpace: .named("playerPresentation"))
             .updating($surfaceSwipeActive) { _, active, _ in active = true }
             .onChanged { swipe in
-                let drag = swipe.translation
                 if surfaceSwipeMode == nil {
+                    if !fromArtwork && !alwaysAllowDismiss && pageMotion.scrubberFrame.contains(swipe.startLocation) { return }
+                    let drag = swipe.translation
                     surfaceSwipeMode = PlayerSurfaceSwipe(
-                        translation: drag, allowsPaging: fromArtwork, allowsDismissal: !fromArtwork || playerScrollAtTop
+                        translation: drag, allowsPaging: fromArtwork, allowsDismissal: alwaysAllowDismiss || playerScrollAtTop
                     )
                 }
+                let drag = swipe.translation
                 if surfaceSwipeMode == .page, let artworkPageWidth {
                     updatePageSwipe(drag.width, width: artworkPageWidth)
                 } else if surfaceSwipeMode == .dismiss {
@@ -464,7 +466,10 @@ struct NowPlayingView: View {
                 }
             }
             .padding(.bottom, 16)
+            .background(DisableScrollBounce())
         }
+        .scrollDisabled(surfaceSwipeMode == .dismiss)
+        .simultaneousGesture(surfaceSwipe())
         .coordinateSpace(name: "playerScroll")
         .onPreferenceChange(PlayerScrollTopKey.self) { playerScrollAtTop = $0 }
     }

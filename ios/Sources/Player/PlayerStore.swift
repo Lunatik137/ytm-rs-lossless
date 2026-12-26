@@ -296,7 +296,7 @@ final class PlayerStore: ObservableObject {
         self.spotifyPodcasts = SpotifyPodcastStore(engine: spotifyEngine, youtube: ytm)
         self.downloadManager = DownloadManager()
         self.resolver = LosslessResolver(ytm: ytm, downloads: downloadManager)
-        self.lyricsEngine = LyricsEngine(session: sess, ytm: ytm)
+        self.lyricsEngine = LyricsEngine(session: sess, ytm: ytm, spotify: spotifyEngine)
 
         restorePreferencesAndCaches()
         restorePlaybackSession()
@@ -1660,7 +1660,7 @@ final class PlayerStore: ObservableObject {
             }
             suggest.suggestions = Array(terms.prefix(5))
         }
-        loadingSuggestions = mode == .SPOTIFY ? trimmed.count >= 2 : !trimmed.isEmpty
+        loadingSuggestions = !trimmed.isEmpty
         guard loadingSuggestions else { return }
 
         suggestTask = Task {

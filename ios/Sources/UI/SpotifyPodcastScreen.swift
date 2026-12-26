@@ -115,9 +115,9 @@ struct SpotifyPodcastScreen: View {
             defer { if podcasts.previewID == nil && automaticFocus == focus { podcasts.prepareFocusedSpeech(nil) } }
             do { try await Task.sleep(until: playbackDeadline, clock: .continuous) } catch { return }
             guard !Task.isCancelled, automaticFocus == focus, podcasts.previewID == nil else { return }
-            // Even muted embeds can interrupt WebKit's main audio session.
+            // Even muted embeds or AVPlayer video previews can interrupt WebKit's main audio session.
             if store.hasPodcastPlayer || store.isPlaying {
-                podcasts.startSilentPreview(episode)
+                podcasts.startSilentPreview(episode, allowVideo: false)
                 return
             }
             podcasts.startPreview(episode, muted: episode.needsEmbeddedPreview,

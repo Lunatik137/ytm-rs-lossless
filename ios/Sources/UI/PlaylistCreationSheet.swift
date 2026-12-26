@@ -170,6 +170,78 @@ struct PlaylistActionRow: View {
     }
 }
 
+/// Animated outline icon matching Lordicon 751-arrow-out-square.
+struct AnimatedShareOutSquareIcon: View {
+    var size: CGFloat = 20
+    var lineWidth: CGFloat = 1.85
+    var animated: Bool = true
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: !animated || reduceMotion)) { timeline in
+            let cycle = timeline.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 2.4)
+            let progress: CGFloat = {
+                guard animated && !reduceMotion else { return 0 }
+                if cycle < 0.42 {
+                    let t = cycle / 0.42
+                    return CGFloat(sin(t * .pi * 0.5))
+                } else if cycle < 0.84 {
+                    let t = (cycle - 0.42) / 0.42
+                    return CGFloat(cos(t * .pi * 0.5))
+                }
+                return 0
+            }()
+            let shift = size * 0.11 * progress
+
+            ZStack {
+                // Rounded square with open top-right corner
+                Path { p in
+                    let inset = lineWidth * 0.5
+                    let l = inset
+                    let r = size - inset
+                    let t = inset + size * 0.10
+                    let b = size - inset
+                    let rad = size * 0.20
+                    let topGap = l + (r - l) * 0.54
+                    let rightGap = t + (b - t) * 0.46
+
+                    p.move(to: CGPoint(x: topGap, y: t))
+                    p.addLine(to: CGPoint(x: l + rad, y: t))
+                    p.addArc(center: CGPoint(x: l + rad, y: t + rad), radius: rad,
+                             startAngle: .degrees(270), endAngle: .degrees(180), clockwise: true)
+                    p.addLine(to: CGPoint(x: l, y: b - rad))
+                    p.addArc(center: CGPoint(x: l + rad, y: b - rad), radius: rad,
+                             startAngle: .degrees(180), endAngle: .degrees(90), clockwise: true)
+                    p.addLine(to: CGPoint(x: r - rad, y: b))
+                    p.addArc(center: CGPoint(x: r - rad, y: b - rad), radius: rad,
+                             startAngle: .degrees(90), endAngle: .degrees(0), clockwise: true)
+                    p.addLine(to: CGPoint(x: r, y: rightGap))
+                }
+                .stroke(style: StrokeStyle(lineWidth: lineWidth, lineCap: .round, lineJoin: .round))
+
+                // Diagonal arrow pointing out to the top-right
+                Path { p in
+                    let tipX = size - lineWidth * 0.7
+                    let tipY = lineWidth * 0.7
+                    let tailX = size * 0.44
+                    let tailY = size * 0.56
+                    let head = size * 0.28
+
+                    p.move(to: CGPoint(x: tailX, y: tailY))
+                    p.addLine(to: CGPoint(x: tipX, y: tipY))
+                    p.move(to: CGPoint(x: tipX - head, y: tipY))
+                    p.addLine(to: CGPoint(x: tipX, y: tipY))
+                    p.addLine(to: CGPoint(x: tipX, y: tipY + head))
+                }
+                .stroke(style: StrokeStyle(lineWidth: lineWidth, lineCap: .round, lineJoin: .round))
+                .offset(x: shift, y: -shift)
+            }
+            .frame(width: size, height: size)
+        }
+        .accessibilityHidden(true)
+    }
+}
+
 struct PlaylistActionLabel: View {
     let title: String
     var subtitle: String? = nil
@@ -180,7 +252,9 @@ struct PlaylistActionLabel: View {
     var body: some View {
         HStack(spacing: 16) {
             Group {
-                if animated && !reduceMotion {
+                if icon == "square.and.arrow.up" {
+                    AnimatedShareOutSquareIcon(size: 20, lineWidth: 1.85, animated: animated)
+                } else if animated && !reduceMotion {
                     TimelineView(.animation(minimumInterval: 0.05)) { timeline in
                         let phase = timeline.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 3)
                         Image(systemName: icon).offset(y: -2 * max(0, sin(phase * .pi * 2)))

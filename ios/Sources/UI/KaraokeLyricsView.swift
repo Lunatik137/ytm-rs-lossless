@@ -130,6 +130,7 @@ struct KaraokeLyricsView: View {
                 plainLyrics(lyrics, settings: settings)
             } else {
                 let activeIdx = transcript.map { $0.activeIndex ?? -1 } ?? (lyrics.activeLineIndex(at: effectivePosMs) ?? -1)
+                let focusIdx = activeIdx >= 0 ? activeIdx : (lyrics.activeLineIndex(at: effectivePosMs) ?? 0)
                 let scrollAnchor = compact ? UnitPoint(x: 0.5, y: 0.12) : .center
                 ScrollViewReader { proxy in
                     ZStack(alignment: .bottom) {
@@ -142,6 +143,7 @@ struct KaraokeLyricsView: View {
                                         line: line,
                                         idx: idx,
                                         activeIdx: activeIdx,
+                                        focusIdx: focusIdx,
                                         effectivePosMs: effectivePosMs,
                                         isWordSynced: transcript == nil ? lyrics.isWordSynced : !line.words.isEmpty,
                                         settings: settings
@@ -289,13 +291,14 @@ struct KaraokeLyricsView: View {
         line: LyricLine,
         idx: Int,
         activeIdx: Int,
+        focusIdx: Int,
         effectivePosMs: Int64,
         isWordSynced: Bool,
         settings: AppSettings
     ) -> some View {
         let isActive = idx == activeIdx
         let isJustPast = activeIdx > idx && (effectivePosMs - line.endMs) >= 0 && (effectivePosMs - line.endMs) <= 500
-        let dist = activeIdx >= 0 ? abs(idx - activeIdx) : 0
+        let dist = abs(idx - focusIdx)
 
         if line.instrumental {
             if isActive {
@@ -317,9 +320,9 @@ struct KaraokeLyricsView: View {
             let lineOpacity: Double = {
                 if isActive { return 1.0 }
                 if isJustPast { return 0.65 }
-                if !settings.lyricsDimDistant || activeIdx < 0 { return 0.78 }
+                if !settings.lyricsDimDistant { return 0.78 }
                 switch dist {
-                case 0: return 1.0
+                case 0: return 0.78
                 case 1: return 0.72
                 case 2: return 0.56
                 case 3: return 0.42
@@ -328,7 +331,7 @@ struct KaraokeLyricsView: View {
                 }
             }()
             let blurRadius: CGFloat = {
-                if isActive || isJustPast || !settings.lyricsBlurDistant || activeIdx < 0 || dist <= 1 { return 0 }
+                if isActive || isJustPast || !settings.lyricsBlurDistant || dist <= 1 { return 0 }
                 return min(CGFloat(dist - 1) * 0.9, 3.2)
             }()
             let alignment: Alignment = settings.lyricsCentered ? .center : .leading
@@ -347,7 +350,7 @@ struct KaraokeLyricsView: View {
                 } else {
                     InactiveKaraokeWordsView(
                         line: line,
-                        mainAlpha: activeIdx > idx ? 0.52 : 0.65,
+                        mainAlpha: focusIdx > idx ? 0.52 : 0.65,
                         settings: settings
                     )
                 }
@@ -370,7 +373,7 @@ struct KaraokeLyricsView: View {
             .scaleEffect(isActive ? 1.0 : 0.91, anchor: settings.lyricsCentered ? .center : .leading)
             .opacity(lineOpacity)
             .blur(radius: blurRadius)
-            .animation(reduceMotion || adjustingOffset ? nil : .interpolatingSpring(stiffness: 190, damping: 24), value: activeIdx)
+            .animation(reduceMotion || adjustingOffset ? nil : .interpolatingSpring(stiffness: 190, damping: 24), value: focusIdx)
         }
     }
 

@@ -243,6 +243,11 @@ final class SpotifyPodcastTests: XCTestCase {
         let clip = PodcastPreviewCue(start: 0, end: 8, text: "hôm nay chúng mình cùng đi học nhé")
         XCTAssertEqual(TranscriptAlignment.match([vi], sample: [clip], start: 32), -2)
         XCTAssertNil(TranscriptAlignment.match([vi], sample: [heard], start: 30))
+        let daiOriginal = PodcastPreviewCue(start: 20, end: 29,
+                                            text: "Our reporter Madison Cavalcari was glued to the board at her local store")
+        let daiHeard = PodcastPreviewCue(start: 0, end: 9,
+                                         text: "Our reporter Madison Cavalcanti was like glued to the board at her local store")
+        XCTAssertEqual(TranscriptAlignment.match([daiOriginal], sample: [daiHeard], start: 65) ?? 0, -45, accuracy: 0.6)
     }
 
     func testConfirmedAdGapFreezesOnlyTheAffectedInterval() {
