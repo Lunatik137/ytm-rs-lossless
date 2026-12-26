@@ -1,6 +1,7 @@
 package com.ytmrs.lossless
 
 import com.ytmrs.lossless.data.*
+import com.ytmrs.lossless.player.AppUiState
 import com.ytmrs.lossless.player.PlayerViewModel
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -19,6 +20,21 @@ import java.io.File
 import java.nio.file.Files
 
 class CoreLogicTest {
+    @Test
+    fun mediaTapOpensCurrentPlayerWithoutChangingQueueOrNavigation() {
+        val empty = AppUiState(tab = MainTab.SEARCH)
+        assertSame(empty, empty.fromMediaSession())
+        val items = listOf(TrackItem(id = "previous"), TrackItem(id = "current"))
+        for (playing in listOf(false, true)) {
+            val state = empty.copy(queue = items, queueIndex = 1, positionMs = 87000L,
+                isPlaying = playing, sourceSheetOpen = true, detailTrack = items.first())
+            val opened = state.fromMediaSession()
+            assertEquals(state.copy(nowPlayingOpen = true, sourceSheetOpen = false, detailTrack = null), opened)
+            assertEquals(opened, opened.fromMediaSession())
+            assertEquals(MainTab.SEARCH, opened.copy(nowPlayingOpen = false).tab)
+        }
+    }
+
     @Test
     fun lateSeekKeepsFullOverlapOrShortensOnlyTheMissedTransition() {
         val planner = com.ytmrs.lossless.player.AutoMixPlanner

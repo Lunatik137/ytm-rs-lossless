@@ -1144,6 +1144,11 @@ mod tests {
     #[test]
     fn upgrade_identity_and_version_stay_consistent() {
         assert_eq!(APP_VERSION, env!("CARGO_PKG_VERSION"));
+        for vi in [true, false] {
+            let strings = Strings { vi };
+            assert!(strings.title().contains(APP_VERSION));
+            assert!(strings.heading().contains(APP_VERSION));
+        }
         assert_eq!(UNINSTALL_KEY, r"Software\Microsoft\Windows\CurrentVersion\Uninstall\ytm-rs-exp");
         assert_eq!(PROTOCOL_KEY, r"Software\Classes\ytm-rs");
         assert!(default_install_dir().ends_with("ytm-rs-exp"));

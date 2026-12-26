@@ -358,11 +358,15 @@ impl ExtManager {
 
     pub async fn add_store_repo(&self, raw_url: &str) -> anyhow::Result<usize> {
         let source = store::parse_repo_input(raw_url)?;
-        let entries = store::fetch_repo_catalog(&self.http, &source).await?;
+        let mut entries = store::fetch_repo_catalog(&self.http, &source).await?;
         let canonical = source.canonical_url();
-        let count = entries.len();
         let kind = source.kind();
         let is_builtin = store::is_builtin_repo(&canonical);
+        if is_builtin {
+            // The upstream store no longer lists every supported extension.
+            store::include_missing_builtins(&mut entries);
+        }
+        let count = entries.len();
         let label = if is_builtin {
             "Built-in Lossless Store".to_owned()
         } else {

@@ -195,6 +195,11 @@ data class AppUiState(
     val currentTrack: TrackItem?
         get() = queue.getOrNull(queueIndex)
 
+    // Keep the navigation stack below the player, even when playback is paused.
+    internal fun fromMediaSession(): AppUiState =
+        if (currentTrack == null) this
+        else copy(nowPlayingOpen = true, sourceSheetOpen = false, detailTrack = null)
+
     val isMixing: Boolean
         get() = mixState == MixLifecycleState.MIXING && mixProgress != null
 
@@ -1359,6 +1364,10 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
 
     fun onSettingsQueryChanged(q: String) {
         _ui.update { it.copy(settingsQuery = q, settingsSection = null) }
+    }
+
+    fun openFromMediaSession() {
+        _ui.update { it.fromMediaSession() }
     }
 
     fun setNowPlayingOpen(open: Boolean) {

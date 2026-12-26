@@ -1,5 +1,6 @@
 package com.ytmrs.lossless.player
 
+import android.app.PendingIntent
 import android.content.Intent
 import android.media.audiofx.BassBoost
 import android.media.audiofx.Equalizer
@@ -23,6 +24,7 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.session.MediaSession
 import androidx.media3.session.MediaSessionService
+import com.ytmrs.lossless.MainActivity
 import com.ytmrs.lossless.data.AppSettings
 import com.ytmrs.lossless.data.TransitionMode
 import com.ytmrs.lossless.data.YtmEngine
@@ -974,7 +976,15 @@ class PlaybackService : MediaSessionService() {
                 return super.onMediaButtonEvent(session, controllerInfo, intent)
             }
         }
+        val openPlayer = PendingIntent.getActivity(
+            this, 0,
+            Intent(this, MainActivity::class.java)
+                .setAction(MainActivity.ACTION_NOW_PLAYING)
+                .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
         val session = MediaSession.Builder(this, AutoMixDeckBridge.sessionPlayer(deckA))
+            .setSessionActivity(openPlayer)
             .setCallback(callback)
             .build()
         mediaSession = session

@@ -121,13 +121,10 @@ pub fn parse_spotify_link(raw: &str) -> Option<Page> {
 }
 
 fn thumbs_for(art: &Option<String>) -> Vec<Thumb> {
-    art.iter()
-        .map(|u| Thumb {
-            url: u.clone(),
-            width: 300,
-            height: 300,
-        })
-        .collect()
+    let Some(u) = art.as_deref() else {
+        return Vec::new();
+    };
+    crate::spotify::spotify_thumbs(u)
 }
 
 pub fn render_home(app: &mut App, ui: &mut Ui) {
