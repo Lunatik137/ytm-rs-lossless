@@ -75,7 +75,7 @@ private fun NctAccount(vm: PlayerViewModel) {
     if (show) {
         var account by remember { mutableStateOf("") }
         var password by remember { mutableStateOf("") }
-        var failed by remember { mutableStateOf(false) }
+        var errorText by remember { mutableStateOf<String?>(null) }
         var phone by remember { mutableStateOf(true) }
         var consent by remember { mutableStateOf(false) }
         val uri = LocalUriHandler.current
@@ -108,7 +108,7 @@ private fun NctAccount(vm: PlayerViewModel) {
                         val active = phone == mode
                         Box(Modifier.weight(1f).heightIn(min = 42.dp).clip(RoundedCornerShape(11.dp))
                             .background(if (active) cream else Color.Transparent)
-                            .clickable(enabled = !busy) { phone = mode; failed = false }.padding(4.dp),
+                            .clickable(enabled = !busy) { phone = mode; errorText = null }.padding(4.dp),
                             contentAlignment = Alignment.Center) {
                             Text(label, fontSize = 13.sp, color = if (active) field else muted, fontWeight = FontWeight.SemiBold)
                         }
@@ -117,7 +117,7 @@ private fun NctAccount(vm: PlayerViewModel) {
                 val colors = OutlinedTextFieldDefaults.colors(focusedBorderColor = gold, cursorColor = gold,
                     focusedContainerColor = field, unfocusedContainerColor = field, focusedTextColor = Color.White,
                     unfocusedTextColor = Color.White, unfocusedBorderColor = Color(0xFF504331))
-                OutlinedTextField(account, { account = it; failed = false }, Modifier.fillMaxWidth(), enabled = !busy,
+                OutlinedTextField(account, { account = it; errorText = null }, Modifier.fillMaxWidth(), enabled = !busy,
                     singleLine = true, colors = colors, shape = RoundedCornerShape(18.dp),
                     keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(keyboardType = if (phone)
                         androidx.compose.ui.text.input.KeyboardType.Phone else androidx.compose.ui.text.input.KeyboardType.Email),
@@ -129,7 +129,7 @@ private fun NctAccount(vm: PlayerViewModel) {
                         }
                     },
                     placeholder = { Text(if (phone) "Số điện thoại" else "Email hoặc tên đăng nhập", color = muted) })
-                OutlinedTextField(password, { password = it; failed = false }, Modifier.fillMaxWidth(), enabled = !busy,
+                OutlinedTextField(password, { password = it; errorText = null }, Modifier.fillMaxWidth(), enabled = !busy,
                     singleLine = true, colors = colors, shape = RoundedCornerShape(18.dp),
                     leadingIcon = {
                         Row(Modifier.padding(start = 14.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -140,7 +140,8 @@ private fun NctAccount(vm: PlayerViewModel) {
                     visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation(),
                     keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(keyboardType = androidx.compose.ui.text.input.KeyboardType.Password),
                     placeholder = { Text("Mật khẩu NCT", color = muted) })
-                if (failed) Text("Không thể đăng nhập. Kiểm tra kết nối và tài khoản NCT.", color = Color(0xFFFFAB91))
+                val err = errorText
+                if (err != null) Text(err, color = Color(0xFFFFAB91))
                 else if (phone && account.isNotBlank() && login == null) Text("Nhập 9 chữ số sau +84.", color = muted)
                 Button(modifier = Modifier.fillMaxWidth().height(54.dp).clip(CircleShape)
                     .background(Brush.linearGradient(listOf(cream, Color(0xFFBF9343))), alpha = if (valid) 1f else .55f),
@@ -151,9 +152,10 @@ private fun NctAccount(vm: PlayerViewModel) {
                         busy = true
                         scope.launch {
                             try {
-                                connected = vm.connectNct(id, password)
-                                failed = !connected
-                                show = !connected
+                                val err = vm.connectNctError(id, password)
+                                connected = err == null
+                                errorText = err
+                                show = err != null
                             } finally { password = ""; busy = false }
                         }
                     }) { Text(if (busy) "Đang kết nối…" else "Đăng nhập", fontWeight = FontWeight.Bold, fontSize = 17.sp) }

@@ -96,6 +96,46 @@ class MobileSourcesTest {
         assertEquals("fixture", state.getString("last"))
     }
 
+    @Test fun nctScriptHandlesRegExpAndProguardKeepsRhinoReflectionClasses() {
+        val source = """
+            myspoti.provide("message", function(msg) {
+                var trimmed = String(msg.account || "").replace(/^\s+|\s+$/g, "");
+                var matched = /^\+84\d{9}$/.test(trimmed);
+                return { trimmed: trimmed, matched: matched };
+            });
+        """
+        val out = invokeNctScript(
+            source,
+            JSONObject().put("kind", "nct_page_login").put("account", "  +84901234567  "),
+            JSONObject()
+        ) { "" }
+        assertEquals("+84901234567", out.getString("trimmed"))
+        assertTrue(out.getBoolean("matched"))
+
+        val proguard = File("proguard-rules.pro").readText()
+        assertTrue(proguard.contains("-keep class org.mozilla.javascript.* { *; }"))
+        assertTrue(proguard.contains("-keep class org.mozilla.javascript.jdk18.** { *; }"))
+        assertTrue(proguard.contains("-keep class org.mozilla.javascript.regexp.** { *; }"))
+    }
+
+    @Test fun nctScriptCacheReusesCompiledScriptAndIsolatesState() {
+        val source = """
+            myspoti.provide("audio-source", function(t) {
+                var count = Number(myspoti.storage.get("count") || 0) + 1;
+                myspoti.storage.set("count", count);
+                return { title: t.title, count: count };
+            });
+        """
+        val state = JSONObject()
+        val first = invokeNctScript(source, JSONObject().put("title", "one"), state) { "" }
+        assertEquals("one", first.getString("title"))
+        assertEquals(1, first.getInt("count"))
+        val second = invokeNctScript(source, JSONObject().put("title", "two"), state) { "" }
+        assertEquals("two", second.getString("title"))
+        assertEquals(2, second.getInt("count"))
+        assertEquals(2, state.getInt("count"))
+    }
+
     @Test fun nctProviderResolvesMockCatalogWithoutNetwork() {
         val file = File("../../target/nct-source.js")
         assumeTrue(file.isFile)

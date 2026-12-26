@@ -4,7 +4,9 @@ import android.net.Uri
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
@@ -80,8 +82,8 @@ class LosslessResolver(
     private val nct: NctFlow? = null
 ) {
     private val fastHttp = baseHttp.newBuilder()
-        .connectTimeout(4000, TimeUnit.MILLISECONDS)
-        .readTimeout(5000, TimeUnit.MILLISECONDS)
+        .connectTimeout(3000, TimeUnit.MILLISECONDS)
+        .readTimeout(4000, TimeUnit.MILLISECONDS)
         .build()
 
     private val json = Json {
@@ -246,141 +248,170 @@ class LosslessResolver(
             return@network resolvePinnedWithFallback(pinned)
         }
 
-        // 3. Parallel race across Qobuz Hi-Res (24-bit), Monochrome (Tidal), NetEase, QQ Music, JioSaavn + YTM Direct
+        // 3. Event-driven parallel race across NCT, Qobuz Hi-Res, Monochrome, NetEase, QQ Music, JioSaavn + YTM Direct
         coroutineScope {
-            val nctJob = if (nct?.connected == true) async { probeSingleSource(track, AudioSourceId.NCT) } else null
-            val qobuzJob = if (settings.sourceQobuzHiRes) async { probeSingleSource(track, AudioSourceId.QOBUZ_HIRES) } else null
-            val monoJob = if (settings.sourceMonochrome) async { probeSingleSource(track, AudioSourceId.MONOCHROME) } else null
-            val neteaseJob = if (settings.sourceNetease) async { probeSingleSource(track, AudioSourceId.NETEASE) } else null
-            val qqJob = if (settings.sourceQqMusic) async { probeSingleSource(track, AudioSourceId.QQ_MUSIC) } else null
-            val saavnJob = if (settings.sourceJiosaavn) async { probeSingleSource(track, AudioSourceId.JIOSAAVN) } else null
-            val ytmJob = async { probeSingleSource(track, AudioSourceId.YOUTUBE) }
+            val channel = Channel<Pair<AudioSourceId, Pair<ResolvedAudio?, ResolveTraceEntry>>>(Channel.UNLIMITED)
+            val jobs = linkedMapOf<AudioSourceId, kotlinx.coroutines.Job>()
+            val pending = linkedSetOf<AudioSourceId>()
+            val losslessSources = setOf(
+                AudioSourceId.NCT,
+                AudioSourceId.QOBUZ_HIRES,
+                AudioSourceId.MONOCHROME,
+                AudioSourceId.NETEASE,
+                AudioSourceId.QQ_MUSIC
+            )
+            val otherLosslessSources = setOf(
+                AudioSourceId.QOBUZ_HIRES,
+                AudioSourceId.MONOCHROME,
+                AudioSourceId.NETEASE,
+                AudioSourceId.QQ_MUSIC
+            )
+
+            fun launchSource(id: AudioSourceId) {
+                pending.add(id)
+                jobs[id] = launch {
+                    val res = probeSingleSource(track, id)
+                    channel.trySend(id to res)
+                }
+            }
+
+            if (nct?.connected == true) launchSource(AudioSourceId.NCT)
+            if (settings.sourceQobuzHiRes) launchSource(AudioSourceId.QOBUZ_HIRES)
+            if (settings.sourceMonochrome) launchSource(AudioSourceId.MONOCHROME)
+            if (settings.sourceNetease) launchSource(AudioSourceId.NETEASE)
+            if (settings.sourceQqMusic) launchSource(AudioSourceId.QQ_MUSIC)
+            if (settings.sourceJiosaavn) launchSource(AudioSourceId.JIOSAAVN)
+            launchSource(AudioSourceId.YOUTUBE)
 
             val collected = mutableListOf<ResolvedAudio>()
             val trace = mutableListOf<ResolveTraceEntry>()
+            val recordedIds = mutableSetOf<AudioSourceId>()
 
-            fun record(pair: Pair<ResolvedAudio?, ResolveTraceEntry>?) {
-                if (pair == null) return
+            fun record(id: AudioSourceId, pair: Pair<ResolvedAudio?, ResolveTraceEntry>) {
+                if (!recordedIds.add(id)) return
                 trace.add(pair.second)
                 pair.first?.let(collected::add)
             }
 
-            val losslessDeadline = t0 + 2600L
-            val hqDeadline = t0 + 3200L
-            fun budget(deadline: Long): Long = (deadline - System.currentTimeMillis()).coerceAtLeast(1L)
-
-            // Let the other lookups run concurrently, but give NCT first choice for lossless.
-            nctJob?.let { job ->
-                val waitMs = budget(losslessDeadline)
-                val pair = withTimeoutOrNull(waitMs) { job.await() }
-                    ?: (null to ResolveTraceEntry(AudioSourceId.NCT, "NCT Flow", waitMs, false, "Timeout"))
-                if (!job.isCompleted) job.cancel()
-                record(pair)
-                val audio = pair.first
-                if (audio?.lossless == true) {
-                    listOfNotNull(qobuzJob, monoJob, neteaseJob, qqJob, saavnJob, ytmJob).forEach {
-                        if (it.isCompleted) record(runCatching { it.getCompleted() }.getOrNull()) else it.cancel()
+            fun finishWith(selected: ResolvedAudio): ResolveResult {
+                while (true) {
+                    val extra = channel.tryReceive().getOrNull() ?: break
+                    pending.remove(extra.first)
+                    record(extra.first, extra.second)
+                }
+                for (id in pending.toList()) {
+                    jobs[id]?.cancel()
+                    if (recordedIds.add(id)) {
+                        val elapsed = (System.currentTimeMillis() - t0).coerceAtLeast(1L)
+                        trace.add(ResolveTraceEntry(id, id.label, elapsed, false, "Timeout"))
                     }
-                    return@coroutineScope ResolveResult(audio, collected.toList(), trace, System.currentTimeMillis() - t0)
                 }
+                pending.clear()
+                return ResolveResult(selected, collected.toList(), trace, System.currentTimeMillis() - t0)
             }
 
-            // Fast path: return immediately when Qobuz Hi-Res resolves verified 24-bit FLAC
-            val qobuzRes = qobuzJob?.let { j ->
-                val waitMs = budget(losslessDeadline)
-                withTimeoutOrNull(waitMs) { j.await() }
-                    ?: (null to ResolveTraceEntry(AudioSourceId.QOBUZ_HIRES, "Qobuz Hi-Res", waitMs, false, "Quá thời gian chờ"))
-            }
-            record(qobuzRes)
-            if (qobuzRes?.first?.let { it.lossless && (it.bitDepth ?: 16) >= 24 } == true) {
-                listOfNotNull(monoJob, neteaseJob, qqJob, saavnJob, ytmJob).forEach {
-                    if (it.isCompleted) record(runCatching { it.getCompleted() }.getOrNull()) else it.cancel()
-                }
-                return@coroutineScope ResolveResult(
-                    selected = qobuzRes.first!!,
-                    candidates = collected.toList(),
-                    trace = trace,
-                    totalMs = System.currentTimeMillis() - t0
+            fun pickBestLossless(): ResolvedAudio? = collected.filter { it.lossless }.maxWithOrNull(
+                compareBy<ResolvedAudio>(
+                    { it.sourceId == AudioSourceId.NCT },
+                    { if ((it.bitDepth ?: 16) >= 24) 2 else 1 },
+                    { it.sampleRate ?: 44100 },
+                    { sourceTierPriority(it.sourceId) }
                 )
-            }
-
-            // If Qobuz already returned 16-bit FLAC, only wait briefly (<=350ms) for any already-finishing 24-bit source.
-            val tierDeadline = if (qobuzRes?.first?.lossless == true) {
-                minOf(losslessDeadline, System.currentTimeMillis() + 350L)
-            } else {
-                losslessDeadline
-            }
-
-            val monoRes = monoJob?.let { j ->
-                val waitMs = budget(tierDeadline)
-                withTimeoutOrNull(waitMs) { j.await() }
-                    ?: (null to ResolveTraceEntry(AudioSourceId.MONOCHROME, "Monochrome", waitMs, false, "Quá thời gian chờ"))
-            }
-            record(monoRes)
-
-            val neteaseRes = neteaseJob?.let { j ->
-                val waitMs = budget(tierDeadline)
-                withTimeoutOrNull(waitMs) { j.await() }
-                    ?: (null to ResolveTraceEntry(AudioSourceId.NETEASE, "NetEase", waitMs, false, "Quá thời gian chờ"))
-            }
-            record(neteaseRes)
-
-            val qqRes = qqJob?.let { j ->
-                val waitMs = budget(tierDeadline)
-                withTimeoutOrNull(waitMs) { j.await() }
-                    ?: (null to ResolveTraceEntry(AudioSourceId.QQ_MUSIC, "QQ Music", waitMs, false, "Quá thời gian chờ"))
-            }
-            record(qqRes)
-
-            val bestLossless = collected.filter { it.lossless }.maxWithOrNull(compareBy<ResolvedAudio>(
-                { if ((it.bitDepth ?: 16) >= 24) 2 else 1 },
-                { it.sampleRate ?: 44100 },
-                { sourceTierPriority(it.sourceId) }
-            ))
-            if (bestLossless != null) {
-                listOfNotNull(qobuzJob, monoJob, neteaseJob, qqJob, saavnJob, ytmJob).forEach {
-                    if (it.isCompleted) record(runCatching { it.getCompleted() }.getOrNull()) else it.cancel()
-                }
-                return@coroutineScope ResolveResult(
-                    selected = bestLossless,
-                    candidates = collected.toList(),
-                    trace = trace,
-                    totalMs = System.currentTimeMillis() - t0
-                )
-            }
-
-            val saavnRes = saavnJob?.let { j ->
-                val waitMs = budget(hqDeadline)
-                withTimeoutOrNull(waitMs) { j.await() }
-                    ?: (null to ResolveTraceEntry(AudioSourceId.JIOSAAVN, "JioSaavn", waitMs, false, "Quá thời gian chờ"))
-            }
-            record(saavnRes)
-
-            val bestHq = collected.filter { (it.bitrateKbps ?: 0) >= 256 }.maxWithOrNull(compareBy<ResolvedAudio>(
-                { it.bitrateKbps ?: 0 },
-                { sourceTierPriority(it.sourceId) }
-            ))
-            if (bestHq != null) {
-                listOfNotNull(qobuzJob, monoJob, neteaseJob, qqJob, saavnJob, ytmJob).forEach {
-                    if (it.isCompleted) record(runCatching { it.getCompleted() }.getOrNull()) else it.cancel()
-                }
-                return@coroutineScope ResolveResult(
-                    selected = bestHq,
-                    candidates = collected.toList(),
-                    trace = trace,
-                    totalMs = System.currentTimeMillis() - t0
-                )
-            }
-
-            val ytRes = ytmJob.await()
-            record(ytRes)
-            val yt = ytRes.first ?: collected.firstOrNull() ?: error(ytRes.second.outcome)
-            ResolveResult(
-                selected = yt,
-                candidates = collected.toList(),
-                trace = trace,
-                totalMs = System.currentTimeMillis() - t0
             )
+
+            fun pickBestHq(): ResolvedAudio? = collected.filter { (it.bitrateKbps ?: 0) >= 256 }.maxWithOrNull(
+                compareBy<ResolvedAudio>(
+                    { it.bitrateKbps ?: 0 },
+                    { sourceTierPriority(it.sourceId) }
+                )
+            )
+
+            val nctPriorityDeadline = t0 + 1500L
+            val losslessDeadline = t0 + 1900L
+            val hqDeadline = t0 + 2300L
+            var graceDeadline: Long? = null
+            var saavnGraceDeadline: Long? = null
+            var ytmAudio: ResolvedAudio? = null
+            var ytmError: String? = null
+
+            try {
+                while (pending.isNotEmpty()) {
+                    val now = System.currentTimeMillis()
+
+                    // 1. NCT lossless always wins immediately.
+                    collected.firstOrNull { it.sourceId == AudioSourceId.NCT && it.lossless }?.let {
+                        return@coroutineScope finishWith(it)
+                    }
+
+                    // 2. Evaluate lossless once NCT finished or its priority window elapsed.
+                    if (AudioSourceId.NCT !in pending || now >= nctPriorityDeadline) {
+                        pickBestLossless()?.let { bestLossless ->
+                            val otherLosslessPending = pending.any { it in otherLosslessSources }
+                            val isHiRes = (bestLossless.bitDepth ?: 16) >= 24
+                            if (isHiRes || !otherLosslessPending || (graceDeadline != null && now >= graceDeadline) || now >= losslessDeadline) {
+                                return@coroutineScope finishWith(bestLossless)
+                            }
+                            if (graceDeadline == null) {
+                                graceDeadline = minOf(losslessDeadline, now + 220L)
+                            }
+                        }
+                    }
+
+                    // 3. Evaluate HQ / YouTube once lossless sources finished or deadline elapsed.
+                    val losslessPending = pending.any { it in losslessSources }
+                    if (!losslessPending || now >= losslessDeadline) {
+                        pickBestLossless()?.let { return@coroutineScope finishWith(it) }
+                        val bestHq = pickBestHq()
+                        if (bestHq != null && (AudioSourceId.JIOSAAVN !in pending || now >= hqDeadline)) {
+                            return@coroutineScope finishWith(bestHq)
+                        }
+                        if (AudioSourceId.YOUTUBE !in pending) {
+                            if (AudioSourceId.JIOSAAVN !in pending || now >= hqDeadline ||
+                                (saavnGraceDeadline != null && now >= saavnGraceDeadline)
+                            ) {
+                                val chosen = bestHq ?: ytmAudio ?: collected.firstOrNull()
+                                if (chosen != null) return@coroutineScope finishWith(chosen)
+                                error(ytmError ?: "Không tìm thấy luồng phát")
+                            } else if (saavnGraceDeadline == null) {
+                                saavnGraceDeadline = minOf(hqDeadline, now + 250L)
+                            }
+                        }
+                    }
+
+                    // Compute earliest active deadline so we wake promptly without polling.
+                    val nextDeadline = buildList {
+                        if (AudioSourceId.NCT in pending && now < nctPriorityDeadline) add(nctPriorityDeadline)
+                        if (losslessPending && now < losslessDeadline) add(losslessDeadline)
+                        graceDeadline?.takeIf { now < it }?.let(::add)
+                        if (AudioSourceId.JIOSAAVN in pending && now < hqDeadline) add(hqDeadline)
+                        saavnGraceDeadline?.takeIf { now < it }?.let(::add)
+                    }.minOrNull()
+
+                    val item = if (nextDeadline != null) {
+                        val waitMs = (nextDeadline - System.currentTimeMillis()).coerceAtLeast(1L)
+                        withTimeoutOrNull(waitMs) { channel.receive() }
+                    } else {
+                        channel.receive()
+                    } ?: continue
+
+                    val (id, res) = item
+                    pending.remove(id)
+                    record(id, res)
+                    if (id == AudioSourceId.YOUTUBE) {
+                        ytmAudio = res.first
+                        if (res.first == null) ytmError = res.second.outcome
+                    }
+                }
+
+                val selected = pickBestLossless() ?: pickBestHq() ?: ytmAudio ?: collected.firstOrNull()
+                    ?: error(ytmError ?: "Không tìm thấy luồng phát")
+                return@coroutineScope finishWith(selected)
+            } finally {
+                for (job in jobs.values) {
+                    if (job.isActive) job.cancel()
+                }
+                channel.close()
+            }
         }
     }
 
