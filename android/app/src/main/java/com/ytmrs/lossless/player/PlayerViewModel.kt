@@ -186,6 +186,18 @@ data class AppUiState(
     val abLoopStartMs: Long? = null,
     val abLoopEndMs: Long? = null,
 
+    // Personal Playlists (.spotubeplaylist)
+    val personalPlaylists: List<PersonalPlaylist> = emptyList(),
+    val personalSort: LibrarySortOrder = LibrarySortOrder.RECENT,
+    val personalPinnedIds: Set<String> = emptySet(),
+    val personalPinnedOnly: Boolean = false,
+    val openPersonalPlaylistId: String? = null,
+    val personalPlaylistEditing: PersonalPlaylist? = null,
+    val personalPlaylistCreating: Boolean = false,
+    val personalDraftCover: String? = null,
+    val addToPersonalTrack: TrackItem? = null,
+    val sharePersonalPlaylistId: String? = null,
+
     // App Self-Update state
     val updateState: AppUpdateState = AppUpdateState.Idle,
     val lastUpdateCheckMs: Long = 0L
@@ -239,7 +251,23 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         losslessResolver.clearCache()
         updateSettings { it.copy(pinnedSource = it.pinnedSource?.takeUnless { id -> id == AudioSourceId.NCT }) }
     }
-    private val lyricsEngine = LyricsEngine(http, ytm, app.cacheDir)
+    private val lyricsEngine = LyricsEngine(http, ytm, app.cacheDir, spotify)
+    private val personalLibrarySp = PersonalLibrary(app.filesDir, PlatformMode.SPOTIFY)
+    private val personalLibraryYt = PersonalLibrary(app.filesDir, PlatformMode.YOUTUBE)
+
+    private fun activePersonalLibrary(): PersonalLibrary =
+        if (_ui.value.platform == PlatformMode.SPOTIFY) personalLibrarySp else personalLibraryYt
+
+    private fun syncPersonalLibraryUi() {
+        val lib = activePersonalLibrary()
+        _ui.update { st ->
+            val sorted = lib.sortedPlaylists(st.personalSort)
+            st.copy(
+                personalPlaylists = if (st.personalPinnedOnly) sorted.filter { it.id in lib.data.pinnedIds } else sorted,
+                personalPinnedIds = lib.data.pinnedIds
+            )
+        }
+    }
 
     private val _ui = MutableStateFlow(AppUiState(
         recentPlaylistIds = prefs.getString("recent_playlist_ids", null)?.split('\n').orEmpty()
@@ -1358,6 +1386,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         }
         loadHomeIfNeeded()
         loadLibraryIfNeeded()
+        syncPersonalLibraryUi()
     }
 
     fun selectTab(tab: MainTab) {
@@ -1853,7 +1882,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         }
         val mode = _ui.value.platform
         suggestJob = viewModelScope.launch {
-            delay(200)
+            delay(120)
             runCatching {
                 when (mode) {
                     PlatformMode.YOUTUBE -> ytm.suggestions(q)
@@ -3096,5 +3125,95 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         connectivity.unregisterNetworkCallback(radioNetworkCallback)
         controller?.release()
         super.onCleared()
+    }
+
+    // Personal Library CRUD (.spotubeplaylist)
+    fun showToast(message: String) { _ui.update { it.copy(statusMessage = message) } }
+    fun refreshPersonalPlaylists() = syncPersonalLibraryUi()
+    fun nextPersonalPlaylistTitle(): String = activePersonalLibrary().nextTitle()
+    fun setPersonalSort(sort: LibrarySortOrder) { _ui.update { it.copy(personalSort = sort) }; syncPersonalLibraryUi() }
+    fun togglePersonalPinnedOnly() { _ui.update { it.copy(personalPinnedOnly = !it.personalPinnedOnly) }; syncPersonalLibraryUi() }
+    fun openPersonalPlaylist(id: String) { _ui.update { it.copy(openPersonalPlaylistId = id) } }
+    fun closePersonalPlaylist() { _ui.update { it.copy(openPersonalPlaylistId = null) } }
+    fun openCreatePersonalPlaylist() { _ui.update { it.copy(personalPlaylistCreating = true, personalPlaylistEditing = null, personalDraftCover = null) } }
+    fun openEditPersonalPlaylist(pl: PersonalPlaylist) { _ui.update { it.copy(personalPlaylistCreating = false, personalPlaylistEditing = pl, personalDraftCover = pl.cover) } }
+    fun closePersonalPlaylistEditor() { _ui.update { it.copy(personalPlaylistCreating = false, personalPlaylistEditing = null, personalDraftCover = null) } }
+    fun setPersonalDraftCoverBase64(b64: String) { _ui.update { it.copy(personalDraftCover = b64) } }
+    fun clearPersonalDraftCover() { _ui.update { it.copy(personalDraftCover = null) } }
+    fun openAddTrackToPersonal(track: TrackItem) { _ui.update { it.copy(addToPersonalTrack = track) } }
+    fun closeAddToPersonal() { _ui.update { it.copy(addToPersonalTrack = null) } }
+    fun openSharePersonalPlaylist(id: String) { _ui.update { it.copy(sharePersonalPlaylistId = id) } }
+    fun closeSharePersonalPlaylist() { _ui.update { it.copy(sharePersonalPlaylistId = null) } }
+
+    fun createPersonalPlaylist(title: String, desc: String, cover: String?) {
+        val pl = activePersonalLibrary().createPlaylist(title, desc, cover)
+        syncPersonalLibraryUi()
+        _ui.update { it.copy(personalPlaylistCreating = false, personalDraftCover = null, openPersonalPlaylistId = pl.id) }
+        showToast("Đã tạo \"${pl.title}\"")
+    }
+
+    fun saveEditedPersonalPlaylist(id: String, title: String, desc: String, cover: String?) {
+        activePersonalLibrary().updateMetadata(id, title, desc, cover)
+        syncPersonalLibraryUi()
+        _ui.update { it.copy(personalPlaylistEditing = null, personalDraftCover = null) }
+        showToast("Đã cập nhật playlist")
+    }
+
+    fun deletePersonalPlaylist(id: String) {
+        activePersonalLibrary().deletePlaylist(id)
+        syncPersonalLibraryUi()
+        _ui.update { it.copy(openPersonalPlaylistId = null) }
+        showToast("Đã xóa playlist")
+    }
+
+    fun togglePinPersonalPlaylist(id: String) {
+        activePersonalLibrary().togglePin(id)
+        syncPersonalLibraryUi()
+    }
+
+    fun addTrackToPersonalPlaylist(playlistId: String, track: TrackItem) {
+        val ok = activePersonalLibrary().addTrack(playlistId, track)
+        syncPersonalLibraryUi()
+        showToast(if (ok) "Đã thêm bài hát" else "Bài hát đã có trong playlist")
+    }
+
+    fun removeTrackFromPersonalPlaylist(playlistId: String, index: Int) {
+        val lib = activePersonalLibrary()
+        val p = lib.data.playlists.firstOrNull { it.id == playlistId } ?: return
+        if (index in p.tracks.indices) {
+            val nextTracks = p.tracks.toMutableList().also { it.removeAt(index) }
+            lib.saveItems(playlistId, nextTracks)
+            syncPersonalLibraryUi()
+        }
+    }
+
+    fun moveTrackInPersonalPlaylist(playlistId: String, from: Int, to: Int) {
+        val lib = activePersonalLibrary()
+        val p = lib.data.playlists.firstOrNull { it.id == playlistId } ?: return
+        if (from in p.tracks.indices && to in p.tracks.indices) {
+            val list = p.tracks.toMutableList()
+            val item = list.removeAt(from)
+            list.add(to, item)
+            lib.saveItems(playlistId, list)
+            syncPersonalLibraryUi()
+        }
+    }
+
+    fun playPersonalPlaylist(playlist: PersonalPlaylist, startIndex: Int, shuffle: Boolean) {
+        if (playlist.tracks.isEmpty()) return
+        val list = if (shuffle) playlist.tracks.shuffled() else playlist.tracks
+        val idx = if (shuffle) 0 else startIndex.coerceIn(0, list.size - 1)
+        playQueue(list, idx)
+    }
+
+    fun importSpotubePlaylistBytes(bytes: ByteArray) {
+        runCatching {
+            val pl = activePersonalLibrary().importBytes(bytes)
+            syncPersonalLibraryUi()
+            _ui.update { it.copy(openPersonalPlaylistId = pl.id) }
+            showToast("Đã nhập \"${pl.title}\"")
+        }.onFailure { e ->
+            showToast("Lỗi nhập playlist: ${e.message ?: "không hợp lệ"}")
+        }
     }
 }

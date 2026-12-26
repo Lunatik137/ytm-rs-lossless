@@ -49,6 +49,7 @@ mod model;
 mod node;
 mod notify;
 mod opus;
+mod personal_library;
 mod preset;
 mod recognize;
 mod remote;
@@ -150,7 +151,9 @@ fn main() -> eframe::Result {
     }
 
     // Check deeplink::from_args() after --web so side-by-side web launches don't forward.
-    if let Some(code) = deeplink::from_args() {
+    if let Some(pl) = deeplink::playlist_file_from_args() {
+        deeplink::push_playlist_file(pl);
+    } else if let Some(code) = deeplink::from_args() {
         if deeplink::forward_to_running(&code) {
             return Ok(());
         }

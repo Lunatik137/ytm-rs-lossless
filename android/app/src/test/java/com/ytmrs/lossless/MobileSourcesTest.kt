@@ -121,4 +121,46 @@ class MobileSourcesTest {
             .put("durationMs",120000), state, respond)
         assertEquals("https://media.nct.vn/mock.flac", result.optString("url"))
     }
+
+    @Test fun spotifyColorLyricsParsesSyncedAndUnsyncedAndSkipsMusicNotes() {
+        val prefs = android.content.SharedPreferences::class.java
+        val fake = java.lang.reflect.Proxy.newProxyInstance(prefs.classLoader, arrayOf(prefs)) { _, _, _ -> null }
+        val engine = SpotifyEngine(okhttp3.OkHttpClient(), fake as android.content.SharedPreferences)
+        val raw = """
+            {"lyrics":{"syncType":"LINE_SYNCED","lines":[
+                {"startTimeMs":"4000","words":"First line","endTimeMs":"7000"},
+                {"startTimeMs":"7500","words":"♪","endTimeMs":"9000"},
+                {"startTimeMs":"13000","words":"Second line","endTimeMs":"16000"}
+            ]}}
+        """.trimIndent()
+        val parsed = engine.parseColorLyrics(
+            kotlinx.serialization.json.Json.parseToJsonElement(raw) as kotlinx.serialization.json.JsonObject,
+            20_000L
+        )
+        assertNotNull(parsed)
+        assertEquals(LyricSourceId.SPOTIFY, parsed!!.sourceId)
+        assertEquals("Spotify", parsed.source)
+        assertEquals(2, parsed.lines.count { it.instrumental })
+        assertEquals(listOf("First line", "Second line"), parsed.lines.filter { !it.instrumental }.map { it.text })
+        assertTrue(AppSettings().lyricsSourceOrder.contains(LyricSourceId.SPOTIFY))
+
+        val plainRaw = """{"lyrics":{"syncType":"UNSYNCED","lines":[{"startTimeMs":"0","words":"Only plain"}]}}"""
+        val plain = engine.parseColorLyrics(
+            kotlinx.serialization.json.Json.parseToJsonElement(plainRaw) as kotlinx.serialization.json.JsonObject,
+            0L
+        )
+        assertNotNull(plain)
+        assertTrue(plain!!.lines.isEmpty())
+        assertEquals("Only plain", plain.plain)
+    }
+
+    @Test fun neteaseCreditAndNoticeFilterRemovesMetadataOnlyLines() {
+        val lyrics = LyricsEngine(okhttp3.OkHttpClient())
+        assertTrue(lyrics.isNeteaseCreditOrNotice("作词 : Phương Mỹ Chi"))
+        assertTrue(lyrics.isNeteaseCreditOrNotice("作曲：Hoài Sa"))
+        assertTrue(lyrics.isNeteaseCreditOrNotice("纯音乐，请欣赏"))
+        assertTrue(lyrics.isNeteaseCreditOrNotice("Producer: Example"))
+        assertFalse(lyrics.isNeteaseCreditOrNotice("Tìm em giữa đêm thâu"))
+        assertFalse(lyrics.isNeteaseCreditOrNotice("Hello from the other side"))
+    }
 }

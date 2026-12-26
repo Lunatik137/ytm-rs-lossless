@@ -3,8 +3,11 @@ package com.ytmrs.lossless.ui
 import android.app.Activity
 import android.provider.Settings
 import android.view.WindowManager
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.snap
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
@@ -12,6 +15,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -45,10 +49,13 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.clearAndSetSemantics
@@ -324,9 +331,62 @@ fun NowPlayingSheet(
         }
     }
 
+    val density = LocalDensity.current
+    val dismissThresholdPx = remember(density) { with(density) { 140.dp.toPx() } }
+    val dismissOffsetY = remember { Animatable(0f) }
+    val dragCornerRadius = remember(dismissOffsetY.value) {
+        (dismissOffsetY.value / 10f).coerceIn(0f, 28f).dp
+    }
+    val swipeDismissModifier = Modifier.pointerInput(onDismiss, dismissThresholdPx) {
+        var totalDrag = 0f
+        var lastVelocity = 0f
+        var lastTime = 0L
+        detectVerticalDragGestures(
+            onDragStart = {
+                totalDrag = dismissOffsetY.value
+                lastVelocity = 0f
+                lastTime = System.nanoTime()
+            },
+            onDragEnd = {
+                val shouldDismiss = dismissOffsetY.value >= dismissThresholdPx || lastVelocity > 1600f
+                if (shouldDismiss) {
+                    onDismiss()
+                } else {
+                    pagerScope.launch {
+                        dismissOffsetY.animateTo(
+                            targetValue = 0f,
+                            animationSpec = spring(stiffness = Spring.StiffnessMediumLow, dampingRatio = 0.85f)
+                        )
+                    }
+                }
+            },
+            onDragCancel = {
+                pagerScope.launch {
+                    dismissOffsetY.animateTo(
+                        targetValue = 0f,
+                        animationSpec = spring(stiffness = Spring.StiffnessMediumLow, dampingRatio = 0.85f)
+                    )
+                }
+            },
+            onVerticalDrag = { change, dragAmount ->
+                val now = System.nanoTime()
+                val dt = ((now - lastTime) / 1_000_000_000f).coerceAtLeast(0.001f)
+                lastVelocity = dragAmount / dt
+                lastTime = now
+                totalDrag = (totalDrag + dragAmount).coerceAtLeast(0f)
+                if (dragAmount > 0f || dismissOffsetY.value > 0f) {
+                    change.consume()
+                    pagerScope.launch { dismissOffsetY.snapTo(totalDrag) }
+                }
+            }
+        )
+    }
+
     Box(
         modifier = Modifier
             .fillMaxSize()
+            .graphicsLayer { translationY = dismissOffsetY.value }
+            .clip(RoundedCornerShape(topStart = dragCornerRadius, topEnd = dragCornerRadius))
             .background(if (amoled) Color.Black else Color(0xFF09090E))
             .clickable(
                 indication = null,
@@ -351,6 +411,7 @@ fun NowPlayingSheet(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .then(swipeDismissModifier)
                     .padding(horizontal = 20.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp)
@@ -466,6 +527,7 @@ fun NowPlayingSheet(
                         Column(
                             modifier = Modifier
                                 .fillMaxSize()
+                                .then(swipeDismissModifier)
                                 .padding(horizontal = 20.dp)
                         ) {
                             Spacer(Modifier.height(10.dp))
@@ -1039,6 +1101,7 @@ private fun UpNextList(
     modifier: Modifier
 ) {
     val rtl = LocalLayoutDirection.current == LayoutDirection.Rtl
+    val haptic = LocalHapticFeedback.current
     val last = state.queue.lastIndex
     var drag by remember(state.queueVersion) { mutableStateOf<QueueDrag?>(null) }
     val active = drag
@@ -1060,17 +1123,39 @@ private fun UpNextList(
                 if (last < 1) return@pointerInput
                 val end = UpNextEndPadding.toPx()
                 val handle = QueueHandleSize.toPx()
+                val longPressMs = 350L
                 awaitEachGesture {
                     val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
                     val x = if (rtl) down.position.x else size.width - down.position.x
-                    if (x < end || x > end + handle) return@awaitEachGesture
+                    val onHandle = x >= end && x <= end + handle
                     val info = listState.layoutInfo
                     val y = down.position.y + info.viewportStartOffset
                     val item = info.visibleItemsInfo.firstOrNull { y >= it.offset && y < it.offset + it.size }
                         ?: return@awaitEachGesture
                     if (item.index !in 0..last) return@awaitEachGesture
-                    down.consume()
+
                     val moving = QueueDrag(item.index, down.position.y, item.offset - info.viewportStartOffset, item.size)
+                    if (onHandle) {
+                        down.consume()
+                    } else {
+                        // Long-press anywhere on the row (350ms) to reorder without blocking tap or scroll.
+                        val cancelledBeforeLongPress = withTimeoutOrNull(longPressMs) {
+                            while (true) {
+                                val change = awaitPointerEvent(PointerEventPass.Initial).changes
+                                    .firstOrNull { it.id == down.id } ?: return@withTimeoutOrNull true
+                                if (!change.pressed || change.isConsumed) return@withTimeoutOrNull true
+                                if (abs(change.position.y - moving.startY) >= viewConfiguration.touchSlop ||
+                                    abs(change.position.x - down.position.x) >= viewConfiguration.touchSlop
+                                ) {
+                                    return@withTimeoutOrNull true
+                                }
+                                moving.pointerY = change.position.y
+                            }
+                        }
+                        if (cancelledBeforeLongPress == true) return@awaitEachGesture
+                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                        drag = moving
+                    }
                     try {
                         while (true) {
                             val change = awaitPointerEvent(PointerEventPass.Initial).changes.firstOrNull { it.id == down.id }

@@ -872,6 +872,90 @@ impl SpotifyService {
         Ok(out)
     }
 
+    /// Official Spotify lyrics (`color-lyrics/v2/track/<id>`).
+    /// Returns `Ok(Some((is_line_synced, lines)))` where each line is `(start_ms, end_ms, words)`.
+    pub async fn track_lyrics(&self, track_id: &str) -> Result<Option<(bool, Vec<(i32, i32, String)>)>> {
+        if !self.has_cookie() {
+            return Ok(None);
+        }
+        let clean_id = track_id
+            .trim()
+            .strip_prefix("sp:")
+            .unwrap_or_else(|| track_id.trim());
+        let clean_id = clean_id
+            .strip_prefix("spotify:track:")
+            .unwrap_or(clean_id);
+        if clean_id.len() != 22 || !clean_id.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            return Ok(None);
+        }
+        let url = format!(
+            "https://spclient.wg.spotify.com/color-lyrics/v2/track/{clean_id}?format=json&vocalRemoval=false&market=from_token"
+        );
+        let parse_ms = |v: &Value| -> i32 {
+            v.as_i64()
+                .or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+                .unwrap_or(0)
+                .clamp(0, i32::MAX as i64) as i32
+        };
+        let mut resp = None;
+        for refresh in [false, true] {
+            let (client, _) = self.connect(refresh).await?;
+            let r = client
+                .http
+                .get(&url)
+                .bearer_auth(&client.access_token)
+                .header("Client-Token", &client.client_token)
+                .header("Spotify-App-Version", &client.client_version)
+                .header("Accept", "application/json")
+                .timeout(Duration::from_secs(6))
+                .send()
+                .await?;
+            if r.status() == reqwest::StatusCode::UNAUTHORIZED && !refresh {
+                continue;
+            }
+            if r.status() == reqwest::StatusCode::NOT_FOUND {
+                return Ok(None);
+            }
+            resp = Some(r.error_for_status()?.json::<Value>().await?);
+            break;
+        }
+        let Some(root) = resp else { return Ok(None) };
+        let Some(lyrics_obj) = root.get("lyrics").and_then(Value::as_object) else {
+            return Ok(None);
+        };
+        let sync_type = lyrics_obj
+            .get("syncType")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_ascii_uppercase();
+        let Some(raw_lines) = lyrics_obj.get("lines").and_then(Value::as_array) else {
+            return Ok(None);
+        };
+        let mut lines = Vec::with_capacity(raw_lines.len());
+        let mut any_timed = false;
+        for entry in raw_lines {
+            let text = entry
+                .get("words")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .trim();
+            if text.is_empty() || text == "♪" || text == "♫" {
+                continue;
+            }
+            let start_ms = entry.get("startTimeMs").map(parse_ms).unwrap_or(0);
+            let end_ms = entry.get("endTimeMs").map(parse_ms).unwrap_or(0);
+            if start_ms > 0 {
+                any_timed = true;
+            }
+            lines.push((start_ms, if end_ms > start_ms { end_ms } else { 0 }, text.to_owned()));
+        }
+        if lines.is_empty() {
+            return Ok(None);
+        }
+        let synced = sync_type == "LINE_SYNCED" || any_timed;
+        Ok(Some((synced, lines)))
+    }
+
     /// Live search suggestions for the Spotify search box: query completions + instant top hits
     /// (artists, songs, albums, playlists) in Spotify's own relevance order.
     pub async fn suggest(&self, query: &str) -> Result<(Vec<String>, Vec<Card>)> {

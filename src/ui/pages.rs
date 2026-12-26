@@ -68,6 +68,7 @@ pub fn page(app: &mut App, ui: &mut Ui, now: f64) {
             Page::SpotifyPlaylist(id) => super::spotify::render_collection(app, ui, id, true),
             Page::SpotifyAlbum(id) => super::spotify::render_collection(app, ui, id, false),
             Page::SpotifyArtist(id) => super::spotify::render_artist(app, ui, id),
+            Page::PersonalPlaylist(id) => super::personal_playlists::render_page(app, ui, id),
         }
         ui.add_space(40.0 + insets[1]);
     });

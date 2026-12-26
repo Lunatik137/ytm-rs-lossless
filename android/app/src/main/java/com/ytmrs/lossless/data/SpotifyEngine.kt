@@ -412,7 +412,7 @@ class SpotifyEngine(
         }
     }
 
-    private suspend fun pathfinder(operation: String, variables: JsonObject): JsonObject {
+    internal suspend fun pathfinder(operation: String, variables: JsonObject): JsonObject {
         var session = ensureSession(force = false)
         suspend fun discoverHashes() = mutex.withLock {
             val latest = cachedSession
@@ -470,10 +470,74 @@ class SpotifyEngine(
 
     private class WebApiError(val code: Int) : java.io.IOException("Spotify Web API HTTP $code")
 
-    private suspend fun webApiGet(url: String): JsonObject =
+    internal suspend fun webApiGet(url: String): JsonObject =
         webApiRequest(url) ?: error("Invalid Spotify Web API JSON")
 
-    private suspend fun webApiRequest(url: String, method: String = "GET", body: JsonObject? = null): JsonObject? {
+    suspend fun fetchTrackLyrics(trackId: String, durationMs: Long): LyricsResponse? = withContext(Dispatchers.IO) {
+        if (!isSignedIn) return@withContext null
+        val cleanId = trackId.trim().removePrefix("sp:").removePrefix("spotify:track:")
+        if (!cleanId.matches(Regex("[A-Za-z0-9]{22}"))) return@withContext null
+        val url = "https://spclient.wg.spotify.com/color-lyrics/v2/track/$cleanId?format=json&vocalRemoval=false&market=from_token"
+        val root = runCatching { webApiRequest(url) }.getOrNull() ?: return@withContext null
+        parseColorLyrics(root, durationMs)
+    }
+
+    internal fun parseColorLyrics(root: JsonObject, durationMs: Long): LyricsResponse? {
+        val lyricsObj = root["lyrics"]?.objOrNull ?: return null
+        val syncType = lyricsObj["syncType"]?.primOrNull?.contentOrNull.orEmpty().uppercase()
+        val rawLines = lyricsObj["lines"]?.arrOrNull.orEmpty()
+        if (rawLines.isEmpty()) return null
+
+        val parsed = ArrayList<LyricLine>(rawLines.size)
+        val plainLines = ArrayList<String>(rawLines.size)
+        for (entry in rawLines) {
+            val obj = entry.objOrNull ?: continue
+            val text = obj["words"]?.primOrNull?.contentOrNull?.trim().orEmpty()
+            if (text.isEmpty() || text == "♪" || text == "♫") continue
+            plainLines.add(text)
+            val startMs = obj["startTimeMs"]?.primOrNull?.contentOrNull?.toLongOrNull()?.coerceAtLeast(0L) ?: 0L
+            val endMs = obj["endTimeMs"]?.primOrNull?.contentOrNull?.toLongOrNull() ?: 0L
+            parsed.add(LyricLine(startMs = startMs, endMs = if (endMs > startMs) endMs else 0L, text = text))
+        }
+        if (plainLines.isEmpty()) return null
+        val plain = plainLines.joinToString("\n")
+        if (syncType == "LINE_SYNCED" || parsed.any { it.startMs > 0L }) {
+            val finalized = LyricsParser.finalizeLines(parsed, durationMs)
+            if (finalized.isNotEmpty()) {
+                return LyricsResponse(
+                    lines = finalized,
+                    plain = plain,
+                    source = "Spotify",
+                    isWordSynced = false,
+                    sourceId = LyricSourceId.SPOTIFY
+                )
+            }
+        }
+        return LyricsResponse(plain = plain, source = "Spotify", isWordSynced = false, sourceId = LyricSourceId.SPOTIFY)
+    }
+
+    internal suspend fun rawSpclientGet(url: String): String? = withContext(Dispatchers.IO) {
+        if (!isSignedIn) return@withContext null
+        val session = runCatching { ensureSession(force = false) }.getOrNull() ?: return@withContext null
+        val req = Request.Builder()
+            .url(url)
+            .header("Authorization", "Bearer ${session.accessToken}")
+            .header("Client-Token", session.clientToken)
+            .header("Spotify-App-Version", session.clientVersion)
+            .header("app-platform", "WebPlayer")
+            .header("Origin", "https://open.spotify.com")
+            .header("Referer", "https://open.spotify.com/")
+            .header("Accept", "application/json")
+            .header("User-Agent", UA)
+            .build()
+        runCatching {
+            http.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) null else resp.body?.string()
+            }
+        }.getOrNull()
+    }
+
+    internal suspend fun webApiRequest(url: String, method: String = "GET", body: JsonObject? = null): JsonObject? {
         val session = ensureSession(force = false)
         val req = Request.Builder()
             .url(url)
@@ -482,6 +546,11 @@ class SpotifyEngine(
             .header("Client-Token", session.clientToken)
             .header("Spotify-App-Version", session.clientVersion)
             .header("User-Agent", UA)
+            .apply {
+                if (url.contains("/color-lyrics/") || url.contains("/transcript-read-along/")) {
+                    header("Accept", "application/json")
+                }
+            }
             .build()
         http.newCall(req).execute().use { resp ->
             if (!resp.isSuccessful) throw WebApiError(resp.code)
@@ -697,7 +766,7 @@ class SpotifyEngine(
         val terms = LinkedHashSet<String>()
         val addTerm = { raw: String ->
             val clean = raw.trim()
-            if (clean.length in 2..64 && !clean.equals(q, ignoreCase = true)) {
+            if (clean.length in 1..64 && !clean.equals(q, ignoreCase = true)) {
                 terms.add(clean)
             }
         }
@@ -818,7 +887,9 @@ class SpotifyEngine(
             val s = pf["data"]?.objOrNull?.get("searchV2")?.objOrNull
             if (s != null) {
                 val page = parseSearchPage(q, s)
-                return page to page.top
+                val hasAny = page.tracks.isNotEmpty() || page.artists.isNotEmpty() || page.albums.isNotEmpty() ||
+                    page.playlists.isNotEmpty() || page.shows.isNotEmpty() || page.episodes.isNotEmpty() || page.top.isNotEmpty()
+                if (hasAny) return page to page.top
             }
         }
 

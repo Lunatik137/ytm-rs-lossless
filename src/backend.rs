@@ -2830,12 +2830,49 @@ impl Backend {
             main_artist: &main_artist,
         };
         let mut set = if t.id.starts_with("sp:") {
+            let sp_id = t.id.clone();
+            let sp_dur = query.duration.unwrap_or(0) as i32 * 1000;
+            let sp_fut = async {
+                match self.spotify.track_lyrics(&sp_id).await {
+                    Ok(Some((synced, lines))) => Ok(lyrics::from_spotify_lyrics(synced, &lines, sp_dur)),
+                    Ok(None) => Ok(vec![]),
+                    Err(e) => Err(e),
+                }
+            };
+            let ytm_q = format!("{bare_song} {main_artist}").trim().to_owned();
+            let want_title = bare_song.to_lowercase();
+            let want_dur = query.duration;
+            let api = self.api.clone();
+            let ytm_fut = async move {
+                if ytm_q.is_empty() {
+                    return Ok(None);
+                }
+                let Ok(songs) = ytm::search_songs(&api, &ytm_q, false).await else {
+                    return Ok(None);
+                };
+                let picked = songs.into_iter().find(|cand| {
+                    if cand.id.is_empty() || cand.id.starts_with("sp:") {
+                        return false;
+                    }
+                    let ct = cand.title.to_lowercase();
+                    let title_ok = !want_title.is_empty() && (ct == want_title || ct.contains(&want_title) || want_title.contains(&ct));
+                    let dur_ok = match (want_dur, cand.duration) {
+                        (Some(w), Some(d)) if w > 0 && d > 0 => w.abs_diff(d) <= 15,
+                        _ => true,
+                    };
+                    title_ok && dur_ok
+                });
+                match picked {
+                    Some(cand) => ytm::lyrics(&api, &cand.id).await,
+                    None => Ok(None),
+                }
+            };
             self.lyrics
-                .fetch_streaming(&query, async { Ok(None) }, on_update)
+                .fetch_streaming(&query, ytm_fut, sp_fut, on_update)
                 .await
         } else {
             self.lyrics
-                .fetch_streaming(&query, ytm::lyrics(&self.api, &t.id), on_update)
+                .fetch_streaming(&query, ytm::lyrics(&self.api, &t.id), async { Ok(vec![]) }, on_update)
                 .await
         }
         .unwrap_or_else(|e| {

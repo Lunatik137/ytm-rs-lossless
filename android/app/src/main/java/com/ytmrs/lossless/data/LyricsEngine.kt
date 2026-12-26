@@ -32,7 +32,8 @@ import kotlin.math.abs
 class LyricsEngine(
     private val http: OkHttpClient,
     private val ytm: YtmEngine? = null,
-    private val cacheDir: File? = null
+    private val cacheDir: File? = null,
+    private val spotify: SpotifyEngine? = null
 ) {
     private val json = Json {
         ignoreUnknownKeys = true
@@ -69,12 +70,13 @@ class LyricsEngine(
             val fetchedMap = coroutineScope {
                 enabled.map { src ->
                     src to async {
-                        withTimeoutOrNull(3200L) {
+                        withTimeoutOrNull(5500L) {
                             when (src) {
                                 LyricSourceId.UNISON -> fetchUnison(track, cleanTitle, cleanArtist)
+                                LyricSourceId.SPOTIFY -> fetchSpotify(track)
                                 LyricSourceId.NETEASE -> fetchNetease(track, cleanTitle, cleanArtist)
                                 LyricSourceId.LRCLIB -> fetchLrclib(track, cleanTitle, cleanArtist)
-                                LyricSourceId.YOUTUBE -> fetchYoutube(track)
+                                LyricSourceId.YOUTUBE -> fetchYoutube(track, cleanTitle, cleanArtist)
                             }
                         }
                     }
@@ -147,45 +149,66 @@ class LyricsEngine(
         }
     }
 
-    private fun fetchNetease(track: TrackItem, cleanTitle: String, cleanArtist: String): LyricsResponse? {
-        val q = listOf(cleanTitle, cleanArtist).filter { it.isNotBlank() }.joinToString(" ")
-        if (q.isBlank()) return null
-        val searchReq = Request.Builder()
-            .url("https://music.163.com/api/cloudsearch/pc?s=${enc(q)}&type=1&limit=8")
-            .header("Referer", "https://music.163.com")
-            .header("User-Agent", "Mozilla/5.0")
-            .build()
-        val songs = runCatching {
-            http.newCall(searchReq).execute().use { resp ->
-                if (!resp.isSuccessful) return@use emptyList()
-                val raw = resp.body?.string() ?: return@use emptyList()
-                json.parseToJsonElement(raw).objOrNull?.get("result")?.objOrNull?.get("songs")?.arrOrNull
-                    ?.mapNotNull { it as? JsonObject }.orEmpty()
-            }
-        }.getOrElse { emptyList() }
-        if (songs.isEmpty()) return null
+    private suspend fun fetchSpotify(track: TrackItem): LyricsResponse? {
+        if (!track.isSpotify || spotify == null || !spotify.isSignedIn) return null
+        return spotify.fetchTrackLyrics(track.spotifyTrackId, track.effectiveDurationSec * 1000L)
+    }
 
+    private fun fetchNetease(track: TrackItem, cleanTitle: String, cleanArtist: String): LyricsResponse? {
+        val queries = listOf(
+            listOf(cleanTitle, cleanArtist).filter { it.isNotBlank() }.joinToString(" "),
+            if (cleanArtist.isNotBlank()) cleanTitle else ""
+        ).filter { it.isNotBlank() }
         val wantTitle = norm(cleanTitle)
         val wantArtist = norm(cleanArtist)
         val wantDurMs = track.effectiveDurationSec * 1000L
+        val triedIds = HashSet<String>()
 
-        val bestId = songs.mapNotNull { s ->
-            val id = s["id"]?.primOrNull?.contentOrNull ?: return@mapNotNull null
-            val t = norm(s["name"]?.primOrNull?.contentOrNull.orEmpty())
-            val arts = (s["ar"] ?: s["artists"])?.arrOrNull?.mapNotNull {
-                it.objOrNull?.get("name")?.primOrNull?.contentOrNull
-            }.orEmpty().joinToString(" ")
-            val dt = s["dt"]?.primOrNull?.contentOrNull?.toLongOrNull() ?: 0L
-            val titleOk = t == wantTitle || t.contains(wantTitle) || wantTitle.contains(t)
-            if (!titleOk) return@mapNotNull null
-            val durDiff = if (wantDurMs > 0 && dt > 0) abs(wantDurMs - dt) else 0L
-            if (durDiff > 12_000L) return@mapNotNull null
-            val artistBonus = if (wantArtist.isBlank() || norm(arts).contains(wantArtist)) 1000L else 0L
-            id to (artistBonus - durDiff)
-        }.maxByOrNull { it.second }?.first ?: return null
+        for ((qIdx, q) in queries.withIndex()) {
+            val searchReq = Request.Builder()
+                .url("https://music.163.com/api/cloudsearch/pc?s=${enc(q)}&type=1&limit=8")
+                .header("Referer", "https://music.163.com")
+                .header("User-Agent", "Mozilla/5.0")
+                .build()
+            val songs = runCatching {
+                http.newCall(searchReq).execute().use { resp ->
+                    if (!resp.isSuccessful) return@use emptyList()
+                    val raw = resp.body?.string() ?: return@use emptyList()
+                    json.parseToJsonElement(raw).objOrNull?.get("result")?.objOrNull?.get("songs")?.arrOrNull
+                        ?.mapNotNull { it as? JsonObject }.orEmpty()
+                }
+            }.getOrElse { emptyList() }
+            if (songs.isEmpty()) continue
 
+            val ranked = songs.mapNotNull { s ->
+                val id = s["id"]?.primOrNull?.contentOrNull ?: return@mapNotNull null
+                if (id in triedIds) return@mapNotNull null
+                val t = norm(s["name"]?.primOrNull?.contentOrNull.orEmpty())
+                val arts = (s["ar"] ?: s["artists"])?.arrOrNull?.mapNotNull {
+                    it.objOrNull?.get("name")?.primOrNull?.contentOrNull
+                }.orEmpty().joinToString(" ")
+                val dt = s["dt"]?.primOrNull?.contentOrNull?.toLongOrNull() ?: 0L
+                val exactTitle = t == wantTitle
+                val titleOk = exactTitle || (qIdx == 0 && (t.contains(wantTitle) || wantTitle.contains(t)))
+                if (!titleOk) return@mapNotNull null
+                val durDiff = if (wantDurMs > 0 && dt > 0) abs(wantDurMs - dt) else 0L
+                if (durDiff > 15_000L) return@mapNotNull null
+                val artistBonus = if (wantArtist.isBlank() || norm(arts).contains(wantArtist)) 1000L else 0L
+                val titleBonus = if (exactTitle) 500L else 0L
+                id to (artistBonus + titleBonus - durDiff)
+            }.sortedByDescending { it.second }
+
+            for ((songId, _) in ranked.take(3)) {
+                triedIds.add(songId)
+                fetchNeteaseLyric(songId, wantDurMs)?.let { return it }
+            }
+        }
+        return null
+    }
+
+    private fun fetchNeteaseLyric(songId: String, wantDurMs: Long): LyricsResponse? {
         val lyrReq = Request.Builder()
-            .url("https://music.163.com/api/song/lyric/v1?id=$bestId&lv=-1&tv=-1&rv=-1&yv=-1")
+            .url("https://music.163.com/api/song/lyric/v1?id=$songId&lv=-1&tv=-1&rv=-1&yv=-1")
             .header("Referer", "https://music.163.com")
             .header("User-Agent", "Mozilla/5.0")
             .build()
@@ -202,6 +225,7 @@ class LyricsEngine(
 
         if (yrcRaw.isNotBlank()) {
             val yrcLines = LyricsParser.parseYrc(yrcRaw, songDurMs)
+                .filter { it.instrumental || !isNeteaseCreditOrNotice(it.text) }
             if (yrcLines.any { !it.instrumental }) {
                 return LyricsResponse(
                     lines = yrcLines,
@@ -213,8 +237,9 @@ class LyricsEngine(
             }
         }
         if (lrcRaw.isNotBlank()) {
-            val lines = LyricsParser.finalizeLines(LyricsParser.parseLrc(lrcRaw), songDurMs)
-            if (lines.isNotEmpty()) {
+            val rawParsed = LyricsParser.parseLrc(lrcRaw).filter { !isNeteaseCreditOrNotice(it.text) }
+            val lines = LyricsParser.finalizeLines(rawParsed, songDurMs)
+            if (lines.any { !it.instrumental }) {
                 return LyricsResponse(
                     lines = lines,
                     plain = lines.filter { !it.instrumental }.joinToString("\n") { it.text },
@@ -227,37 +252,66 @@ class LyricsEngine(
         return null
     }
 
+    internal fun isNeteaseCreditOrNotice(text: String): Boolean {
+        val t = text.trim()
+        if (t.isEmpty()) return true
+        if (t.startsWith("{") && t.endsWith("}")) return true
+        if (t.contains("纯音乐") || t.contains("无歌词") || t.contains("版权")) return true
+        val creditPrefix = Regex(
+            """^(?:作词|作曲|编曲|制作人|混音|母带|录音|监制|和声|吉他|贝斯|鼓|键盘|统筹|策划|出品|发行|词|曲|编|lyricist|composer|arranger|producer|mixed by|mastered by)\s*[:：]""",
+            RegexOption.IGNORE_CASE
+        )
+        return creditPrefix.containsMatchIn(t)
+    }
+
     private fun fetchLrclib(track: TrackItem, cleanTitle: String, cleanArtist: String): LyricsResponse? {
         val songDurMs = track.effectiveDurationSec * 1000L
-        val getUrl = buildString {
+        val baseGetUrl = buildString {
             append("https://lrclib.net/api/get?track_name=").append(enc(cleanTitle))
             if (cleanArtist.isNotBlank()) append("&artist_name=").append(enc(cleanArtist))
-            if (!track.album.isNullOrBlank()) append("&album_name=").append(enc(track.album))
             if (track.effectiveDurationSec > 0) append("&duration=").append(track.effectiveDurationSec)
         }
-        requestJsonObject(getUrl)?.let { obj ->
-            val parsed = parseLrclibObject(obj, songDurMs)
-            if (parsed.lines.isNotEmpty() || !parsed.plain.isNullOrBlank()) return parsed
+        val getUrls = buildList {
+            if (!track.album.isNullOrBlank()) add("$baseGetUrl&album_name=${enc(track.album)}")
+            add(baseGetUrl)
+        }
+        for (getUrl in getUrls) {
+            requestJsonObject(getUrl)?.let { obj ->
+                val parsed = parseLrclibObject(obj, songDurMs)
+                if (parsed.lines.isNotEmpty() || !parsed.plain.isNullOrBlank()) return parsed
+            }
         }
 
-        val query = listOf(cleanTitle, cleanArtist).filter { it.isNotBlank() }.joinToString(" ")
-        val searchUrl = "https://lrclib.net/api/search?q=${enc(query)}"
-        requestJsonArray(searchUrl)?.let { arr ->
-            val list = arr.mapNotNull { it as? JsonObject }
-            val best = list
-                .filter {
-                    val d = it["duration"]?.primOrNull?.contentOrNull?.toDoubleOrNull()?.times(1000)?.toLong() ?: 0L
-                    songDurMs <= 0L || d <= 0L || abs(d - songDurMs) <= 8000L
-                }
-                .sortedBy {
-                    val syncedMissing = if (it["syncedLyrics"]?.primOrNull?.contentOrNull.isNullOrBlank()) 1 else 0
-                    val d = it["duration"]?.primOrNull?.contentOrNull?.toDoubleOrNull()?.times(1000)?.toLong() ?: 0L
-                    syncedMissing * 100_000L + if (songDurMs > 0 && d > 0) abs(d - songDurMs) else 0L
-                }
-                .firstOrNull()
-                ?: list.firstOrNull()
+        val wantTitle = norm(cleanTitle)
+        val searchUrls = listOfNotNull(
+            "https://lrclib.net/api/search?q=${enc(listOf(cleanTitle, cleanArtist).filter { it.isNotBlank() }.joinToString(" "))}",
+            if (cleanArtist.isNotBlank()) "https://lrclib.net/api/search?track_name=${enc(cleanTitle)}" else null
+        )
+        for ((idx, searchUrl) in searchUrls.withIndex()) {
+            val arr = requestJsonArray(searchUrl) ?: continue
+            val list = arr.mapNotNull { it as? JsonObject }.filter { item ->
+                val hasText = !item["syncedLyrics"]?.primOrNull?.contentOrNull.isNullOrBlank() ||
+                    !item["plainLyrics"]?.primOrNull?.contentOrNull.isNullOrBlank()
+                if (!hasText) return@filter false
+                if (idx > 0) {
+                    val t = norm(item["trackName"]?.primOrNull?.contentOrNull.orEmpty())
+                    wantTitle.isNotEmpty() && t == wantTitle
+                } else true
+            }
+            if (list.isEmpty()) continue
+            val filtered = list.filter {
+                val d = it["duration"]?.primOrNull?.contentOrNull?.toDoubleOrNull()?.times(1000)?.toLong() ?: 0L
+                songDurMs <= 0L || d <= 0L || abs(d - songDurMs) <= 12_000L
+            }
+            val pool = filtered.ifEmpty { if (idx == 0) list else emptyList() }
+            val best = pool.minByOrNull {
+                val syncedMissing = if (it["syncedLyrics"]?.primOrNull?.contentOrNull.isNullOrBlank()) 1L else 0L
+                val d = it["duration"]?.primOrNull?.contentOrNull?.toDoubleOrNull()?.times(1000)?.toLong() ?: 0L
+                syncedMissing * 100_000L + if (songDurMs > 0L && d > 0L) abs(d - songDurMs) else 0L
+            }
             if (best != null) {
-                return parseLrclibObject(best, songDurMs)
+                val parsed = parseLrclibObject(best, songDurMs)
+                if (parsed.lines.isNotEmpty() || !parsed.plain.isNullOrBlank()) return parsed
             }
         }
         return null
@@ -276,9 +330,25 @@ class LyricsEngine(
         )
     }
 
-    private suspend fun fetchYoutube(track: TrackItem): LyricsResponse? {
-        if (track.isSpotify || track.id.isBlank() || ytm == null) return null
-        val plain = ytm.fetchLyrics(track.id) ?: return null
+    private suspend fun fetchYoutube(track: TrackItem, cleanTitle: String, cleanArtist: String): LyricsResponse? {
+        val ytmEngine = ytm ?: return null
+        val videoId = if (!track.isSpotify && track.id.isNotBlank()) {
+            track.id
+        } else {
+            val query = listOf(cleanTitle, cleanArtist).filter { it.isNotBlank() }.joinToString(" ")
+            if (query.isBlank()) return null
+            val res = runCatching { ytmEngine.searchResults(query) }.getOrNull() ?: return null
+            val wantTitle = norm(cleanTitle)
+            val wantDur = track.effectiveDurationSec
+            (res.tracks + res.videos).firstOrNull { item ->
+                if (item.isSpotify || item.id.isBlank()) return@firstOrNull false
+                val t = norm(stripFeat(cleanTitleForSearch(item.title)))
+                val titleOk = wantTitle.isNotEmpty() && (t == wantTitle || t.contains(wantTitle) || wantTitle.contains(t))
+                val durOk = wantDur <= 0 || item.effectiveDurationSec <= 0 || abs(item.effectiveDurationSec - wantDur) <= 15
+                titleOk && durOk
+            }?.id ?: return null
+        }
+        val plain = ytmEngine.fetchLyrics(videoId) ?: return null
         return LyricsResponse(
             plain = plain,
             source = "YouTube Music",

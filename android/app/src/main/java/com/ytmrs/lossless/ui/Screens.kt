@@ -809,6 +809,59 @@ fun LibraryScreen(state: AppUiState, vm: PlayerViewModel) {
             item { CardShelfRow(playlists) { vm.openCard(it) } }
         }
 
+        // Personal Playlists (.spotubeplaylist) section
+        item {
+            LaunchedEffect(state.platform) { vm.refreshPersonalPlaylists() }
+            Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    val ctx = androidx.compose.ui.platform.LocalContext.current
+                    val importLauncher = androidx.activity.compose.rememberLauncherForActivityResult(
+                        androidx.activity.result.contract.ActivityResultContracts.OpenDocument()
+                    ) { uri ->
+                        if (uri != null) {
+                            runCatching {
+                                ctx.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                            }.getOrNull()?.let { vm.importSpotubePlaylistBytes(it) }
+                        }
+                    }
+                    Text("Playlist cá nhân", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 16.sp, modifier = Modifier.weight(1f))
+                    TextButton(onClick = { importLauncher.launch(arrayOf("application/json", "application/octet-stream", "*/*")) }) {
+                        Text("Nhập", color = AppColors.SpotifyGreen, fontSize = 12.sp)
+                    }
+                    TextButton(onClick = { vm.togglePersonalPinnedOnly() }) {
+                        Text(if (state.personalPinnedOnly) "Đã ghim" else "Tất cả", color = AppColors.SpotifyGreen, fontSize = 12.sp)
+                    }
+                    TextButton(onClick = { vm.openCreatePersonalPlaylist() }) {
+                        Text("+ Tạo", color = AppColors.SpotifyGreen, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                    }
+                }
+                if (state.personalPlaylists.isNotEmpty()) {
+                    state.personalPlaylists.forEach { pl ->
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = Color.White.copy(alpha = 0.06f),
+                            modifier = Modifier.fillMaxWidth().clickable { vm.openPersonalPlaylist(pl.id) }
+                        ) {
+                            Row(Modifier.padding(10.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                                PersonalCoverImage(pl.cover, Modifier.size(48.dp).clip(RoundedCornerShape(8.dp)))
+                                Column(Modifier.weight(1f)) {
+                                    Text(
+                                        (if (pl.id in state.personalPinnedIds) "★ " else "") + pl.title,
+                                        color = Color.White,
+                                        fontWeight = FontWeight.SemiBold,
+                                        fontSize = 14.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(pl.itemSummary, color = AppColors.TextSecondary, fontSize = 12.sp)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         if (state.downloadedTracks.isNotEmpty()) {
             item { SectionHeader("Nhạc đã tải") }
             itemsIndexed(state.downloadedTracks) { idx, t ->

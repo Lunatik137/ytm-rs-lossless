@@ -150,6 +150,7 @@ data class CollectionDetail(
 @Serializable
 enum class LyricSourceId(val key: String, val label: String, val syncDesc: String) {
     UNISON("unison", "Unison", "Theo từ / Đồng bộ"),
+    SPOTIFY("spotify", "Spotify", "Đồng bộ / Văn bản"),
     NETEASE("netease", "NetEase Cloud Music", "Theo từ / Đồng bộ"),
     LRCLIB("lrclib", "LRCLIB", "Theo dòng / Văn bản"),
     YOUTUBE("youtube", "YouTube Music", "Văn bản gốc")

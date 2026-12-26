@@ -2,7 +2,10 @@ package com.ytmrs.lossless
 
 import android.app.Activity
 import android.content.Intent
+import android.graphics.BitmapFactory
 import android.os.Bundle
+import androidx.core.content.FileProvider
+import java.io.File
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -44,6 +47,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.activity.viewModels
 import com.ytmrs.lossless.data.MainTab
+import com.ytmrs.lossless.data.PersonalLibrary
 import com.ytmrs.lossless.data.PlatformMode
 import com.ytmrs.lossless.data.ThemePreset
 import com.ytmrs.lossless.player.PlayerViewModel
@@ -59,6 +63,17 @@ class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         handleMediaTap(intent)
+        handleSpotubePlaylistIntent(intent)
+    }
+
+    private fun handleSpotubePlaylistIntent(intent: Intent?) {
+        val uri = intent?.data ?: return
+        if (intent.action != Intent.ACTION_VIEW) return
+        val name = uri.lastPathSegment.orEmpty()
+        if (!name.endsWith(".spotubeplaylist", ignoreCase = true) && intent.type != "application/json") return
+        runCatching {
+            contentResolver.openInputStream(uri)?.use { it.readBytes() }
+        }.getOrNull()?.let { bytes -> vm.importSpotubePlaylistBytes(bytes) }
     }
 
     private fun handleMediaTap(intent: Intent) {
@@ -71,7 +86,10 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        if (savedInstanceState == null) handleMediaTap(intent)
+        if (savedInstanceState == null) {
+            handleMediaTap(intent)
+            handleSpotubePlaylistIntent(intent)
+        }
         enableEdgeToEdge()
         setContent {
             val state by vm.ui.collectAsState()
@@ -125,8 +143,51 @@ class MainActivity : ComponentActivity() {
                 loginLauncher.launch(LoginActivity.createIntent(context, target))
             }
 
+            val pendingExportPlaylist = androidx.compose.runtime.remember { androidx.compose.runtime.mutableStateOf<com.ytmrs.lossless.data.PersonalPlaylist?>(null) }
+
+            val exportPlaylistLauncher = rememberLauncherForActivityResult(
+                ActivityResultContracts.CreateDocument("application/json")
+            ) { uri ->
+                val pl = pendingExportPlaylist.value ?: return@rememberLauncherForActivityResult
+                pendingExportPlaylist.value = null
+                if (uri != null) {
+                    runCatching {
+                        context.contentResolver.openOutputStream(uri)?.use { it.write(pl.exportBytes()) }
+                        vm.showToast("Đã xuất .spotubeplaylist")
+                    }.onFailure { vm.showToast("Xuất thất bại: ${it.message}") }
+                }
+            }
+
+            val pickCoverLauncher = rememberLauncherForActivityResult(
+                ActivityResultContracts.GetContent()
+            ) { uri ->
+                if (uri != null) {
+                    runCatching {
+                        val bmp = context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it) }
+                        if (bmp != null) {
+                            PersonalLibrary.encodeCoverBitmap(bmp)?.let { vm.setPersonalDraftCoverBase64(it) }
+                        }
+                    }
+                }
+            }
+
+            val shareCardPng: (com.ytmrs.lossless.data.PersonalPlaylist, Boolean) -> Unit = { pl, story ->
+                runCatching {
+                    val png = PersonalLibrary.renderShareCardPng(pl, story)
+                    val outFile = File(context.cacheDir, "share-${pl.id}.png").apply { writeBytes(png) }
+                    val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", outFile)
+                    val send = Intent(Intent.ACTION_SEND).apply {
+                        type = "image/png"
+                        putExtra(Intent.EXTRA_STREAM, uri)
+                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    }
+                    context.startActivity(Intent.createChooser(send, "Chia sẻ playlist"))
+                }.onFailure { vm.showToast("Không thể tạo thẻ ảnh: ${it.message}") }
+            }
+
             BackHandler(
                 enabled = state.activeLogin != null ||
+                    state.openPersonalPlaylistId != null ||
                     state.sourceSheetOpen ||
                     state.detailTrack != null ||
                     state.nowPlayingOpen ||
@@ -136,6 +197,7 @@ class MainActivity : ComponentActivity() {
             ) {
                 when {
                     state.activeLogin != null -> vm.dismissLogin()
+                    state.openPersonalPlaylistId != null -> vm.closePersonalPlaylist()
                     state.sourceSheetOpen -> vm.openSourceSwitcher(false)
                     state.detailTrack != null -> vm.openTrackDetail(null)
                     state.nowPlayingOpen -> vm.setNowPlayingOpen(false)
@@ -240,6 +302,39 @@ class MainActivity : ComponentActivity() {
                         exit = slideOutVertically(tween(240)) { it } + fadeOut(tween(180))
                     ) {
                         NowPlayingSheet(state, vm) { vm.setNowPlayingOpen(false) }
+                    }
+
+                    // Personal Playlist (.spotubeplaylist) overlays
+                    state.openPersonalPlaylistId?.let { pid ->
+                        state.personalPlaylists.firstOrNull { it.id == pid }?.let { pl ->
+                            PersonalPlaylistScreen(
+                                playlist = pl,
+                                state = state,
+                                vm = vm,
+                                onExportFile = { target ->
+                                    pendingExportPlaylist.value = target
+                                    exportPlaylistLauncher.launch(target.exportFilename())
+                                },
+                                onShareCardPng = shareCardPng
+                            )
+                        }
+                    }
+                    PersonalPlaylistEditorDialog(state, vm) {
+                        pickCoverLauncher.launch("image/*")
+                    }
+                    AddToPersonalPlaylistDialog(state, vm)
+                    state.sharePersonalPlaylistId?.let { sid ->
+                        state.personalPlaylists.firstOrNull { it.id == sid }?.let { pl ->
+                            PlaylistShareDialog(
+                                playlist = pl,
+                                onDismiss = { vm.closeSharePersonalPlaylist() },
+                                onExportFile = { target ->
+                                    pendingExportPlaylist.value = target
+                                    exportPlaylistLauncher.launch(target.exportFilename())
+                                },
+                                onShareCard = shareCardPng
+                            )
+                        }
                     }
 
                     AnimatedVisibility(
