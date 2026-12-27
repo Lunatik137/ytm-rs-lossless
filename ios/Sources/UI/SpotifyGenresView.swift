@@ -4,66 +4,113 @@ import SwiftUI
 /// and multi-shelf category detail pages (e.g. Thể loại, Tâm trạng và hoạt động, Podcasts, Nhạc Việt).
 struct SpotifyGenresScreen: View {
     @ObservedObject var store: PlayerStore
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var navStack: [SpotifyBrowseCategory] = []
     @State private var expandedSection: SpotifyBrowseSection?
 
+    private var pageAnimation: Animation? {
+        reduceMotion ? nil : .spring(response: 0.32, dampingFraction: 0.92)
+    }
+
+    private var hasChildOverlay: Bool {
+        expandedSection != nil || !navStack.isEmpty
+    }
+
+    private var overlayBackdrop: Color {
+        store.settings.themePreset == .AMOLED ? .black : store.artworkPalette.darkBase
+    }
+
     var body: some View {
         ZStack {
-            if let active = navStack.last {
-                SpotifyBrowsePageView(
-                    store: store,
-                    category: active,
-                    onBack: {
-                        withAnimation(.easeInOut(duration: 0.2)) {
-                            _ = navStack.popLast()
-                        }
-                    },
-                    onOpenCategory: { next in
-                        withAnimation(.easeInOut(duration: 0.2)) {
-                            navStack.append(next)
-                        }
-                    }
-                )
-                .id(active.uri)
-                .transition(.move(edge: .trailing).combined(with: .opacity))
-            } else if let section = expandedSection {
+            rootGrid
+                .opacity(hasChildOverlay ? (reduceMotion ? 0 : 0.45) : 1)
+                .offset(x: hasChildOverlay && !reduceMotion ? -26 : 0)
+                .allowsHitTesting(!hasChildOverlay)
+                .accessibilityHidden(hasChildOverlay)
+                .zIndex(0)
+
+            if let section = expandedSection {
+                let liveSection = store.activeBrowseSections.first(where: { $0.id == section.id }) ?? section
+                let coveredByDetail = !navStack.isEmpty
                 SpotifyGenreSectionFullView(
-                    section: section,
+                    section: liveSection,
                     onBack: {
-                        withAnimation(.easeInOut(duration: 0.2)) {
+                        withAnimation(pageAnimation) {
                             expandedSection = nil
                         }
                     },
                     onSelect: { cat in
-                        withAnimation(.easeInOut(duration: 0.2)) {
+                        withAnimation(pageAnimation) {
                             navStack.append(cat)
                         }
                     }
                 )
+                .background(overlayBackdrop.ignoresSafeArea())
+                .modifier(GenreBackSwipe {
+                    withAnimation(pageAnimation) {
+                        expandedSection = nil
+                    }
+                })
+                .opacity(coveredByDetail ? (reduceMotion ? 0 : 0.45) : 1)
+                .offset(x: coveredByDetail && !reduceMotion ? -26 : 0)
+                .allowsHitTesting(!coveredByDetail)
+                .accessibilityHidden(coveredByDetail)
                 .id(section.id)
-                .transition(.move(edge: .trailing).combined(with: .opacity))
-            } else {
-                rootGrid
+                .transition(reduceMotion ? .opacity : .move(edge: .trailing))
+                .zIndex(1)
+            }
+
+            ForEach(Array(navStack.enumerated()), id: \.element.uri) { index, category in
+                let isTop = index == navStack.count - 1
+                SpotifyBrowsePageView(
+                    store: store,
+                    category: category,
+                    onBack: {
+                        withAnimation(pageAnimation) {
+                            _ = navStack.popLast()
+                        }
+                    },
+                    onOpenCategory: { next in
+                        withAnimation(pageAnimation) {
+                            navStack.append(next)
+                        }
+                    }
+                )
+                .background(overlayBackdrop.ignoresSafeArea())
+                .modifier(GenreBackSwipe {
+                    withAnimation(pageAnimation) {
+                        _ = navStack.popLast()
+                    }
+                })
+                .opacity(isTop ? 1 : (reduceMotion ? 0 : 0.45))
+                .offset(x: !isTop && !reduceMotion ? -26 : 0)
+                .allowsHitTesting(isTop)
+                .accessibilityHidden(!isTop)
+                .transition(reduceMotion ? .opacity : .move(edge: .trailing))
+                .zIndex(Double(2 + index))
             }
         }
+        .clipped()
+        .animation(pageAnimation, value: expandedSection?.id)
+        .animation(pageAnimation, value: navStack.map(\.uri))
         .task {
-            await store.loadSpotifyBrowseAll(force: false)
+            store.loadBrowseIfNeeded()
         }
     }
 
     private var rootGrid: some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 22) {
-                if store.loadingSpotifyBrowse && store.spotifyBrowseSections.isEmpty {
+                if store.loadingActiveBrowse && store.activeBrowseSections.isEmpty {
                     VStack(spacing: 12) {
-                        ProgressView().tint(AppColors.spotifyGreen)
-                        Text("Đang tải thể loại từ Spotify…")
+                        ProgressView().tint(store.accentColor)
+                        Text("Đang tải thể loại…")
                             .font(.subheadline)
                             .foregroundStyle(AppColors.textSecondary)
                     }
                     .frame(maxWidth: .infinity)
                     .padding(.top, 96)
-                } else if store.spotifyBrowseSections.isEmpty {
+                } else if store.activeBrowseSections.isEmpty {
                     VStack(spacing: 12) {
                         Image(systemName: "square.grid.2x2")
                             .font(.system(size: 36))
@@ -72,19 +119,19 @@ struct SpotifyGenresScreen: View {
                             .font(.subheadline)
                             .foregroundStyle(AppColors.textSecondary)
                         Button("Thử lại") {
-                            Task { await store.loadSpotifyBrowseAll(force: true) }
+                            Task { await store.refreshBrowse() }
                         }
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(.black)
                         .padding(.horizontal, 18)
                         .padding(.vertical, 9)
-                        .background(AppColors.spotifyGreen, in: Capsule())
+                        .background(store.accentColor, in: Capsule())
                         .buttonStyle(.plain)
                     }
                     .frame(maxWidth: .infinity)
                     .padding(.top, 96)
                 } else {
-                    ForEach(store.spotifyBrowseSections) { section in
+                    ForEach(store.activeBrowseSections) { section in
                         VStack(alignment: .leading, spacing: 12) {
                             HStack(alignment: .firstTextBaseline) {
                                 Text(section.title)
@@ -93,7 +140,10 @@ struct SpotifyGenresScreen: View {
                                 Spacer(minLength: 8)
                                 if section.categories.count > 6 {
                                     Button("Xem tất cả") {
-                                        withAnimation(.easeInOut(duration: 0.2)) {
+                                        if store.platform == .YOUTUBE {
+                                            store.hydrateYtmBrowseArtwork(for: section.categories)
+                                        }
+                                        withAnimation(pageAnimation) {
                                             expandedSection = section
                                         }
                                     }
@@ -108,7 +158,7 @@ struct SpotifyGenresScreen: View {
                                 ? Array(section.categories.prefix(6))
                                 : section.categories
                             SpotifyGenreGrid(categories: preview) { cat in
-                                withAnimation(.easeInOut(duration: 0.2)) {
+                                withAnimation(pageAnimation) {
                                     navStack.append(cat)
                                 }
                             }
@@ -120,8 +170,35 @@ struct SpotifyGenresScreen: View {
             .padding(.bottom, 24)
         }
         .refreshable {
-            await store.loadSpotifyBrowseAll(force: true)
+            await store.refreshBrowse()
         }
+    }
+}
+
+private struct GenreBackSwipe: ViewModifier {
+    let close: () -> Void
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @GestureState(resetTransaction: Transaction(animation: .spring(response: 0.28, dampingFraction: 0.94)))
+    private var offset: CGFloat = 0
+
+    func body(content: Content) -> some View {
+        content
+            .offset(x: reduceMotion ? 0 : offset)
+            .simultaneousGesture(
+                DragGesture(minimumDistance: 14, coordinateSpace: .global)
+                    .updating($offset) { value, state, _ in
+                        guard value.startLocation.x <= 44,
+                              value.translation.width > 0,
+                              value.translation.width > abs(value.translation.height) * 1.25 else { return }
+                        state = value.translation.width
+                    }
+                    .onEnded { value in
+                        guard value.startLocation.x <= 44,
+                              value.translation.width > abs(value.translation.height) * 1.25,
+                              value.translation.width > 72 || value.predictedEndTranslation.width > 160 else { return }
+                        close()
+                    }
+            )
     }
 }
 
@@ -290,7 +367,7 @@ private struct SpotifyBrowsePageView: View {
                 LazyVStack(alignment: .leading, spacing: 20) {
                     if loading {
                         VStack(spacing: 12) {
-                            ProgressView().tint(AppColors.spotifyGreen)
+                            ProgressView().tint(store.accentColor)
                             Text("Đang tải \(category.title)…")
                                 .font(.subheadline)
                                 .foregroundStyle(AppColors.textSecondary)
@@ -345,7 +422,7 @@ private struct SpotifyBrowsePageView: View {
                             .foregroundStyle(.black)
                             .padding(.horizontal, 18)
                             .padding(.vertical, 9)
-                            .background(AppColors.spotifyGreen, in: Capsule())
+                            .background(store.accentColor, in: Capsule())
                             .buttonStyle(.plain)
                         }
                         .frame(maxWidth: .infinity)
@@ -362,11 +439,17 @@ private struct SpotifyBrowsePageView: View {
     }
 
     private func loadPage() async {
+        if let cached = store.cachedBrowsePage(uri: category.uri) {
+            page = cached
+            loading = false
+            failed = false
+            return
+        }
         loading = true
         failed = false
         defer { loading = false }
         do {
-            page = try await store.fetchSpotifyBrowsePage(uri: category.uri, fallbackTitle: category.title)
+            page = try await store.fetchBrowsePage(uri: category.uri, fallbackTitle: category.title)
         } catch {
             failed = true
         }

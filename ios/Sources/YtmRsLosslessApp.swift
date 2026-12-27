@@ -112,12 +112,9 @@ struct RootView: View {
                 store.showingSpotifyHistory = false
                 store.spotifyPodcasts.stopPreview()
             }
-            .onChange(of: store.platform) { platform in
+            .onChange(of: store.platform) { _ in
                 store.showingSpotifyHistory = false
                 store.spotifyPodcasts.stopPreview()
-                if platform != .SPOTIFY && navigation.selected == .GENRES {
-                    store.selectTab(.HOME)
-                }
             }
             .onChange(of: miniGestureActive) { active in
                 if !active {
@@ -356,6 +353,7 @@ struct RootView: View {
                 .id(store.platform)
         case .GENRES:
             SpotifyGenresScreen(store: store)
+                .id(store.platform)
         case .LIBRARY:
             LibraryScreen(store: store, library: store.personalLibrary)
                 .id(store.platform)
@@ -504,9 +502,7 @@ struct RootView: View {
     }
 
     private var visibleTabs: [MainTab] {
-        store.platform == .SPOTIFY
-            ? [.HOME, .SEARCH, .GENRES, .LIBRARY, .SETTINGS]
-            : [.HOME, .SEARCH, .LIBRARY, .SETTINGS]
+        [.HOME, .SEARCH, .GENRES, .LIBRARY, .SETTINGS]
     }
 
     private func bottomNavBar(accent: Color) -> some View {

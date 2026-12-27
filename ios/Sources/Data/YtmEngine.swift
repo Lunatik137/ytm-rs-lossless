@@ -1222,9 +1222,11 @@ extension YtmEngine {
             "query": query,
             "params": "EgWKAQIQAWoQEAMQBBAJEAoQBRAREBAQFQ=="
         ], authenticated: false)
+        async let ytWebSearch = searchYouTubePodcastVideos(query)
         let roots = [await generalSearch, await videoSearch].compactMap { $0 }
-        guard !roots.isEmpty else { throw URLError(.cannotLoadFromNetwork) }
-        var tracks: [TrackItem] = []
+        let webVideos = await ytWebSearch
+        guard !roots.isEmpty || !webVideos.isEmpty else { throw URLError(.cannotLoadFromNetwork) }
+        var tracks: [TrackItem] = webVideos
         for root in roots {
             collectAllTracks(root, into: &tracks)
         }
@@ -1234,8 +1236,14 @@ extension YtmEngine {
         var unverified = candidates.count > 4
         for track in candidates.prefix(4) {
             try Task.checkCancellation()
-            let player = try await callWebRemix("player", body: ["videoId": track.id], authenticated: false)
-            if let url = PodcastCaptionMatch.url(player, id: track.id, episode: episode) {
+            var captionURL: URL?
+            if let player = try? await callWebRemix("player", body: ["videoId": track.id], authenticated: false) {
+                captionURL = PodcastCaptionMatch.url(player, id: track.id, episode: episode)
+            }
+            if captionURL == nil, let androidPlayer = await fetchAndroidPlayer(videoID: track.id) {
+                captionURL = PodcastCaptionMatch.url(androidPlayer, id: track.id, episode: episode)
+            }
+            if let url = captionURL {
                 var request = URLRequest(url: url, timeoutInterval: 8)
                 request.httpShouldHandleCookies = false
                 let (data, response) = try await session.data(for: request)
@@ -1250,7 +1258,7 @@ extension YtmEngine {
             if !audit {
                 let durSec = Double(episode.durationMs) / 1000
                 let candDur = Double(track.effectiveDurationSec)
-                let durOk = durSec <= 0 || candDur <= 0 || abs(candDur - durSec) <= max(120, durSec * 0.08)
+                let durOk = durSec <= 0 || candDur <= 0 || abs(candDur - durSec) <= max(180, durSec * 0.08)
                 if durOk {
                     let reflowed = await videoCaptions(for: track.id, songDurMs: Int64(episode.durationMs)).lines
                     let cues = reflowed.compactMap { line -> PodcastPreviewCue? in
@@ -1268,6 +1276,224 @@ extension YtmEngine {
         }
         if audit && unverified { throw URLError(.cannotParseResponse) }
         return []
+    }
+
+    private func fetchAndroidPlayer(videoID: String) async -> [String: Any]? {
+        guard videoID.range(of: #"^[A-Za-z0-9_-]{11}$"#, options: .regularExpression) != nil,
+              let playerURL = URL(string: "https://www.youtube.com/youtubei/v1/player?prettyPrint=false") else { return nil }
+        let androidUA = "com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip"
+        let payload: [String: Any] = [
+            "context": [
+                "client": [
+                    "clientName": "ANDROID",
+                    "clientVersion": "20.10.38",
+                    "androidSdkVersion": 34,
+                    "hl": "vi",
+                    "gl": "VN"
+                ]
+            ],
+            "videoId": videoID
+        ]
+        guard let body = try? JSONSerialization.data(withJSONObject: payload) else { return nil }
+        var req = URLRequest(url: playerURL, timeoutInterval: 8)
+        req.httpMethod = "POST"
+        req.httpBody = body
+        req.httpShouldHandleCookies = false
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue(androidUA, forHTTPHeaderField: "User-Agent")
+        guard let (data, resp) = try? await session.data(for: req),
+              let code = (resp as? HTTPURLResponse)?.statusCode, (200...299).contains(code) else { return nil }
+        return JsonSafe.parseObject(data)
+    }
+
+    private func searchYouTubePodcastVideos(_ query: String) async -> [TrackItem] {
+        guard let searchURL = URL(string: "https://www.youtube.com/youtubei/v1/search?prettyPrint=false") else { return [] }
+        let payload: [String: Any] = [
+            "context": [
+                "client": [
+                    "clientName": "WEB",
+                    "clientVersion": "2.20250101.00.00",
+                    "hl": "vi",
+                    "gl": "VN"
+                ]
+            ],
+            "query": query
+        ]
+        guard let body = try? JSONSerialization.data(withJSONObject: payload) else { return [] }
+        var req = URLRequest(url: searchURL, timeoutInterval: 8)
+        req.httpMethod = "POST"
+        req.httpBody = body
+        req.httpShouldHandleCookies = false
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36", forHTTPHeaderField: "User-Agent")
+        guard let (data, resp) = try? await session.data(for: req),
+              let code = (resp as? HTTPURLResponse)?.statusCode, (200...299).contains(code),
+              let root = JsonSafe.parseObject(data) else { return [] }
+        var out: [TrackItem] = []
+        Self.collectWebVideoRenderers(root, into: &out)
+        return out
+    }
+
+    private static func collectWebVideoRenderers(_ node: Any, into out: inout [TrackItem]) {
+        if out.count >= 20 { return }
+        if let dict = node as? [String: Any] {
+            if let vr = dict["videoRenderer"] as? [String: Any],
+               let vid = vr["videoId"] as? String,
+               vid.range(of: #"^[A-Za-z0-9_-]{11}$"#, options: .regularExpression) != nil {
+                let titleRuns = JsonSafe.dictArray(JsonSafe.dict(vr["title"])?["runs"])
+                let title = titleRuns.compactMap { JsonSafe.string($0["text"]) }.joined()
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                let durText = JsonSafe.string(JsonSafe.dict(vr["lengthText"])?["simpleText"]) ?? ""
+                let durSec = Self.parseDurationText(durText)
+                let ownerRuns = JsonSafe.dictArray(JsonSafe.dict(vr["ownerText"])?["runs"])
+                let author = ownerRuns.compactMap { JsonSafe.string($0["text"]) }.joined()
+                if !title.isEmpty {
+                    out.append(TrackItem(
+                        id: vid,
+                        title: title,
+                        artist: author,
+                        album: nil,
+                        thumb: nil,
+                        durationSec: durSec > 0 ? durSec : nil
+                    ))
+                }
+            }
+            for (_, v) in dict {
+                collectWebVideoRenderers(v, into: &out)
+            }
+        } else if let arr = node as? [Any] {
+            for item in arr {
+                collectWebVideoRenderers(item, into: &out)
+            }
+        }
+    }
+
+    private static func parseDurationText(_ text: String) -> Int {
+        let parts = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            .split(separator: ":")
+            .compactMap { Int($0) }
+        switch parts.count {
+        case 2: return parts[0] * 60 + parts[1]
+        case 3: return parts[0] * 3600 + parts[1] * 60 + parts[2]
+        default: return 0
+        }
+    }
+
+    // MARK: - Moods & Genres Browse (YouTube Music)
+
+    func fetchMoodsAndGenres() async throws -> [SpotifyBrowseSection] {
+        let root = try await callWebRemix("browse", body: ["browseId": "FEmusic_moods_and_genres"])
+        let tabs = JsonSafe.dictArray(JsonSafe.dict(JsonSafe.dict(root["contents"])?["singleColumnBrowseResultsRenderer"])?["tabs"])
+        let sectionContents = JsonSafe.dictArray(
+            JsonSafe.dict(
+                JsonSafe.dict(
+                    JsonSafe.dict(tabs.first?["tabRenderer"])?["content"]
+                )?["sectionListRenderer"]
+            )?["contents"]
+        )
+        var sections: [SpotifyBrowseSection] = []
+        for sec in sectionContents {
+            guard let grid = JsonSafe.dict(sec["gridRenderer"]) else { continue }
+            let header = JsonSafe.dict(JsonSafe.dict(grid["header"])?["gridHeaderRenderer"])
+            let secTitle = runsText(header?["title"]).trimmingCharacters(in: .whitespacesAndNewlines)
+            let rawItems = JsonSafe.dictArray(grid["items"])
+            var cats: [SpotifyBrowseCategory] = []
+            var seen = Set<String>()
+            for item in rawItems {
+                guard let btn = JsonSafe.dict(item["musicNavigationButtonRenderer"]) else { continue }
+                let title = runsText(btn["buttonText"]).trimmingCharacters(in: .whitespacesAndNewlines)
+                let endpoint = JsonSafe.dict(JsonSafe.dict(btn["clickCommand"])?["browseEndpoint"])
+                let browseId = JsonSafe.string(endpoint?["browseId"]) ?? ""
+                let params = JsonSafe.string(endpoint?["params"]) ?? ""
+                guard !title.isEmpty, !browseId.isEmpty else { continue }
+                let uri = "ytm:genre:\(browseId)|\(params)"
+                guard seen.insert(uri).inserted else { continue }
+                let rawColor = JsonSafe.int(JsonSafe.dict(btn["solid"])?["leftStripeColor"])
+                let colorHex = Self.ytmGenreColorHex(rawColor, fallbackIndex: cats.count + sections.count * 5)
+                cats.append(SpotifyBrowseCategory(uri: uri, title: title, colorHex: colorHex, artworkURL: ""))
+            }
+            if !cats.isEmpty {
+                sections.append(SpotifyBrowseSection(
+                    id: "ytm-genre-\(sections.count)-\(secTitle)",
+                    title: secTitle.isEmpty ? "Thể loại" : secTitle,
+                    categories: cats
+                ))
+            }
+        }
+        return sections
+    }
+
+    func fetchMoodGenrePage(uri: String, fallbackTitle: String = "") async throws -> SpotifyBrowsePage {
+        let stripped = uri.hasPrefix("ytm:genre:") ? String(uri.dropFirst("ytm:genre:".count)) : uri
+        let parts = stripped.split(separator: "|", maxSplits: 1, omittingEmptySubsequences: false).map(String.init)
+        let browseId = parts.first ?? ""
+        let params = parts.count > 1 ? parts[1] : ""
+        guard !browseId.isEmpty else {
+            return SpotifyBrowsePage(uri: uri, title: fallbackTitle, subcategories: [], shelves: [])
+        }
+        var body: [String: Any] = ["browseId": browseId]
+        if !params.isEmpty { body["params"] = params }
+        let root = try await callWebRemix("browse", body: body)
+        var shelves: [ShelfItem] = []
+        collectShelves(root, into: &shelves)
+        collectGridCardShelves(root, into: &shelves)
+        let headerTitle = findHeaderText(root, key: "title") ?? ""
+        let pageTitle = headerTitle.isEmpty ? fallbackTitle : headerTitle
+        return SpotifyBrowsePage(uri: uri, title: pageTitle, subcategories: [], shelves: shelves)
+    }
+
+    private func collectGridCardShelves(_ el: Any, into out: inout [ShelfItem]) {
+        if let dict = JsonSafe.dict(el) {
+            if let grid = JsonSafe.dict(dict["gridRenderer"]) {
+                let headerTitle = runsText(JsonSafe.dict(JsonSafe.dict(grid["header"])?["gridHeaderRenderer"])?["title"])
+                let items = JsonSafe.dictArray(grid["items"])
+                var cards: [CardItem] = []
+                for raw in items {
+                    if let r = JsonSafe.dict(raw["musicTwoRowItemRenderer"]),
+                       let card = parseTwoRowItem(r) {
+                        cards.append(card)
+                    }
+                }
+                if !cards.isEmpty {
+                    let title = headerTitle.isEmpty ? "Playlist nổi bật" : headerTitle
+                    if !out.contains(where: { $0.title == title }) {
+                        out.append(ShelfItem(title: title, cards: cards))
+                    }
+                }
+                return
+            }
+            for v in dict.values { collectGridCardShelves(v, into: &out) }
+        } else if let arr = JsonSafe.array(el) {
+            for v in arr { collectGridCardShelves(v, into: &out) }
+        }
+    }
+
+    /// Converts YouTube Music's ARGB leftStripeColor into a rich, readable card background hex
+    /// so bold white titles always have crisp contrast just like Spotify's genre cards.
+    private static func ytmGenreColorHex(_ argb: Int?, fallbackIndex: Int) -> String {
+        let palette = ["#477D95", "#BA5D07", "#8D1F34", "#E8115B", "#E13300", "#1E78E8", "#8D67AB", "#148A08", "#0D73EC", "#7358FF"]
+        guard let argb else { return palette[fallbackIndex % palette.count] }
+        var r = Double((argb >> 16) & 0xFF) / 255.0
+        var g = Double((argb >> 8) & 0xFF) / 255.0
+        var b = Double(argb & 0xFF) / 255.0
+        // If too neutral/grey or too bright for white text, darken/tint cleanly.
+        let maxC = max(r, g, b)
+        let minC = min(r, g, b)
+        if maxC - minC < 0.08 {
+            return palette[fallbackIndex % palette.count]
+        }
+        let lum = 0.299 * r + 0.587 * g + 0.114 * b
+        if lum > 0.58 {
+            let scale = 0.52 / max(lum, 0.01)
+            r = min(1, r * scale)
+            g = min(1, g * scale)
+            b = min(1, b * scale)
+        } else if lum < 0.16 {
+            r = min(1, r * 1.45 + 0.05)
+            g = min(1, g * 1.45 + 0.05)
+            b = min(1, b * 1.45 + 0.05)
+        }
+        return String(format: "#%02X%02X%02X", Int((r * 255).rounded()), Int((g * 255).rounded()), Int((b * 255).rounded()))
     }
 
     func videoCaptions(for videoID: String, songDurMs: Int64) async -> (lines: [LyricLine], isManual: Bool) {

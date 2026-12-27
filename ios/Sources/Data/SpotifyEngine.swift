@@ -2229,7 +2229,7 @@ final class SpotifyEngine {
                     return parsePfTrack(data, uriHint: uri)
                 }
                 if content.isKnownEmpty || !tracks.isEmpty || !content.episodes.isEmpty {
-                    return CollectionDetail(id: cleanId, kind: "playlist", title: title, subtitle: owner, thumb: thumb ?? tracks.first?.thumb, tracks: tracks, platform: .SPOTIFY, playlistDescription: JsonSafe.string(p["description"]),
+                    return CollectionDetail(id: cleanId, kind: "playlist", title: title, subtitle: owner, thumb: thumb ?? tracks.first?.thumb, tracks: tracks, platform: .SPOTIFY, playlistDescription: Self.cleanPlaylistDescription(JsonSafe.string(p["description"])),
                                             playlistPublic: p["public"] as? Bool ?? p["isPublic"] as? Bool,
                                             playlistEpisodes: content.episodes, playlistOrder: content.orderedURIs, spotifyOwnerID: content.ownerID)
                 }
@@ -2246,7 +2246,7 @@ final class SpotifyEngine {
                     guard item?["type"] as? String != "episode" else { return nil }
                     return parseRestTrack(item)
                 }
-            return CollectionDetail(id: cleanId, kind: "playlist", title: title, subtitle: owner, thumb: thumb ?? tracks.first?.thumb, tracks: tracks, platform: .SPOTIFY, playlistDescription: JsonSafe.string(v["description"]),
+            return CollectionDetail(id: cleanId, kind: "playlist", title: title, subtitle: owner, thumb: thumb ?? tracks.first?.thumb, tracks: tracks, platform: .SPOTIFY, playlistDescription: Self.cleanPlaylistDescription(JsonSafe.string(v["description"])),
                                             playlistPublic: v["public"] as? Bool ?? v["isPublic"] as? Bool,
                                             playlistEpisodes: content.episodes, playlistOrder: content.orderedURIs, spotifyOwnerID: content.ownerID)
         }
@@ -2852,9 +2852,7 @@ final class SpotifyEngine {
 
         if typename.contains("Playlist") || (JsonSafe.string(inner["uri"])?.hasPrefix("spotify:playlist:") == true) {
             guard var card = parsePfPlaylistCard(inner) else { return nil }
-            let desc = JsonSafe.string(inner["description"])?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            if !desc.isEmpty {
-                let cleanDesc = desc.replacingOccurrences(of: "<[^>]+>", with: "", options: .regularExpression)
+            if let cleanDesc = Self.cleanPlaylistDescription(JsonSafe.string(inner["description"])), !cleanDesc.isEmpty {
                 card = CardItem(title: card.title, subtitle: cleanDesc, thumb: card.thumb, kind: card.kind, id: card.id)
             }
             return card
@@ -2875,9 +2873,29 @@ final class SpotifyEngine {
         }
         return nil
     }
+
+    /// Strips HTML tags and Spotify's editorial cover-credit suffix (e.g. "Ảnh bìa: Dangrangto", "Cover: SZA")
+    /// from playlist descriptions across both playlist detail pages and browse shelves.
+    static func cleanPlaylistDescription(_ raw: String?) -> String? {
+        guard var s = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty else { return nil }
+        s = s.replacingOccurrences(of: "<[^>]+>", with: "", options: .regularExpression)
+        s = s.replacingOccurrences(of: "&amp;", with: "&")
+            .replacingOccurrences(of: "&quot;", with: "\"")
+            .replacingOccurrences(of: "&#x27;", with: "'")
+            .replacingOccurrences(of: "&#39;", with: "'")
+            .replacingOccurrences(of: "&apos;", with: "'")
+        // Remove trailing "Ảnh bìa: ..." or "Cover: ..." credit (with optional preceding separator).
+        let pattern = #"(?i)(?:[\.\|\-•·\s]*)(?:ảnh\s*bìa|cover)\s*:[^\n]*$"#
+        s = s.replacingOccurrences(of: pattern, with: "", options: .regularExpression)
+        s = s.trimmingCharacters(in: .whitespacesAndNewlines)
+        while s.hasSuffix(".") || s.hasSuffix("|") || s.hasSuffix("-") || s.hasSuffix("•") {
+            s = String(s.dropLast()).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return s.isEmpty ? nil : s
+    }
 }
 
-struct SpotifyBrowseCategory: Identifiable, Hashable {
+struct SpotifyBrowseCategory: Identifiable, Hashable, Codable {
     let uri: String
     let title: String
     let colorHex: String
@@ -2885,13 +2903,13 @@ struct SpotifyBrowseCategory: Identifiable, Hashable {
     var id: String { uri }
 }
 
-struct SpotifyBrowseSection: Identifiable {
+struct SpotifyBrowseSection: Identifiable, Codable {
     let id: String
     let title: String
     let categories: [SpotifyBrowseCategory]
 }
 
-struct SpotifyBrowsePage {
+struct SpotifyBrowsePage: Codable {
     let uri: String
     let title: String
     let subcategories: [SpotifyBrowseCategory]

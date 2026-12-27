@@ -30,11 +30,21 @@ enum PodcastCaptionMatch {
         guard let show = episode.show, episode.durationMs > 0,
               JsonSafe.dict(player["playabilityStatus"])?["status"] as? String == "OK",
               let details = JsonSafe.dict(player["videoDetails"]), details["videoId"] as? String == id,
-              let author = details["author"] as? String, !normalized(author).isEmpty,
-              [normalized(show.title), normalized(show.publisher)].contains(normalized(author)),
+              let author = details["author"] as? String else { return nil }
+        let normAuthor = normalized(author)
+        let normShow = normalized(show.title)
+        let normPub = normalized(show.publisher)
+        let authorMatches = !normAuthor.isEmpty && (
+            normAuthor == normShow || normAuthor == normPub
+                || (normShow.count >= 4 && (normAuthor.contains(normShow) || normShow.contains(normAuthor)))
+                || (normPub.count >= 4 && (normAuthor.contains(normPub) || normPub.contains(normAuthor)))
+        )
+        let episodeSec = Double(episode.durationMs) / 1000
+        let tolerance = episodeSec >= 900 ? min(300.0, episodeSec * 0.05) : 2.0
+        guard authorMatches,
               let name = details["title"] as? String, title(name, for: episode),
               let length = JsonSafe.double(details["lengthSeconds"]),
-              abs(length - Double(episode.durationMs) / 1000) <= 2,
+              abs(length - episodeSec) <= tolerance,
               let captions = JsonSafe.dict(player["captions"]),
               let renderer = JsonSafe.dict(captions["playerCaptionsTracklistRenderer"]) else { return nil }
         let tracks = JsonSafe.dictArray(renderer["captionTracks"])
