@@ -9,7 +9,21 @@ enum PodcastCaptionMatch {
         let name = normalized(episode.title)
         let series = normalized(episode.show?.title ?? "")
         let candidate = normalized(value)
-        return !name.isEmpty && [name, series + name, name + series].contains(candidate)
+        guard !name.isEmpty, !candidate.isEmpty else { return false }
+        if [name, series + name, name + series].contains(candidate) { return true }
+
+        // Match reordered YouTube podcast titles (e.g. Spotify "Guest: Main Topic" vs YouTube "Main Topic - Guest | Show #220").
+        if let colon = episode.title.range(of: ":") {
+            let sub = normalized(String(episode.title[colon.upperBound...]))
+            if sub.count >= 14, candidate.contains(sub) { return true }
+        }
+        let epWords = Set(LosslessMatching.norm(episode.title).split(separator: " ").map(String.init).filter { $0.count >= 2 })
+        let candWords = Set(LosslessMatching.norm(value).split(separator: " ").map(String.init).filter { $0.count >= 2 })
+        if epWords.count >= 4 {
+            let overlap = epWords.intersection(candWords).count
+            if overlap * 100 >= epWords.count * 65 { return true }
+        }
+        return false
     }
 
     static func url(_ player: [String: Any], id: String, episode: SpotifyPodcastEpisode) -> URL? {

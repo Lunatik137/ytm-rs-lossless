@@ -319,7 +319,6 @@ final class PlayerStore: ObservableObject {
         self.lyricsEngine = LyricsEngine(session: sess, ytm: ytm, spotify: spotifyEngine)
 
         restorePreferencesAndCaches()
-        restorePlaybackSession()
         if let data = defaults.data(forKey: Self.podcastBookmarkKey),
            let bookmark = try? JSONDecoder().decode(PodcastPlaybackBookmark.self, from: data),
            let entry = bookmark.restoredEntry(in: spotifyPodcasts.listeningHistory) {
@@ -328,6 +327,8 @@ final class PlayerStore: ObservableObject {
             podcastPlaybackEpisode = entry.episode
             pendingPodcastResume = entry
             spotifyPodcasts.beginPlaybackQueue(entry.episode)
+        } else {
+            restorePlaybackSession()
         }
         wirePlayerCallbacks()
         refreshDownloads()
@@ -935,6 +936,7 @@ final class PlayerStore: ObservableObject {
         if error != nil { error = nil }
         switch newTab {
         case .HOME, .SEARCH: loadHomeIfNeeded()
+        case .GENRES: Task { await loadSpotifyBrowseAll(force: false) }
         case .LIBRARY: loadLibraryIfNeeded()
         case .SETTINGS: break
         }
@@ -1596,19 +1598,9 @@ final class PlayerStore: ObservableObject {
     }
 
     private func pauseMusicForPodcast() {
-        if isResolving {
-            activePlaySeq &+= 1
-            playTask?.cancel()
-            isResolving = false
-            resolvingRecovery = false
-            pendingResumeMs = positionMs
-        }
-        if playerEngine.playbackRequested || isPlaying {
-            playerEngine.pause()
-            isPlaying = false
-            savePlaybackSession()
-        }
-        isBuffering = false
+        let activeMixed = mixedPlaylist
+        stopPlayback()
+        mixedPlaylist = activeMixed
     }
 
     func playPodcast(_ episode: SpotifyPodcastEpisode) {

@@ -8,6 +8,7 @@ enum PlatformMode: String, Codable, CaseIterable, Hashable {
 enum MainTab: String, CaseIterable, Hashable {
     case HOME
     case SEARCH
+    case GENRES
     case LIBRARY
     case SETTINGS
 
@@ -15,6 +16,7 @@ enum MainTab: String, CaseIterable, Hashable {
         switch self {
         case .HOME: return "Trang chủ"
         case .SEARCH: return "Tìm kiếm"
+        case .GENRES: return "Thể loại"
         case .LIBRARY: return "Thư viện"
         case .SETTINGS: return "Cài đặt"
         }
@@ -24,6 +26,7 @@ enum MainTab: String, CaseIterable, Hashable {
         switch self {
         case .HOME: return "house.fill"
         case .SEARCH: return "magnifyingglass"
+        case .GENRES: return "square.grid.2x2.fill"
         case .LIBRARY: return "books.vertical"
         case .SETTINGS: return "gearshape.fill"
         }

@@ -2589,31 +2589,65 @@ final class SpotifyEngine {
     // MARK: - Spotify Browse Categories & Genre Pages
 
     func fetchBrowseAll() async throws -> [SpotifyBrowseSection] {
-        var sections: [SpotifyBrowseSection] = []
-        if let root = try? await pathfinder("browseAll", variables: [
+        async let allTask = pathfinder("browseAll", variables: [
             "pagePagination": ["offset": 0, "limit": 10],
             "sectionPagination": ["offset": 0, "limit": 99],
             "browseEndUserIntegration": "INTEGRATION_WEB_PLAYER"
-        ]) {
+        ])
+        async let podcastCatsTask = pathfinder("browsePage", variables: [
+            "pagePagination": ["offset": 0, "limit": 15],
+            "sectionPagination": ["offset": 0, "limit": 50],
+            "uri": "spotify:page:0JQ5DArNBzkmxXHCqFLx2U",
+            "browseEndUserIntegration": "INTEGRATION_WEB_PLAYER",
+            "includeEpisodeContentRatingsV2": false
+        ])
+
+        let allRoot = try? await allTask
+        let podcastRoot = try? await podcastCatsTask
+
+        var flatCats: [SpotifyBrowseCategory] = []
+        if let root = allRoot {
             let data = JsonSafe.dict(root["data"]) ?? [:]
             let container = JsonSafe.dict(data["browseStart"]) ?? JsonSafe.dict(data["browse"]) ?? [:]
             let rawSections = JsonSafe.dictArray(JsonSafe.dict(container["sections"])?["items"])
+            var seen = Set<String>()
             for sec in rawSections {
-                let secData = JsonSafe.dict(sec["data"]) ?? [:]
-                let secTitle = JsonSafe.string(JsonSafe.dict(secData["title"])?["transformedLabel"])
-                    ?? JsonSafe.string(secData["title"]) ?? ""
                 let items = JsonSafe.dictArray(JsonSafe.dict(sec["sectionItems"])?["items"])
-                let cats = items.compactMap { parseBrowseCategory($0) }
-                if !cats.isEmpty {
-                    sections.append(SpotifyBrowseSection(
-                        id: JsonSafe.string(sec["uri"]) ?? "\(secTitle)-\(sections.count)",
-                        title: secTitle.isEmpty ? "Thể loại" : secTitle,
-                        categories: cats
-                    ))
+                for item in items {
+                    if let cat = parseBrowseCategory(item), seen.insert(cat.uri).inserted {
+                        flatCats.append(cat)
+                    }
                 }
             }
         }
-        if !sections.isEmpty { return sections }
+
+        // Collect real Spotify Podcast categories from Spotify's Podcast Categories hub.
+        var podcastCats: [SpotifyBrowseCategory] = []
+        if let pRoot = podcastRoot {
+            let data = JsonSafe.dict(pRoot["data"]) ?? [:]
+            let browse = JsonSafe.dict(data["browse"]) ?? [:]
+            let rawSections = JsonSafe.dictArray(JsonSafe.dict(browse["sections"])?["items"])
+            var seenPodcast = Set<String>()
+            var withArt: [SpotifyBrowseCategory] = []
+            var withoutArt: [SpotifyBrowseCategory] = []
+            for sec in rawSections {
+                let items = JsonSafe.dictArray(JsonSafe.dict(sec["sectionItems"])?["items"])
+                for item in items {
+                    if let cat = parseBrowseCategory(item), seenPodcast.insert(cat.uri).inserted {
+                        if !cat.artworkURL.isEmpty {
+                            withArt.append(cat)
+                        } else {
+                            withoutArt.append(cat)
+                        }
+                    }
+                }
+            }
+            podcastCats = withArt + withoutArt
+        }
+
+        if !flatCats.isEmpty {
+            return Self.groupBrowseCategories(flatCats, podcastCategories: podcastCats)
+        }
 
         // Fallback: Spotify REST v1 browse categories (localized vi_VN)
         if let rest = try? await webApiGet("https://api.spotify.com/v1/browse/categories?locale=vi_VN&limit=50"),
@@ -2636,6 +2670,118 @@ final class SpotifyEngine {
             }
         }
         return []
+    }
+
+    /// Groups Spotify's flat Web Player browse categories into Spotify iOS-style sections
+    /// ("Thể loại", "Podcast", "Tâm trạng và hoạt động", "Khám phá thêm") using stable Spotify page URIs.
+    private static func groupBrowseCategories(
+        _ all: [SpotifyBrowseCategory],
+        podcastCategories: [SpotifyBrowseCategory]
+    ) -> [SpotifyBrowseSection] {
+        // Stable Spotify page IDs for flagship music genres in Spotify iOS display order.
+        let genreOrder: [String] = [
+            "spotify:page:0JQ5DAqbMKFLIOWOrpNSUR", // Nhạc Việt
+            "spotify:page:0JQ5DAqbMKFEZPnFQSFB1T", // R&B
+            "spotify:page:0JQ5DAqbMKFGvOw3O4nLAf", // K-Pop
+            "spotify:page:0JQ5DAqbMKFEC4WFtoNRpw", // Pop
+            "spotify:page:0JQ5DAqbMKFQ00XGBls6ym", // Hip-Hop
+            "spotify:page:0JQ5DAqbMKFDXXwE9BDJAr", // Rock
+            "spotify:page:0JQ5DAqbMKFxXaXKP7zcDp", // La-tinh
+            "spotify:page:0JQ5DAqbMKFHOzuVTgTizF", // Dance/Điện tử
+            "spotify:page:0JQ5DAqbMKFCWjUTdzaG0e", // Indie
+            "spotify:page:0JQ5DAqbMKFKLfwjuJMoNC", // Đồng quê
+            "spotify:page:0JQ5DAqbMKFDkd668ypn6O", // Metal
+            "spotify:page:0JQ5DAqbMKFAJ5xb0fwo9m", // Jazz
+            "spotify:page:0JQ5DAqbMKFPrEiAOxgac3", // Cổ điển
+            "spotify:page:0JQ5DAqbMKFy78wprEpAjl", // Dân gian & Acoustic
+            "spotify:page:0JQ5DAqbMKFIpEuaCnimBj", // Soul
+            "spotify:page:0JQ5DAqbMKFFoimhOqWzLB", // Trẻ em & Gia đình
+            "spotify:page:0JQ5DAqbMKFziKOShCi009", // Anime
+            "spotify:page:0JQ5DAqbMKFRieVZLLoo9m", // Nhạc không lời
+            "spotify:page:0JQ5DAqbMKFAjfauKLOZiv", // Punk
+            "spotify:page:0JQ5DAqbMKFLjmiZRss79w", // Ambient
+            "spotify:page:0JQ5DAqbMKFQiK2EHwyjcU", // Blues
+            "spotify:page:0JQ5DAqbMKFFtlLYUHv8bT", // Alternative
+            "spotify:page:0JQ5DAqbMKFObNLOHydSW8", // Caribe
+            "spotify:page:0JQ5DAqbMKFNQ0fGp4byGU", // Gốc Phi
+            "spotify:page:0JQ5DAqbMKFFsW9N8maB6z", // Funk
+            "spotify:page:0JQ5DAqbMKFDKyRxRDLIbk"  // Nghỉ lễ vui vẻ
+        ]
+        let moodURIs: Set<String> = [
+            "spotify:page:0JQ5DAqbMKFzHmL4tf05da", // Tâm trạng
+            "spotify:page:0JQ5DAqbMKFFzDl7qN9Apr", // Thư giãn
+            "spotify:page:0JQ5DAqbMKFCuoRTxhYWow", // Ngủ ngon
+            "spotify:page:0JQ5DAqbMKFA6SOHvT3gck", // Tiệc tùng
+            "spotify:page:0JQ5DAqbMKFx0uLQR2okcc", // Ở nhà
+            "spotify:page:0JQ5DAqbMKFCbimwdOYlsl", // Tập trung
+            "spotify:page:0JQ5DAqbMKFAXlCG6QvYQ4", // Nhạc tập luyện
+            "spotify:page:0JQ5DAqbMKFAUsdyVjCQuL", // Tình yêu
+            "spotify:page:0JQ5DAqbMKFCfObibaOZbv", // Chơi game
+            "spotify:page:0JQ5DAqbMKFLb2EqgLtpjC", // Sức khỏe
+            "spotify:page:0JQ5DAqbMKFRY5ok2pxXJ0", // Nấu nướng & Ăn uống
+            "spotify:page:0JQ5DAqbMKFAQy4HL4XU2D", // Du lịch
+            "spotify:page:0JQ5DAqbMKFI3pNLtYMD9S", // Thiên nhiên và âm thanh
+            "spotify:page:0JQ5DAqbMKFNwFFRSG0HRv", // Karaoke
+            "spotify:page:0JQ5DAqbMKFIVNxQgRNSg0"  // Thập niên
+        ]
+        // Podcast-only & top-level wrapper URIs to exclude from music sections.
+        let podcastURIs: Set<String> = [
+            "spotify:page:0JQ5DArNBzkmxXHCqFLx2J", // Podcast
+            "spotify:page:0JQ5DAqbMKFDr3oFeQnVxq", // Chuyện Podcast 2026
+            "spotify:page:0JQ5IMCbQBLl5gxKLgufp8", // Sư phạm
+            "spotify:page:0JQ5IMCbQBLjfX9OdDrA5X", // Tài liệu
+            "spotify:page:0JQ5IMCbQBLyUJhSxhaPc6"  // Hài kịch
+        ]
+        let skipWrapperURIs: Set<String> = [
+            "spotify:page:0JQ5DAqbMKFSi39LMRT0Cy"  // Nhạc (container)
+        ]
+
+        let byURI = Dictionary(uniqueKeysWithValues: all.map { ($0.uri, $0) })
+        let genreSet = Set(genreOrder)
+
+        let genres: [SpotifyBrowseCategory] = genreOrder.compactMap { byURI[$0] }
+        var moods: [SpotifyBrowseCategory] = []
+        var discover: [SpotifyBrowseCategory] = []
+        var extraPodcasts: [SpotifyBrowseCategory] = []
+
+        for cat in all {
+            if genreSet.contains(cat.uri) || skipWrapperURIs.contains(cat.uri) { continue }
+            if moodURIs.contains(cat.uri) {
+                moods.append(cat)
+            } else if podcastURIs.contains(cat.uri) {
+                extraPodcasts.append(cat)
+            } else {
+                discover.append(cat)
+            }
+        }
+
+        // Merge Podcast categories (prioritizing Spotify's Podcast hub with official artwork).
+        var mergedPodcasts: [SpotifyBrowseCategory] = []
+        var seenPod = Set<String>()
+        for cat in podcastCategories + extraPodcasts {
+            if cat.uri == "spotify:page:0JQ5DArNBzkmxXHCqFLx2J" { continue }
+            if seenPod.insert(cat.uri).inserted {
+                mergedPodcasts.append(cat)
+            }
+        }
+
+        var result: [SpotifyBrowseSection] = []
+        if !genres.isEmpty {
+            result.append(SpotifyBrowseSection(id: "genres", title: "Thể loại", categories: genres))
+        }
+        if !mergedPodcasts.isEmpty {
+            result.append(SpotifyBrowseSection(id: "podcasts", title: "Podcast", categories: mergedPodcasts))
+        }
+        if !moods.isEmpty {
+            result.append(SpotifyBrowseSection(id: "moods", title: "Tâm trạng và hoạt động", categories: moods))
+        }
+        if !discover.isEmpty {
+            result.append(SpotifyBrowseSection(id: "discover", title: "Khám phá thêm", categories: discover))
+        }
+        if result.isEmpty {
+            result.append(SpotifyBrowseSection(id: "browse-all", title: "Thể loại", categories: all))
+        }
+        return result
     }
 
     func fetchBrowsePage(uri: String, fallbackTitle: String = "") async throws -> SpotifyBrowsePage {

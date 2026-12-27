@@ -112,9 +112,12 @@ struct RootView: View {
                 store.showingSpotifyHistory = false
                 store.spotifyPodcasts.stopPreview()
             }
-            .onChange(of: store.platform) { _ in
+            .onChange(of: store.platform) { platform in
                 store.showingSpotifyHistory = false
                 store.spotifyPodcasts.stopPreview()
+                if platform != .SPOTIFY && navigation.selected == .GENRES {
+                    store.selectTab(.HOME)
+                }
             }
             .onChange(of: miniGestureActive) { active in
                 if !active {
@@ -351,6 +354,8 @@ struct RootView: View {
         case .SEARCH:
             SearchScreen(store: store)
                 .id(store.platform)
+        case .GENRES:
+            SpotifyGenresScreen(store: store)
         case .LIBRARY:
             LibraryScreen(store: store, library: store.personalLibrary)
                 .id(store.platform)
@@ -376,7 +381,7 @@ struct RootView: View {
             } else if let cur = store.currentTrack {
                 miniPlayerBar(track: cur, accent: accent, height: playerHeight)
                     .padding(.horizontal, 12)
-                    .transition(reduceMotion ? .opacity : .offset(y: 44).combined(with: .opacity))
+                    .transition(.identity)
             }
 
             bottomNavBar(accent: accent)
@@ -498,10 +503,16 @@ struct RootView: View {
         if wasVertical { updatePlayerPresentation(open: store.nowPlayingOpen) }
     }
 
+    private var visibleTabs: [MainTab] {
+        store.platform == .SPOTIFY
+            ? [.HOME, .SEARCH, .GENRES, .LIBRARY, .SETTINGS]
+            : [.HOME, .SEARCH, .LIBRARY, .SETTINGS]
+    }
+
     private func bottomNavBar(accent: Color) -> some View {
         let glassEnabled = store.settings.liquidGlass
         return HStack(spacing: 0) {
-            ForEach(MainTab.allCases, id: \.self) { t in
+            ForEach(visibleTabs, id: \.self) { t in
                 let selected = navigation.selected == t
                 Button { store.selectTab(t) } label: {
                     VStack(spacing: 4) {

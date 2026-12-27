@@ -186,18 +186,20 @@ final class PodcastPlaybackTranscript: ObservableObject {
         if let (disk, id) = speechCache, cues.isEmpty,
            let saved = await disk.read(id), !saved.cues.isEmpty {
             guard !Task.isCancelled, generation == request else { return }
-            speechLines = saved.cues
-            cues = saved.cues
+            let formatted = PodcastTranscriptDisplay.reflowCues(saved.cues)
+            speechLines = formatted
+            cues = formatted
             usingSpeech = true
         }
         guard !Task.isCancelled, generation == request else { return }
-        let fetched = await podcasts.fetchTranscript(for: episode, playingPreview: previewURL, refresh: force, onText: { text in
-            guard !Task.isCancelled, self.generation == request else { return }
-            self.paragraphs = text
+        let fetched = await podcasts.fetchTranscript(for: episode, playingPreview: previewURL, refresh: force, onText: { _ in
+            // Avoid flashing unformatted plain paragraphs while timed cues are still loading;
+            // paragraphs are shown only if the final fetch yields no timed cues.
         }) { partial in
             guard !Task.isCancelled, self.generation == request else { return }
+            let formatted = PodcastTranscriptDisplay.reflowCues(partial)
             self.paragraphs = []
-            if self.cues != partial { self.cues = partial }
+            if self.cues != formatted { self.cues = formatted }
         }
         guard !Task.isCancelled, generation == request else { return }
         if fetched.cues.isEmpty {
@@ -220,6 +222,58 @@ final class PodcastPlaybackTranscript: ObservableObject {
         alignment.manualMs = min(120000, max(-120000, alignment.manualMs + step))
         stored.manualMs = alignment.manualMs
         if !key.isEmpty { stored.save(key) }
+    }
+
+    /// 1-tap manual sync: snaps the tapped/held transcript line's start time to the current playhead
+    /// and persists the verified offset to Cloudflare KV so future plays stay aligned automatically.
+    func snapToLine(startSec: Double, at position: Double) {
+        guard startSec.isFinite, position.isFinite, position >= 0 else { return }
+        let shift = startSec - position
+        guard abs(shift) <= 1800 else { return }
+        alignment.manualMs = 0
+        alignment.record(position: position, offset: shift)
+        stored.manualMs = 0
+        stored.record(position: position, offset: shift)
+        if !key.isEmpty { stored.save(key) }
+        checkAfter = position + 240
+        if let epId = loadedEpisodeID, !epId.isEmpty {
+            Task.detached(priority: .utility) {
+                await LyricsCloudClient.shared.savePodcastOffset(episodeId: epId, offsetSec: shift, positionSec: position)
+            }
+        }
+    }
+
+    /// Auto-aligns third-party transcripts (Whipscribe/PodScripts) against Spotify's own embedded
+    /// `media.textTracks` cues — works even on DRM-protected video podcasts where audio capture is blocked.
+    func alignWithEmbeddedCaptions(_ embedded: [PodcastPreviewCue]) {
+        guard !cues.isEmpty, !embedded.isEmpty else { return }
+        let valid = embedded.filter { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && $0.start >= 0 && $0.end > $0.start }
+        guard let first = valid.first else { return }
+        let start = first.start
+        let relative = valid.prefix(12).map { cue in
+            PodcastPreviewCue(start: max(0, cue.start - start), end: max(0.1, cue.end - start), text: cue.text)
+        }
+        let lines = cues
+        let currentRevision = revision
+        let epId = loadedEpisodeID
+        Task { [weak self] in
+            let shift = await Task.detached(priority: .utility) {
+                TranscriptAlignment.match(lines, sample: relative, start: start)
+            }.value
+            guard let self, !Task.isCancelled, self.revision == currentRevision, let shift,
+                  abs(shift) <= 600 else { return }
+            let previous = self.alignment.offset(at: start)
+            guard abs(shift - previous) >= 0.4 else { return }
+            self.alignment.record(position: start, offset: shift)
+            self.stored.record(position: start, offset: shift)
+            if !self.key.isEmpty { self.stored.save(self.key) }
+            self.checkAfter = start + 240
+            if let epId, !epId.isEmpty {
+                Task.detached(priority: .utility) {
+                    await LyricsCloudClient.shared.savePodcastOffset(episodeId: epId, offsetSec: shift, positionSec: start)
+                }
+            }
+        }
     }
 
     func correctedTime(_ position: Double) -> Double {
@@ -547,7 +601,8 @@ struct PodcastTranscriptPage: View {
                 KaraokeLyricsView(store: store, transcript: .init(
                     lyrics: state.lyrics, positionMs: positionMs, accent: accent,
                     seek: { seek(state.alignment.seekTime(for: $0, from: position)) },
-                    offsetMs: state.alignment.manualMs, adjustOffset: state.adjustOffset, activeIndex: index
+                    offsetMs: state.alignment.manualMs, adjustOffset: state.adjustOffset, activeIndex: index,
+                    snapToLine: { startMs in state.snapToLine(startSec: Double(startMs) / 1000.0, at: position) }
                 ), followsPlayback: followsPlayback)
                 .task(id: request) {
                     if let request { await state.translate(block: request.block, using: store.lyricsEngine) }

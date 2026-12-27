@@ -563,6 +563,22 @@ final class CoreLogicTests: XCTestCase {
             PodcastTranscriptDisplay.decodeHtmlEntities("That&#x27;s right. I didn&#x27;t think it&apos;s &quot;19&quot;."),
             "That's right. I didn't think it's \"19\"."
         )
+
+        let hasShow = SpotifyPodcastShow(id: "sh1", title: "Have A Sip", publisher: "Vietcetera", artwork: nil)
+        let hasEp = SpotifyPodcastEpisode(
+            id: "ep1",
+            title: "Podcaster The Tri Way: Lúc cảm thấy đã hiểu mình lại là lúc không hiểu gì",
+            description: "",
+            artwork: nil,
+            durationMs: 5_790_000,
+            releaseDate: "2026-05-15",
+            explicit: false,
+            show: hasShow
+        )
+        XCTAssertTrue(PodcastCaptionMatch.title(
+            "Lúc cảm thấy đã hiểu mình lại là lúc không hiểu gì - The Tri Way | Have A Sip #220",
+            for: hasEp
+        ))
     }
 
     func testResolvedAudioQualityBadge() {

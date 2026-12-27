@@ -390,6 +390,7 @@ struct PodcastPlaybackLayout<Media: View, Transport: View>: View {
         .onReceive(store.spotifyPodcasts.transcriptUpdates) { update in
             guard hasEmbeddedPlayer, update.id == episode.id else { return }
             if videoOptions.language.isEmpty { subtitleNotice = "" }
+            transcript.alignWithEmbeddedCaptions(update.cues)
             if !transcript.loading { transcript.receive(update.cues, for: episode, preview: false) }
         }
         .onChange(of: playback().position) { [previous = playback().position] now in

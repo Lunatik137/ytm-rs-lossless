@@ -97,8 +97,6 @@ struct HomeScreen: View {
             switch store.platform == .SPOTIFY ? store.selectedSpotifyFilter : "" {
             case "Podcast", "Đang theo dõi":
                 SpotifyPodcastScreen(store: store, podcasts: store.spotifyPodcasts)
-            case "Thể loại":
-                SpotifyGenresScreen(store: store)
             case "Tất cả":
                 SpotifyAllHome(store: store, podcasts: store.spotifyPodcasts)
             default:
@@ -115,7 +113,7 @@ struct HomeScreen: View {
         return ScrollViewReader { proxy in
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
-                    ForEach(["Tất cả", "Nhạc", "Playlist", "Thể loại"], id: \.self) { filter in
+                    ForEach(["Tất cả", "Nhạc", "Playlist"], id: \.self) { filter in
                         spotifyFilter(filter, selected: current == filter)
                             .playerGlass(cornerRadius: 16, interactive: true)
                             .id(filter)
