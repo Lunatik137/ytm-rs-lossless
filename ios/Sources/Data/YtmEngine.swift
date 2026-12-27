@@ -1382,7 +1382,7 @@ extension YtmEngine {
     // MARK: - Moods & Genres Browse (YouTube Music)
 
     func fetchMoodsAndGenres() async throws -> [SpotifyBrowseSection] {
-        let root = try await callWebRemix("browse", body: ["browseId": "FEmusic_moods_and_genres"])
+        let root = try await callWebRemix("browse", body: ["browseId": "FEmusic_moods_and_genres"], homePage: true)
         let tabs = JsonSafe.dictArray(JsonSafe.dict(JsonSafe.dict(root["contents"])?["singleColumnBrowseResultsRenderer"])?["tabs"])
         let sectionContents = JsonSafe.dictArray(
             JsonSafe.dict(
@@ -1413,9 +1413,21 @@ extension YtmEngine {
                 cats.append(SpotifyBrowseCategory(uri: uri, title: title, colorHex: colorHex, artworkURL: ""))
             }
             if !cats.isEmpty {
+                let finalTitle = secTitle.isEmpty ? "Thể loại" : secTitle
+                // Prepend a dedicated "Nhạc Việt" hub card at the top of "Dòng nhạc" (YTM doesn't ship a native V-Pop tile).
+                let isGenresSection = finalTitle.lowercased().contains("dòng nhạc") || finalTitle.lowercased().contains("genre")
+                if isGenresSection && !cats.contains(where: { $0.uri == "ytm:genre:vn_hub|" }) {
+                    let vnCard = SpotifyBrowseCategory(
+                        uri: "ytm:genre:vn_hub|",
+                        title: "Nhạc Việt",
+                        colorHex: "#477D95",
+                        artworkURL: ""
+                    )
+                    cats.insert(vnCard, at: 0)
+                }
                 sections.append(SpotifyBrowseSection(
-                    id: "ytm-genre-\(sections.count)-\(secTitle)",
-                    title: secTitle.isEmpty ? "Thể loại" : secTitle,
+                    id: "ytm-genre-\(sections.count)-\(finalTitle)",
+                    title: finalTitle,
                     categories: cats
                 ))
             }
@@ -1431,15 +1443,115 @@ extension YtmEngine {
         guard !browseId.isEmpty else {
             return SpotifyBrowsePage(uri: uri, title: fallbackTitle, subcategories: [], shelves: [])
         }
+        if browseId == "vn_hub" {
+            return await fetchVietnameseMusicHub(uri: uri)
+        }
+        if browseId == "vn_sub" {
+            return await fetchVietnameseSubgenrePage(uri: uri, query: params, title: fallbackTitle)
+        }
         var body: [String: Any] = ["browseId": browseId]
         if !params.isEmpty { body["params"] = params }
-        let root = try await callWebRemix("browse", body: body)
+        let root = try await callWebRemix("browse", body: body, homePage: true)
         var shelves: [ShelfItem] = []
         collectShelves(root, into: &shelves)
         collectGridCardShelves(root, into: &shelves)
         let headerTitle = findHeaderText(root, key: "title") ?? ""
         let pageTitle = headerTitle.isEmpty ? fallbackTitle : headerTitle
         return SpotifyBrowsePage(uri: uri, title: pageTitle, subcategories: [], shelves: shelves)
+    }
+
+    private func fetchVietnameseMusicHub(uri: String) async -> SpotifyBrowsePage {
+        let specs: [(title: String, query: String, color: String)] = [
+            ("V-Pop", "V-Pop Hits nhạc Việt", "#477D95"),
+            ("Rap Việt", "Rap Việt Hip-Hop", "#E13300"),
+            ("Ballad Việt", "Ballad Việt buồn nhẹ nhàng", "#8D1F34"),
+            ("Indie Việt", "Indie Việt Nam", "#8D67AB"),
+            ("R&B Việt", "R&B Việt Nam chill", "#BA5D07"),
+            ("Remix & Vinahouse", "Nhạc trẻ Remix Vinahouse", "#E8115B"),
+            ("Lofi Việt", "Lofi Việt Nam chill thư giãn", "#0D73EC"),
+            ("Acoustic Việt", "Acoustic Việt Nam mộc", "#148A08"),
+            ("Rock Việt", "Rock Việt Nam ban nhạc", "#C82333"),
+            ("Bolero & Trữ tình", "Nhạc vàng Bolero trữ tình", "#1E78E8"),
+            ("Nhạc Trịnh & Xưa", "Nhạc Trịnh Công Sơn bất hủ", "#6B4E3D"),
+            ("Nhạc 8x 9x", "Nhạc trẻ 8x 9x bất hủ Việt Nam", "#7358FF"),
+            ("Nhạc Phim Việt", "Nhạc phim Việt Nam OST hay nhất", "#2D6A4F"),
+            ("Nhạc Hoa Lời Việt", "Nhạc Hoa lời Việt bất hủ", "#B5651D"),
+            ("Dân Ca & Quê Hương", "Nhạc dân ca quê hương Việt Nam", "#2A9D8F"),
+            ("Nhạc Đỏ & Cách Mạng", "Nhạc đỏ cách mạng hào hùng", "#B91C1C"),
+            ("Nhạc Chế & Parody", "Nhạc chế hài hước Việt Nam", "#D97706"),
+            ("Nhạc Không Lời Việt", "Nhạc không lời piano guitar Việt Nam", "#4F46E5"),
+            ("Nhạc Tết & Xuân", "Nhạc xuân Tết Việt Nam rộn ràng", "#DC2626"),
+            ("Nhạc Thiếu Nhi", "Nhạc thiếu nhi Việt Nam vui nhộn", "#0284C7")
+        ]
+        async let hubSearch = try? search("playlist nhạc Việt hot nhất")
+        async let chartsTask = try? callWebRemix("browse", body: ["browseId": "FEmusic_charts"], homePage: true)
+
+        var subcats = specs.map {
+            SpotifyBrowseCategory(uri: "ytm:genre:vn_sub|\($0.query)", title: $0.title, colorHex: $0.color, artworkURL: "")
+        }
+        var batchStart = 0
+        while batchStart < specs.count {
+            let end = min(batchStart + 5, specs.count)
+            let range = batchStart..<end
+            batchStart = end
+            await withTaskGroup(of: (Int, String?).self) { group in
+                for idx in range {
+                    let spec = specs[idx]
+                    group.addTask {
+                        let res = try? await self.search(spec.query)
+                        let thumb = res?.playlists.first(where: { !($0.thumb ?? "").isEmpty })?.thumb
+                            ?? res?.albums.first(where: { !($0.thumb ?? "").isEmpty })?.thumb
+                            ?? res?.tracks.first(where: { !($0.thumb ?? "").isEmpty })?.thumb
+                        return (idx, thumb)
+                    }
+                }
+                for await (idx, thumb) in group {
+                    if let thumb, !thumb.isEmpty {
+                        let cur = subcats[idx]
+                        subcats[idx] = SpotifyBrowseCategory(uri: cur.uri, title: cur.title, colorHex: cur.colorHex, artworkURL: thumb)
+                    }
+                }
+            }
+        }
+
+        var shelves: [ShelfItem] = []
+        if let res = await hubSearch {
+            if !res.playlists.isEmpty {
+                shelves.append(ShelfItem(title: "Playlist Nhạc Việt nổi bật", cards: Array(res.playlists.prefix(15))))
+            }
+            if !res.albums.isEmpty {
+                shelves.append(ShelfItem(title: "Album Nhạc Việt", cards: Array(res.albums.prefix(15))))
+            }
+        }
+        if let chartsRoot = await chartsTask {
+            var chartShelves: [ShelfItem] = []
+            collectShelves(chartsRoot, into: &chartShelves)
+            for s in chartShelves where !s.cards.isEmpty {
+                shelves.append(s)
+            }
+        }
+        return SpotifyBrowsePage(uri: uri, title: "Nhạc Việt", subcategories: subcats, shelves: shelves)
+    }
+
+    private func fetchVietnameseSubgenrePage(uri: String, query: String, title: String) async -> SpotifyBrowsePage {
+        let q = query.isEmpty ? title : query
+        guard let res = try? await search(q) else {
+            return SpotifyBrowsePage(uri: uri, title: title, subcategories: [], shelves: [])
+        }
+        var shelves: [ShelfItem] = []
+        if !res.playlists.isEmpty {
+            shelves.append(ShelfItem(title: "Playlist \(title)", cards: Array(res.playlists.prefix(18))))
+        }
+        if !res.albums.isEmpty {
+            shelves.append(ShelfItem(title: "Album nổi bật", cards: Array(res.albums.prefix(15))))
+        }
+        if !res.tracks.isEmpty {
+            let songCards = res.tracks.prefix(15).map { tr in
+                CardItem(title: tr.title, subtitle: tr.artist, thumb: tr.thumb, kind: "song", id: tr.id, track: tr)
+            }
+            shelves.append(ShelfItem(title: "Bài hát thịnh hành", cards: Array(songCards)))
+        }
+        return SpotifyBrowsePage(uri: uri, title: title, subcategories: [], shelves: shelves)
     }
 
     private func collectGridCardShelves(_ el: Any, into out: inout [ShelfItem]) {
