@@ -4,6 +4,9 @@ run-name: ${{ inputs.title || github.event.head_commit.message }}
 on:
   push:
     branches: [main]
+    paths:
+      - 'ios/**'
+      - '.github/workflows/ios.yml'
   workflow_dispatch:
     inputs:
       title:
@@ -13,10 +16,10 @@ on:
       runner:
         description: macOS runner for the iOS build
         type: choice
-        default: macos-26-intel
+        default: macos-26
         options:
-          - macos-26-intel
           - macos-26
+          - macos-26-intel
 
 permissions:
   contents: read
@@ -26,19 +29,50 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  build-ios-ipa:
-    runs-on: ${{ inputs.runner || 'macos-26-intel' }}
+  prepare-myspoti:
+    runs-on: ${{ inputs.runner || 'macos-26' }}
     steps:
       - uses: actions/checkout@v4
 
+      - name: Restore cached SpotubeMySpoti.xcframework
+        id: myspoti-cache
+        uses: actions/cache@v4
+        with:
+          path: ios/Frameworks/SpotubeMySpoti.xcframework
+          key: myspoti-xcframework-${{ inputs.runner || 'macos-26' }}-${{ hashFiles('ios/MySpotiCore/**', 'scripts/sync-version.py') }}
+
       - name: Build MySpoti for device and simulator
+        if: steps.myspoti-cache.outputs.cache-hit != 'true'
+        run: bash ios/MySpotiCore/build-ios.sh
+
+  unit-tests:
+    needs: prepare-myspoti
+    runs-on: ${{ inputs.runner || 'macos-26' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Restore SpotubeMySpoti.xcframework
+        id: myspoti-cache
+        uses: actions/cache@v4
+        with:
+          path: ios/Frameworks/SpotubeMySpoti.xcframework
+          key: myspoti-xcframework-${{ inputs.runner || 'macos-26' }}-${{ hashFiles('ios/MySpotiCore/**', 'scripts/sync-version.py') }}
+
+      - name: Build MySpoti fallback
+        if: steps.myspoti-cache.outputs.cache-hit != 'true'
         run: bash ios/MySpotiCore/build-ios.sh
 
       - name: Generate Xcode Project (XcodeGen)
         working-directory: ios
         run: |
           if ! command -v xcodegen >/dev/null 2>&1; then
-            brew install xcodegen
+            if curl -fsSL https://github.com/yonaskolb/XcodeGen/releases/latest/download/xcodegen.zip -o "$RUNNER_TEMP/xcodegen.zip" \
+              && unzip -q "$RUNNER_TEMP/xcodegen.zip" -d "$RUNNER_TEMP/xcodegen-dist" \
+              && [ -x "$RUNNER_TEMP/xcodegen-dist/xcodegen/bin/xcodegen" ]; then
+              export PATH="$RUNNER_TEMP/xcodegen-dist/xcodegen/bin:$PATH"
+            else
+              HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install xcodegen
+            fi
           fi
           xcodegen generate
 
@@ -87,6 +121,37 @@ jobs:
           path: ${{ runner.temp }}/ios-tests.xcresult
           if-no-files-found: ignore
 
+  build-ios-ipa:
+    needs: prepare-myspoti
+    runs-on: ${{ inputs.runner || 'macos-26' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Restore SpotubeMySpoti.xcframework
+        id: myspoti-cache
+        uses: actions/cache@v4
+        with:
+          path: ios/Frameworks/SpotubeMySpoti.xcframework
+          key: myspoti-xcframework-${{ inputs.runner || 'macos-26' }}-${{ hashFiles('ios/MySpotiCore/**', 'scripts/sync-version.py') }}
+
+      - name: Build MySpoti fallback
+        if: steps.myspoti-cache.outputs.cache-hit != 'true'
+        run: bash ios/MySpotiCore/build-ios.sh
+
+      - name: Generate Xcode Project (XcodeGen)
+        working-directory: ios
+        run: |
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            if curl -fsSL https://github.com/yonaskolb/XcodeGen/releases/latest/download/xcodegen.zip -o "$RUNNER_TEMP/xcodegen.zip" \
+              && unzip -q "$RUNNER_TEMP/xcodegen.zip" -d "$RUNNER_TEMP/xcodegen-dist" \
+              && [ -x "$RUNNER_TEMP/xcodegen-dist/xcodegen/bin/xcodegen" ]; then
+              export PATH="$RUNNER_TEMP/xcodegen-dist/xcodegen/bin:$PATH"
+            else
+              HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install xcodegen
+            fi
+          fi
+          xcodegen generate
+
       - name: Build Unsigned Release iOS App (arm64)
         working-directory: ios
         run: |
@@ -100,7 +165,7 @@ jobs:
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" \
-            clean build
+            build
 
       - name: Package Unsigned IPA
         id: package
