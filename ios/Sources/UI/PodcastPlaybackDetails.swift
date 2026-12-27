@@ -138,7 +138,8 @@ final class PodcastPlaybackTranscript: ObservableObject {
             recheck()
         }
         let combined = preview ? lines : TranscriptQuality.filling(lines, with: speechLines, shift: Double(alignment.manualMs) / 1000)
-        if cues != combined { cues = combined }
+        let formatted = PodcastTranscriptDisplay.reflowCues(combined)
+        if cues != formatted { cues = formatted }
     }
 
     func load(for episode: SpotifyPodcastEpisode, podcasts: SpotifyPodcastStore,

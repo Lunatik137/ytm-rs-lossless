@@ -7,6 +7,27 @@ struct PodcastTranscriptDisplay {
     private let prefixEnd: [Int64]
 
     init(_ cues: [PodcastPreviewCue] = []) {
+        lines = cues.enumerated().compactMap { index, cue -> (Int, LyricLine)? in
+            let text = cue.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !text.isEmpty, cue.start.isFinite, cue.end.isFinite, cue.start >= 0, cue.end > cue.start,
+                  cue.end * 1000 < Double(Int64.max / 2) else { return nil }
+            let start = Int64((cue.start * 1000).rounded())
+            let end = max(start + 1, Int64((cue.end * 1000).rounded()))
+            // Do not synthesize per-word timestamps for line-only or malformed cues.
+            let words = cue.timedWords.allSatisfy { word in
+                !word.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+                    word.startMs >= start && word.startMs < end && word.durMs > 0 &&
+                    word.durMs <= end - word.startMs
+            } ? cue.timedWords : []
+            return (index, LyricLine(startMs: start, endMs: end, text: text, words: words))
+        }.sorted { lhs, rhs in
+            lhs.1.startMs == rhs.1.startMs ? lhs.0 < rhs.0 : lhs.1.startMs < rhs.1.startMs
+        }.map { $0.1 }
+        var end: Int64 = 0
+        prefixEnd = lines.map { end = max(end, $0.endMs); return end }
+    }
+
+    static func reflowCues(_ cues: [PodcastPreviewCue]) -> [PodcastPreviewCue] {
         let sorted = cues.enumerated().compactMap { index, cue -> (Int, PodcastPreviewCue)? in
             let text = cue.text.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !text.isEmpty, cue.start.isFinite, cue.end.isFinite, cue.start >= 0, cue.end > cue.start,
@@ -16,9 +37,14 @@ struct PodcastTranscriptDisplay {
             lhs.1.start == rhs.1.start ? lhs.0 < rhs.0 : lhs.1.start < rhs.1.start
         }.map(\.1)
 
-        lines = Self.reflow(sorted)
-        var end: Int64 = 0
-        prefixEnd = lines.map { end = max(end, $0.endMs); return end }
+        return reflow(sorted).map { line in
+            PodcastPreviewCue(
+                start: Double(line.startMs) / 1000.0,
+                end: Double(line.endMs) / 1000.0,
+                text: line.text,
+                timedWords: line.words
+            )
+        }
     }
 
     private static func extractTokens(from cues: [PodcastPreviewCue]) -> [YtmEngine.CaptionToken] {

@@ -546,7 +546,7 @@ final class CoreLogicTests: XCTestCase {
             PodcastPreviewCue(start: 22, end: 27, text: "podcast thứ 14 của mình, rất vui vì được gặp lại mọi"),
             PodcastPreviewCue(start: 27, end: 32, text: "người khá là sớm trong số podcast lần này.")
         ]
-        let display = PodcastTranscriptDisplay(cues)
+        let display = PodcastTranscriptDisplay(PodcastTranscriptDisplay.reflowCues(cues))
         XCTAssertFalse(display.lines.isEmpty)
         // Sentence boundary after "mình." must start a new line with "Mong rằng..."
         XCTAssertTrue(display.lines.contains { $0.text.hasPrefix("Mong rằng") })
