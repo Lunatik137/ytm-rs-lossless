@@ -407,7 +407,8 @@ final class PlayerStore: ObservableObject {
            !sections.isEmpty {
             spotifyBrowseSections = sections
         }
-        if let data = defaults.data(forKey: "cache_ytm_genres"),
+        defaults.removeObject(forKey: "cache_ytm_genres")
+        if let data = defaults.data(forKey: "cache_ytm_genres_vi"),
            let sections = try? JSONDecoder().decode([SpotifyBrowseSection].self, from: data),
            !sections.isEmpty {
             ytmBrowseSections = sections
@@ -1225,6 +1226,7 @@ final class PlayerStore: ObservableObject {
         defaults.removeObject(forKey: "cache_sp_home")
         defaults.removeObject(forKey: "cache_sp_genres")
         defaults.removeObject(forKey: "cache_ytm_genres")
+        defaults.removeObject(forKey: "cache_ytm_genres_vi")
         defaults.removeObject(forKey: "cache_ytm_lib")
         defaults.removeObject(forKey: "cache_sp_lib")
         spotifyBrowseUpdatedAt = nil
@@ -2377,7 +2379,7 @@ final class PlayerStore: ObservableObject {
                 }
                 self.ytmBrowseSections = merged
                 self.ytmBrowseUpdatedAt = Date()
-                self.persistAsync(merged, forKey: "cache_ytm_genres")
+                self.persistAsync(merged, forKey: "cache_ytm_genres_vi")
                 let preview = merged.flatMap { Array($0.categories.prefix(6)) }
                 self.hydrateYtmBrowseArtwork(for: preview)
             }
@@ -2442,7 +2444,7 @@ final class PlayerStore: ObservableObject {
         }
         if changed {
             ytmBrowseSections = updated
-            persistAsync(updated, forKey: "cache_ytm_genres")
+            persistAsync(updated, forKey: "cache_ytm_genres_vi")
         }
     }
 

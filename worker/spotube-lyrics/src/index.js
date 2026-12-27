@@ -172,32 +172,50 @@ async function callGroqTextPolish(env, prompt, lines) {
   throw new Error(lastErr);
 }
 
-async function callGeminiPolish(env, title, artist, lines) {
+async function callGeminiPolish(env, title, artist, lines, description = "") {
   const texts = lines.map((l) => String(l.text || "").trim());
-  const prompt = [
-    "Bạn là chuyên gia biên tập lời bài hát tiếng Việt/Anh (gồm cả nhạc trẻ, rap, nhạc chế và văn hóa mạng xã hội Việt Nam).",
-    `Bài hát: "${title || ""}" — Nghệ sĩ/Kênh: "${artist || ""}".`,
-    "Đầu vào là các dòng phụ đề tự động (ASR) thường bị nghe nhầm dấu thanh, phụ âm gần âm, tiếng lóng, tên riêng hoặc từ tiếng Anh xen kẽ.",
-    "Quy tắc biên tập bắt buộc:",
-    "1. BÁM SÁT TIÊU ĐỀ BÀI HÁT: Giữ nguyên từ khóa, tiếng lóng hoặc cụm từ đặc trưng xuất hiện trong tiêu đề bài hát ở các câu hát/điệp khúc có phát âm gần giống; tuyệt đối KHÔNG tự ý đổi tiếng lóng trong tiêu đề sang từ phổ thông (ví dụ nếu tiêu đề có từ lóng/từ địa phương mà ASR nghe nhầm thành từ khác cùng vần, phải sửa về đúng từ trong tiêu đề).",
-    "2. KHÔI PHỤC TIẾNG ANH & TỪ LÓNG MẠNG XÃ HỘI VN: Nhạc Việt hiện đại/rap/nhạc chế thường pha tiếng Anh và tiếng lóng (ví dụ: scam, shisha, var, public, fund, views, live, sorry, chill, flex, drama...). Khi ASR phiên âm rời rạc vô nghĩa theo âm Việt (như 'sập cam', 'xi cha', 'và mọi nơi', 'kiếm thêm phần'...) hoặc đoán sai sang từ Anh không hợp nghĩa (như 'pubg' thay cho 'public', 'baby' thay cho 'bởi vì'), hãy đối chiếu phát âm và ngữ cảnh để khôi phục từ đúng nhất.",
-    "3. ĐỌC TOÀN BỘ NGỮ CẢNH & PHÉP ĐỐI: Xét các dòng liền trước và liền sau để sửa đúng dấu thanh, phụ âm gần âm, quan hệ đối xứng/vần điệu (ví dụ 'đối mềm' ↔ 'đối to', 'lớp cho thôn' ↔ 'cầu cho xóm') và ngữ pháp tự nhiên.",
-    "4. TÊN RIÊNG & BIỆT DANH: Viết hoa chuẩn tên riêng, biệt danh nhân vật xuất hiện trong bài.",
-    "5. GIỮ NGUYÊN CHÍNH XÁC SỐ LƯỢNG DÒNG VÀ THỨ TỰ: Đầu vào có bao nhiêu phần tử thì đầu ra phải có đúng bấy nhiêu phần tử. Không gộp dòng, không tách dòng, không thêm chú thích hay ký hiệu thừa.",
-    "6. ĐỊNH DẠNG: Viết hoa chữ cái đầu mỗi dòng, không đặt dấu chấm ở cuối dòng (chỉ giữ ? ! ... nếu là câu hỏi/cảm thán/lửng).",
-    "7. Chỉ trả về duy nhất một mảng JSON các chuỗi (JSON array of strings).",
-    "",
+  const cleanTitle = String(title || "")
+    .replace(/\s*[\(\[][^\)\]]*(?:parody|cover|official|mv|lyric|audio)[^\)\]]*[\)\]]/gi, "")
+    .replace(/\s+/g, " ")
+    .trim();
+
+  const systemInstruction = [
+    "Bạn là chuyên gia hiệu đính lời bài hát đa thể loại (Pop, Ballad, Rap, Indie, Remix, Nhạc chế, Việt/Anh).",
+    "Nhiệm vụ: hiệu đính mảng dòng phụ đề ASR bị sai dấu thanh, sai phụ âm gần âm, phiên âm sai từ Anh/lóng hoặc lỗi viết hoa.",
+    "Từ Anh/lóng hay bị ASR Việt nghe nhầm (chỉ dùng khi gần âm và hợp ngữ cảnh): var, scam, shisha, flex, flop, chill, lowkey, toxic, drama, public, fund, views, live, sorry, beat, flow, diss, beef, remix, vinahouse, lofi, parody, bóc phốt, bưng bô, sượng trân.",
+    "Quy tắc BẮT BUỘC:",
+    "1. KHỚP ÂM TIẾT & VẦN CUỐI (PHONETIC LOCK): Từ sửa lại PHẢI gần giống số âm tiết và nguyên âm/vần cuối của âm gốc (chỉ sửa dấu thanh, phụ âm gần âm, tách/ghép âm tiết hoặc khôi phục từ Anh/lóng đồng âm). Cấm bịa từ khác hẳn vần, cấm cắt bớt chữ, cấm tự che từ bằng dấu *.",
+    "2. BÁM SÁT TIÊU ĐỀ BÀI HÁT: Giữ đúng từ khóa/tiếng lóng trong tiêu đề chính của bài hát ở các câu hát hoặc điệp khúc gần âm; không đổi tiếng lóng trong tiêu đề sang từ phổ thông.",
+    "3. NGỮ CẢNH, ĐỘNG TỪ & PHÉP ĐỐI: Kiểm tra nghĩa trọn câu và câu liền kề (danh từ phải hợp động từ đi kèm; 2 vế song song phải cân xứng nghĩa; sửa từ tiếng Anh vô nghĩa về từ Việt gần âm nếu câu hoàn toàn là tiếng Việt). Không tự đổi từ tiếng Việt vốn đã có nghĩa hợp ngữ cảnh.",
+    "4. ĐỐI CHIẾU ĐIỆP KHÚC LẶP LẠI: Tổng hợp mảnh đúng giữa các lần lặp điệp khúc gần âm trong bài để thống nhất 1 bản lời chuẩn cho mọi lần lặp.",
+    "5. TÊN RIÊNG: Giữ nguyên và viết hoa tên người, nghệ danh, biệt danh, địa danh.",
+    "6. ĐỊNH DẠNG TUYỆT ĐỐI: Đầu vào có đúng N phần tử thì đầu ra PHẢI có đúng N phần tử theo đúng thứ tự 1-1 (tuyệt đối KHÔNG gộp 2 phần tử thành 1, KHÔNG tách 1 phần tử thành 2). Viết hoa chữ cái đầu mỗi dòng, không đặt dấu chấm cuối dòng (giữ ? ! ... nếu hợp lý). Chỉ trả về mảng JSON các chuỗi.",
+  ].join("\n");
+
+  const userPayload = [
+    `Bài hát: "${cleanTitle || title || ""}"`,
+    `Nghệ sĩ/Kênh: "${artist || ""}"`,
+    `Số phần tử bắt buộc: ${texts.length}`,
     JSON.stringify(texts),
   ].join("\n");
+
+  const groqPrompt = `${systemInstruction}\n\n${userPayload}`;
 
   let parsed = null;
   let provider = "gemini";
 
   if (env.GEMINI_API_KEY) {
     const reqBody = JSON.stringify({
-      contents: [{ role: "user", parts: [{ text: prompt }] }],
+      systemInstruction: { parts: [{ text: systemInstruction }] },
+      contents: [{ role: "user", parts: [{ text: userPayload }] }],
+      safetySettings: [
+        { category: "HARM_CATEGORY_HARASSMENT", threshold: "BLOCK_NONE" },
+        { category: "HARM_CATEGORY_HATE_SPEECH", threshold: "BLOCK_NONE" },
+        { category: "HARM_CATEGORY_SEXUALLY_EXPLICIT", threshold: "BLOCK_NONE" },
+        { category: "HARM_CATEGORY_DANGEROUS_CONTENT", threshold: "BLOCK_NONE" },
+      ],
       generationConfig: {
-        temperature: 0.15,
+        temperature: 0.1,
         responseMimeType: "application/json",
       },
     });
@@ -229,7 +247,7 @@ async function callGeminiPolish(env, title, artist, lines) {
       const jsonEnd = rawText.lastIndexOf("]");
       if (jsonStart >= 0 && jsonEnd > jsonStart) {
         const candidate = JSON.parse(rawText.slice(jsonStart, jsonEnd + 1));
-        if (Array.isArray(candidate) && candidate.length === lines.length) {
+        if (Array.isArray(candidate) && candidate.length === lines.length && candidate.every((x) => typeof x === "string")) {
           parsed = candidate;
         }
       }
@@ -241,7 +259,7 @@ async function callGeminiPolish(env, title, artist, lines) {
 
   if (!parsed) {
     provider = "groq-llm";
-    parsed = await callGroqTextPolish(env, prompt, lines);
+    parsed = await callGroqTextPolish(env, groqPrompt, lines);
   }
 
   const mapped = lines.map((orig, idx) => {
@@ -366,27 +384,32 @@ export default {
       // 2. POST /lyrics/polish — check KV first, otherwise polish via Gemini & persist forever
       if (request.method === "POST" && path === "/lyrics/polish") {
         const body = await request.json();
+        const dryRun = body.dryRun === true;
         const key = sanitizeKey(body.key);
         const lines = Array.isArray(body.lines) ? body.lines : [];
-        if (!key || lines.length === 0 || lines.length > 300) {
+        if ((!dryRun && !key) || lines.length === 0 || lines.length > 300) {
           return jsonResponse({ error: "Invalid payload" }, 400);
         }
-        const existing = await env.LYRICS_KV.get(`lyrics:${key}`, "json");
-        if (existing && Array.isArray(existing.lines) && existing.lines.length > 0) {
-          return jsonResponse({ cached: true, ...existing });
+        if (!dryRun) {
+          const existing = await env.LYRICS_KV.get(`lyrics:${key}`, "json");
+          if (existing && Array.isArray(existing.lines) && existing.lines.length > 0) {
+            return jsonResponse({ cached: true, ...existing });
+          }
         }
 
-        const polished = await callGeminiPolish(env, body.title, body.artist, lines);
+        const polished = await callGeminiPolish(env, body.title, body.artist, lines, body.description || "");
         const record = {
-          key,
+          key: key || "dry-run",
           title: String(body.title || ""),
           artist: String(body.artist || ""),
           provider: polished.provider,
           lines: polished.lines,
           updatedAt: new Date().toISOString(),
         };
-        await env.LYRICS_KV.put(`lyrics:${key}`, JSON.stringify(record));
-        return jsonResponse({ cached: false, ...record });
+        if (!dryRun) {
+          await env.LYRICS_KV.put(`lyrics:${key}`, JSON.stringify(record));
+        }
+        return jsonResponse({ cached: false, dryRun, ...record });
       }
 
       // 2b. POST /lyrics/transcribe — full track audio -> Groq Whisper word timestamps -> Gemini/LLM polish -> KV forever
