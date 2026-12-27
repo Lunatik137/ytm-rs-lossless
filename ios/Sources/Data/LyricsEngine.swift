@@ -145,9 +145,6 @@ final class LyricsEngine {
         for (k, v) in stream.httpHeaders {
             req.setValue(v, forHTTPHeaderField: k)
         }
-        if req.value(forHTTPHeaderField: "User-Agent") == nil {
-            req.setValue("com.google.android.youtube/20.10.38 (Linux; U; Android 14)", forHTTPHeaderField: "User-Agent")
-        }
         guard let (audioData, resp) = try? await http.data(for: req),
               let httpResp = resp as? HTTPURLResponse, (200...299).contains(httpResp.statusCode),
               !audioData.isEmpty, audioData.count <= 15_500_000 else { return nil }
