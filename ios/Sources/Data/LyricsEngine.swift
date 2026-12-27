@@ -94,9 +94,24 @@ final class LyricsEngine {
                                               durationMs: Int64(track.effectiveDurationSec) * 1000)
     }
 
-    func upgradeAsrLyricsFromAudio(track: TrackItem) async -> LyricsResponse? {
+    func upgradeAsrLyricsFromAudio(track: TrackItem, fallbackAsrLines: [LyricLine] = []) async -> LyricsResponse? {
         let songDurMs = Int64(track.effectiveDurationSec) * 1000
-        return await transcribeMissingTrackLyrics(track: track, songDurMs: songDurMs)
+        if let audioTranscribed = await transcribeMissingTrackLyrics(track: track, songDurMs: songDurMs) {
+            return audioTranscribed
+        }
+        // Fallback: if audio download/transcribe fails (e.g. HLS or throttled stream),
+        // still polish the YouTube ASR captions via Gemini 3.5 Flash-Lite (US Durable Object) -> KV forever.
+        guard !fallbackAsrLines.isEmpty else { return nil }
+        let cacheKey = track.youtubeVideoID.map { "yt:\($0)" } ?? track.id
+        guard let polished = await LyricsCloudClient.shared.polishYouTubeAsrLyrics(
+            key: cacheKey,
+            title: track.title,
+            artist: track.artist,
+            lines: fallbackAsrLines,
+            songDurMs: songDurMs
+        ), !polished.isEmpty else { return nil }
+        let plain = polished.filter { !$0.instrumental }.map(\.text).joined(separator: "\n")
+        return LyricsResponse(lines: polished, plain: plain, source: "Cloud Lyrics", isWordSynced: polished.contains { !$0.words.isEmpty })
     }
 
     private func transcribeMissingTrackLyrics(track: TrackItem, songDurMs: Int64) async -> LyricsResponse? {
@@ -126,9 +141,12 @@ final class LyricsEngine {
               let audioURL = URL(string: stream.url),
               audioURL.scheme == "https" else { return nil }
 
-        var req = URLRequest(url: audioURL, timeoutInterval: 20)
+        var req = URLRequest(url: audioURL, timeoutInterval: 35)
         for (k, v) in stream.httpHeaders {
             req.setValue(v, forHTTPHeaderField: k)
+        }
+        if req.value(forHTTPHeaderField: "User-Agent") == nil {
+            req.setValue("com.google.android.youtube/20.10.38 (Linux; U; Android 14)", forHTTPHeaderField: "User-Agent")
         }
         guard let (audioData, resp) = try? await http.data(for: req),
               let httpResp = resp as? HTTPURLResponse, (200...299).contains(httpResp.statusCode),

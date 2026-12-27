@@ -744,7 +744,7 @@ final class PlayerStore: ObservableObject {
                     self.lyricsLoading = false
                     self.applyTranslationIfNeeded(trackId: nextTrack.id, base: fetched, lang: self.settings.lyricsTranslateLang)
                     if fetched.source == "YouTube Captions",
-                       let upgraded = await self.lyricsEngine.upgradeAsrLyricsFromAudio(track: nextTrack),
+                       let upgraded = await self.lyricsEngine.upgradeAsrLyricsFromAudio(track: nextTrack, fallbackAsrLines: fetched.lines),
                        self.currentTrack?.id == nextTrack.id {
                         self.lyrics = upgraded
                         self.applyTranslationIfNeeded(trackId: nextTrack.id, base: upgraded, lang: self.settings.lyricsTranslateLang)
@@ -2171,7 +2171,7 @@ final class PlayerStore: ObservableObject {
                         self.applyTranslationIfNeeded(trackId: track.id, base: fetched, lang: self.settings.lyricsTranslateLang)
                         // Phase 2: silently upgrade YouTube ASR captions using actual audio (Whisper Large v3 + Gemini) -> KV forever
                         if fetched.source == "YouTube Captions",
-                           let upgraded = await self.lyricsEngine.upgradeAsrLyricsFromAudio(track: track),
+                           let upgraded = await self.lyricsEngine.upgradeAsrLyricsFromAudio(track: track, fallbackAsrLines: fetched.lines),
                            !Task.isCancelled && self.activePlaySeq == mySeq && self.currentTrack?.id == track.id {
                             self.lyrics = upgraded
                             self.applyTranslationIfNeeded(trackId: track.id, base: upgraded, lang: self.settings.lyricsTranslateLang)
