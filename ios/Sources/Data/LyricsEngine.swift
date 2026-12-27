@@ -22,9 +22,22 @@ final class LyricsEngine {
                 await self.ytm.videoCaptions(for: videoID, songDurMs: songDurMs)
             } ?? (lines: [], isManual: false)
             if cap.lines.contains(where: { !$0.instrumental }) {
-                let plain = cap.lines.filter { !$0.instrumental }.map(\.text).joined(separator: "\n")
+                var finalLines = cap.lines
+                if !cap.isManual,
+                   let polished = await withTimeout(18.0, op: {
+                       await LyricsCloudClient.shared.polishYouTubeAsrLyrics(
+                           key: "yt:\(videoID)",
+                           title: track.title,
+                           artist: track.artist,
+                           lines: cap.lines,
+                           songDurMs: songDurMs
+                       )
+                   }), !polished.isEmpty {
+                    finalLines = polished
+                }
+                let plain = finalLines.filter { !$0.instrumental }.map(\.text).joined(separator: "\n")
                 let src = cap.isManual ? "YouTube Captions Manual" : "YouTube Captions"
-                return LyricsResponse(lines: cap.lines, plain: plain, source: src, isWordSynced: false)
+                return LyricsResponse(lines: finalLines, plain: plain, source: src, isWordSynced: false)
             }
         }
 
@@ -56,7 +69,25 @@ final class LyricsEngine {
         }
 
         guard var best = candidates.max(by: { scoreResponse($0) < scoreResponse($1) }) else {
+            if let transcribed = await transcribeMissingTrackLyrics(track: track, songDurMs: songDurMs) {
+                return transcribed
+            }
             return LyricsResponse()
+        }
+        if best.source == "YouTube Captions", !best.lines.isEmpty {
+            let cacheKey = track.youtubeVideoID.map { "yt:\($0)" } ?? track.id
+            if let polished = await withTimeout(18.0, op: {
+                await LyricsCloudClient.shared.polishYouTubeAsrLyrics(
+                    key: cacheKey,
+                    title: track.title,
+                    artist: track.artist,
+                    lines: best.lines,
+                    songDurMs: songDurMs
+                )
+            }), !polished.isEmpty {
+                best.lines = polished
+                best.plain = polished.filter { !$0.instrumental }.map(\.text).joined(separator: "\n")
+            }
         }
         if best.lines.isEmpty, let plain = best.plain {
             let synthesized = LyricsParser.synthesizePlainLines(plain, songDurMs: songDurMs)
@@ -71,6 +102,61 @@ final class LyricsEngine {
         guard track.isSpotify, let spotify, spotify.isSignedIn else { return nil }
         return await spotify.fetchTrackLyrics(trackId: track.spotifyTrackId,
                                               durationMs: Int64(track.effectiveDurationSec) * 1000)
+    }
+
+    private func transcribeMissingTrackLyrics(track: TrackItem, songDurMs: Int64) async -> LyricsResponse? {
+        let cacheKey = track.youtubeVideoID.map { "yt:\($0)" } ?? track.id
+        if let cached = await LyricsCloudClient.shared.fetchCachedLyrics(key: cacheKey, songDurMs: songDurMs),
+           !cached.isEmpty {
+            let plain = cached.filter { !$0.instrumental }.map(\.text).joined(separator: "\n")
+            let hasWords = cached.contains { !$0.words.isEmpty }
+            return LyricsResponse(lines: cached, plain: plain, source: "Cloud Lyrics", isWordSynced: hasWords)
+        }
+
+        // Only transcribe tracks up to 10 minutes long so audio stays within Worker upload limits.
+        guard track.effectiveDurationSec <= 600 else { return nil }
+        var resolvedVideoID = track.youtubeVideoID
+        if resolvedVideoID == nil,
+           let query = LosslessMatching.buildQueries(track).first,
+           let res = try? await ytm.search(query) {
+            let pool = res.tracks + res.videos
+            resolvedVideoID = pool.first { cand in
+                LosslessMatching.scoreMatch(target: track, candTitle: cand.title, candArtist: cand.artist, candDurSec: cand.effectiveDurationSec) >= 0.75
+                    || LosslessMatching.scoreYouTubeFallback(target: track, candTitle: cand.title, candArtist: cand.artist, candDurSec: cand.effectiveDurationSec) > 0
+            }?.youtubeVideoID
+        }
+        guard let videoID = resolvedVideoID else { return nil }
+        guard let stream = try? await ytm.resolveAudioStream(videoId: videoID, fallbackMs: songDurMs),
+              !stream.isHls,
+              let audioURL = URL(string: stream.url),
+              audioURL.scheme == "https" else { return nil }
+
+        var req = URLRequest(url: audioURL, timeoutInterval: 20)
+        for (k, v) in stream.httpHeaders {
+            req.setValue(v, forHTTPHeaderField: k)
+        }
+        guard let (audioData, resp) = try? await http.data(for: req),
+              let httpResp = resp as? HTTPURLResponse, (200...299).contains(httpResp.statusCode),
+              !audioData.isEmpty, audioData.count <= 15_500_000 else { return nil }
+
+        let mime = (httpResp.mimeType ?? "audio/mp4").lowercased()
+        let isWebm = mime.contains("webm")
+        let filename = isWebm ? "track.webm" : "track.m4a"
+        let uploadMime = isWebm ? "audio/webm" : "audio/mp4"
+
+        guard let lines = await LyricsCloudClient.shared.transcribeTrackAudio(
+            key: cacheKey,
+            title: track.title,
+            artist: track.artist,
+            audioData: audioData,
+            filename: filename,
+            mimeType: uploadMime,
+            songDurMs: songDurMs
+        ), !lines.isEmpty else { return nil }
+
+        let plain = lines.filter { !$0.instrumental }.map(\.text).joined(separator: "\n")
+        let hasWords = lines.contains { !$0.words.isEmpty }
+        return LyricsResponse(lines: lines, plain: plain, source: "Cloud Lyrics", isWordSynced: hasWords)
     }
 
     private func fetchYouTubeMusic(_ track: TrackItem) async -> LyricsResponse? {

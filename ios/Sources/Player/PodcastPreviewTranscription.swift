@@ -9,10 +9,7 @@ enum PodcastPreviewTranscription {
     }
 
     static var canTranscribe: Bool {
-        #if compiler(>=6.2)
-        if #available(iOS 26.0, *) { return true }
-        #endif
-        return SFSpeechRecognizer.authorizationStatus() == .authorized
+        true
     }
 
     static func publisherAsset(_ url: URL, episode: SpotifyPodcastEpisode) async -> AVURLAsset? {
@@ -96,9 +93,23 @@ enum PodcastPreviewTranscription {
     static func cues(for asset: AVAsset, episodeTitle: String, sampleStart: Double? = nil, sampleDuration: Double = 8,
                      existingAuthorizationOnly: Bool = false,
                      onPartial: ([PodcastPreviewCue]) -> Void) async throws -> [PodcastPreviewCue] {
-        guard existingAuthorizationOnly ? canTranscribeWithoutNewPermission : canTranscribe else { return [] }
         let language = NLLanguageRecognizer.dominantLanguage(for: episodeTitle)?.rawValue ?? Locale.current.identifier
         let code = Locale(identifier: language).language.languageCode
+        let langShort = code?.identifier
+
+        // Prefer Groq Whisper Large v3 Turbo via Cloudflare Worker for short local clips (no Speech permission needed).
+        if sampleStart == nil, let local = (asset as? AVURLAsset)?.url, local.isFileURL {
+            let groqCues = await LyricsCloudClient.shared.transcribePodcastSample(
+                fileURL: local,
+                language: langShort,
+                prompt: episodeTitle
+            )
+            if !groqCues.isEmpty {
+                onPartial(groqCues)
+                return groqCues
+            }
+        }
+
         // A downloaded audio preview can be decoded directly without re-encoding it to M4A.
         #if compiler(>=6.2)
         if #available(iOS 26.0, *), !existingAuthorizationOnly, sampleStart == nil,
@@ -150,6 +161,16 @@ enum PodcastPreviewTranscription {
             defer { try? FileManager.default.removeItem(at: local) }
             return try await cues(for: AVURLAsset(url: local), episodeTitle: episodeTitle,
                                   existingAuthorizationOnly: existingAuthorizationOnly, onPartial: onPartial)
+        }
+
+        let groqExported = await LyricsCloudClient.shared.transcribePodcastSample(
+            fileURL: url,
+            language: langShort,
+            prompt: episodeTitle
+        )
+        if !groqExported.isEmpty {
+            onPartial(groqExported)
+            return groqExported
         }
 
         #if compiler(>=6.2)
