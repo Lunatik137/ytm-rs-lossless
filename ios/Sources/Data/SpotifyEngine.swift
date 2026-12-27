@@ -2616,14 +2616,14 @@ final class SpotifyEngine {
         if !sections.isEmpty { return sections }
 
         // Fallback: Spotify REST v1 browse categories (localized vi_VN)
-        if let rest = try? await restGet("https://api.spotify.com/v1/browse/categories?locale=vi_VN&limit=50"),
+        if let rest = try? await webApiGet("https://api.spotify.com/v1/browse/categories?locale=vi_VN&limit=50"),
            let catsObj = JsonSafe.dict(rest["categories"]) {
             let palette = ["#477D95", "#BA5D07", "#8D1F34", "#E8115B", "#E13300", "#1E78E8", "#8D67AB", "#148A08", "#0D73EC", "#7358FF"]
             let rawItems = JsonSafe.dictArray(catsObj["items"])
             let cats = rawItems.enumerated().compactMap { idx, item -> SpotifyBrowseCategory? in
                 guard let id = JsonSafe.string(item["id"]), !id.isEmpty,
                       let name = JsonSafe.string(item["name"]), !name.isEmpty else { return nil }
-                let icon = pickPfCoverSources(item["icons"])
+                let icon = pickPfCoverSources(item["icons"]) ?? ""
                 return SpotifyBrowseCategory(
                     uri: "spotify:page:\(id)",
                     title: name,
@@ -2692,7 +2692,7 @@ final class SpotifyEngine {
             ?? JsonSafe.string(inner["uri"]) ?? ""
         guard !title.isEmpty, !uri.isEmpty else { return nil }
         let colorHex = JsonSafe.string(JsonSafe.dict(card["backgroundColor"])?["hex"]) ?? "#477D95"
-        let artworkURL = pickPfCoverSources(JsonSafe.dict(card["artwork"])?["sources"])
+        let artworkURL = pickPfCoverSources(JsonSafe.dict(card["artwork"])?["sources"]) ?? ""
         return SpotifyBrowseCategory(uri: uri, title: title, colorHex: colorHex, artworkURL: artworkURL)
     }
 

@@ -98,12 +98,9 @@ enum PodcastPreviewTranscription {
             try? FileManager.default.removeItem(at: file)
             return nil
         }
-        let mime = (sliceHttp.mimeType ?? "").lowercased()
-        let isMp3 = mime.contains("mpeg") || url.pathExtension.lowercased() == "mp3"
-        let ext = isMp3 ? "mp3" : "m4a"
-        let local = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + "." + ext)
+        let local = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".mp3")
         try await Task.detached(priority: .utility) {
-            if isMp3, let raw = try? Data(contentsOf: file), let aligned = Self.alignMp3FrameStart(raw) {
+            if let raw = try? Data(contentsOf: file), let aligned = Self.alignMp3FrameStart(raw) {
                 try? FileManager.default.removeItem(at: file)
                 try aligned.write(to: local, options: .completeFileProtection)
             } else {
