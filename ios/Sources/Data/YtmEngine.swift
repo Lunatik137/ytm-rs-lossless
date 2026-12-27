@@ -1538,7 +1538,7 @@ extension YtmEngine {
 
         func balanceSentence(_ sent: [CaptionToken]) -> [[CaptionToken]] {
             let totalChars = charLength(sent[...])
-            if sent.count <= 11 && totalChars <= 56 {
+            if sent.count <= 12 && totalChars <= 58 {
                 return [sent]
             }
             let byChars = Int(ceil(Double(totalChars) / 44.0))
