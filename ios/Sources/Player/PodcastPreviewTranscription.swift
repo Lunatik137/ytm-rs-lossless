@@ -12,19 +12,7 @@ enum PodcastPreviewTranscription {
         #if compiler(>=6.2)
         if #available(iOS 26.0, *) { return true }
         #endif
-        let status = SFSpeechRecognizer.authorizationStatus()
-        return status == .authorized || status == .notDetermined
-    }
-
-    private static func ensureSpeechAuthorization() async -> Bool {
-        let status = SFSpeechRecognizer.authorizationStatus()
-        if status == .authorized { return true }
-        guard status == .notDetermined else { return false }
-        return await withCheckedContinuation { continuation in
-            SFSpeechRecognizer.requestAuthorization { result in
-                continuation.resume(returning: result == .authorized)
-            }
-        }
+        return SFSpeechRecognizer.authorizationStatus() == .authorized
     }
 
     static func publisherAsset(_ url: URL, episode: SpotifyPodcastEpisode) async -> AVURLAsset? {
@@ -170,7 +158,7 @@ enum PodcastPreviewTranscription {
            !lines.isEmpty { return lines }
         #endif
         try Task.checkCancellation()
-        guard existingAuthorizationOnly ? canTranscribeWithoutNewPermission : (await ensureSpeechAuthorization()) else { return [] }
+        guard SFSpeechRecognizer.authorizationStatus() == .authorized else { return [] }
         let locales = SFSpeechRecognizer.supportedLocales().filter { $0.language.languageCode == code }
         let preferred = Locale.current.language.languageCode == code ? Locale.current : Locale(identifier: language)
         guard let recognizer = ([preferred] + locales.sorted { $0.identifier < $1.identifier } + [Locale.current, Locale(identifier: "en-US")])
