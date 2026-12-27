@@ -50,9 +50,6 @@ struct NowPlayingView: View {
                 }
             }
         }
-        .modifier(PlayerMinimizeSwipe(enabled: innerTab == .PLAYER) {
-            store.nowPlayingOpen = false
-        })
         .preferredColorScheme(.dark)
         .onPreferenceChange(PlayerScrubberFrameKey.self) { frame in
             pageMotion.scrubberFrame = frame
@@ -347,7 +344,8 @@ struct NowPlayingView: View {
                 .padding(.horizontal, 24)
                 .background {
                     GeometryReader { geometry in
-                        Color.clear.preference(key: PlayerScrubberFrameKey.self, value: geometry.frame(in: .global))
+                        Color.clear.preference(key: PlayerScrubberFrameKey.self,
+                                               value: geometry.frame(in: .named("playerPresentation")).insetBy(dx: -24, dy: -24))
                     }
                 }
 
@@ -830,19 +828,46 @@ private struct PlayerScrubber: View {
     let seek: (Float) -> Void
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var draggingFraction: Double?
+    @State private var isEditing = false
+    @State private var dragStartedAt: TimeInterval = 0
+    @State private var pendingSeek: (fraction: Double, until: TimeInterval)?
 
     var body: some View {
         PlaybackTimeView(clock: clock, active: active) { time in
             VStack(spacing: 6) {
-                let liveFraction = Double(time.positionMs) / Double(max(time.durationMs, 1))
+                let liveFraction = min(max(Double(time.positionMs) / Double(max(time.durationMs, 1)), 0), 1)
+                let now = ProcessInfo.processInfo.systemUptime
+                // Safety guard: if iOS cancels a Slider touch without invoking onEditingChanged(false),
+                // never allow isEditing/draggingFraction to freeze the scrubber permanently.
+                let activelyDragging = isEditing && (now - dragStartedAt) < 12.0
+                let heldFraction: Double? = {
+                    guard !activelyDragging, let pending = pendingSeek else { return nil }
+                    if abs(liveFraction - pending.fraction) <= 0.015 || now >= pending.until { return nil }
+                    return pending.fraction
+                }()
+                let shownFraction = (activelyDragging ? draggingFraction : nil) ?? heldFraction ?? liveFraction
                 Slider(
                     value: Binding(
-                        get: { draggingFraction ?? min(max(liveFraction, 0), 1) },
-                        set: { draggingFraction = $0 }
+                        get: { shownFraction },
+                        set: { newVal in
+                            let clamped = min(max(newVal, 0), 1)
+                            dragStartedAt = ProcessInfo.processInfo.systemUptime
+                            if isEditing {
+                                draggingFraction = clamped
+                            } else {
+                                pendingSeek = (clamped, ProcessInfo.processInfo.systemUptime + 2.0)
+                                seek(Float(clamped))
+                            }
+                        }
                     ),
                     in: 0...1,
                     onEditingChanged: { editing in
-                        if !editing, let fraction = draggingFraction {
+                        isEditing = editing
+                        if editing {
+                            dragStartedAt = ProcessInfo.processInfo.systemUptime
+                            if draggingFraction == nil { draggingFraction = shownFraction }
+                        } else if let fraction = draggingFraction {
+                            pendingSeek = (fraction, ProcessInfo.processInfo.systemUptime + 2.0)
                             seek(Float(fraction))
                             draggingFraction = nil
                         }
@@ -850,9 +875,22 @@ private struct PlayerScrubber: View {
                 )
                 .tint(mixProgress != nil ? accent : .white)
                 .disabled(time.durationMs <= 0 || resolving)
+                .onChange(of: active) { isActive in
+                    if !isActive {
+                        isEditing = false
+                        draggingFraction = nil
+                        pendingSeek = nil
+                    }
+                }
+                .onDisappear {
+                    isEditing = false
+                    draggingFraction = nil
+                    pendingSeek = nil
+                }
 
                 HStack {
-                    let shownMs = draggingFraction.map { Int64($0 * Double(time.durationMs)) } ?? time.positionMs
+                    let shownMs = (activelyDragging ? draggingFraction : heldFraction)
+                        .map { Int64($0 * Double(time.durationMs)) } ?? time.positionMs
                     Text(formatTimeMs(shownMs))
                     Spacer()
                     if let mixProgress {

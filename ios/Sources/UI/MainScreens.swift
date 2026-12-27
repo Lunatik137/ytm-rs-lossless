@@ -97,6 +97,8 @@ struct HomeScreen: View {
             switch store.platform == .SPOTIFY ? store.selectedSpotifyFilter : "" {
             case "Podcast", "Đang theo dõi":
                 SpotifyPodcastScreen(store: store, podcasts: store.spotifyPodcasts)
+            case "Thể loại":
+                SpotifyGenresScreen(store: store)
             case "Tất cả":
                 SpotifyAllHome(store: store, podcasts: store.spotifyPodcasts)
             default:
@@ -113,7 +115,7 @@ struct HomeScreen: View {
         return ScrollViewReader { proxy in
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
-                    ForEach(["Tất cả", "Nhạc", "Playlist"], id: \.self) { filter in
+                    ForEach(["Tất cả", "Nhạc", "Playlist", "Thể loại"], id: \.self) { filter in
                         spotifyFilter(filter, selected: current == filter)
                             .playerGlass(cornerRadius: 16, interactive: true)
                             .id(filter)
@@ -1364,6 +1366,85 @@ struct QueueRowReorder {
     }
 }
 
+/// Native UILongPressGestureRecognizer overlay for queue cards:
+/// allows vertical scrolling and horizontal page swiping to work without any SwiftUI DragGesture conflict,
+/// while holding still for 0.45s anywhere on the card smoothly drags to reorder.
+struct QueueCardLongPress: UIViewRepresentable {
+    let reorder: QueueRowReorder
+    let onTap: () -> Void
+    var holdDuration: Double = 0.45
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(reorder: reorder, onTap: onTap)
+    }
+
+    func makeUIView(context: Context) -> UIView {
+        let view = UIView()
+        view.backgroundColor = .clear
+        let longPress = UILongPressGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleLongPress(_:)))
+        longPress.minimumPressDuration = holdDuration
+        longPress.allowableMovement = 8
+        longPress.cancelsTouchesInView = false
+        longPress.delegate = context.coordinator
+        view.addGestureRecognizer(longPress)
+
+        let tap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleTap(_:)))
+        tap.cancelsTouchesInView = false
+        tap.require(toFail: longPress)
+        view.addGestureRecognizer(tap)
+        return view
+    }
+
+    func updateUIView(_ uiView: UIView, context: Context) {
+        context.coordinator.reorder = reorder
+        context.coordinator.onTap = onTap
+    }
+
+    final class Coordinator: NSObject, UIGestureRecognizerDelegate {
+        var reorder: QueueRowReorder
+        var onTap: () -> Void
+        private var startY: CGFloat = 0
+
+        init(reorder: QueueRowReorder, onTap: @escaping () -> Void) {
+            self.reorder = reorder
+            self.onTap = onTap
+        }
+
+        @objc func handleTap(_ gr: UITapGestureRecognizer) {
+            if gr.state == .ended {
+                onTap()
+            }
+        }
+
+        @objc func handleLongPress(_ gr: UILongPressGestureRecognizer) {
+            let y = gr.location(in: nil).y
+            switch gr.state {
+            case .began:
+                startY = y
+                UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                reorder.update(0)
+            case .changed:
+                reorder.update(y - startY)
+            case .ended:
+                reorder.finish(y - startY)
+            case .cancelled, .failed:
+                reorder.cancel()
+            default:
+                break
+            }
+        }
+
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
+                               shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool {
+            // Once long-press reorder has begun, prevent scroll/page pan from stealing the drag.
+            if gestureRecognizer.state == .began || gestureRecognizer.state == .changed {
+                return false
+            }
+            return true
+        }
+    }
+}
+
 struct TrackRowView: View {
     let track: TrackItem
     let highlight: Bool
@@ -1468,11 +1549,9 @@ struct TrackRowView: View {
     @ViewBuilder
     private func playbackGestures<Content: View>(_ content: Content) -> some View {
         if let queueReorder {
-            content
-                .onTapGesture {
-                    if !reorderActive { onTap() }
-                }
-                .simultaneousGesture(queueReorder.gesture(active: $reorderActive, holdDuration: 0.35))
+            content.overlay {
+                QueueCardLongPress(reorder: queueReorder, onTap: onTap)
+            }
         } else {
             content.gesture(
                 LongPressGesture(minimumDuration: 0.5, maximumDistance: 10)

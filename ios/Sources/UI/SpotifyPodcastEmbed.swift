@@ -142,6 +142,17 @@ final class PodcastEmbedControls: ObservableObject {
         let clamped = max(0, seconds)
         if let activeVideo { activeVideo.seek(clamped); return }
         webView?.evaluateJavaScript("window.podcast?.seek(\(clamped));")
+        if let webView, let audioFrame {
+            let fallbackJs = """
+            setTimeout(() => {
+              const media = [...document.querySelectorAll('audio,video')].find(m => Number.isFinite(m.duration) && m.duration > 0);
+              if (media && Math.abs((media.currentTime || 0) - \(clamped)) > 2) {
+                try { media.currentTime = Math.min(\(clamped), Math.max(0, media.duration - 0.5)); } catch (_) {}
+              }
+            }, 140);
+            """
+            webView.evaluateJavaScript(fallbackJs, in: audioFrame, in: .page) { _ in }
+        }
     }
 
     func playClip(from start: Int, to end: Int) {

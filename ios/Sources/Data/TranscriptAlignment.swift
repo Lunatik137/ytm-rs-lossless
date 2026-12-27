@@ -73,7 +73,8 @@ struct TranscriptAlignment: Codable {
     private static func words(_ cues: [PodcastPreviewCue]) -> [(String, Double)] {
         var result: [(String, Double)] = []
         func append(_ text: String, start: Double, duration: Double) {
-            let parts = text.lowercased().split { !$0.isLetter && !$0.isNumber }
+            let decoded = PodcastTranscriptDisplay.decodeHtmlEntities(text)
+            let parts = decoded.lowercased().split { !$0.isLetter && !$0.isNumber }
             for (i, part) in parts.enumerated() {
                 result.append((String(part), start + duration * Double(i) / Double(parts.count)))
             }

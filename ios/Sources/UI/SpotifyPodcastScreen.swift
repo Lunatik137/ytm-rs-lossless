@@ -115,9 +115,9 @@ struct SpotifyPodcastScreen: View {
             defer { if podcasts.previewID == nil && automaticFocus == focus { podcasts.prepareFocusedSpeech(nil) } }
             do { try await Task.sleep(until: playbackDeadline, clock: .continuous) } catch { return }
             guard !Task.isCancelled, automaticFocus == focus, podcasts.previewID == nil else { return }
-            // Even muted embeds or AVPlayer video previews can interrupt WebKit's main audio session.
+            // Use video-only silent preview (no audio track) so active music/podcast playback is never interrupted.
             if store.hasPodcastPlayer || store.isPlaying {
-                podcasts.startSilentPreview(episode, allowVideo: false)
+                podcasts.startSilentPreview(episode, allowVideo: true)
                 return
             }
             podcasts.startPreview(episode, muted: episode.needsEmbeddedPreview,

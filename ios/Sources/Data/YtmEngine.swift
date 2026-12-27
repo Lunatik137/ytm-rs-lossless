@@ -1634,6 +1634,12 @@ extension YtmEngine {
         }
 
         guard !rawLines.isEmpty else { return [] }
+        for idx in 0..<(rawLines.count - 1) {
+            let nextStart = rawLines[idx + 1].startMs
+            if rawLines[idx].endMs > nextStart {
+                rawLines[idx].endMs = max(rawLines[idx].startMs + 1, nextStart)
+            }
+        }
         return LyricsParser.finalizeLines(rawLines, songDurMs: songDurMs)
     }
 

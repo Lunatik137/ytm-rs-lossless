@@ -16,3 +16,11 @@ mode = "smart"
 binding = "LYRICS_KV"
 id = "6faa4aeed94d47e89f1568200688fe13"
 
+[[durable_objects.bindings]]
+name = "GEMINI_PROXY"
+class_name = "GeminiProxyDO"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["GeminiProxyDO"]
+

@@ -63,22 +63,41 @@ final class PodcastPlaybackTranscript: ObservableObject {
         }
         recognizing = true
         defer { if generation == request { recognizing = false } }
-        var sample = await controls?.sample(at: position, title: episode.title, seconds: 30)
-        guard !Task.isCancelled, request == generation else { return }
-        if sample?.1.isEmpty != false, (usingSpeech || cues.isEmpty), let publisherURL, position.isFinite, position >= 0 {
-            if publisherAsset == nil {
-                let asset = await PodcastPreviewTranscription.publisherAsset(publisherURL, episode: episode)
+        var sample: (Double, [PodcastPreviewCue])? = nil
+        if (usingSpeech || cues.isEmpty), let publisherURL, position.isFinite, position >= 0 {
+            let totalSec = Double(episode.durationMs) / 1000
+            let duration = min(30, max(0, totalSec - position))
+            if duration > 0 {
+                // Fast path: direct HTTP Range byte-slice -> Groq Whisper (works on extensionless MP3 CDNs like Barstool/Spreaker/Podtrac)
+                let directLines = await PodcastPreviewTranscription.transcribePublisherSlice(
+                    url: publisherURL,
+                    totalDuration: totalSec,
+                    start: position,
+                    length: duration,
+                    episodeTitle: episode.title
+                )
                 guard !Task.isCancelled, request == generation else { return }
-                publisherAsset = asset
+                if !directLines.isEmpty {
+                    sample = (position, directLines)
+                } else {
+                    if publisherAsset == nil {
+                        let asset = await PodcastPreviewTranscription.publisherAsset(publisherURL, episode: episode)
+                        guard !Task.isCancelled, request == generation else { return }
+                        publisherAsset = asset
+                    }
+                    if let asset = publisherAsset,
+                       let lines = try? await PodcastPreviewTranscription.cues(
+                        for: asset, episodeTitle: episode.title, sampleStart: position, sampleDuration: duration,
+                        onPartial: { _ in }
+                       ), !lines.isEmpty {
+                        sample = (position, lines)
+                    }
+                }
             }
-            let duration = min(30, Double(episode.durationMs) / 1000 - position)
-            if let asset = publisherAsset, duration > 0,
-               let lines = try? await PodcastPreviewTranscription.cues(
-                for: asset, episodeTitle: episode.title, sampleStart: position, sampleDuration: duration,
-                onPartial: { _ in }
-               ) {
-                sample = (position, lines)
-            }
+        }
+        if sample?.1.isEmpty != false {
+            sample = await controls?.sample(at: position, title: episode.title, seconds: 30)
+            guard !Task.isCancelled, request == generation else { return }
         }
         guard let (start, words) = sample, !words.isEmpty else {
             if !Task.isCancelled, request == generation {

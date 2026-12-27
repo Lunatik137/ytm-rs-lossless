@@ -11,7 +11,38 @@
  */
 
 const GEMINI_MODEL = "gemini-3.5-flash-lite";
-const GROQ_MODEL = "whisper-large-v3-turbo";
+const GROQ_PODCAST_MODEL = "whisper-large-v3-turbo";
+const GROQ_MUSIC_MODEL = "whisper-large-v3";
+
+/**
+ * SQLite-backed Durable Object pinned via `locationHint: "wnam"` (Western North America)
+ * so outbound Google Gemini API requests always egress from a US Cloudflare node
+ * instead of HKG/restricted Asian PoPs.
+ */
+export class GeminiProxyDO {
+  constructor(state, env) {
+    this.env = env;
+  }
+
+  async fetch(request) {
+    if (!this.env.GEMINI_API_KEY) {
+      return jsonResponse({ error: "GEMINI_API_KEY is not configured" }, 500);
+    }
+    const body = await request.text();
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent?key=${encodeURIComponent(
+      this.env.GEMINI_API_KEY
+    )}`;
+    const resp = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body,
+    });
+    return new Response(await resp.text(), {
+      status: resp.status,
+      headers: { "Content-Type": "application/json; charset=utf-8" },
+    });
+  }
+}
 
 function jsonResponse(data, status = 200) {
   return new Response(JSON.stringify(data), {
@@ -148,20 +179,32 @@ async function callGeminiPolish(env, title, artist, lines) {
   let provider = "gemini";
 
   if (env.GEMINI_API_KEY) {
-    const url = `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent?key=${encodeURIComponent(
-      env.GEMINI_API_KEY
-    )}`;
-    const resp = await fetch(url, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        contents: [{ role: "user", parts: [{ text: prompt }] }],
-        generationConfig: {
-          temperature: 0.15,
-          responseMimeType: "application/json",
-        },
-      }),
+    const reqBody = JSON.stringify({
+      contents: [{ role: "user", parts: [{ text: prompt }] }],
+      generationConfig: {
+        temperature: 0.15,
+        responseMimeType: "application/json",
+      },
     });
+    let resp;
+    if (env.GEMINI_PROXY) {
+      const id = env.GEMINI_PROXY.idFromName("us-wnam-v1");
+      const stub = env.GEMINI_PROXY.get(id, { locationHint: "wnam" });
+      resp = await stub.fetch("https://gemini-proxy/generate", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: reqBody,
+      });
+    } else {
+      const url = `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent?key=${encodeURIComponent(
+        env.GEMINI_API_KEY
+      )}`;
+      resp = await fetch(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: reqBody,
+      });
+    }
 
     if (resp.ok) {
       const data = await resp.json();
@@ -199,13 +242,13 @@ async function callGeminiPolish(env, title, artist, lines) {
   return { provider, lines: mapped };
 }
 
-async function callGroqWhisper(env, audioFile, language, promptText) {
+async function callGroqWhisper(env, audioFile, language, promptText, model = GROQ_PODCAST_MODEL) {
   if (!env.GROQ_API_KEY) {
     throw new Error("GROQ_API_KEY is not configured");
   }
   const form = new FormData();
   form.append("file", audioFile, audioFile.name || "sample.mp3");
-  form.append("model", GROQ_MODEL);
+  form.append("model", model);
   form.append("response_format", "verbose_json");
   form.append("temperature", "0");
   form.append("timestamp_granularities[]", "word");
@@ -352,7 +395,7 @@ export default {
         }
 
         const whisperPrompt = [title, artist].filter(Boolean).join(" - ");
-        const transcribed = await callGroqWhisper(env, file, language, whisperPrompt);
+        const transcribed = await callGroqWhisper(env, file, language, whisperPrompt, GROQ_MUSIC_MODEL);
         const rawLines = (transcribed.cues || [])
           .map((cue) => {
             const startMs = Math.max(0, Math.round((Number(cue.start) || 0) * 1000));

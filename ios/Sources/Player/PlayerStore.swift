@@ -63,6 +63,8 @@ final class PlayerStore: ObservableObject {
     @Published var spotifyHome: SpotifyHomeResponse = SpotifyHomeResponse()
     @Published var ytmLibrary: YtmLibraryResponse = YtmLibraryResponse()
     @Published var spotifyLibrary: SpotifyLibraryResponse = SpotifyLibraryResponse()
+    @Published var spotifyBrowseSections: [SpotifyBrowseSection] = []
+    @Published var loadingSpotifyBrowse: Bool = false
     @Published private(set) var providerArtists: [PlatformMode: [SavedArtist]] = [:]
     @Published private(set) var artistSyncFailures: Set<PlatformMode> = []
     var syncedArtists: [SavedArtist] {
@@ -161,7 +163,25 @@ final class PlayerStore: ObservableObject {
     @Published var abLoopEndMs: Int64? = nil
 
     @Published var lyrics: LyricsResponse = LyricsResponse()
+    @Published var lyricsLoading: Bool = false
     @Published var translatingLyrics: Bool = false
+    private var resolveBgTask: UIBackgroundTaskIdentifier = .invalid
+
+    private func beginResolveBackgroundTask() {
+        endResolveBackgroundTask()
+        resolveBgTask = UIApplication.shared.beginBackgroundTask(withName: "ResolveAndStartTrack") { [weak self] in
+            Task { @MainActor in
+                self?.endResolveBackgroundTask()
+            }
+        }
+    }
+
+    private func endResolveBackgroundTask() {
+        guard resolveBgTask != .invalid else { return }
+        let id = resolveBgTask
+        resolveBgTask = .invalid
+        UIApplication.shared.endBackgroundTask(id)
+    }
     @Published var nowPlayingOpen: Bool = false
     @Published var sourceSheetOpen: Bool = false
     @Published var detailTrack: TrackItem? = nil
@@ -412,11 +432,24 @@ final class PlayerStore: ObservableObject {
         playbackClock.update(positionMs: PlaybackDuration.resumePosition(saved.positionMs, durationMs: restoredDuration), durationMs: restoredDuration)
         pendingResumeMs = positionMs
         refreshArtworkPalette(track)
+        lyricsLoading = true
         Task {
             let fetched = await lyricsEngine.fetch(track: track)
             if pendingResumeMs != nil && currentTrack?.id == track.id {
                 lyrics = fetched
+                lyricsLoading = false
                 applyTranslationIfNeeded(trackId: track.id, base: fetched, lang: settings.lyricsTranslateLang)
+            }
+        }
+    }
+
+    private static let persistQueue = DispatchQueue(label: "com.spotube.persistence", qos: .utility)
+
+    private func persistAsync<T: Encodable>(_ value: T, forKey key: String) {
+        let storeDefaults = self.defaults
+        Self.persistQueue.async {
+            if let data = try? JSONEncoder().encode(value) {
+                storeDefaults.set(data, forKey: key)
             }
         }
     }
@@ -424,15 +457,13 @@ final class PlayerStore: ObservableObject {
     func savePlaybackSession(force: Bool = true) {
         guard currentTrack != nil else { return }
         let uptime = ProcessInfo.processInfo.systemUptime
-        guard force || uptime - lastSessionSave >= 5 else { return }
+        guard force || uptime - lastSessionSave >= 10 else { return }
+        lastSessionSave = uptime
         let snapshot = PlaybackSession(
             queue: queue, index: queueIndex,
             positionMs: positionMs, durationMs: durationMs
         )
-        if let data = try? JSONEncoder().encode(snapshot) {
-            defaults.set(data, forKey: Self.playbackSessionKey)
-            lastSessionSave = uptime
-        }
+        persistAsync(snapshot, forKey: Self.playbackSessionKey)
     }
 
     private func wirePlayerCallbacks() {
@@ -449,7 +480,7 @@ final class PlayerStore: ObservableObject {
                     self.spotifyPlayDates = self.spotifyPlayDates.filter { keys.contains($0.key) }
                     self.spotifyPlayDates[track.libraryKey] = .now
                     self.defaults.set(self.spotifyPlayDates, forKey: "spotify_play_dates")
-                    self.defaults.set(try? JSONEncoder().encode(self.recentlyPlayedSpotifyTracks), forKey: "spotify_recent_tracks")
+                    self.persistAsync(self.recentlyPlayedSpotifyTracks, forKey: "spotify_recent_tracks")
                 } else if track.youtubeVideoID != nil {
                     let history = [track] + self.recentlyPlayedYouTubeTracks.filter { $0.libraryKey != track.libraryKey }
                     self.recentlyPlayedYouTubeTracks = Array(history.prefix(36))
@@ -544,12 +575,23 @@ final class PlayerStore: ObservableObject {
             }
         }
 
-        let nextIdx = queueIndex + 1
-        guard !shuffleEnabled, nextIdx < queue.count else { return }
-        let nextTrack = queue[nextIdx]
-        if mode == .AUTOMIX && AutoMixPlanner.isSequentialAlbumPair(curr: curr, next: nextTrack, shuffled: shuffleEnabled) {
-            return
+        let nextIdx: Int
+        if shuffleEnabled {
+            guard queue.count > 1 else { return }
+            if preparedNextIdx >= 0, preparedNextIdx < queue.count, preparedNextIdx != queueIndex,
+               activePrepareToken?.fromId == curr.id, activePrepareToken?.queueVersion == queueVersion {
+                nextIdx = preparedNextIdx
+            } else {
+                let choices = (0..<queue.count).filter { $0 != queueIndex }
+                guard let picked = choices.randomElement() else { return }
+                nextIdx = picked
+            }
+        } else {
+            let sequential = queueIndex + 1
+            guard sequential < queue.count else { return }
+            nextIdx = sequential
         }
+        let nextTrack = queue[nextIdx]
 
         let tok = MixPrepareToken(fromId: curr.id, toId: nextTrack.id, queueVersion: queueVersion)
         if remMs <= AutoMixPlanner.prepareLeadMs, activePrepareToken != tok, abLoopStartMs == nil {
@@ -561,7 +603,7 @@ final class PlayerStore: ObservableObject {
                 mode: mode,
                 crossfadeSecs: settings.crossfadeDurationSec,
                 repeatOne: repeatOne,
-                sequentialAlbum: AutoMixPlanner.isSequentialAlbumPair(curr: curr, next: nextTrack, shuffled: shuffleEnabled),
+                sequentialAlbum: false,
                 tailA: tailBeat,
                 headB: preparedHeadBeat,
                 remainingAMs: remMs
@@ -592,16 +634,21 @@ final class PlayerStore: ObservableObject {
         mixState = .preparing
 
         prepareTask = Task {
-            async let lyrFetch = lyricsEngine.fetch(track: nextTrack)
+            // Prefetch next track's lyrics independently so slow lyrics/transcription never blocks AutoMix audio readiness.
+            Task { [weak self] in
+                guard let self else { return }
+                let fetchedLyr = await self.lyricsEngine.fetch(track: nextTrack)
+                if !Task.isCancelled, self.activePrepareToken == token, self.queueVersion == token.queueVersion {
+                    self.preparedLyrics = fetchedLyr
+                }
+            }
             do {
                 let res = try await resolver.resolve(track: nextTrack, settings: settings, preferredSource: .AUTO)
-                let fetchedLyr = await lyrFetch
                 guard !Task.isCancelled, self.activePrepareToken == token, self.queueVersion == token.queueVersion else {
                     return
                 }
                 let stream = res.selected
                 self.preparedStream = stream
-                self.preparedLyrics = fetchedLyr
 
                 var headBeat: BeatAnalysis? = nil
                 if self.settings.transitionMode == .AUTOMIX, !stream.isHls, stream.httpHeaders.isEmpty,
@@ -689,11 +736,19 @@ final class PlayerStore: ObservableObject {
         refreshArtworkPalette(nextTrack)
         savePlaybackSession()
         if lyr.lines.isEmpty {
+            lyricsLoading = true
             Task {
                 let fetched = await lyricsEngine.fetch(track: nextTrack)
                 if self.currentTrack?.id == nextTrack.id {
                     self.lyrics = fetched
+                    self.lyricsLoading = false
                     self.applyTranslationIfNeeded(trackId: nextTrack.id, base: fetched, lang: self.settings.lyricsTranslateLang)
+                    if fetched.source == "YouTube Captions",
+                       let upgraded = await self.lyricsEngine.upgradeAsrLyricsFromAudio(track: nextTrack),
+                       self.currentTrack?.id == nextTrack.id {
+                        self.lyrics = upgraded
+                        self.applyTranslationIfNeeded(trackId: nextTrack.id, base: upgraded, lang: self.settings.lyricsTranslateLang)
+                    }
                 }
             }
         } else {
@@ -1023,7 +1078,7 @@ final class PlayerStore: ObservableObject {
         ytmSignedIn = false
         let localOnly = localLikedYt.filter { !localUnlikedIds.contains($0.id) }
         ytmLibrary = YtmLibraryResponse(liked: localOnly)
-        if let d = try? JSONEncoder().encode(ytmLibrary) { defaults.set(d, forKey: "cache_ytm_lib") }
+        persistAsync(ytmLibrary, forKey: "cache_ytm_lib")
         if platform == .YOUTUBE { loadHome(force: true) }
     }
 
@@ -1061,7 +1116,7 @@ final class PlayerStore: ObservableObject {
         podcastEpisode = nil
         let localOnly = localLikedSp.filter { !localUnlikedIds.contains($0.id) }
         spotifyLibrary = SpotifyLibraryResponse(likedTotal: localOnly.count, likedTracks: localOnly)
-        if let d = try? JSONEncoder().encode(spotifyLibrary) { defaults.set(d, forKey: "cache_sp_lib") }
+        persistAsync(spotifyLibrary, forKey: "cache_sp_lib")
         if platform == .SPOTIFY { loadHome(force: true) }
     }
 
@@ -1357,10 +1412,10 @@ final class PlayerStore: ObservableObject {
         libraryRequests[mode] = nil
         if mode == .SPOTIFY {
             spotifyLibrary.playlists.removeAll { LibraryEntryID.providerPlaylist($0, on: mode) == key }
-            defaults.set(try? JSONEncoder().encode(spotifyLibrary), forKey: "cache_sp_lib")
+            persistAsync(spotifyLibrary, forKey: "cache_sp_lib")
         } else {
             ytmLibrary.playlists.removeAll { LibraryEntryID.providerPlaylist($0, on: mode) == key }
-            defaults.set(try? JSONEncoder().encode(ytmLibrary), forKey: "cache_ytm_lib")
+            persistAsync(ytmLibrary, forKey: "cache_ytm_lib")
         }
         try library(on: mode).clearRemovedProviderPlaylist(key)
     }
@@ -1907,12 +1962,12 @@ final class PlayerStore: ObservableObject {
             spotifyLibrary.likedTracks = updated
             spotifyLibrary.likedTotal = max(updated.count, spotifyLibrary.likedTotal + (matching.isEmpty ? 1 : -1))
             defaults.set(try? JSONEncoder().encode(local), forKey: "local_liked_sp")
-            defaults.set(try? JSONEncoder().encode(spotifyLibrary), forKey: "cache_sp_lib")
+            persistAsync(spotifyLibrary, forKey: "cache_sp_lib")
         } else {
             localLikedYt = local
             ytmLibrary.liked = updated
             defaults.set(try? JSONEncoder().encode(local), forKey: "local_liked_yt")
-            defaults.set(try? JSONEncoder().encode(ytmLibrary), forKey: "cache_ytm_lib")
+            persistAsync(ytmLibrary, forKey: "cache_ytm_lib")
         }
     }
 
@@ -2075,6 +2130,9 @@ final class PlayerStore: ObservableObject {
         tailScanKey = nil
         tailBeat = nil
 
+        // Keep iOS awake across the gap between stopping the previous AVPlayer and starting the new stream
+        // so lock-screen Next/Prev, auto-advance, and locking the screen mid-load never stall.
+        beginResolveBackgroundTask()
         playerEngine.stopImmediately()
         activeAudio = nil
 
@@ -2098,6 +2156,7 @@ final class PlayerStore: ObservableObject {
         }
         if !keepLyrics {
             lyrics = LyricsResponse()
+            lyricsLoading = true
         }
         error = nil
         savePlaybackSession()
@@ -2108,7 +2167,15 @@ final class PlayerStore: ObservableObject {
                     let fetched = await lyricsEngine.fetch(track: track)
                     if !Task.isCancelled && self.activePlaySeq == mySeq && self.currentTrack?.id == track.id {
                         self.lyrics = fetched
+                        self.lyricsLoading = false
                         self.applyTranslationIfNeeded(trackId: track.id, base: fetched, lang: self.settings.lyricsTranslateLang)
+                        // Phase 2: silently upgrade YouTube ASR captions using actual audio (Whisper Large v3 + Gemini) -> KV forever
+                        if fetched.source == "YouTube Captions",
+                           let upgraded = await self.lyricsEngine.upgradeAsrLyricsFromAudio(track: track),
+                           !Task.isCancelled && self.activePlaySeq == mySeq && self.currentTrack?.id == track.id {
+                            self.lyrics = upgraded
+                            self.applyTranslationIfNeeded(trackId: track.id, base: upgraded, lang: self.settings.lyricsTranslateLang)
+                        }
                     }
                 }
             }
@@ -2155,12 +2222,21 @@ final class PlayerStore: ObservableObject {
                         expectedDurationMs: dur,
                         track: track
                     )
+                    // Keep the background assertion briefly until AVPlayer finishes initial buffering & audio starts.
+                    let bgSeq = mySeq
+                    Task { [weak self] in
+                        try? await Task.sleep(for: .seconds(4))
+                        guard let self, self.activePlaySeq == bgSeq else { return }
+                        self.endResolveBackgroundTask()
+                    }
                 } else {
+                    endResolveBackgroundTask()
                     recoverPlayback(after: stream.sourceId, message: "URL luồng âm thanh không hợp lệ.")
                 }
             } catch {
                 if error is CancellationError || Task.isCancelled { return }
                 if activePlaySeq == mySeq {
+                    endResolveBackgroundTask()
                     qualityBadge = ""
                     recoverPlayback(after: retry?.preferredSource, message: error.localizedDescription)
                 }
@@ -2187,7 +2263,21 @@ final class PlayerStore: ObservableObject {
         }
     }
 
+    func loadSpotifyBrowseAll(force: Bool = false) async {
+        guard force || spotifyBrowseSections.isEmpty else { return }
+        loadingSpotifyBrowse = true
+        defer { loadingSpotifyBrowse = false }
+        if let sections = try? await spotify.fetchBrowseAll(), !sections.isEmpty {
+            spotifyBrowseSections = sections
+        }
+    }
+
+    func fetchSpotifyBrowsePage(uri: String, fallbackTitle: String) async throws -> SpotifyBrowsePage {
+        try await spotify.fetchBrowsePage(uri: uri, fallbackTitle: fallbackTitle)
+    }
+
     func stopPlayback() {
+        endResolveBackgroundTask()
         mixedPlaylist = nil
         activePlaySeq &+= 1
         resolvingRecovery = false
@@ -2615,10 +2705,10 @@ final class PlayerStore: ObservableObject {
         }
         if mode == .SPOTIFY {
             spotifyLibrary.playlists = playlists
-            defaults.set(try? JSONEncoder().encode(spotifyLibrary), forKey: "cache_sp_lib")
+            persistAsync(spotifyLibrary, forKey: "cache_sp_lib")
         } else {
             ytmLibrary.playlists = playlists
-            defaults.set(try? JSONEncoder().encode(ytmLibrary), forKey: "cache_ytm_lib")
+            persistAsync(ytmLibrary, forKey: "cache_ytm_lib")
         }
     }
 

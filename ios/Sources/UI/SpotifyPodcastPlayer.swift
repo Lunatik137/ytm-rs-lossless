@@ -48,7 +48,7 @@ private struct PodcastEpisodePlayback: View {
             let rawMs = Int((clampedSeconds * 1_000).rounded())
             let targetMs = durationMs > 0 ? min(rawMs, durationMs) : rawMs
             let now = ProcessInfo.processInfo.systemUptime
-            seekGuard = (targetMs, now + 1.2)
+            seekGuard = (targetMs, now + 2.5)
             reportedAt = now
             if let current = liveProgress {
                 liveProgress = PodcastPlaybackProgress(positionMs: targetMs, durationMs: max(current.durationMs, durationMs),
@@ -1220,13 +1220,19 @@ struct PodcastTransport: View {
         VStack(spacing: 12) {
             VStack(spacing: 3) {
                 Slider(value: Binding(get: { elapsed }, set: { newVal in
-                    scrubbing = newVal
+                    let clamped = min(max(newVal, 0), max(duration, 0))
+                    if isEditing {
+                        scrubbing = clamped
+                    } else {
+                        pendingSeek = (clamped, ProcessInfo.processInfo.systemUptime + 2.5)
+                        move(to: clamped)
+                    }
                 }), in: 0...max(1, duration)) { editing in
                     isEditing = editing
                     if editing {
                         if scrubbing == nil { scrubbing = elapsed }
                     } else if let target = scrubbing {
-                        pendingSeek = (target, ProcessInfo.processInfo.systemUptime + 1.2)
+                        pendingSeek = (target, ProcessInfo.processInfo.systemUptime + 2.5)
                         move(to: target)
                         scrubbing = nil
                     }
@@ -1234,7 +1240,7 @@ struct PodcastTransport: View {
                 .background {
                     GeometryReader { proxy in
                         Color.clear.preference(key: PodcastSwipeExclusions.self,
-                                               value: .init(scrubber: proxy.frame(in: .global).insetBy(dx: -18, dy: -18)))
+                                               value: .init(scrubber: proxy.frame(in: .global).insetBy(dx: -24, dy: -24)))
                     }
                 }
                 .accessibilityLabel("Vị trí phát")

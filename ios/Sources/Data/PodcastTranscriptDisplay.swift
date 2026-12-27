@@ -47,6 +47,21 @@ struct PodcastTranscriptDisplay {
         }
     }
 
+    static func decodeHtmlEntities(_ raw: String) -> String {
+        guard raw.contains("&") else { return raw }
+        return raw
+            .replacingOccurrences(of: "&#x27;", with: "'")
+            .replacingOccurrences(of: "&#X27;", with: "'")
+            .replacingOccurrences(of: "&#39;", with: "'")
+            .replacingOccurrences(of: "&apos;", with: "'")
+            .replacingOccurrences(of: "&quot;", with: "\"")
+            .replacingOccurrences(of: "&#34;", with: "\"")
+            .replacingOccurrences(of: "&nbsp;", with: " ")
+            .replacingOccurrences(of: "&lt;", with: "<")
+            .replacingOccurrences(of: "&gt;", with: ">")
+            .replacingOccurrences(of: "&amp;", with: "&")
+    }
+
     private static func extractTokens(from cues: [PodcastPreviewCue]) -> [YtmEngine.CaptionToken] {
         var tokens: [YtmEngine.CaptionToken] = []
         for cue in cues {
@@ -59,7 +74,8 @@ struct PodcastTranscriptDisplay {
             }
             if validWords && !cue.timedWords.isEmpty {
                 for word in cue.timedWords {
-                    let parts = word.text.split(whereSeparator: \.isWhitespace).map(String.init)
+                    let cleanWord = decodeHtmlEntities(word.text)
+                    let parts = cleanWord.split(whereSeparator: \.isWhitespace).map(String.init)
                     guard !parts.isEmpty else { continue }
                     if parts.count == 1 {
                         tokens.append(YtmEngine.CaptionToken(
@@ -77,7 +93,7 @@ struct PodcastTranscriptDisplay {
                     }
                 }
             } else {
-                let parts = cue.text.split(whereSeparator: \.isWhitespace).map(String.init)
+                let parts = decodeHtmlEntities(cue.text).split(whereSeparator: \.isWhitespace).map(String.init)
                 guard !parts.isEmpty else { continue }
                 let totalWeight = parts.reduce(0) { $0 + max(1, $1.count) }
                 let span = max(Int64(1), endMs - startMs)
