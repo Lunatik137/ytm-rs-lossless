@@ -308,32 +308,36 @@ final class LosslessResolver {
                 return true
             }
             // Tier 1: strict match (exact/OST title + exact artist + duration <= 10s)
-            let strictBest = nonInflated.enumerated().map { idx, cand -> (TrackItem, Double, Int) in
+            var bestStrict: (cand: TrackItem, score: Double)? = nil
+            for cand in nonInflated {
                 let s = LosslessMatching.scoreMatch(
                     target: track,
                     candTitle: cand.title,
                     candArtist: cand.artist,
                     candDurSec: cand.effectiveDurationSec
                 )
-                return (cand, s, idx)
-            }.filter { $0.1 >= 0.75 }
-             .max { a, b in a.1 == b.1 ? a.2 > b.2 : a.1 < b.1 }
-            if let strictBest {
-                return strictBest.0.id
+                if s >= 0.75, bestStrict == nil || s > bestStrict!.score {
+                    bestStrict = (cand, s)
+                }
+            }
+            if let bestStrict {
+                return bestStrict.cand.id
             }
             // Tier 2: safe YouTube fallback (official MVs with intro/outro, label channels, artist aliases)
-            let fallbackBest = nonInflated.enumerated().map { idx, cand -> (TrackItem, Double, Int) in
+            var bestFallback: (cand: TrackItem, score: Double)? = nil
+            for cand in nonInflated {
                 let s = LosslessMatching.scoreYouTubeFallback(
                     target: track,
                     candTitle: cand.title,
                     candArtist: cand.artist,
                     candDurSec: cand.effectiveDurationSec
                 )
-                return (cand, s, idx)
-            }.filter { $0.1 > 0 }
-             .max { a, b in a.1 == b.1 ? a.2 > b.2 : a.1 < b.1 }
-            if let fallbackBest {
-                return fallbackBest.0.id
+                if s > 0, bestFallback == nil || s > bestFallback!.score {
+                    bestFallback = (cand, s)
+                }
+            }
+            if let bestFallback {
+                return bestFallback.cand.id
             }
         }
         throw NSError(domain: "LosslessResolver", code: -5, userInfo: [NSLocalizedDescriptionKey: "Không tìm thấy bản ghi khớp trên YouTube Music: '\(track.title)'"])
