@@ -264,8 +264,7 @@ final class LyricsEngine {
                 let t = LosslessMatching.norm(stripFeat(cleanTitleForSearch(rawName)))
                 guard !wantTitle.isEmpty,
                       t == wantTitle || (qIdx == 0 && (t.contains(wantTitle) || wantTitle.contains(t))) else { return nil }
-                let lowerRaw = rawName.lowercased()
-                guard !hasLyricsVersionConflict(track.title, rawTitle) else { return nil }
+                guard !hasLyricsVersionConflict(track.title, rawName) else { return nil }
                 let singer = LosslessMatching.norm(JsonSafe.string(item["singer"]) ?? "")
                 let slug = LosslessMatching.norm(urlStr)
                 let artistHit = wantArtist.isEmpty || singer.contains(wantArtist) || slug.contains(wantArtist)
@@ -387,12 +386,13 @@ final class LyricsEngine {
 
             let ranked = songs.compactMap { s -> (String, Int64)? in
                 guard let id = JsonSafe.string(s["id"]), !triedIds.contains(id) else { return nil }
-                let t = LosslessMatching.norm(JsonSafe.string(s["name"]) ?? "")
+                let rawSongName = JsonSafe.string(s["name"]) ?? ""
+                let t = LosslessMatching.norm(rawSongName)
                 let arts = JsonSafe.dictArray(s["ar"] ?? s["artists"]).compactMap { JsonSafe.string($0["name"]) }.joined(separator: " ")
                 let dt = JsonSafe.int64(s["dt"]) ?? 0
                 let exactTitle = t == wantTitle
                 guard exactTitle || (qIdx == 0 && (t.contains(wantTitle) || wantTitle.contains(t))) else { return nil }
-                guard !hasLyricsVersionConflict(track.title, name) else { return nil }
+                guard !hasLyricsVersionConflict(track.title, rawSongName) else { return nil }
                 let durDiff = (wantDurMs > 0 && dt > 0) ? abs(wantDurMs - dt) : 0
                 let maxDurDiff: Int64 = isSpecialVersionTitle(track.title) ? 5_000 : 10_000
                 guard durDiff <= maxDurDiff else { return nil }
