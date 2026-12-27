@@ -213,6 +213,15 @@ final class PodcastPlaybackTranscript: ObservableObject {
         defer {
             if !Task.isCancelled, current == revision { checkAfter = max(position, now()) + retry }
         }
+        if alignment.points.isEmpty, let epId = loadedEpisodeID, !epId.isEmpty,
+           let cached = await LyricsCloudClient.shared.fetchPodcastOffset(episodeId: epId),
+           !Task.isCancelled, current == revision {
+            alignment.record(position: cached.positionSec, offset: cached.offsetSec)
+            stored.record(position: cached.positionSec, offset: cached.offsetSec)
+            stored.save(key)
+            retry = 240
+            return
+        }
         let title = cues.prefix(4).map(\.text).joined(separator: " ")
         guard let (start, sample) = await controls?.sample(at: position, title: title),
               !Task.isCancelled, current == revision, !sample.isEmpty else { return }
@@ -247,6 +256,11 @@ final class PodcastPlaybackTranscript: ObservableObject {
         }
         stored.record(position: start, offset: shift)
         stored.save(key)
+        if let epId = loadedEpisodeID, !epId.isEmpty {
+            Task.detached(priority: .utility) {
+                await LyricsCloudClient.shared.savePodcastOffset(episodeId: epId, offsetSec: shift, positionSec: start)
+            }
+        }
     }
 }
 

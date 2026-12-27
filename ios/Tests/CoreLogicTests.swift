@@ -430,6 +430,27 @@ final class CoreLogicTests: XCTestCase {
             0.0,
             accuracy: 0.001
         )
+
+        // Tier-2 YouTube fallback: matches official MV with artist alias/intro while still blocking wrong-artist short titles & reactions
+        let thmm = TrackItem(id: "sp:thmm", title: "Trăng Hoa Mây Mưa", artist: "Bình Gold", durationSec: 194)
+        XCTAssertGreaterThan(
+            LosslessMatching.scoreYouTubeFallback(target: thmm, candTitle: "Donald Gold - Trăng Hoa Mây Mưa", candArtist: "Donald Gold", candDurSec: 207),
+            0.50
+        )
+        XCTAssertEqual(
+            LosslessMatching.scoreYouTubeFallback(target: thmm, candTitle: "Trăng Hoa Mây Mưa - Bình Gold (Reaction)", candArtist: "Stan Kout", candDurSec: 588),
+            0.0,
+            accuracy: 0.001
+        )
+        XCTAssertGreaterThan(
+            LosslessMatching.scoreYouTubeFallback(target: ost, candTitle: "MV Đã Say Vì Em - Song Luân | OST Yêu Trước Ngày Cưới", candArtist: "Vie Channel", candDurSec: 235),
+            0.0
+        )
+        XCTAssertEqual(
+            LosslessMatching.scoreYouTubeFallback(target: timEm, candTitle: "Tìm Em", candArtist: "Tuấn Anh", candDurSec: 210),
+            0.0,
+            accuracy: 0.001
+        )
     }
 
     func testLyricsParserLrcYrcAndTtml() {
@@ -462,6 +483,82 @@ final class CoreLogicTests: XCTestCase {
 
         let plainNct = LyricsParser.decodeNctLrc(Data("[00:05.00]Xin chào\n[00:09.00]Thế giới".utf8))
         XCTAssertEqual(LyricsParser.parseLrc(plainNct ?? "").count, 2)
+    }
+
+    func testCaptionReflowFormatting() {
+        func makeTokens(_ text: String, startMs: Int64 = 5_000, stepMs: Int64 = 280) -> [YtmEngine.CaptionToken] {
+            text.split(whereSeparator: \.isWhitespace).enumerated().map { idx, part in
+                let s = startMs + Int64(idx) * stepMs
+                return YtmEngine.CaptionToken(text: String(part), startMs: s, endMs: s + stepMs - 20)
+            }
+        }
+
+        // 1. 11-word sentence stays on 1 clean line, no orphan tail and no trailing period
+        let single = YtmEngine.reflowCaptionTokens(
+            makeTokens("Bao nhiêu đứa bu lại mong được cha dù chỉ một lần."),
+            songDurMs: 30_000
+        ).filter { !$0.instrumental }
+        XCTAssertEqual(single.count, 1)
+        XCTAssertEqual(single[0].text, "Bao nhiêu đứa bu lại mong được cha dù chỉ một lần")
+
+        // 2. Sentence boundary never bleeds tail word ("mua.") into next sentence ("Đằng sau...")
+        //    and long sentence splits evenly with capitalized line starts and no 1–3 word orphan tails.
+        let sample = "không nên mua. Đằng sau câu nói cả mâm toàn phốt là thằng bất hiếu trả từ tay anh Trịnh Ngọc Quang anh Quang Ngọc Trịnh bà mía ngon hơn cả khô gà loại hai. Alo Vũ con chổi à?"
+        let lines = YtmEngine.reflowCaptionTokens(makeTokens(sample), songDurMs: 60_000).filter { !$0.instrumental }
+        XCTAssertEqual(lines.first?.text, "Không nên mua")
+        XCTAssertTrue(lines.dropFirst().first?.text.hasPrefix("Đằng sau") == true)
+        XCTAssertEqual(lines.last?.text, "Alo Vũ con chổi à?")
+        for line in lines {
+            XCTAssertFalse(line.text.hasSuffix("."))
+            XCTAssertTrue(line.text.first?.isUppercase == true)
+            for idx in 0..<(max(0, line.words.count - 1)) {
+                XCTAssertLessThanOrEqual(line.words[idx].startMs + line.words[idx].durMs, line.words[idx + 1].startMs)
+            }
+        }
+    }
+
+    func testLyricsCloudClientMemoryCache() {
+        let client = LyricsCloudClient()
+
+        let lines = [
+            LyricLine(startMs: 5_000, endMs: 8_000, text: "Cha tày rồi đúng không?", words: [
+                LyricWord(startMs: 5_000, durMs: 500, text: "Cha"),
+                LyricWord(startMs: 5_500, durMs: 500, text: "tày")
+            ])
+        ]
+        client.saveMemoryLyrics(key: "yt:NKrBzHU_6Fk", lines: lines)
+        let restored = client.readMemoryLyrics(key: "yt:NKrBzHU_6Fk")
+        XCTAssertEqual(restored?.count, 1)
+        XCTAssertEqual(restored?.first?.text, "Cha tày rồi đúng không?")
+
+        client.saveMemoryPodcastOffset(episodeId: "ep_123", offsetSec: 34.5, positionSec: 90.0)
+        let offset = client.readMemoryPodcastOffset(episodeId: "ep_123")
+        XCTAssertEqual(offset?.offsetSec ?? 0, 34.5, accuracy: 0.001)
+        XCTAssertEqual(offset?.positionSec ?? 0, 90.0, accuracy: 0.001)
+    }
+
+    func testPodcastTranscriptDisplayReflow() {
+        let cues = [
+            PodcastPreviewCue(start: 0, end: 5, text: "Chào bạn, người có lẽ đang có cả trăm tap suy nghĩ đang mở trong đầu cảm ơn"),
+            PodcastPreviewCue(start: 5, end: 11, text: "bạn vì đã quyết định mở thêm 1 tab này nữa và dành lựa chọn đó cho mình. Mong"),
+            PodcastPreviewCue(start: 11, end: 17, text: "rằng âm thanh từ chiếc táp này sẽ đủ dịu dàng để bạn có thể tạm thời lớn đi những"),
+            PodcastPreviewCue(start: 17, end: 22, text: "thông báo tương tác khác. Nhá và mình là hêu cảm ơn bạn đã đến với"),
+            PodcastPreviewCue(start: 22, end: 27, text: "podcast thứ 14 của mình, rất vui vì được gặp lại mọi"),
+            PodcastPreviewCue(start: 27, end: 32, text: "người khá là sớm trong số podcast lần này.")
+        ]
+        let display = PodcastTranscriptDisplay(cues)
+        XCTAssertFalse(display.lines.isEmpty)
+        // Sentence boundary after "mình." must start a new line with "Mong rằng..."
+        XCTAssertTrue(display.lines.contains { $0.text.hasPrefix("Mong rằng") })
+        // No line should end with dangling "những", "mọi", or "Mong"
+        for line in display.lines {
+            let lastWord = line.text.split(whereSeparator: \.isWhitespace).last.map(String.init) ?? ""
+            XCTAssertFalse(["những", "mọi", "Mong"].contains(lastWord), "Dangling line end: \(line.text)")
+            XCTAssertTrue(line.text.first?.isUppercase == true, "Line must start capitalized: \(line.text)")
+            for idx in 0..<(max(0, line.words.count - 1)) {
+                XCTAssertLessThanOrEqual(line.words[idx].startMs + line.words[idx].durMs, line.words[idx + 1].startMs)
+            }
+        }
     }
 
     func testResolvedAudioQualityBadge() {

@@ -284,37 +284,57 @@ final class LosslessResolver {
 
     private func resolveYtmVideoId(_ track: TrackItem) async throws -> String {
         if let videoID = track.youtubeVideoID { return videoID }
-        let query = LosslessMatching.buildQueries(track).first ?? track.title
-        let res = try await ytm.search(query)
+        let queries = LosslessMatching.buildQueries(track)
+        let primaryQuery = queries.first ?? track.title
+        let bareTitle = LosslessMatching.stripFeaturing(LosslessMatching.cleanTitle(track.title))
+        let distinctiveTitle = bareTitle.split(whereSeparator: \.isWhitespace).count >= 3
+            || LosslessMatching.norm(bareTitle).count >= 12
+        var searchQueries = [primaryQuery]
+        if distinctiveTitle, !bareTitle.isEmpty,
+           bareTitle.compare(primaryQuery, options: .caseInsensitive) != .orderedSame {
+            searchQueries.append(bareTitle)
+        }
+
         let expectedMs = Int64(track.effectiveDurationSec) * 1000
-        let eligible = res.tracks.filter { candidate in
-            let ms = Int64(candidate.effectiveDurationSec) * 1000
-            if expectedMs > 0 && ms > 0 {
-                if PlaybackDuration.isInflated(ms, relativeTo: expectedMs) { return false }
-                if abs(ms - expectedMs) > 20_000 { return false }
+        for query in searchQueries {
+            guard let res = try? await ytm.search(query) else { continue }
+            let pool = res.tracks + res.videos
+            guard !pool.isEmpty else { continue }
+            let nonInflated = pool.filter { candidate in
+                let ms = Int64(candidate.effectiveDurationSec) * 1000
+                if expectedMs > 0 && ms > 0 && PlaybackDuration.isInflated(ms, relativeTo: expectedMs) {
+                    return false
+                }
+                return true
             }
-            return true
-        }
-        let scored = eligible.map { candidate in
-            (candidate, LosslessMatching.scoreMatch(
-                target: track,
-                candTitle: candidate.title,
-                candArtist: candidate.artist,
-                candDurSec: candidate.effectiveDurationSec
-            ))
-        }
-        if let strict = scored.filter({ $0.1 >= 0.75 }).max(by: { $0.1 < $1.1 }) {
-            return strict.0.id
-        }
-        // Fallback for YouTube uploads whose channel name differs from the credited artist:
-        // still require an exact normalized title match and close duration.
-        let primaryArtist = LosslessMatching.norm(LosslessMatching.firstArtist(track.artist))
-        let expectedTitle = LosslessMatching.recordingTitle(track.title, primaryArtist: primaryArtist)
-        if let titleOnly = eligible.first(where: { cand in
-            let candTitle = LosslessMatching.recordingTitle(cand.title, primaryArtist: primaryArtist)
-            return !expectedTitle.isEmpty && candTitle == expectedTitle
-        }) {
-            return titleOnly.id
+            // Tier 1: strict match (exact/OST title + exact artist + duration <= 10s)
+            let strictBest = nonInflated.enumerated().map { idx, cand -> (TrackItem, Double, Int) in
+                let s = LosslessMatching.scoreMatch(
+                    target: track,
+                    candTitle: cand.title,
+                    candArtist: cand.artist,
+                    candDurSec: cand.effectiveDurationSec
+                )
+                return (cand, s, idx)
+            }.filter { $0.1 >= 0.75 }
+             .max { a, b in a.1 == b.1 ? a.2 > b.2 : a.1 < b.1 }
+            if let strictBest {
+                return strictBest.0.id
+            }
+            // Tier 2: safe YouTube fallback (official MVs with intro/outro, label channels, artist aliases)
+            let fallbackBest = nonInflated.enumerated().map { idx, cand -> (TrackItem, Double, Int) in
+                let s = LosslessMatching.scoreYouTubeFallback(
+                    target: track,
+                    candTitle: cand.title,
+                    candArtist: cand.artist,
+                    candDurSec: cand.effectiveDurationSec
+                )
+                return (cand, s, idx)
+            }.filter { $0.1 > 0 }
+             .max { a, b in a.1 == b.1 ? a.2 > b.2 : a.1 < b.1 }
+            if let fallbackBest {
+                return fallbackBest.0.id
+            }
         }
         throw NSError(domain: "LosslessResolver", code: -5, userInfo: [NSLocalizedDescriptionKey: "Không tìm thấy bản ghi khớp trên YouTube Music: '\(track.title)'"])
     }
@@ -1112,7 +1132,7 @@ enum LosslessMatching {
     private static func hasVersionConflict(_ lhs: String, _ rhs: String) -> Bool {
         let markers = ["remix", "live", "acoustic", "instrumental", "karaoke", "cover",
                        "beat", "piano", "lofi", "lo fi", "slowed", "speed up", "sped up",
-                       "mashup", "parody", "nightcore", "8d"]
+                       "mashup", "parody", "nightcore", "8d", "reaction", "concert"]
         let a = " " + norm(lhs) + " "
         let b = " " + norm(rhs) + " "
         for marker in markers {
@@ -1120,6 +1140,68 @@ enum LosslessMatching {
             if a.contains(needle) != b.contains(needle) { return true }
         }
         return false
+    }
+
+    /// Safe Tier-2 matcher exclusively for YouTube Music fallback when strict audio-to-audio matching fails.
+    /// Handles official MVs with intro/outro duration differences, label channels, and artist aliases
+    /// while rejecting wrong-artist matches on short/common titles and version conflicts.
+    static func scoreYouTubeFallback(
+        target: TrackItem,
+        candTitle: String,
+        candArtist: String,
+        candDurSec: Int
+    ) -> Double {
+        guard !hasVersionConflict(target.title, candTitle) else { return 0.0 }
+        let targetDur = target.effectiveDurationSec
+        let normCandDur = normalizeDurationSec(candDurSec)
+        let durationDiff: Int? = (targetDur > 0 && normCandDur > 0) ? abs(targetDur - normCandDur) : nil
+        if let durationDiff, durationDiff > 35 { return 0.0 }
+
+        let primaryArtist = norm(firstArtist(target.artist))
+        let candPrimaryArtist = norm(stripTopicSuffix(firstArtist(candArtist)))
+        let tTarget = recordingTitle(target.title, primaryArtist: primaryArtist)
+        guard !tTarget.isEmpty else { return 0.0 }
+
+        let tCand1 = recordingTitle(candTitle, primaryArtist: primaryArtist)
+        let tCand2 = candPrimaryArtist.isEmpty ? tCand1 : recordingTitle(candTitle, primaryArtist: candPrimaryArtist)
+        let exactTitle = (tCand1 == tTarget) || (tCand2 == tTarget)
+        let prefixTitle: Bool = {
+            if exactTitle { return true }
+            for cand in [tCand1, tCand2] where !cand.isEmpty {
+                let shorter = tTarget.count <= cand.count ? tTarget : cand
+                let longer = tTarget.count <= cand.count ? cand : tTarget
+                if (shorter.count >= 6 || shorter.split(separator: " ").count >= 2),
+                   longer.hasPrefix(shorter + " ") {
+                    return true
+                }
+            }
+            return false
+        }()
+        guard prefixTitle else { return 0.0 }
+
+        let artistMatches: Bool = {
+            guard !primaryArtist.isEmpty else { return false }
+            let compact = primaryArtist.replacingOccurrences(of: " ", with: "")
+            let credits = splitArtists(candArtist).map { norm(stripTopicSuffix($0)) }
+            if credits.contains(where: { $0 == primaryArtist || (compact.count >= 4 && $0.replacingOccurrences(of: " ", with: "") == compact) }) {
+                return true
+            }
+            let normRawTitle = " " + norm(candTitle) + " "
+            return normRawTitle.contains(" " + primaryArtist + " ")
+        }()
+
+        if artistMatches {
+            let penalty = Double(durationDiff ?? 10) * 0.004
+            return max(0.50, (exactTitle ? 0.72 : 0.66) - penalty)
+        }
+
+        // Alias artist or label channel: require exact normalized title, distinctive title (>= 3 words or >= 12 chars),
+        // and tighter duration window (<= 25s) so short titles like "Tìm Em" never match another artist.
+        let distinctive = tTarget.split(separator: " ").count >= 3 || tTarget.count >= 12
+        guard exactTitle, distinctive else { return 0.0 }
+        if let durationDiff, durationDiff > 25 { return 0.0 }
+        let penalty = Double(durationDiff ?? 10) * 0.004
+        return max(0.45, 0.62 - penalty)
     }
 
     static func recordingTitle(_ raw: String, primaryArtist: String) -> String {
@@ -1154,7 +1236,15 @@ enum LosslessMatching {
     }
 
     static func cleanTitle(_ t: String) -> String {
-        var s = t
+        var s = t.trimmingCharacters(in: .whitespacesAndNewlines)
+        let withoutLeadingTag = replaceRegex(
+            s,
+            pattern: #"^(?:(?:Official\s+)?(?:MV|Music\s+Video|Lyric\s+Video)|Official\s+Audio)\b\s*(?:[-–—|:]\s*)?"#,
+            with: ""
+        ).trimmingCharacters(in: .whitespacesAndNewlines)
+        if !withoutLeadingTag.isEmpty {
+            s = withoutLeadingTag
+        }
         if let pipe = s.range(of: " | ") {
             let head = String(s[..<pipe.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
             if !head.isEmpty { s = head }

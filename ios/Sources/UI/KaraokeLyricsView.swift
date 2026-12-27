@@ -582,18 +582,25 @@ private struct ActiveKaraokeWordsView: View {
         let displayWords = buildInlineDisplayWords(line)
 
         WordFlowLayout(horizontalSpacing: 0, verticalSpacing: 2, centered: settings.lyricsCentered) {
-            ForEach(Array(displayWords.enumerated()), id: \.offset) { _, entry in
+            ForEach(Array(displayWords.enumerated()), id: \.offset) { wordIdx, entry in
                 let w = entry.word
                 let shownText = entry.shown
                 let isBg = w.isBg
                 let baseFontSize = (isBg ? 17.5 : 21.0) * CGFloat(settings.lyricsTextScale)
                 let weight: Font.Weight = isBg ? .medium : (settings.lyricsBold ? .bold : .semibold)
 
+                let nextStartMs: Int64? = (!isBg && wordIdx + 1 < displayWords.count && !displayWords[wordIdx + 1].word.isBg)
+                    ? displayWords[wordIdx + 1].word.startMs : nil
                 let rawDur = max(w.durMs, (isWordSynced ? 90 : 180))
+                let effectiveDur: Int64 = {
+                    guard let nextStartMs, nextStartMs > w.startMs else { return rawDur }
+                    return min(rawDur, nextStartMs - w.startMs)
+                }()
                 let progress: Double = {
+                    if let nextStartMs, nextStartMs > w.startMs, effectivePosMs >= nextStartMs { return 1 }
                     if effectivePosMs < w.startMs { return 0 }
-                    if effectivePosMs >= w.startMs + rawDur { return 1 }
-                    return Double(effectivePosMs - w.startMs) / Double(rawDur)
+                    if effectivePosMs >= w.startMs + effectiveDur { return 1 }
+                    return Double(effectivePosMs - w.startMs) / Double(effectiveDur)
                 }()
                 let liftY: CGFloat = {
                     guard settings.lyricsWordWave, isActive, progress > 0 else { return 0 }

@@ -1335,7 +1335,7 @@ extension YtmEngine {
         return ([], false)
     }
 
-    private struct CaptionToken {
+    struct CaptionToken {
         let text: String
         let startMs: Int64
         let endMs: Int64
@@ -1476,50 +1476,162 @@ extension YtmEngine {
         return reflowCaptionTokens(tokens, songDurMs: songDurMs)
     }
 
-    private static func reflowCaptionTokens(_ input: [CaptionToken], songDurMs: Int64) -> [LyricLine] {
+    static func reflowCaptionTokens(_ input: [CaptionToken], songDurMs: Int64) -> [LyricLine] {
         guard input.count >= 2 else { return [] }
         let tokens = input.sorted { $0.startMs < $1.startMs }
 
+        func isSentenceEnd(_ word: String) -> Bool {
+            guard let last = word.last, ".!?…".contains(last) else { return false }
+            let lower = word.lowercased()
+            let abbrevs: Set<String> = ["mr.", "mrs.", "ms.", "dr.", "st.", "jr.", "sr.", "vs.", "no."]
+            return !abbrevs.contains(lower)
+        }
+
+        // Pass 1: Segment into natural sentences so sentence A's tail never bleeds into sentence B's start.
+        var sentences: [[CaptionToken]] = []
+        var current: [CaptionToken] = []
+        for tok in tokens {
+            if let prev = current.last, tok.startMs - prev.endMs >= 1_400 {
+                sentences.append(current)
+                current.removeAll(keepingCapacity: true)
+            }
+            current.append(tok)
+            if isSentenceEnd(tok.text) {
+                sentences.append(current)
+                current.removeAll(keepingCapacity: true)
+            }
+        }
+        if !current.isEmpty {
+            sentences.append(current)
+        }
+
+        // Merge tiny 1–2 word orphan tails (caused by a held note/pause) back into the previous unfinished sentence.
+        var mergedSentences: [[CaptionToken]] = []
+        for sent in sentences {
+            if var prev = mergedSentences.last,
+               sent.count <= 2,
+               let prevLast = prev.last,
+               let sentFirst = sent.first,
+               !isSentenceEnd(prevLast.text),
+               sentFirst.startMs - prevLast.endMs < 2_500 {
+                prev.append(contentsOf: sent)
+                mergedSentences[mergedSentences.count - 1] = prev
+            } else {
+                mergedSentences.append(sent)
+            }
+        }
+
+        // Pass 2: Balance long sentences into even, natural lyric lines (no 1–3 word orphan tails).
+        let clauseStarters: Set<String> = [
+            "nhưng", "mà", "nên", "vì", "khi", "nếu", "để", "rồi", "hay", "hoặc", "còn", "thì",
+            "but", "and", "when", "while", "because", "so", "if", "though"
+        ]
+        let danglingEnders: Set<String> = [
+            "của", "và", "với", "cho", "từ", "đến", "ở", "tại", "trong", "trên", "dưới",
+            "là", "đã", "đang", "sẽ", "không", "chưa", "cũng", "rất", "hơn", "cả", "những", "các", "một",
+            "the", "a", "an", "to", "of", "in", "on", "for", "with", "at", "by"
+        ]
+
+        func charLength(_ slice: ArraySlice<CaptionToken>) -> Int {
+            slice.reduce(0) { $0 + $1.text.count } + max(0, slice.count - 1)
+        }
+
+        func balanceSentence(_ sent: [CaptionToken]) -> [[CaptionToken]] {
+            let totalChars = charLength(sent[...])
+            if sent.count <= 11 && totalChars <= 56 {
+                return [sent]
+            }
+            let byChars = Int(ceil(Double(totalChars) / 44.0))
+            let byWords = Int(ceil(Double(sent.count) / 10.0))
+            var chunksLeft = max(2, max(byChars, byWords))
+            var remaining = sent[...]
+            var result: [[CaptionToken]] = []
+
+            while chunksLeft > 1 && remaining.count >= 7 {
+                let remChars = charLength(remaining)
+                let idealChars = Double(remChars) / Double(chunksLeft)
+                let minWords = min(4, remaining.count / 2)
+                let maxWords = max(minWords, remaining.count - max(4, (chunksLeft - 1) * 4))
+
+                var bestCut = minWords
+                var bestScore = -Double.greatestFiniteMagnitude
+                var prefixChars = 0
+
+                for offset in 0..<maxWords {
+                    let tok = remaining[remaining.index(remaining.startIndex, offsetBy: offset)]
+                    prefixChars += tok.text.count + (offset > 0 ? 1 : 0)
+                    let cut = offset + 1
+                    guard cut >= minWords else { continue }
+
+                    var score = -abs(Double(prefixChars) - idealChars)
+                    if let lastCh = tok.text.last, ",;:".contains(lastCh) {
+                        score += 18
+                    }
+                    let nextTok = remaining[remaining.index(remaining.startIndex, offsetBy: cut)]
+                    let gap = nextTok.startMs - tok.endMs
+                    if gap >= 350 {
+                        score += min(18, Double(gap) / 40.0)
+                    }
+                    let nextLower = nextTok.text.lowercased().trimmingCharacters(in: .punctuationCharacters)
+                    if clauseStarters.contains(nextLower) {
+                        score += 8
+                    }
+                    let curLower = tok.text.lowercased().trimmingCharacters(in: .punctuationCharacters)
+                    if danglingEnders.contains(curLower) {
+                        score -= 12
+                    }
+                    if score > bestScore {
+                        bestScore = score
+                        bestCut = cut
+                    }
+                }
+
+                let splitIdx = remaining.index(remaining.startIndex, offsetBy: bestCut)
+                result.append(Array(remaining[..<splitIdx]))
+                remaining = remaining[splitIdx...]
+                chunksLeft -= 1
+            }
+            if !remaining.isEmpty {
+                result.append(Array(remaining))
+            }
+            return result
+        }
+
+        // Pass 3: Clean lyric typography (capitalize line start, strip trailing '.' / ',' / ';') & non-overlapping word timing.
+        func formatLineWord(_ raw: String, isFirst: Bool, isLast: Bool) -> String {
+            var s = raw
+            if isLast, s.count > 1, !s.hasSuffix("..."), let last = s.last, ".,;:".contains(last) {
+                s.removeLast()
+            }
+            if isFirst, let firstIdx = s.firstIndex(where: { $0.isLetter }) {
+                let upper = String(s[firstIdx]).uppercased()
+                s.replaceSubrange(firstIdx...firstIdx, with: upper)
+            }
+            return s
+        }
+
         var rawLines: [LyricLine] = []
-        var bucket: [CaptionToken] = []
-        var bucketChars = 0
-
-        func flushBucket() {
-            guard let first = bucket.first, let last = bucket.last else { return }
-            let text = bucket.map(\.text).joined(separator: " ")
-            let startMs = first.startMs
-            let endMs = max(startMs + 300, last.endMs)
-            let words: [LyricWord] = bucket.enumerated().map { idx, tok in
-                let wStart = min(max(startMs, tok.startMs), endMs - 1)
-                let nextStart = idx + 1 < bucket.count ? bucket[idx + 1].startMs : endMs
-                let wEnd = min(endMs, max(wStart + 1, max(tok.endMs, nextStart)))
-                return LyricWord(startMs: wStart, durMs: max(1, wEnd - wStart), text: tok.text)
-            }
-            rawLines.append(LyricLine(startMs: startMs, endMs: endMs, text: text, words: words))
-            bucket.removeAll(keepingCapacity: true)
-            bucketChars = 0
-        }
-
-        for (i, tok) in tokens.enumerated() {
-            if let prev = bucket.last, tok.startMs - prev.endMs >= 750, bucket.count >= 2 {
-                flushBucket()
-            }
-            bucket.append(tok)
-            bucketChars += tok.text.count + (bucket.count > 1 ? 1 : 0)
-
-            let endsSentence = tok.text.last.map { ".!?…".contains($0) } ?? false
-            let endsClause = tok.text.last.map { ",;:".contains($0) } ?? false
-            let remaining = tokens.count - 1 - i
-
-            if endsSentence && bucket.count >= 2 {
-                flushBucket()
-            } else if endsClause && (bucket.count >= 5 || bucketChars >= 28) && remaining != 1 {
-                flushBucket()
-            } else if (bucket.count >= 10 || bucketChars >= 52) && remaining != 1 {
-                flushBucket()
+        for sent in mergedSentences {
+            for chunk in balanceSentence(sent) {
+                guard let first = chunk.first, let last = chunk.last else { continue }
+                let startMs = first.startMs
+                let endMs = max(startMs + 300, last.endMs)
+                var formattedTexts: [String] = []
+                formattedTexts.reserveCapacity(chunk.count)
+                var words: [LyricWord] = []
+                words.reserveCapacity(chunk.count)
+                for (idx, tok) in chunk.enumerated() {
+                    let display = formatLineWord(tok.text, isFirst: idx == 0, isLast: idx == chunk.count - 1)
+                    formattedTexts.append(display)
+                    let wStart = min(max(startMs, tok.startMs), endMs - 1)
+                    let nextStart = idx + 1 < chunk.count ? max(wStart + 1, chunk[idx + 1].startMs) : endMs
+                    let wEnd = min(endMs, nextStart)
+                    words.append(LyricWord(startMs: wStart, durMs: max(1, wEnd - wStart), text: display))
+                }
+                let text = formattedTexts.joined(separator: " ")
+                rawLines.append(LyricLine(startMs: startMs, endMs: endMs, text: text, words: words))
             }
         }
-        flushBucket()
 
         guard !rawLines.isEmpty else { return [] }
         return LyricsParser.finalizeLines(rawLines, songDurMs: songDurMs)
