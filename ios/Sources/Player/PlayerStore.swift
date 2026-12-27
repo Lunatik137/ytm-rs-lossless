@@ -65,6 +65,24 @@ final class PlayerStore: ObservableObject {
     @Published var spotifyLibrary: SpotifyLibraryResponse = SpotifyLibraryResponse()
     @Published var spotifyBrowseSections: [SpotifyBrowseSection] = []
     @Published var loadingSpotifyBrowse: Bool = false
+    private var spotifyBrowseTask: Task<Void, Never>?
+    private var spotifyBrowseUpdatedAt: Date?
+    private var spotifyBrowsePageCache: [String: SpotifyBrowsePage] = [:]
+
+    @Published var ytmBrowseSections: [SpotifyBrowseSection] = []
+    @Published var loadingYtmBrowse: Bool = false
+    private var ytmBrowseTask: Task<Void, Never>?
+    private var ytmBrowseUpdatedAt: Date?
+    private var ytmBrowsePageCache: [String: SpotifyBrowsePage] = [:]
+    private var ytmArtHydrating = Set<String>()
+
+    var activeBrowseSections: [SpotifyBrowseSection] {
+        platform == .SPOTIFY ? spotifyBrowseSections : ytmBrowseSections
+    }
+
+    var loadingActiveBrowse: Bool {
+        platform == .SPOTIFY ? loadingSpotifyBrowse : loadingYtmBrowse
+    }
     @Published private(set) var providerArtists: [PlatformMode: [SavedArtist]] = [:]
     @Published private(set) var artistSyncFailures: Set<PlatformMode> = []
     var syncedArtists: [SavedArtist] {
@@ -384,6 +402,16 @@ final class PlayerStore: ObservableObject {
             ytmHome = home
         }
         defaults.removeObject(forKey: "cache_sp_home")
+        if let data = defaults.data(forKey: "cache_sp_genres"),
+           let sections = try? JSONDecoder().decode([SpotifyBrowseSection].self, from: data),
+           !sections.isEmpty {
+            spotifyBrowseSections = sections
+        }
+        if let data = defaults.data(forKey: "cache_ytm_genres"),
+           let sections = try? JSONDecoder().decode([SpotifyBrowseSection].self, from: data),
+           !sections.isEmpty {
+            ytmBrowseSections = sections
+        }
         var cachedYtmLib = YtmLibraryResponse()
         if let data = defaults.data(forKey: "cache_ytm_lib"),
            let lib = try? JSONDecoder().decode(YtmLibraryResponse.self, from: data) {
@@ -741,14 +769,16 @@ final class PlayerStore: ObservableObject {
             Task {
                 let fetched = await lyricsEngine.fetch(track: nextTrack)
                 if self.currentTrack?.id == nextTrack.id {
-                    self.lyrics = fetched
-                    self.lyricsLoading = false
-                    self.applyTranslationIfNeeded(trackId: nextTrack.id, base: fetched, lang: self.settings.lyricsTranslateLang)
                     if fetched.source == "YouTube Captions",
                        let upgraded = await self.lyricsEngine.upgradeAsrLyricsFromAudio(track: nextTrack, fallbackAsrLines: fetched.lines),
                        self.currentTrack?.id == nextTrack.id {
                         self.lyrics = upgraded
+                        self.lyricsLoading = false
                         self.applyTranslationIfNeeded(trackId: nextTrack.id, base: upgraded, lang: self.settings.lyricsTranslateLang)
+                    } else if self.currentTrack?.id == nextTrack.id {
+                        self.lyrics = fetched
+                        self.lyricsLoading = false
+                        self.applyTranslationIfNeeded(trackId: nextTrack.id, base: fetched, lang: self.settings.lyricsTranslateLang)
                     }
                 }
             }
@@ -920,6 +950,7 @@ final class PlayerStore: ObservableObject {
         }
         loadHomeIfNeeded()
         loadLibraryIfNeeded()
+        loadBrowseIfNeeded()
     }
 
     func selectTab(_ newTab: MainTab) {
@@ -936,7 +967,7 @@ final class PlayerStore: ObservableObject {
         if error != nil { error = nil }
         switch newTab {
         case .HOME, .SEARCH: loadHomeIfNeeded()
-        case .GENRES: Task { await loadSpotifyBrowseAll(force: false) }
+        case .GENRES: loadBrowseIfNeeded()
         case .LIBRARY: loadLibraryIfNeeded()
         case .SETTINGS: break
         }
@@ -1100,6 +1131,7 @@ final class PlayerStore: ObservableObject {
         error = nil
         loadHome(on: .SPOTIFY)
         loadLibrary(on: .SPOTIFY)
+        loadSpotifyBrowse(force: true)
         startArtistSync(on: .SPOTIFY)
     }
 
@@ -1150,9 +1182,11 @@ final class PlayerStore: ObservableObject {
         artworkRefreshGeneration &+= 1
         let homeRefresh = loadHome(force: true)
         let libraryRefresh = loadLibrary(force: true)
+        let browseRefresh = platform == .SPOTIFY ? loadSpotifyBrowse(force: true) : loadYtmBrowse(force: true)
         return Task {
             await homeRefresh?.value
             await libraryRefresh?.value
+            await browseRefresh?.value
         }
     }
 
@@ -1189,8 +1223,15 @@ final class PlayerStore: ObservableObject {
         spotifyPodcasts.clearTranscripts()
         defaults.removeObject(forKey: "cache_ytm_home_vi")
         defaults.removeObject(forKey: "cache_sp_home")
+        defaults.removeObject(forKey: "cache_sp_genres")
+        defaults.removeObject(forKey: "cache_ytm_genres")
         defaults.removeObject(forKey: "cache_ytm_lib")
         defaults.removeObject(forKey: "cache_sp_lib")
+        spotifyBrowseUpdatedAt = nil
+        spotifyBrowsePageCache.removeAll()
+        ytmBrowseUpdatedAt = nil
+        ytmBrowsePageCache.removeAll()
+        ytmArtHydrating.removeAll()
         Task {
             await SpotifyCatalogCache.shared.clear()
             await ArtworkLoader.shared.clearCache()
@@ -2158,15 +2199,16 @@ final class PlayerStore: ObservableObject {
                 Task {
                     let fetched = await lyricsEngine.fetch(track: track)
                     if !Task.isCancelled && self.activePlaySeq == mySeq && self.currentTrack?.id == track.id {
-                        self.lyrics = fetched
-                        self.lyricsLoading = false
-                        self.applyTranslationIfNeeded(trackId: track.id, base: fetched, lang: self.settings.lyricsTranslateLang)
-                        // Phase 2: silently upgrade YouTube ASR captions using actual audio (Whisper Large v3 + Gemini) -> KV forever
                         if fetched.source == "YouTube Captions",
                            let upgraded = await self.lyricsEngine.upgradeAsrLyricsFromAudio(track: track, fallbackAsrLines: fetched.lines),
                            !Task.isCancelled && self.activePlaySeq == mySeq && self.currentTrack?.id == track.id {
                             self.lyrics = upgraded
+                            self.lyricsLoading = false
                             self.applyTranslationIfNeeded(trackId: track.id, base: upgraded, lang: self.settings.lyricsTranslateLang)
+                        } else if !Task.isCancelled && self.activePlaySeq == mySeq && self.currentTrack?.id == track.id {
+                            self.lyrics = fetched
+                            self.lyricsLoading = false
+                            self.applyTranslationIfNeeded(trackId: track.id, base: fetched, lang: self.settings.lyricsTranslateLang)
                         }
                     }
                 }
@@ -2255,17 +2297,203 @@ final class PlayerStore: ObservableObject {
         }
     }
 
-    func loadSpotifyBrowseAll(force: Bool = false) async {
-        guard force || spotifyBrowseSections.isEmpty else { return }
-        loadingSpotifyBrowse = true
-        defer { loadingSpotifyBrowse = false }
-        if let sections = try? await spotify.fetchBrowseAll(), !sections.isEmpty {
-            spotifyBrowseSections = sections
+    func loadBrowseIfNeeded() {
+        if platform == .SPOTIFY {
+            loadSpotifyBrowseIfNeeded()
+        } else {
+            loadYtmBrowseIfNeeded()
         }
     }
 
+    func refreshBrowse() async {
+        if platform == .SPOTIFY {
+            await refreshSpotifyBrowse()
+        } else {
+            await loadYtmBrowse(force: true)?.value
+        }
+    }
+
+    func cachedBrowsePage(uri: String) -> SpotifyBrowsePage? {
+        uri.hasPrefix("ytm:genre:") ? ytmBrowsePageCache[uri] : spotifyBrowsePageCache[uri]
+    }
+
+    func fetchBrowsePage(uri: String, fallbackTitle: String) async throws -> SpotifyBrowsePage {
+        if uri.hasPrefix("ytm:genre:") {
+            let page = try await ytm.fetchMoodGenrePage(uri: uri, fallbackTitle: fallbackTitle)
+            ytmBrowsePageCache[uri] = page
+            if let art = page.shelves.flatMap(\.cards).first(where: { !($0.thumb ?? "").isEmpty })?.thumb {
+                applyYtmGenreArtwork([uri: art])
+            }
+            return page
+        }
+        return try await fetchSpotifyBrowsePage(uri: uri, fallbackTitle: fallbackTitle)
+    }
+
+    func loadYtmBrowseIfNeeded() {
+        let stale = ytmBrowseUpdatedAt.map { Date().timeIntervalSince($0) >= 900 } ?? true
+        if ytmBrowseSections.isEmpty || stale {
+            loadYtmBrowse(force: false)
+        } else {
+            let preview = ytmBrowseSections.flatMap { Array($0.categories.prefix(6)) }
+            hydrateYtmBrowseArtwork(for: preview)
+        }
+    }
+
+    @discardableResult
+    func loadYtmBrowse(force: Bool = false) -> Task<Void, Never>? {
+        if !force && ytmBrowseTask != nil { return ytmBrowseTask }
+        if !force && !ytmBrowseSections.isEmpty,
+           let updated = ytmBrowseUpdatedAt,
+           Date().timeIntervalSince(updated) < 900 {
+            return nil
+        }
+        ytmBrowseTask?.cancel()
+        loadingYtmBrowse = true
+        let existingArt: [String: String] = Dictionary(
+            ytmBrowseSections.flatMap(\.categories)
+                .filter { !$0.artworkURL.isEmpty }
+                .map { ($0.uri, $0.artworkURL) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        let task = Task { [weak self] in
+            guard let self else { return }
+            defer {
+                if !Task.isCancelled {
+                    self.loadingYtmBrowse = false
+                    self.ytmBrowseTask = nil
+                }
+            }
+            if let fetched = try? await self.ytm.fetchMoodsAndGenres(),
+               !Task.isCancelled, !fetched.isEmpty {
+                let merged = fetched.map { sec in
+                    SpotifyBrowseSection(
+                        id: sec.id,
+                        title: sec.title,
+                        categories: sec.categories.map { cat in
+                            let art = existingArt[cat.uri] ?? cat.artworkURL
+                            return SpotifyBrowseCategory(uri: cat.uri, title: cat.title, colorHex: cat.colorHex, artworkURL: art)
+                        }
+                    )
+                }
+                self.ytmBrowseSections = merged
+                self.ytmBrowseUpdatedAt = Date()
+                self.persistAsync(merged, forKey: "cache_ytm_genres")
+                let preview = merged.flatMap { Array($0.categories.prefix(6)) }
+                self.hydrateYtmBrowseArtwork(for: preview)
+            }
+        }
+        ytmBrowseTask = task
+        return task
+    }
+
+    /// Lazily fetches each YouTube Music category's own first playlist thumbnail so every card
+    /// displays authentic YouTube Music cover artwork matched to that genre/mood, then caches it.
+    func hydrateYtmBrowseArtwork(for categories: [SpotifyBrowseCategory]) {
+        let missing = categories.filter {
+            $0.uri.hasPrefix("ytm:genre:") && $0.artworkURL.isEmpty && !ytmArtHydrating.contains($0.uri)
+        }
+        guard !missing.isEmpty else { return }
+        for cat in missing { ytmArtHydrating.insert(cat.uri) }
+        Task { [weak self] in
+            guard let self else { return }
+            var found: [String: String] = [:]
+            var batchStart = 0
+            while batchStart < missing.count {
+                let slice = Array(missing[batchStart..<min(batchStart + 4, missing.count)])
+                batchStart += 4
+                await withTaskGroup(of: (String, SpotifyBrowsePage?).self) { group in
+                    for cat in slice {
+                        group.addTask {
+                            let page = try? await self.ytm.fetchMoodGenrePage(uri: cat.uri, fallbackTitle: cat.title)
+                            return (cat.uri, page)
+                        }
+                    }
+                    for await (uri, page) in group {
+                        if let page {
+                            self.ytmBrowsePageCache[uri] = page
+                            if let art = page.shelves.flatMap(\.cards).first(where: { !($0.thumb ?? "").isEmpty })?.thumb {
+                                found[uri] = art
+                            }
+                        }
+                        self.ytmArtHydrating.remove(uri)
+                    }
+                }
+                if !found.isEmpty {
+                    self.applyYtmGenreArtwork(found)
+                    found.removeAll()
+                }
+            }
+        }
+    }
+
+    private func applyYtmGenreArtwork(_ artByURI: [String: String]) {
+        guard !artByURI.isEmpty, !ytmBrowseSections.isEmpty else { return }
+        var changed = false
+        let updated = ytmBrowseSections.map { sec in
+            SpotifyBrowseSection(
+                id: sec.id,
+                title: sec.title,
+                categories: sec.categories.map { cat in
+                    guard cat.artworkURL.isEmpty, let art = artByURI[cat.uri], !art.isEmpty else { return cat }
+                    changed = true
+                    return SpotifyBrowseCategory(uri: cat.uri, title: cat.title, colorHex: cat.colorHex, artworkURL: art)
+                }
+            )
+        }
+        if changed {
+            ytmBrowseSections = updated
+            persistAsync(updated, forKey: "cache_ytm_genres")
+        }
+    }
+
+    func loadSpotifyBrowseIfNeeded() {
+        let stale = spotifyBrowseUpdatedAt.map { Date().timeIntervalSince($0) >= 900 } ?? true
+        if spotifyBrowseSections.isEmpty || stale {
+            loadSpotifyBrowse(force: false)
+        }
+    }
+
+    @discardableResult
+    func loadSpotifyBrowse(force: Bool = false) -> Task<Void, Never>? {
+        if !force && spotifyBrowseTask != nil { return spotifyBrowseTask }
+        if !force && !spotifyBrowseSections.isEmpty,
+           let updated = spotifyBrowseUpdatedAt,
+           Date().timeIntervalSince(updated) < 900 {
+            return nil
+        }
+        spotifyBrowseTask?.cancel()
+        loadingSpotifyBrowse = true
+        let task = Task { [weak self] in
+            guard let self else { return }
+            defer {
+                if !Task.isCancelled {
+                    self.loadingSpotifyBrowse = false
+                    self.spotifyBrowseTask = nil
+                }
+            }
+            if let sections = try? await self.spotify.fetchBrowseAll(),
+               !Task.isCancelled, !sections.isEmpty {
+                self.spotifyBrowseSections = sections
+                self.spotifyBrowseUpdatedAt = Date()
+                self.persistAsync(sections, forKey: "cache_sp_genres")
+            }
+        }
+        spotifyBrowseTask = task
+        return task
+    }
+
+    func refreshSpotifyBrowse() async {
+        await loadSpotifyBrowse(force: true)?.value
+    }
+
+    func cachedSpotifyBrowsePage(uri: String) -> SpotifyBrowsePage? {
+        spotifyBrowsePageCache[uri]
+    }
+
     func fetchSpotifyBrowsePage(uri: String, fallbackTitle: String) async throws -> SpotifyBrowsePage {
-        try await spotify.fetchBrowsePage(uri: uri, fallbackTitle: fallbackTitle)
+        let page = try await spotify.fetchBrowsePage(uri: uri, fallbackTitle: fallbackTitle)
+        spotifyBrowsePageCache[uri] = page
+        return page
     }
 
     func stopPlayback() {

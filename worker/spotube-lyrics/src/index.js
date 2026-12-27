@@ -10,7 +10,7 @@
  *   - LYRICS_KV        : Persistent shared cache for polished lyrics & podcast offsets
  */
 
-const GEMINI_MODEL = "gemini-3.5-flash-lite";
+const GEMINI_MODELS = ["gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-3.5-flash-lite"];
 const GROQ_PODCAST_MODEL = "whisper-large-v3-turbo";
 const GROQ_MUSIC_MODEL = "whisper-large-v3";
 
@@ -29,16 +29,29 @@ export class GeminiProxyDO {
       return jsonResponse({ error: "GEMINI_API_KEY is not configured" }, 500);
     }
     const body = await request.text();
-    const url = `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent?key=${encodeURIComponent(
-      this.env.GEMINI_API_KEY
-    )}`;
-    const resp = await fetch(url, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body,
-    });
-    return new Response(await resp.text(), {
-      status: resp.status,
+    let lastResp = null;
+    for (const model of GEMINI_MODELS) {
+      const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(
+        this.env.GEMINI_API_KEY
+      )}`;
+      const resp = await fetch(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body,
+      });
+      if (resp.ok) {
+        return new Response(await resp.text(), {
+          status: resp.status,
+          headers: {
+            "Content-Type": "application/json; charset=utf-8",
+            "X-Gemini-Model": model,
+          },
+        });
+      }
+      lastResp = resp;
+    }
+    return new Response(lastResp ? await lastResp.text() : '{"error":"Gemini failed"}', {
+      status: lastResp ? lastResp.status : 502,
       headers: { "Content-Type": "application/json; charset=utf-8" },
     });
   }
@@ -162,15 +175,17 @@ async function callGroqTextPolish(env, prompt, lines) {
 async function callGeminiPolish(env, title, artist, lines) {
   const texts = lines.map((l) => String(l.text || "").trim());
   const prompt = [
-    "Bạn là chuyên gia biên tập lời bài hát tiếng Việt/Anh.",
+    "Bạn là chuyên gia biên tập lời bài hát tiếng Việt/Anh (gồm cả nhạc trẻ, rap, nhạc chế và văn hóa mạng xã hội Việt Nam).",
     `Bài hát: "${title || ""}" — Nghệ sĩ/Kênh: "${artist || ""}".`,
-    "Dưới đây là danh sách các dòng phụ đề tự động (YouTube ASR) bị nghe nhầm chính tả, từ lóng hoặc tên riêng.",
-    "Nhiệm vụ:",
-    "1. Sửa các từ nghe nhầm sao cho đúng nghĩa và sát phát âm nhất (dựa theo tên bài, nghệ sĩ/kênh và ngữ cảnh câu).",
-    "2. GIỮ NGUYÊN CHÍNH XÁC SỐ LƯỢNG DÒNG (đầu vào có bao nhiêu phần tử thì đầu ra phải có đúng bấy nhiêu phần tử, đúng thứ tự).",
-    "3. Không gộp dòng, không tách dòng, không thêm chú thích hay ký hiệu thừa.",
-    "4. Viết hoa chữ cái đầu mỗi dòng, không đặt dấu chấm cuối dòng (giữ dấu ? ! ... nếu có).",
-    "5. Chỉ trả về đúng một mảng JSON các chuỗi (JSON array of strings).",
+    "Đầu vào là các dòng phụ đề tự động (ASR) thường bị nghe nhầm dấu thanh, phụ âm gần âm, tiếng lóng, tên riêng hoặc từ tiếng Anh xen kẽ.",
+    "Quy tắc biên tập bắt buộc:",
+    "1. BÁM SÁT TIÊU ĐỀ BÀI HÁT: Giữ nguyên từ khóa, tiếng lóng hoặc cụm từ đặc trưng xuất hiện trong tiêu đề bài hát ở các câu hát/điệp khúc có phát âm gần giống; tuyệt đối KHÔNG tự ý đổi tiếng lóng trong tiêu đề sang từ phổ thông (ví dụ nếu tiêu đề có từ lóng/từ địa phương mà ASR nghe nhầm thành từ khác cùng vần, phải sửa về đúng từ trong tiêu đề).",
+    "2. KHÔI PHỤC TIẾNG ANH & TỪ LÓNG MẠNG XÃ HỘI VN: Nhạc Việt hiện đại/rap/nhạc chế thường pha tiếng Anh và tiếng lóng (ví dụ: scam, shisha, var, public, fund, views, live, sorry, chill, flex, drama...). Khi ASR phiên âm rời rạc vô nghĩa theo âm Việt (như 'sập cam', 'xi cha', 'và mọi nơi', 'kiếm thêm phần'...) hoặc đoán sai sang từ Anh không hợp nghĩa (như 'pubg' thay cho 'public', 'baby' thay cho 'bởi vì'), hãy đối chiếu phát âm và ngữ cảnh để khôi phục từ đúng nhất.",
+    "3. ĐỌC TOÀN BỘ NGỮ CẢNH & PHÉP ĐỐI: Xét các dòng liền trước và liền sau để sửa đúng dấu thanh, phụ âm gần âm, quan hệ đối xứng/vần điệu (ví dụ 'đối mềm' ↔ 'đối to', 'lớp cho thôn' ↔ 'cầu cho xóm') và ngữ pháp tự nhiên.",
+    "4. TÊN RIÊNG & BIỆT DANH: Viết hoa chuẩn tên riêng, biệt danh nhân vật xuất hiện trong bài.",
+    "5. GIỮ NGUYÊN CHÍNH XÁC SỐ LƯỢNG DÒNG VÀ THỨ TỰ: Đầu vào có bao nhiêu phần tử thì đầu ra phải có đúng bấy nhiêu phần tử. Không gộp dòng, không tách dòng, không thêm chú thích hay ký hiệu thừa.",
+    "6. ĐỊNH DẠNG: Viết hoa chữ cái đầu mỗi dòng, không đặt dấu chấm ở cuối dòng (chỉ giữ ? ! ... nếu là câu hỏi/cảm thán/lửng).",
+    "7. Chỉ trả về duy nhất một mảng JSON các chuỗi (JSON array of strings).",
     "",
     JSON.stringify(texts),
   ].join("\n");
@@ -196,7 +211,7 @@ async function callGeminiPolish(env, title, artist, lines) {
         body: reqBody,
       });
     } else {
-      const url = `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent?key=${encodeURIComponent(
+      const url = `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODELS[0]}:generateContent?key=${encodeURIComponent(
         env.GEMINI_API_KEY
       )}`;
       resp = await fetch(url, {

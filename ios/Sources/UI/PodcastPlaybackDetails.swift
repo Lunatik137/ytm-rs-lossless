@@ -111,12 +111,13 @@ final class PodcastPlaybackTranscript: ObservableObject {
         let fillingGap = !usingSpeech && !cues.isEmpty
         let updated = TranscriptQuality.filling(cues, with: words, shift: fillingGap ? correctedTime(start) : start)
         checkAfter = max(position + 3, start + end - 5)
-        guard updated != cues else { return }
+        let formatted = PodcastTranscriptDisplay.reflowCues(updated)
+        guard formatted != cues else { return }
         speechLines = TranscriptQuality.filling(speechLines, with: words, shift: start)
         usingSpeech = !fillingGap
         if needsSpokenText { paragraphs = [] }
         failure = nil
-        cues = updated
+        cues = formatted
         if let (disk, id) = speechCache {
             await disk.save(.init(cues: speechLines, paragraphs: []), key: id)
         }

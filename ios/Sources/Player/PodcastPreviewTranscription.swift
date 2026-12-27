@@ -23,8 +23,9 @@ enum PodcastPreviewTranscription {
         var request = URLRequest(url: url, timeoutInterval: 10)
         request.setValue("bytes=0-63", forHTTPHeaderField: "Range")
         guard let (_, response) = try? await session.bytes(for: request),
-              let http = response as? HTTPURLResponse, http.statusCode == 206,
-              http.mimeType?.hasPrefix("audio/") == true,
+              let http = response as? HTTPURLResponse, [200, 206].contains(http.statusCode),
+              let mime = http.mimeType?.lowercased(),
+              (mime.hasPrefix("audio/") || mime.contains("octet-stream")),
               let source = http.url, source.scheme == "https", !Task.isCancelled else { return nil }
         let asset = AVURLAsset(url: source)
         let tolerance = max(120.0, Double(episode.durationMs) / 1000 * 0.08)
@@ -72,7 +73,11 @@ enum PodcastPreviewTranscription {
               let totalStr = contentRange.split(separator: "/").last,
               let totalBytes = Int64(totalStr), totalBytes > 0 else { return nil }
         let mime = (http.mimeType ?? "").lowercased()
-        let isMp3 = mime.contains("mpeg") || url.pathExtension.lowercased() == "mp3"
+        let finalExt = (http.url?.pathExtension ?? url.pathExtension).lowercased()
+        let isMp4Header = headData.count >= 8 && headData.subdata(in: 4..<8) == Data("ftyp".utf8)
+        let isMp3Header = (headData.count >= 3 && headData.prefix(3) == Data("ID3".utf8))
+            || (headData.count >= 2 && headData[0] == 0xFF && (headData[1] & 0xE0) == 0xE0)
+        let isMp3 = !isMp4Header && (mime.contains("mpeg") || mime.contains("mp3") || finalExt == "mp3" || isMp3Header)
         // Raw HTTP byte-slicing only produces valid standalone audio for frameless MP3 streams;
         // MP4/M4A containers (e.g. Anchor.fm / Have A Sip) require moov atom muxing via AVAssetExportSession.
         guard isMp3 else { return nil }
@@ -113,10 +118,17 @@ enum PodcastPreviewTranscription {
     private nonisolated static func alignMp3FrameStart(_ data: Data) -> Data? {
         guard data.count > 4 else { return nil }
         if data.prefix(3) == Data("ID3".utf8) { return data }
-        let limit = min(data.count - 2, 8192)
+        let limit = min(data.count - 4, 8192)
         for i in 0..<limit {
-            if data[i] == 0xFF, (data[i + 1] & 0xE0) == 0xE0, (data[i + 1] & 0x06) != 0 {
-                return i == 0 ? data : data.subdata(in: i..<data.count)
+            if data[i] == 0xFF {
+                let b1 = data[i + 1]
+                let b2 = data[i + 2]
+                let validMpegL3 = (b1 == 0xFB || b1 == 0xFA || b1 == 0xF3 || b1 == 0xF2)
+                let bitrate = b2 & 0xF0
+                let sampleRate = b2 & 0x0C
+                if validMpegL3 && bitrate != 0x00 && bitrate != 0xF0 && sampleRate != 0x0C {
+                    return i == 0 ? data : data.subdata(in: i..<data.count)
+                }
             }
         }
         return data
