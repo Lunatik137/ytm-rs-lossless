@@ -2593,7 +2593,7 @@ final class SpotifyEngine {
         if let root = try? await pathfinder("browseAll", variables: [
             "pagePagination": ["offset": 0, "limit": 10],
             "sectionPagination": ["offset": 0, "limit": 99],
-            "browseEndUserIntegration": "WEB"
+            "browseEndUserIntegration": "INTEGRATION_WEB_PLAYER"
         ]) {
             let data = JsonSafe.dict(root["data"]) ?? [:]
             let container = JsonSafe.dict(data["browseStart"]) ?? JsonSafe.dict(data["browse"]) ?? [:]
@@ -2643,7 +2643,7 @@ final class SpotifyEngine {
             "pagePagination": ["offset": 0, "limit": 15],
             "sectionPagination": ["offset": 0, "limit": 20],
             "uri": uri,
-            "browseEndUserIntegration": "WEB",
+            "browseEndUserIntegration": "INTEGRATION_WEB_PLAYER",
             "includeEpisodeContentRatingsV2": false
         ])
         let data = JsonSafe.dict(root["data"]) ?? [:]
@@ -2689,7 +2689,9 @@ final class SpotifyEngine {
             ?? JsonSafe.string(card["title"]) ?? ""
         let uri = JsonSafe.string(item["uri"])
             ?? JsonSafe.string(outer["uri"])
-            ?? JsonSafe.string(inner["uri"]) ?? ""
+            ?? JsonSafe.string(inner["uri"])
+            ?? JsonSafe.string(outer["featureUri"])
+            ?? JsonSafe.string(inner["featureUri"]) ?? ""
         guard !title.isEmpty, !uri.isEmpty else { return nil }
         let colorHex = JsonSafe.string(JsonSafe.dict(card["backgroundColor"])?["hex"]) ?? "#477D95"
         let artworkURL = pickPfCoverSources(JsonSafe.dict(card["artwork"])?["sources"]) ?? ""
