@@ -213,10 +213,9 @@ private struct PodcastQueueRow<Label: View, Options: View>: View {
             label()
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
                 .contentShape(Rectangle())
-                .onTapGesture {
-                    if !dragging { onPlay() }
+                .overlay {
+                    QueueCardLongPress(reorder: reorder, onTap: onPlay)
                 }
-                .simultaneousGesture(reorder.gesture(active: $dragging, holdDuration: 0.35))
             options()
             Image(systemName: "line.3.horizontal")
                 .foregroundStyle(.secondary)

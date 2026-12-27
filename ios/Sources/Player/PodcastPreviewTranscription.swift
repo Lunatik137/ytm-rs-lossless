@@ -33,6 +33,34 @@ enum PodcastPreviewTranscription {
         return asset
     }
 
+    /// Directly downloads a bounded HTTP Range byte slice from a publisher RSS audio URL
+    /// (bypassing AVURLAsset, which often fails on extensionless MP3 CDN URLs like Barstool/Spreaker/Podtrac)
+    /// and transcribes it via the Cloudflare Worker (Groq Whisper Large v3 Turbo).
+    static func transcribePublisherSlice(
+        url: URL,
+        totalDuration: Double,
+        start: Double,
+        length: Double,
+        episodeTitle: String
+    ) async -> [PodcastPreviewCue] {
+        guard totalDuration > 0, start >= 0, length > 0, !Task.isCancelled else { return [] }
+        guard let slice = try? await downloadByteSlice(
+            from: url,
+            totalDuration: totalDuration,
+            start: start,
+            length: length
+        ) else { return [] }
+        defer { try? FileManager.default.removeItem(at: slice) }
+        guard !Task.isCancelled else { return [] }
+        let language = NLLanguageRecognizer.dominantLanguage(for: episodeTitle)?.rawValue ?? Locale.current.identifier
+        let langShort = Locale(identifier: language).language.languageCode?.identifier
+        return await LyricsCloudClient.shared.transcribePodcastSample(
+            fileURL: slice,
+            language: langShort,
+            prompt: episodeTitle
+        )
+    }
+
     private static func downloadByteSlice(from url: URL, totalDuration: Double,
                                           start: Double, length: Double) async throws -> URL? {
         guard totalDuration > 0, start >= 0, length > 0 else { return nil }
@@ -43,6 +71,11 @@ enum PodcastPreviewTranscription {
               let contentRange = http.value(forHTTPHeaderField: "Content-Range"),
               let totalStr = contentRange.split(separator: "/").last,
               let totalBytes = Int64(totalStr), totalBytes > 0 else { return nil }
+        let mime = (http.mimeType ?? "").lowercased()
+        let isMp3 = mime.contains("mpeg") || url.pathExtension.lowercased() == "mp3"
+        // Raw HTTP byte-slicing only produces valid standalone audio for frameless MP3 streams;
+        // MP4/M4A containers (e.g. Anchor.fm / Have A Sip) require moov atom muxing via AVAssetExportSession.
+        guard isMp3 else { return nil }
         let audioOffset: Int64 = {
             guard headData.count >= 10, headData.prefix(3) == Data("ID3".utf8) else { return 0 }
             let size = (Int64(headData[6] & 0x7F) << 21)
@@ -69,16 +102,18 @@ enum PodcastPreviewTranscription {
         let isMp3 = mime.contains("mpeg") || url.pathExtension.lowercased() == "mp3"
         let ext = isMp3 ? "mp3" : "m4a"
         let local = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + "." + ext)
-        if isMp3, let raw = try? Data(contentsOf: file), let aligned = alignMp3FrameStart(raw) {
-            try? FileManager.default.removeItem(at: file)
-            try aligned.write(to: local, options: .completeFileProtection)
-        } else {
-            try FileManager.default.moveItem(at: file, to: local)
-        }
+        try await Task.detached(priority: .utility) {
+            if isMp3, let raw = try? Data(contentsOf: file), let aligned = Self.alignMp3FrameStart(raw) {
+                try? FileManager.default.removeItem(at: file)
+                try aligned.write(to: local, options: .completeFileProtection)
+            } else {
+                try FileManager.default.moveItem(at: file, to: local)
+            }
+        }.value
         return local
     }
 
-    private static func alignMp3FrameStart(_ data: Data) -> Data? {
+    private nonisolated static func alignMp3FrameStart(_ data: Data) -> Data? {
         guard data.count > 4 else { return nil }
         if data.prefix(3) == Data("ID3".utf8) { return data }
         let limit = min(data.count - 2, 8192)

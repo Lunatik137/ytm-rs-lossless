@@ -96,10 +96,13 @@ struct SearchDiscoveryView: View {
 
     private var youtubeDiscovery: some View {
         VStack(alignment: .leading, spacing: 16) {
-            HStack(alignment: .top, spacing: 8) {
-                youtubeShortcut("Nhạc mới", icon: "sparkles", query: "Nhạc Việt mới")
-                youtubeShortcut("Bảng xếp hạng", icon: "chart.line.uptrend.xyaxis", query: "Bảng xếp hạng nhạc Việt")
-                youtubeShortcut("Tâm trạng", icon: "waveform", query: "Tuyển tập nhạc theo tâm trạng")
+            LazyVGrid(
+                columns: Array(repeating: GridItem(.flexible(), spacing: 10), count: 3),
+                spacing: 10
+            ) {
+                youtubeShortcut("Nhạc mới", kind: .newReleases, query: "Nhạc Việt mới")
+                youtubeShortcut("Bảng xếp hạng", kind: .charts, query: "Bảng xếp hạng nhạc Việt")
+                youtubeShortcut("Tâm trạng", kind: .moods, query: "Tuyển tập nhạc theo tâm trạng")
             }
             .padding(.horizontal, 16)
 
@@ -129,21 +132,64 @@ struct SearchDiscoveryView: View {
         }
     }
 
-    private func youtubeShortcut(_ title: String, icon: String, query: String) -> some View {
+    private enum YouTubeShortcutIcon {
+        case newReleases
+        case charts
+        case moods
+    }
+
+    @ViewBuilder
+    private func youtubeShortcutGlyph(_ kind: YouTubeShortcutIcon) -> some View {
+        switch kind {
+        case .newReleases:
+            ZStack {
+                Image(systemName: "seal")
+                    .font(.system(size: 19, weight: .medium))
+                Image(systemName: "music.note")
+                    .font(.system(size: 9, weight: .bold))
+            }
+            .frame(width: 22, height: 22)
+        case .charts:
+            Canvas { ctx, size in
+                var line = Path()
+                line.move(to: CGPoint(x: 2, y: size.height - 5))
+                line.addLine(to: CGPoint(x: size.width * 0.36, y: size.height * 0.45))
+                line.addLine(to: CGPoint(x: size.width * 0.56, y: size.height * 0.65))
+                line.addLine(to: CGPoint(x: size.width - 3, y: 5))
+                ctx.stroke(line, with: .color(.white.opacity(0.92)),
+                           style: StrokeStyle(lineWidth: 1.8, lineCap: .round, lineJoin: .round))
+                var head = Path()
+                head.move(to: CGPoint(x: size.width - 8.5, y: 5))
+                head.addLine(to: CGPoint(x: size.width - 3, y: 5))
+                head.addLine(to: CGPoint(x: size.width - 3, y: 10.5))
+                ctx.stroke(head, with: .color(.white.opacity(0.92)),
+                           style: StrokeStyle(lineWidth: 1.8, lineCap: .round, lineJoin: .round))
+            }
+            .frame(width: 22, height: 22)
+        case .moods:
+            Image(systemName: "face.smiling")
+                .font(.system(size: 18, weight: .medium))
+                .frame(width: 22, height: 22)
+        }
+    }
+
+    private func youtubeShortcut(_ title: String, kind: YouTubeShortcutIcon, query: String) -> some View {
         Button {
             store.submitSearch(query)
         } label: {
-            VStack(alignment: .leading, spacing: 8) {
-                Image(systemName: icon)
-                    .foregroundStyle(store.accentColor)
+            VStack(alignment: .leading, spacing: 10) {
+                youtubeShortcutGlyph(kind)
+                    .foregroundStyle(Color.white.opacity(0.92))
                     .accessibilityHidden(true)
                 Text(title)
                     .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.white)
+                    .lineLimit(2)
                     .multilineTextAlignment(.leading)
             }
-            .frame(maxWidth: .infinity, minHeight: 64, alignment: .topLeading)
+            .frame(maxWidth: .infinity, minHeight: 74, maxHeight: 74, alignment: .topLeading)
             .padding(12)
-            .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 12))
+            .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 14))
         }
         .buttonStyle(.plain)
     }

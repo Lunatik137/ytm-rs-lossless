@@ -90,8 +90,9 @@ enum PublicPodcastTranscript {
         for segment in JsonSafe.dictArray(root["segments"]) {
             guard let start = JsonSafe.double(segment["currTime"]), let end = JsonSafe.double(segment["endTime"]),
                   start >= 0, start >= (lines.last?.start ?? 0), end.isFinite, end > start,
-                  let text = (segment["text"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
-                  !text.isEmpty else { continue }
+                  let rawText = (segment["text"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !rawText.isEmpty else { continue }
+            let text = PodcastTranscriptDisplay.decodeHtmlEntities(rawText)
             lines.append(.init(start: start, end: end, text: text))
         }
         let duration = Double(episode.durationMs) / 1000
@@ -148,9 +149,14 @@ enum PublicPodcastTranscript {
                   seconds.isFinite, seconds > (rows.last?.start ?? -1) else { continue }
             let text = source.substring(with: match.range(at: 2))
                 .replacingOccurrences(of: "<[^>]*>", with: "", options: .regularExpression)
+                .replacingOccurrences(of: "&#x27;", with: "'")
+                .replacingOccurrences(of: "&#X27;", with: "'")
                 .replacingOccurrences(of: "&#39;", with: "'")
+                .replacingOccurrences(of: "&apos;", with: "'")
                 .replacingOccurrences(of: "&quot;", with: "\"")
                 .replacingOccurrences(of: "&nbsp;", with: " ")
+                .replacingOccurrences(of: "&lt;", with: "<")
+                .replacingOccurrences(of: "&gt;", with: ">")
                 .replacingOccurrences(of: "&amp;", with: "&")
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             if !text.isEmpty { rows.append((seconds, text)) }

@@ -262,6 +262,16 @@ struct KaraokeLyricsView: View {
                 if let plain = lyrics.plain, !plain.isEmpty {
                     plainLyricText(plain, settings: settings)
                         .padding(24)
+                } else if store.lyricsLoading {
+                    VStack(spacing: 12) {
+                        ProgressView()
+                            .tint(accent)
+                        Text("Đang tải lời bài hát…")
+                            .font(.system(size: 15))
+                            .foregroundColor(AppColors.textSecondary)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.top, 96)
                 } else {
                     VStack(spacing: 12) {
                         Image(systemName: "text.quote")
@@ -297,7 +307,6 @@ struct KaraokeLyricsView: View {
         settings: AppSettings
     ) -> some View {
         let isActive = idx == activeIdx
-        let isJustPast = activeIdx > idx && (effectivePosMs - line.endMs) >= 0 && (effectivePosMs - line.endMs) <= 500
         let dist = abs(idx - focusIdx)
 
         if line.instrumental {
@@ -319,7 +328,6 @@ struct KaraokeLyricsView: View {
         } else {
             let lineOpacity: Double = {
                 if isActive { return 1.0 }
-                if isJustPast { return 0.65 }
                 if !settings.lyricsDimDistant { return 0.78 }
                 switch dist {
                 case 0: return 0.78
@@ -331,18 +339,18 @@ struct KaraokeLyricsView: View {
                 }
             }()
             let blurRadius: CGFloat = {
-                if isActive || isJustPast || !settings.lyricsBlurDistant || dist <= 1 { return 0 }
+                if isActive || !settings.lyricsBlurDistant || dist <= 1 { return 0 }
                 return min(CGFloat(dist - 1) * 0.9, 3.2)
             }()
             let alignment: Alignment = settings.lyricsCentered ? .center : .leading
             let textAlign: TextAlignment = settings.lyricsCentered ? .center : .leading
 
             VStack(alignment: settings.lyricsCentered ? .center : .leading, spacing: 4) {
-                if isActive || isJustPast {
+                if isActive {
                     ActiveKaraokeWordsView(
                         line: line,
                         effectivePosMs: effectivePosMs,
-                        isActive: isActive,
+                        isActive: true,
                         isWordSynced: isWordSynced,
                         accent: accent,
                         settings: settings

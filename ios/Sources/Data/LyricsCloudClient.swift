@@ -236,33 +236,36 @@ final class LyricsCloudClient {
     }
 
     func transcribePodcastSample(fileURL: URL, language: String? = nil, prompt: String? = nil) async -> [PodcastPreviewCue] {
-        guard let audioData = try? Data(contentsOf: fileURL),
-              !audioData.isEmpty, audioData.count <= 6 * 1024 * 1024,
-              let url = URL(string: "\(workerBaseURL)/podcast/transcribe") else {
-            return []
-        }
-
-        let boundary = "SpotubeBoundary-\(UUID().uuidString)"
-        var body = Data()
-        func appendField(_ name: String, _ value: String) {
-            body.append(Data("--\(boundary)\r\n".utf8))
-            body.append(Data("Content-Disposition: form-data; name=\"\(name)\"\r\n\r\n".utf8))
-            body.append(Data("\(value)\r\n".utf8))
-        }
-        if let language, !language.isEmpty {
-            appendField("language", String(language.prefix(2)))
-        }
-        if let prompt, !prompt.isEmpty {
-            appendField("prompt", String(prompt.prefix(300)))
-        }
+        guard let url = URL(string: "\(workerBaseURL)/podcast/transcribe") else { return [] }
         let ext = fileURL.pathExtension.lowercased()
-        let filename = ext == "mp3" ? "sample.mp3" : "sample.m4a"
-        let mime = ext == "mp3" ? "audio/mpeg" : "audio/mp4"
-        body.append(Data("--\(boundary)\r\n".utf8))
-        body.append(Data("Content-Disposition: form-data; name=\"file\"; filename=\"\(filename)\"\r\n".utf8))
-        body.append(Data("Content-Type: \(mime)\r\n\r\n".utf8))
-        body.append(audioData)
-        body.append(Data("\r\n--\(boundary)--\r\n".utf8))
+        let boundary = "SpotubeBoundary-\(UUID().uuidString)"
+        let builtBody: Data? = await Task.detached(priority: .utility) {
+            guard let audioData = try? Data(contentsOf: fileURL),
+                  !audioData.isEmpty, audioData.count <= 6 * 1024 * 1024 else {
+                return nil
+            }
+            var body = Data()
+            func appendField(_ name: String, _ value: String) {
+                body.append(Data("--\(boundary)\r\n".utf8))
+                body.append(Data("Content-Disposition: form-data; name=\"\(name)\"\r\n\r\n".utf8))
+                body.append(Data("\(value)\r\n".utf8))
+            }
+            if let language, !language.isEmpty {
+                appendField("language", String(language.prefix(2)))
+            }
+            if let prompt, !prompt.isEmpty {
+                appendField("prompt", String(prompt.prefix(300)))
+            }
+            let filename = ext == "mp3" ? "sample.mp3" : "sample.m4a"
+            let mime = ext == "mp3" ? "audio/mpeg" : "audio/mp4"
+            body.append(Data("--\(boundary)\r\n".utf8))
+            body.append(Data("Content-Disposition: form-data; name=\"file\"; filename=\"\(filename)\"\r\n".utf8))
+            body.append(Data("Content-Type: \(mime)\r\n\r\n".utf8))
+            body.append(audioData)
+            body.append(Data("\r\n--\(boundary)--\r\n".utf8))
+            return body
+        }.value
+        guard let body = builtBody else { return [] }
 
         var req = URLRequest(url: url, timeoutInterval: 20)
         req.httpMethod = "POST"

@@ -33,7 +33,9 @@ final class SpotifyEngine {
         "profileAttributes",
         "addToLibrary",
         "removeFromLibrary",
-        "addToPlaylist"
+        "addToPlaylist",
+        "browseAll",
+        "browsePage"
     ]
 
     private static let fallbackHashes: [String: String] = [
@@ -47,7 +49,9 @@ final class SpotifyEngine {
         "queryPodcastEpisodes": "3539d746cf882f3909660de40b4ef472b3f5893a0761d617c282541de5d412c5",
         "queryArtistOverview": "eafb1620d783ece118e72fbfede2b0064483e029d3c1aafafa1c2de0e25a89e7",
         "addToLibrary": "896ebcb47815681340860d121cb5d494e157e2a78d3950385cd54e0393c67148",
-        "removeFromLibrary": "896ebcb47815681340860d121cb5d494e157e2a78d3950385cd54e0393c67148"
+        "removeFromLibrary": "896ebcb47815681340860d121cb5d494e157e2a78d3950385cd54e0393c67148",
+        "browseAll": "dbd8b55e09a58afc52eab438bc228ba28fd72ac2f2148c6c26354980e4579001",
+        "browsePage": "b59fec47e2f28e739e0932e3213132c4feea2d7b0c931872d7d636e83f9d4796"
     ]
 
     private struct Session {
@@ -478,11 +482,11 @@ final class SpotifyEngine {
     }
 
     private func loadOrScanHashes(bundleUrl: String, force: Bool) async throws -> [String: String] {
-        let cachedBundle = defaults.string(forKey: "sp_hashes_bundle_v2")
+        let cachedBundle = defaults.string(forKey: "sp_hashes_bundle_v3")
         if !force, cachedBundle == bundleUrl,
-           let cachedData = defaults.data(forKey: "sp_hashes_map_v2"),
+           let cachedData = defaults.data(forKey: "sp_hashes_map_v3"),
            let map = try? JSONDecoder().decode([String: String].self, from: cachedData),
-           map["searchDesktop"] != nil, map["fetchPlaylist"] != nil {
+           map["searchDesktop"] != nil, map["fetchPlaylist"] != nil, map["browseAll"] != nil {
             return Self.fallbackHashes.merging(map) { _, new in new }
         }
 
@@ -530,8 +534,8 @@ final class SpotifyEngine {
 
         let merged = Self.fallbackHashes.merging(found) { _, new in new }
         if !found.isEmpty, let encoded = try? JSONEncoder().encode(merged) {
-            defaults.set(bundleUrl, forKey: "sp_hashes_bundle_v2")
-            defaults.set(encoded, forKey: "sp_hashes_map_v2")
+            defaults.set(bundleUrl, forKey: "sp_hashes_bundle_v3")
+            defaults.set(encoded, forKey: "sp_hashes_map_v3")
         }
         return merged
     }
@@ -2581,6 +2585,169 @@ final class SpotifyEngine {
               m.numberOfRanges > 1, m.range(at: 1).location != NSNotFound else { return nil }
         return ns.substring(with: m.range(at: 1))
     }
+
+    // MARK: - Spotify Browse Categories & Genre Pages
+
+    func fetchBrowseAll() async throws -> [SpotifyBrowseSection] {
+        var sections: [SpotifyBrowseSection] = []
+        if let root = try? await pathfinder("browseAll", variables: [
+            "pagePagination": ["offset": 0, "limit": 10],
+            "sectionPagination": ["offset": 0, "limit": 99],
+            "browseEndUserIntegration": "WEB"
+        ]) {
+            let data = JsonSafe.dict(root["data"]) ?? [:]
+            let container = JsonSafe.dict(data["browseStart"]) ?? JsonSafe.dict(data["browse"]) ?? [:]
+            let rawSections = JsonSafe.dictArray(JsonSafe.dict(container["sections"])?["items"])
+            for sec in rawSections {
+                let secData = JsonSafe.dict(sec["data"]) ?? [:]
+                let secTitle = JsonSafe.string(JsonSafe.dict(secData["title"])?["transformedLabel"])
+                    ?? JsonSafe.string(secData["title"]) ?? ""
+                let items = JsonSafe.dictArray(JsonSafe.dict(sec["sectionItems"])?["items"])
+                let cats = items.compactMap { parseBrowseCategory($0) }
+                if !cats.isEmpty {
+                    sections.append(SpotifyBrowseSection(
+                        id: JsonSafe.string(sec["uri"]) ?? "\(secTitle)-\(sections.count)",
+                        title: secTitle.isEmpty ? "Thể loại" : secTitle,
+                        categories: cats
+                    ))
+                }
+            }
+        }
+        if !sections.isEmpty { return sections }
+
+        // Fallback: Spotify REST v1 browse categories (localized vi_VN)
+        if let rest = try? await restGet("https://api.spotify.com/v1/browse/categories?locale=vi_VN&limit=50"),
+           let catsObj = JsonSafe.dict(rest["categories"]) {
+            let palette = ["#477D95", "#BA5D07", "#8D1F34", "#E8115B", "#E13300", "#1E78E8", "#8D67AB", "#148A08", "#0D73EC", "#7358FF"]
+            let rawItems = JsonSafe.dictArray(catsObj["items"])
+            let cats = rawItems.enumerated().compactMap { idx, item -> SpotifyBrowseCategory? in
+                guard let id = JsonSafe.string(item["id"]), !id.isEmpty,
+                      let name = JsonSafe.string(item["name"]), !name.isEmpty else { return nil }
+                let icon = pickPfCoverSources(item["icons"])
+                return SpotifyBrowseCategory(
+                    uri: "spotify:page:\(id)",
+                    title: name,
+                    colorHex: palette[idx % palette.count],
+                    artworkURL: icon
+                )
+            }
+            if !cats.isEmpty {
+                return [SpotifyBrowseSection(id: "browse-all", title: "Thể loại", categories: cats)]
+            }
+        }
+        return []
+    }
+
+    func fetchBrowsePage(uri: String, fallbackTitle: String = "") async throws -> SpotifyBrowsePage {
+        let root = try await pathfinder("browsePage", variables: [
+            "pagePagination": ["offset": 0, "limit": 15],
+            "sectionPagination": ["offset": 0, "limit": 20],
+            "uri": uri,
+            "browseEndUserIntegration": "WEB",
+            "includeEpisodeContentRatingsV2": false
+        ])
+        let data = JsonSafe.dict(root["data"]) ?? [:]
+        let browse = JsonSafe.dict(data["browse"]) ?? [:]
+        let headerData = JsonSafe.dict(JsonSafe.dict(browse["header"])?["data"]) ?? [:]
+        let pageTitle = JsonSafe.string(JsonSafe.dict(headerData["title"])?["transformedLabel"])
+            ?? JsonSafe.string(headerData["title"])
+            ?? fallbackTitle
+
+        var subcategories: [SpotifyBrowseCategory] = []
+        var shelves: [ShelfItem] = []
+        let rawSections = JsonSafe.dictArray(JsonSafe.dict(browse["sections"])?["items"])
+
+        for sec in rawSections {
+            let secData = JsonSafe.dict(sec["data"]) ?? [:]
+            let secTitle = JsonSafe.string(JsonSafe.dict(secData["title"])?["transformedLabel"])
+                ?? JsonSafe.string(secData["title"]) ?? ""
+            let items = JsonSafe.dictArray(JsonSafe.dict(sec["sectionItems"])?["items"])
+
+            let cats = items.compactMap { parseBrowseCategory($0) }
+            if !cats.isEmpty {
+                subcategories.append(contentsOf: cats)
+                continue
+            }
+
+            let cards = items.compactMap { parseBrowseContentCard($0) }
+            if !cards.isEmpty {
+                shelves.append(ShelfItem(title: secTitle.isEmpty ? pageTitle : secTitle, cards: cards))
+            }
+        }
+
+        return SpotifyBrowsePage(uri: uri, title: pageTitle, subcategories: subcategories, shelves: shelves)
+    }
+
+    private func parseBrowseCategory(_ item: [String: Any]) -> SpotifyBrowseCategory? {
+        let content = JsonSafe.dict(item["content"]) ?? item
+        let outer = JsonSafe.dict(content["data"]) ?? content
+        let inner = JsonSafe.dict(outer["data"]) ?? outer
+        guard let card = JsonSafe.dict(inner["cardRepresentation"]) ?? JsonSafe.dict(outer["cardRepresentation"]) else {
+            return nil
+        }
+        let title = JsonSafe.string(JsonSafe.dict(card["title"])?["transformedLabel"])
+            ?? JsonSafe.string(card["title"]) ?? ""
+        let uri = JsonSafe.string(item["uri"])
+            ?? JsonSafe.string(outer["uri"])
+            ?? JsonSafe.string(inner["uri"]) ?? ""
+        guard !title.isEmpty, !uri.isEmpty else { return nil }
+        let colorHex = JsonSafe.string(JsonSafe.dict(card["backgroundColor"])?["hex"]) ?? "#477D95"
+        let artworkURL = pickPfCoverSources(JsonSafe.dict(card["artwork"])?["sources"])
+        return SpotifyBrowseCategory(uri: uri, title: title, colorHex: colorHex, artworkURL: artworkURL)
+    }
+
+    private func parseBrowseContentCard(_ item: [String: Any]) -> CardItem? {
+        let content = JsonSafe.dict(item["content"]) ?? item
+        let wrapper = JsonSafe.dict(content["data"]) ?? content
+        let typename = JsonSafe.string(wrapper["__typename"]) ?? ""
+        let inner = JsonSafe.dict(wrapper["data"]) ?? wrapper
+
+        if typename.contains("Playlist") || (JsonSafe.string(inner["uri"])?.hasPrefix("spotify:playlist:") == true) {
+            guard var card = parsePfPlaylistCard(inner) else { return nil }
+            let desc = JsonSafe.string(inner["description"])?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if !desc.isEmpty {
+                let cleanDesc = desc.replacingOccurrences(of: "<[^>]+>", with: "", options: .regularExpression)
+                card = CardItem(title: card.title, subtitle: cleanDesc, thumb: card.thumb, kind: card.kind, id: card.id)
+            }
+            return card
+        }
+        if typename.contains("Album") || (JsonSafe.string(inner["uri"])?.hasPrefix("spotify:album:") == true) {
+            return parsePfAlbumCard(inner)
+        }
+        if typename.contains("Artist") || (JsonSafe.string(inner["uri"])?.hasPrefix("spotify:artist:") == true) {
+            return parsePfArtistCard(["data": inner])
+        }
+        if typename.contains("Podcast") || (JsonSafe.string(inner["uri"])?.hasPrefix("spotify:show:") == true) {
+            guard let uri = JsonSafe.string(inner["uri"]),
+                  let name = JsonSafe.string(inner["name"]), !name.isEmpty else { return nil }
+            let id = uri.split(separator: ":").last.map(String.init) ?? ""
+            let pub = JsonSafe.string(JsonSafe.dict(inner["publisher"])?["name"]) ?? "Podcast"
+            let thumb = pickPfCoverSources(JsonSafe.dict(inner["coverArt"])?["sources"])
+            return CardItem(title: name, subtitle: pub, thumb: thumb, kind: "podcast", id: id)
+        }
+        return nil
+    }
+}
+
+struct SpotifyBrowseCategory: Identifiable, Hashable {
+    let uri: String
+    let title: String
+    let colorHex: String
+    let artworkURL: String
+    var id: String { uri }
+}
+
+struct SpotifyBrowseSection: Identifiable {
+    let id: String
+    let title: String
+    let categories: [SpotifyBrowseCategory]
+}
+
+struct SpotifyBrowsePage {
+    let uri: String
+    let title: String
+    let subcategories: [SpotifyBrowseCategory]
+    let shelves: [ShelfItem]
 }
 
 #if DEBUG

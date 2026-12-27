@@ -559,6 +559,10 @@ final class CoreLogicTests: XCTestCase {
                 XCTAssertLessThanOrEqual(line.words[idx].startMs + line.words[idx].durMs, line.words[idx + 1].startMs)
             }
         }
+        XCTAssertEqual(
+            PodcastTranscriptDisplay.decodeHtmlEntities("That&#x27;s right. I didn&#x27;t think it&apos;s &quot;19&quot;."),
+            "That's right. I didn't think it's \"19\"."
+        )
     }
 
     func testResolvedAudioQualityBadge() {

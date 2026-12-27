@@ -556,7 +556,9 @@ final class AudioPlayerEngine {
         let player = activePlayer
         let item = player.currentItem
         if playbackRequested { monitorBuffering() }
-        player.seek(to: cm, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] completed in
+        let isLocal = (item?.asset as? AVURLAsset)?.url.isFileURL == true
+        let tol = isLocal ? CMTime.zero : CMTime(seconds: 0.25, preferredTimescale: 600)
+        player.seek(to: cm, toleranceBefore: tol, toleranceAfter: tol) { [weak self] completed in
             Task { @MainActor in
                 if completed, let self, self.activePlayer === player, player.currentItem === item {
                     self.syncNowPlayingTiming(force: true)

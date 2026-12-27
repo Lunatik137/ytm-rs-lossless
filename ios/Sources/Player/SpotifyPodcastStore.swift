@@ -333,13 +333,28 @@ final class SpotifyPodcastStore: ObservableObject {
         previewMuted = true
         silentPreviewStart = ProcessInfo.processInfo.systemUptime
         previewPlaying = true
-        if allowVideo, let clip = source.shortVideoURL {
+        if allowVideo, source.shortVideoURL != nil || source.hasVideo {
             silentVideoTask = Task { [weak self] in
-                let asset = AVURLAsset(url: clip)
+                guard let self else { return }
+                let clip: URL?
+                if let direct = source.shortVideoURL {
+                    clip = direct
+                } else if let refreshed = try? await self.engine.podcastPreview(source) {
+                    self.refreshedPreviews[source.id] = refreshed
+                    clip = refreshed.shortVideoURL
+                } else {
+                    clip = nil
+                }
+                guard let clip, !Task.isCancelled, self.previewID == source.id else { return }
+                let asset = AVURLAsset(url: clip, options: [
+                    "AVURLAssetHTTPHeaderFieldsKey": [
+                        "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 18_3 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.3 Mobile/15E148 Safari/604.1"
+                    ]
+                ])
                 guard let track = try? await asset.loadTracks(withMediaType: .video).first,
                       let range = try? await track.load(.timeRange),
                       let transform = try? await track.load(.preferredTransform),
-                      !Task.isCancelled, let self, self.previewID == source.id else { return }
+                      !Task.isCancelled, self.previewID == source.id else { return }
                 // A muted WebView may still claim audio focus. This composition has no audio track.
                 let video = AVMutableComposition()
                 guard let target = video.addMutableTrack(withMediaType: .video, preferredTrackID: kCMPersistentTrackID_Invalid) else { return }
@@ -347,6 +362,7 @@ final class SpotifyPodcastStore: ObservableObject {
                 target.preferredTransform = transform
                 let player = AVPlayer(playerItem: AVPlayerItem(asset: video))
                 player.isMuted = true
+                player.preventsDisplaySleepDuringVideoPlayback = false
                 self.previewPlayer = player
                 self.previewHasVideo = true
                 player.play()

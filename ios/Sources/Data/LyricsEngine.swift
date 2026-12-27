@@ -18,26 +18,20 @@ final class LyricsEngine {
 
         let songDurMs = Int64(track.effectiveDurationSec) * 1000
         if track.requiresExactYouTubeVideo, let videoID = track.youtubeVideoID {
+            // Fast path: check Cloudflare KV first (~100ms, 0 AI calls)
+            if let cached = await withTimeout(4.0, op: {
+                await LyricsCloudClient.shared.fetchCachedLyrics(key: "yt:\(videoID)", songDurMs: songDurMs)
+            }), !cached.isEmpty {
+                let plain = cached.filter { !$0.instrumental }.map(\.text).joined(separator: "\n")
+                return LyricsResponse(lines: cached, plain: plain, source: "Cloud Lyrics", isWordSynced: cached.contains { !$0.words.isEmpty })
+            }
             let cap: (lines: [LyricLine], isManual: Bool) = await withTimeout(6.0) {
                 await self.ytm.videoCaptions(for: videoID, songDurMs: songDurMs)
             } ?? (lines: [], isManual: false)
             if cap.lines.contains(where: { !$0.instrumental }) {
-                var finalLines = cap.lines
-                if !cap.isManual,
-                   let polished = await withTimeout(18.0, op: {
-                       await LyricsCloudClient.shared.polishYouTubeAsrLyrics(
-                           key: "yt:\(videoID)",
-                           title: track.title,
-                           artist: track.artist,
-                           lines: cap.lines,
-                           songDurMs: songDurMs
-                       )
-                   }), !polished.isEmpty {
-                    finalLines = polished
-                }
-                let plain = finalLines.filter { !$0.instrumental }.map(\.text).joined(separator: "\n")
+                let plain = cap.lines.filter { !$0.instrumental }.map(\.text).joined(separator: "\n")
                 let src = cap.isManual ? "YouTube Captions Manual" : "YouTube Captions"
-                return LyricsResponse(lines: finalLines, plain: plain, source: src, isWordSynced: false)
+                return LyricsResponse(lines: cap.lines, plain: plain, source: src, isWordSynced: false)
             }
         }
 
@@ -76,17 +70,13 @@ final class LyricsEngine {
         }
         if best.source == "YouTube Captions", !best.lines.isEmpty {
             let cacheKey = track.youtubeVideoID.map { "yt:\($0)" } ?? track.id
-            if let polished = await withTimeout(18.0, op: {
-                await LyricsCloudClient.shared.polishYouTubeAsrLyrics(
-                    key: cacheKey,
-                    title: track.title,
-                    artist: track.artist,
-                    lines: best.lines,
-                    songDurMs: songDurMs
-                )
-            }), !polished.isEmpty {
-                best.lines = polished
-                best.plain = polished.filter { !$0.instrumental }.map(\.text).joined(separator: "\n")
+            if let cached = await withTimeout(4.0, op: {
+                await LyricsCloudClient.shared.fetchCachedLyrics(key: cacheKey, songDurMs: songDurMs)
+            }), !cached.isEmpty {
+                best.lines = cached
+                best.plain = cached.filter { !$0.instrumental }.map(\.text).joined(separator: "\n")
+                best.source = "Cloud Lyrics"
+                best.isWordSynced = cached.contains { !$0.words.isEmpty }
             }
         }
         if best.lines.isEmpty, let plain = best.plain {
@@ -102,6 +92,11 @@ final class LyricsEngine {
         guard track.isSpotify, let spotify, spotify.isSignedIn else { return nil }
         return await spotify.fetchTrackLyrics(trackId: track.spotifyTrackId,
                                               durationMs: Int64(track.effectiveDurationSec) * 1000)
+    }
+
+    func upgradeAsrLyricsFromAudio(track: TrackItem) async -> LyricsResponse? {
+        let songDurMs = Int64(track.effectiveDurationSec) * 1000
+        return await transcribeMissingTrackLyrics(track: track, songDurMs: songDurMs)
     }
 
     private func transcribeMissingTrackLyrics(track: TrackItem, songDurMs: Int64) async -> LyricsResponse? {
@@ -198,7 +193,7 @@ final class LyricsEngine {
             let t = LosslessMatching.norm(stripFeat(cleanTitleForSearch(item.title)))
             let titleOk = !wantTitle.isEmpty && (t == wantTitle || t.contains(wantTitle) || wantTitle.contains(t))
             let durOk = wantDur <= 0 || item.effectiveDurationSec <= 0 || abs(item.effectiveDurationSec - wantDur) <= 15
-            return titleOk && durOk
+            return titleOk && durOk && !hasLyricsVersionConflict(track.title, item.title)
         }
         let songDurMs = Int64(track.effectiveDurationSec) * 1000
         for item in matches.prefix(2) {
@@ -270,10 +265,7 @@ final class LyricsEngine {
                 guard !wantTitle.isEmpty,
                       t == wantTitle || (qIdx == 0 && (t.contains(wantTitle) || wantTitle.contains(t))) else { return nil }
                 let lowerRaw = rawName.lowercased()
-                let wantLower = track.title.lowercased()
-                let isRemixMismatch = (lowerRaw.contains("remix") || lowerRaw.contains("live") || lowerRaw.contains("beat") || lowerRaw.contains("cover"))
-                    && !(wantLower.contains("remix") || wantLower.contains("live") || wantLower.contains("beat") || wantLower.contains("cover"))
-                guard !isRemixMismatch else { return nil }
+                guard !hasLyricsVersionConflict(track.title, rawTitle) else { return nil }
                 let singer = LosslessMatching.norm(JsonSafe.string(item["singer"]) ?? "")
                 let slug = LosslessMatching.norm(urlStr)
                 let artistHit = wantArtist.isEmpty || singer.contains(wantArtist) || slug.contains(wantArtist)
@@ -400,8 +392,10 @@ final class LyricsEngine {
                 let dt = JsonSafe.int64(s["dt"]) ?? 0
                 let exactTitle = t == wantTitle
                 guard exactTitle || (qIdx == 0 && (t.contains(wantTitle) || wantTitle.contains(t))) else { return nil }
+                guard !hasLyricsVersionConflict(track.title, name) else { return nil }
                 let durDiff = (wantDurMs > 0 && dt > 0) ? abs(wantDurMs - dt) : 0
-                guard durDiff <= 10_000 else { return nil }
+                let maxDurDiff: Int64 = isSpecialVersionTitle(track.title) ? 5_000 : 10_000
+                guard durDiff <= maxDurDiff else { return nil }
                 let artistHit = wantArtist.isEmpty || LosslessMatching.norm(arts).contains(wantArtist)
                 let distinctiveTitle = cleanTitle.split(whereSeparator: \.isWhitespace).count >= 4
                 guard artistHit || (exactTitle && distinctiveTitle) else { return nil }
@@ -495,11 +489,16 @@ final class LyricsEngine {
                 return artistHit || (t == wantTitle && distinctiveTitle)
             }
             guard !list.isEmpty else { continue }
+            let maxDurDiff: Int64 = isSpecialVersionTitle(track.title) ? 5_000 : 8_000
             let filtered = list.filter { item in
+                let candName = JsonSafe.string(item["trackName"]) ?? JsonSafe.string(item["name"]) ?? ""
+                if !candName.isEmpty, hasLyricsVersionConflict(track.title, candName) {
+                    return false
+                }
                 let d = Int64((JsonSafe.double(item["duration"]) ?? 0) * 1000.0)
-                return songDurMs <= 0 || d <= 0 || abs(d - songDurMs) <= 8_000
+                return songDurMs <= 0 || d <= 0 || abs(d - songDurMs) <= maxDurDiff
             }
-            let pool = filtered.isEmpty ? (idx == 0 ? list : []) : filtered
+            let pool = filtered
             let best = pool.min { a, b in
                 let sa: Int64 = ((JsonSafe.string(a["syncedLyrics"]) ?? "").isEmpty ? 100_000 : 0)
                     + (songDurMs > 0 ? abs(Int64((JsonSafe.double(a["duration"]) ?? 0) * 1000) - songDurMs) : 0)
@@ -604,6 +603,25 @@ final class LyricsEngine {
             group.cancelAll()
             return first
         }
+    }
+
+    private func isSpecialVersionTitle(_ title: String) -> Bool {
+        let padded = " " + LosslessMatching.norm(title) + " "
+        let markers = ["remix", "speed up", "sped up", "slowed", "nightcore", "live",
+                       "acoustic", "lofi", "lo fi", "cover", "mashup", "8d", "instrumental", "karaoke"]
+        return markers.contains { padded.contains(" " + $0 + " ") }
+    }
+
+    private func hasLyricsVersionConflict(_ lhs: String, _ rhs: String) -> Bool {
+        let markers = ["remix", "speed up", "sped up", "slowed", "nightcore", "live",
+                       "acoustic", "lofi", "lo fi", "cover", "mashup", "8d", "instrumental", "karaoke"]
+        let a = " " + LosslessMatching.norm(lhs) + " "
+        let b = " " + LosslessMatching.norm(rhs) + " "
+        for marker in markers {
+            let needle = " " + marker + " "
+            if a.contains(needle) != b.contains(needle) { return true }
+        }
+        return false
     }
 
     private func cleanTitleForSearch(_ title: String) -> String {
