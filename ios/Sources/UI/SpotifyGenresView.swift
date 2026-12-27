@@ -5,6 +5,7 @@ import SwiftUI
 struct SpotifyGenresScreen: View {
     @ObservedObject var store: PlayerStore
     @State private var navStack: [SpotifyBrowseCategory] = []
+    @State private var expandedSection: SpotifyBrowseSection?
 
     var body: some View {
         ZStack {
@@ -25,6 +26,22 @@ struct SpotifyGenresScreen: View {
                 )
                 .id(active.uri)
                 .transition(.move(edge: .trailing).combined(with: .opacity))
+            } else if let section = expandedSection {
+                SpotifyGenreSectionFullView(
+                    section: section,
+                    onBack: {
+                        withAnimation(.easeInOut(duration: 0.2)) {
+                            expandedSection = nil
+                        }
+                    },
+                    onSelect: { cat in
+                        withAnimation(.easeInOut(duration: 0.2)) {
+                            navStack.append(cat)
+                        }
+                    }
+                )
+                .id(section.id)
+                .transition(.move(edge: .trailing).combined(with: .opacity))
             } else {
                 rootGrid
             }
@@ -36,7 +53,7 @@ struct SpotifyGenresScreen: View {
 
     private var rootGrid: some View {
         ScrollView {
-            LazyVStack(alignment: .leading, spacing: 18) {
+            LazyVStack(alignment: .leading, spacing: 22) {
                 if store.loadingSpotifyBrowse && store.spotifyBrowseSections.isEmpty {
                     VStack(spacing: 12) {
                         ProgressView().tint(AppColors.spotifyGreen)
@@ -68,16 +85,32 @@ struct SpotifyGenresScreen: View {
                     .padding(.top, 96)
                 } else {
                     ForEach(store.spotifyBrowseSections) { section in
-                        if store.spotifyBrowseSections.count > 1 && !section.title.isEmpty {
-                            Text(section.title)
-                                .font(.title3.weight(.bold))
-                                .foregroundStyle(.white)
-                                .padding(.horizontal, 16)
-                                .padding(.top, 4)
-                        }
-                        SpotifyGenreGrid(categories: section.categories) { cat in
-                            withAnimation(.easeInOut(duration: 0.2)) {
-                                navStack.append(cat)
+                        VStack(alignment: .leading, spacing: 12) {
+                            HStack(alignment: .firstTextBaseline) {
+                                Text(section.title)
+                                    .font(.system(size: 22, weight: .bold))
+                                    .foregroundStyle(.white)
+                                Spacer(minLength: 8)
+                                if section.categories.count > 6 {
+                                    Button("Xem tất cả") {
+                                        withAnimation(.easeInOut(duration: 0.2)) {
+                                            expandedSection = section
+                                        }
+                                    }
+                                    .font(.system(size: 14, weight: .semibold))
+                                    .foregroundStyle(AppColors.textSecondary)
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                            .padding(.horizontal, 16)
+
+                            let preview = section.categories.count > 6
+                                ? Array(section.categories.prefix(6))
+                                : section.categories
+                            SpotifyGenreGrid(categories: preview) { cat in
+                                withAnimation(.easeInOut(duration: 0.2)) {
+                                    navStack.append(cat)
+                                }
                             }
                         }
                     }
@@ -88,6 +121,46 @@ struct SpotifyGenresScreen: View {
         }
         .refreshable {
             await store.loadSpotifyBrowseAll(force: true)
+        }
+    }
+}
+
+private struct SpotifyGenreSectionFullView: View {
+    let section: SpotifyBrowseSection
+    let onBack: () -> Void
+    let onSelect: (SpotifyBrowseCategory) -> Void
+
+    var body: some View {
+        VStack(spacing: 0) {
+            ZStack {
+                Text(section.title)
+                    .font(.headline.weight(.bold))
+                    .foregroundStyle(.white)
+                    .lineLimit(1)
+                    .padding(.horizontal, 60)
+
+                HStack {
+                    Button(action: onBack) {
+                        Image(systemName: "chevron.left")
+                            .font(.system(size: 16, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .frame(width: 40, height: 40)
+                            .playerGlass(cornerRadius: 20, interactive: true)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Quay lại")
+                    Spacer()
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.top, 4)
+            .padding(.bottom, 10)
+
+            ScrollView {
+                SpotifyGenreGrid(categories: section.categories, onSelect: onSelect)
+                    .padding(.top, 4)
+                    .padding(.bottom, 28)
+            }
         }
     }
 }

@@ -74,6 +74,7 @@ struct KaraokeLyricsView: View {
         let offsetMs: Int
         let adjustOffset: (Int) -> Void
         let activeIndex: Int?
+        var snapToLine: ((Int64) -> Void)? = nil
     }
 
     var transcript: Transcript?
@@ -382,6 +383,15 @@ struct KaraokeLyricsView: View {
             .opacity(lineOpacity)
             .blur(radius: blurRadius)
             .animation(reduceMotion || adjustingOffset ? nil : .interpolatingSpring(stiffness: 190, damping: 24), value: focusIdx)
+            .contextMenu {
+                if let snap = transcript?.snapToLine {
+                    Button {
+                        snap(line.startMs)
+                    } label: {
+                        Label("Khớp lời tại đây", systemImage: "scope")
+                    }
+                }
+            }
         }
     }
 
