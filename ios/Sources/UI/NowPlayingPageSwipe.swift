@@ -153,8 +153,9 @@ struct PlayerPagePan: ViewModifier {
     func body(content: Content) -> some View {
         let pages = content.contentShape(Rectangle())
         if #available(iOS 18.0, *) {
-            pages.simultaneousGesture(HorizontalPlayerPan(excludesPoint: excludesPoint, changed: changed,
-                                                          ended: ended, cancelled: cancelled))
+            // The UIKit coordinator decides which gestures may run simultaneously.
+            pages.gesture(HorizontalPlayerPan(excludesPoint: excludesPoint, changed: changed,
+                                              ended: ended, cancelled: cancelled))
         } else {
             pages.simultaneousGesture(legacyPageSwipe())
                 .onChange(of: legacySwipeActive) { active in
