@@ -272,7 +272,7 @@ impl LocalKey {
     pub fn camelot_code(&self) -> u32 {
         // Map chromatic root C=0..B=11 into Camelot 1..12 matching Kotlin Tonality
         let base = if self.minor { (self.root + 3) % 12 } else { self.root };
-        ((base * 7) % 12) as u32 + 1
+        ((base * 7 + 7) % 12) as u32 + 1
     }
 
     pub fn is_compatible(&self, other: &Self) -> bool {
@@ -2690,7 +2690,7 @@ pub fn plan_automix(
     remaining_a_ms: u32,
     head_b_max_seek_ms: u32,
 ) -> AutoMixPlan {
-    plan_automix_with_opts(
+    let plan = plan_automix_with_opts(
         mode,
         crossfade_secs,
         bit_perfect,
@@ -2701,7 +2701,36 @@ pub fn plan_automix(
         remaining_a_ms,
         head_b_max_seek_ms,
         MixPlannerOpts::default(),
-    )
+    );
+    apple_overlap(plan, tail_a, head_b)
+}
+
+// Preserve the phase, entry cue and maximum safe window chosen by the grid search.
+fn apple_overlap(mut base: AutoMixPlan, tail: Option<&BeatAnalysis>, head: Option<&BeatAnalysis>) -> AutoMixPlan {
+    use crate::audio::automix_apple::{TrackAnalysis, plan};
+    if !base.matched { return base; }
+    let (Some(a), Some(b)) = (tail, head) else { return base };
+    if [a, b].iter().any(|x| x.rhythm.as_ref().and_then(|r| r.meter).is_some_and(|m| m != 4)) {
+        return base;
+    }
+    let (Some(ba), Some(bb)) = (a.bpm, b.bpm) else { return base };
+    let analyse = |x: &BeatAnalysis, bpm, db, fallback| {
+        let key = x.key.as_ref().filter(|k| k.confidence >= 0.12);
+        TrackAnalysis { bpm, key: key.map_or(fallback, |k| k.root as u8),
+            major: key.is_none_or(|k| !k.minor), energy_dbfs: db, duration_s: 0.0 }
+    };
+    let (out_db, in_db) = a.end_rms_db.zip(b.start_rms_db).unwrap_or((0.0,0.0));
+    let decision = plan(&analyse(a, ba, out_db, 0), &analyse(b, bb, in_db, 1));
+    let mut limit = decision.overlap_ms.max(1500);
+    if a.key.as_ref().is_none_or(|k| k.confidence < 0.12) || b.key.as_ref().is_none_or(|k| k.confidence < 0.12) {
+        limit = limit.min((240000.0 / ba).round() as u32);
+    }
+    let shortened = base.blend_ms.min(limit.max(1500));
+    if let Some(cue) = base.outgoing_cue_ms {
+        base.outgoing_cue_ms = Some(cue.saturating_add(u64::from(base.blend_ms - shortened)));
+    }
+    base.blend_ms = shortened;
+    base
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3597,6 +3626,8 @@ pub fn automix_gains(p: f32) -> (f32, f32) {
     (angle.cos() * headroom, angle.sin() * headroom)
 }
 
+pub const TEMPO_RECOVERY_SECONDS: u64 = 2;
+
 /// Return to the original tempo after the outgoing deck has faded out.
 pub fn automix_recovery_tempo_at(p: f32, initial_ratio: f32) -> f32 {
     let r = initial_ratio.clamp(0.96, 1.04);
@@ -3880,6 +3911,20 @@ mod tests {
         let plan = plan_automix(TransitionMode::AutoMix, 5, false, false, false, Some(&tail_a), Some(&head_b), 12_000, 8_000);
         assert_eq!(plan.kind, MixPlanKind::PhraseMix);
         assert_eq!(plan.blend_ms, 6000); // 4 bars of 3/4 @ 120 BPM = 6000 ms
+    }
+
+    #[test]
+    fn live_apple_overlap_respects_harmony_energy_and_safety() {
+        let a = BeatAnalysis { bpm: Some(120.), key: Some(LocalKey { root: 0, minor: false, confidence: 0.9 }),
+            end_rms_db: Some(-16.), ..Default::default() };
+        let mut b = BeatAnalysis { start_rms_db: Some(-15.), ..a.clone() };
+        let base = AutoMixPlan { outgoing_cue_ms: Some(1000), kind: MixPlanKind::BeatMatch, blend_ms: 8000,
+            entry_skip_ms: 40, initial_tempo_ratio: 1., effective_b_bpm: Some(120.), matched: true };
+        assert_eq!(apple_overlap(base, Some(&a), Some(&b)).blend_ms, 4000);
+        b.start_rms_db = Some(-12.);
+        let handoff = apple_overlap(base, Some(&a), Some(&b));
+        assert_eq!((handoff.blend_ms, handoff.outgoing_cue_ms), (2000, Some(7000)));
+        assert_eq!(apple_overlap(base, None, Some(&b)), base);
     }
 
     #[test]

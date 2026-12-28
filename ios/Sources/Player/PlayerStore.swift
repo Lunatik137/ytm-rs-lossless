@@ -597,7 +597,7 @@ final class PlayerStore: ObservableObject {
     }
 
     private func evaluateAutoMixTick(posMs: Int64, durMs: Int64) {
-        if playerEngine.isMixingActive { return }
+        if playerEngine.isMixingActive || podcastPlaybackEpisode != nil || abLoopStartMs != nil { return }
         guard let curr = currentTrack else { return }
         let mode = settings.transitionMode
         guard mode != .OFF, !repeatOne, !sleepAfterCurrentTrack, isPlaying, durMs > 6000 else { return }
@@ -646,7 +646,7 @@ final class PlayerStore: ObservableObject {
                 mode: mode,
                 crossfadeSecs: settings.crossfadeDurationSec,
                 repeatOne: repeatOne,
-                sequentialAlbum: false,
+                sequentialAlbum: AutoMixPlanner.isSequentialAlbumPair(curr: curr, next: nextTrack, shuffled: shuffleEnabled),
                 tailA: tailBeat,
                 headB: preparedHeadBeat,
                 remainingAMs: remMs
@@ -711,7 +711,7 @@ final class PlayerStore: ObservableObject {
                     mode: self.settings.transitionMode,
                     crossfadeSecs: self.settings.crossfadeDurationSec,
                     repeatOne: self.repeatOne,
-                    sequentialAlbum: false,
+                    sequentialAlbum: AutoMixPlanner.isSequentialAlbumPair(curr: self.currentTrack, next: nextTrack, shuffled: self.shuffleEnabled),
                     tailA: self.tailBeat,
                     headB: headBeat,
                     remainingAMs: 16_000

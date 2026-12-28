@@ -19,6 +19,7 @@ use crate::stream::{self, Shared};
 pub use crate::stream::TrackDecoder;
 
 pub mod automation;
+pub(crate) mod automix_apple;
 pub(crate) mod candidates;
 pub mod eq;
 pub mod limiter;
@@ -46,6 +47,8 @@ pub enum AudioCmd {
     Pause,
     Resume,
     Stop,
+    #[cfg(test)]
+    FinishCapture(Sender<()>),
     /// Another song is on its way: with crossfade on, fade this one out instead of
     /// stopping it, and fade the next one in when it starts.
     Handoff,
@@ -893,7 +896,7 @@ impl<S: rodio::Source> Iterator for Meter<S> {
                                     speed.sync_from(&self.status.speed, *ratio, (*ratio - 1.0).abs() >= 0.002);
                                 }
                                 let samples_per_second = u64::from(self.inner.sample_rate().get()) * u64::from(self.inner.channels().get());
-                                self.tempo_release = Some((0, samples_per_second * 2));
+                                self.tempo_release = Some((0, samples_per_second * crate::mix::TEMPO_RECOVERY_SECONDS));
                             }
                         }
                         self.ramp = None;
@@ -1901,6 +1904,13 @@ impl Output {
 
     /// Opens the picked device, or the default one. False if there's none to open.
     fn open(&mut self, tx: Sender<AudioCmd>, status: &AudioStatus) -> bool {
+        self.open_with(tx, status, false)
+    }
+
+    /// Opens the picked device, or the default one. Only rebuilds `self.mixer` when
+    /// `allow_mixer_rebuild` is true (i.e. right before `Start` connects a fresh `Player`);
+    /// mid-song device swaps keep the existing mixer so `player` is never orphaned.
+    fn open_with(&mut self, tx: Sender<AudioCmd>, status: &AudioStatus, allow_mixer_rebuild: bool) -> bool {
         self.checked = Instant::now();
         // Connecting to speakers takes a while (seconds, for an AirPlay 2 one's clock), so
         // it goes on elsewhere and comes back as `AudioCmd::Connected`. Failing, the sound
@@ -1975,7 +1985,7 @@ impl Output {
         sink.log_on_drop(false);
         let got_ch = sink.config().channel_count().get().max(1);
         let got_rate = sink.config().sample_rate().get().max(1);
-        if (got_ch, got_rate) != self.mixer_format {
+        if allow_mixer_rebuild && (got_ch, got_rate) != self.mixer_format {
             drop(source);
             let (fresh_mixer, fresh_source) = rodio::mixer::mixer(std::num::NonZero::new(got_ch).unwrap(), std::num::NonZero::new(got_rate).unwrap());
             self.mixer = fresh_mixer;
@@ -2593,6 +2603,46 @@ impl Drop for Bridge {
 /// How often to look for a new default device while playing.
 const DEVICE_CHECK: Duration = Duration::from_secs(1);
 
+/// How long to wait for a fallback output device (e.g. built-in speakers) to settle
+/// after headphones are unplugged on a PC with no immediate standby device.
+const STANDBY_SETTLE: Duration = Duration::from_millis(2500);
+
+/// How often to poll for a disconnected output device coming back while paused.
+const RECONNECT_CHECK: Duration = Duration::from_millis(500);
+
+/// Tracks a pause caused by unplugging a local output device so playback resumes
+/// automatically once that device (or another one) is plugged back in.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DisconnectPause {
+    lost_device: Option<String>,
+    standby_device: Option<String>,
+    paused_at: Instant,
+}
+
+impl DisconnectPause {
+    fn new(lost_device: Option<String>, standby_device: Option<String>, now: Instant) -> Self {
+        Self { lost_device, standby_device, paused_at: now }
+    }
+
+    fn should_resume(&mut self, current_target: Option<&str>, now: Instant) -> bool {
+        let Some(target) = current_target else {
+            return false;
+        };
+        if self.lost_device.as_deref() == Some(target) {
+            return true;
+        }
+        match self.standby_device.as_deref() {
+            None if self.lost_device.is_some() && now.saturating_duration_since(self.paused_at) <= STANDBY_SETTLE => {
+                self.standby_device = Some(target.to_owned());
+                false
+            }
+            None => true,
+            Some(standby) if standby != target => true,
+            _ => false,
+        }
+    }
+}
+
 /// How long nothing plays before the output device is let go. An open stream counts as
 /// audio playing to the OS (on Windows it keeps the computer from sleeping), even paused.
 const IDLE_CLOSE: Duration = Duration::from_secs(30);
@@ -2642,6 +2692,7 @@ fn run(
     let mut queued: Option<Queued> = None;
     // Whether `Ending` (crossfade/automix), `PrepareNext` (gapless), or `PrepareMix` (AutoMix lookahead) went out.
     let mut ending_sent = false;
+    let mut mix_wake = None;
     let mut prepare_sent = false;
     let mut prepare_mix_sent = false;
     // The playing song's length. Not `status.duration()` at a handoff: the UI has
@@ -2722,17 +2773,30 @@ fn run(
     let mut held = false;
     // Whether the volume was the speaker's, last time round: it changes hands with the output.
     let mut on_speaker = false;
+    // Set when playback paused because a local output device disappeared, so plugging it back in resumes.
+    let mut disconnect_pause: Option<DisconnectPause> = None;
     loop {
         // Poll while playing so the position stays fresh and the end is noticed; idle otherwise,
-        // waking to let go of the device.
+        // waking to let go of the device (or poll for a unplugged device to return).
         let timeout = match idle_since {
             _ if sleep_rise.is_some() => Duration::from_millis(10),
             None => Duration::from_millis(100),
             Some(since) if output.is_open() => IDLE_CLOSE.saturating_sub(since.elapsed()).max(Duration::from_millis(10)),
             Some(_) => Duration::from_secs(3600),
         };
-        let timeout = [pause_at, sleep.map(|t| t.at)].into_iter().flatten().fold(timeout, |t, at| t.min(at.saturating_duration_since(Instant::now())));
+        let timeout = if disconnect_pause.is_some() && current != 0 && player.is_paused() {
+            timeout.min(RECONNECT_CHECK)
+        } else {
+            timeout
+        };
+        let timeout = [pause_at, sleep.map(|t| t.at), mix_wake.take()].into_iter().flatten().fold(timeout, |t, at| t.min(at.saturating_duration_since(Instant::now())));
         match rx.recv_timeout(timeout) {
+            #[cfg(test)]
+            Ok(AudioCmd::FinishCapture(done)) => {
+                output.close();
+                let _ = done.send(());
+                return;
+            }
             Ok(AudioCmd::Start { generation, mut decoder, shared: s, at }) => {
                 seek_epoch.fetch_add(1, Ordering::AcqRel);
                 if generation != status.wanted_gen.load(Ordering::Relaxed) {
@@ -2740,6 +2804,7 @@ fn run(
                     continue;
                 }
                 log::debug!("audio: start generation {generation}");
+                disconnect_pause = None;
                 let dec_rate = rodio::Source::sample_rate(&decoder).get();
                 let dec_channels = rodio::Source::channels(&decoder).get();
                 let bp = status.bit_perfect.load(Ordering::Relaxed);
@@ -2750,7 +2815,7 @@ fn run(
                 if !output.is_open() {
                     output.remote_retry = true;
                 }
-                if (!output.is_open() || output.default_changed() || format_changed) && !output.open(tx.clone(), &status) {
+                if (!output.is_open() || output.default_changed() || format_changed) && !output.open_with(tx.clone(), &status, true) {
                     let _ = events.send(AudioEvent::Error(crate::tr!("audio-no-device").to_owned()));
                     wake();
                 }
@@ -2886,7 +2951,12 @@ fn run(
                                 crate::mix::outgoing_mix_beat(tail, pos)?
                             }
                         } else {
-                            crate::mix::outgoing_mix_beat(tail, pos)?
+                            let earliest = end_a.map_or(pos, |end| {
+                                let lead = Duration::from_millis(u64::from(plan.blend_ms))
+                                    + Duration::from_millis(160).mul_f32(status.speed());
+                                pos.max(end.saturating_sub(lead).as_millis() as u64)
+                            });
+                            crate::mix::outgoing_mix_beat(tail, earliest)?
                         };
                         let wait_ms = ((target - pos) as f32 / status.speed()).ceil() as u32 + 20;
                         let max_samples = (u64::from(wait_ms) * u64::from(rate) / 1000) as u32 * ch as u32;
@@ -2932,6 +3002,11 @@ fn run(
                         | if profile.bass_swap { BASS_SWAP_FLAG } else { 0 }
                 } else { 0 };
                 let fade_flag = if has_waiting && crossfade > 0 { crossfade | auto_flag } else { 0 };
+                #[cfg(test)]
+                if auto_on && has_waiting && std::env::var_os("YTM_RUN_WINDOWS_VALIDATION").is_some() {
+                    eprintln!("live AutoMix kind={:?} blend_ms={crossfade} lead={lead:?} ratio={} launch_ms={:?}",
+                        plan.kind, plan.initial_tempo_ratio, beat_launch.as_ref().map(|(_, target, _)| target));
+                }
                 let mut meter = Meter::new(tempo_src, status.clone(), fade_flag, fade_out.clone()).with_norm(norm.clone()).with_deck_speed(meter_speed);
                 live_gain_slot = (live_gain_enabled && auto_on && output.remote.is_none())
                     .then(|| Arc::new(std::sync::OnceLock::new()));
@@ -3161,6 +3236,7 @@ fn run(
             }
             Ok(AudioCmd::SleepAt(at)) => sleep = at.map(|at| SleepTimer::new(at, Instant::now())),
             Ok(AudioCmd::Pause) if output.pauses() && !player.is_paused() => {
+                disconnect_pause = None;
                 // It stops at once, at what it was playing, and keeps the rest; playing
                 // again picks up there. No fade: what it holds was sent before this.
                 log::debug!("audio: pause at {:?}, the speaker pausing itself", song_pos(&song_ms));
@@ -3178,6 +3254,7 @@ fn run(
                 wake();
             }
             Ok(AudioCmd::Pause) => {
+                disconnect_pause = None;
                 log::debug!("audio: pause at {:?}", song_pos(&song_ms));
                 // Cancel any unstarted or in-flight gapless track so pausing near the end
                 // can't start the next song; resuming re-stages it if still near the end.
@@ -3195,12 +3272,18 @@ fn run(
                 wake();
             }
             Ok(AudioCmd::Resume) => {
+                disconnect_pause = None;
                 log::debug!("audio: resume (generation {current})");
                 if current != 0 {
                     output.remote_retry = true;
                     // Headphones may have come back (or gone) while paused.
                     if !output.is_open() || output.default_changed() {
                         output.open(tx.clone(), &status);
+                    }
+                    if !output.is_open() {
+                        let _ = events.send(AudioEvent::Error(crate::tr!("audio-no-device").to_owned()));
+                        wake();
+                        continue;
                     }
                     if std::mem::take(&mut held) {
                         output.remote.as_ref().inspect(|a| a.resume());
@@ -3236,6 +3319,7 @@ fn run(
                     && !player.empty()
                     && fading.iter().all(|f| f.player.empty()) =>
             {
+                disconnect_pause = None;
                 // Cancel any staged gapless track before handing the old player over to fade out.
                 clear_queued(&mut queued, &mut prepare_sent, true);
                 // Keeps playing at full volume until the next song starts (see `Start`).
@@ -3253,6 +3337,7 @@ fn run(
                 status.set_position(0);
             }
             Ok(cmd @ (AudioCmd::Stop | AudioCmd::Handoff)) => {
+                disconnect_pause = None;
                 seek_epoch.fetch_add(1, Ordering::AcqRel);
                 clear_queued(&mut queued, &mut prepare_sent, true);
                 let cast = match &output.remote {
@@ -3404,6 +3489,7 @@ fn run(
             }
             Ok(AudioCmd::DeviceLost) => {
                 let was = output.device.clone();
+                let was_remote = output.remote.is_some();
                 // A speaker that hung up (on to another device, or turned off) isn't taken
                 // straight back: playing again tries it.
                 if let Some(remote) = &output.remote {
@@ -3424,6 +3510,9 @@ fn run(
                 // unplugging headphones does, rather than carry on out of the speakers.
                 if output.device != was && !player.is_paused() && (current != 0 || !fading.is_empty()) {
                     log::info!("audio: output device gone, pausing");
+                    if !was_remote {
+                        disconnect_pause = Some(DisconnectPause::new(was.clone(), output.device.clone(), Instant::now()));
+                    }
                     clear_queued(&mut queued, &mut prepare_sent, false);
                     status.hushed.store(true, Ordering::Relaxed);
                     status.silence();
@@ -3435,6 +3524,7 @@ fn run(
                 }
             }
             Ok(AudioCmd::SetDestination(to)) => {
+                disconnect_pause = None;
                 log::info!("audio: playing on {to:?}");
                 if to.is_remote() {
                     destination::discover();
@@ -3567,6 +3657,26 @@ fn run(
         {
             output.open(tx.clone(), &status);
         }
+        // Automatically resume if playback was paused because a local output device was unplugged
+        // and the device (or a newly plugged headset) appears again.
+        if let Some(dp) = disconnect_pause.as_mut()
+            && current != 0
+            && player.is_paused()
+            && output.checked.elapsed() >= RECONNECT_CHECK
+        {
+            output.checked = Instant::now();
+            let now_target = self::target(card(&output.destination)).and_then(|d| device_id(&d));
+            if dp.should_resume(now_target.as_deref(), Instant::now()) && output.open(tx.clone(), &status) {
+                log::info!("audio: output device reconnected ({:?}), resuming", output.device);
+                disconnect_pause = None;
+                status.hushed.store(false, Ordering::Relaxed);
+                pause_at = None;
+                player.play();
+                fading.iter().for_each(|f| f.player.play());
+                status.playing.store(true, Ordering::Relaxed);
+                wake();
+            }
+        }
         // A speaker that held a pause gone (let go after a while, or another device picked):
         // what it held is lost, so playing again goes back to what it last played.
         if held && !output.pauses() {
@@ -3662,7 +3772,9 @@ fn run(
                     // a cached next track. Keep the outgoing deck audible until its source cue.
                     end.saturating_sub(Duration::from_millis(cue)).div_f32(status.speed()).as_millis() as u32 + 1000
                 } else if plan.matched {
-                    (plan.blend_ms as f32 / status.speed()).round() as u32 + 160
+                    // A one-bar overlap may be shorter than the decoder's 2.4 s
+                    // handoff guard. Prepare early, but wait for the planned beat.
+                    ((plan.blend_ms as f32 / status.speed()).round() as u32 + 160).max(2800)
                 } else {
                     plan.blend_ms
                 }
@@ -3715,6 +3827,18 @@ fn run(
             // Handoff rejects overlapping fades. A seek can place us inside
             // the transition while the old decoder still has a 10 ms ramp.
             // Retry next tick instead of consuming our one Ending event.
+            if auto_on && fades && !seeking && !ending_sent && !player.is_paused()
+                && let Some(end) = end.filter(|e| *e > crossfade * 2)
+                && let Some(left) = end.checked_sub(pos + crossfade)
+                && !left.is_zero()
+            {
+                // The normal 100 ms poll can consume most of the beat launch lead.
+                // Only shorten the final wait. A stalled source must not spin.
+                let wait = left.div_f32(status.speed());
+                if wait < Duration::from_millis(100) {
+                    mix_wake = Some(Instant::now() + wait.max(Duration::from_millis(8)));
+                }
+            }
             if !seeking && !ending_sent
                 && (!auto_on || fading.is_empty())
                 && fades
@@ -4016,6 +4140,31 @@ mod tests {
         audio.send(AudioCmd::SleepAt(Some(Instant::now() + Duration::from_millis(30))));
         std::thread::sleep(Duration::from_millis(300));
         assert!(audio.status.hushed.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn disconnect_pause_resumes_when_headphones_return_or_switch() {
+        let t0 = Instant::now();
+        // 1. Original headphones return immediately (< 2.5s) -> resume.
+        let mut dp = DisconnectPause::new(Some("wasapi:{hp}".into()), None, t0);
+        assert!(!dp.should_resume(None, t0 + Duration::from_millis(200)));
+        assert!(dp.should_resume(Some("wasapi:{hp}"), t0 + Duration::from_millis(400)));
+
+        // 2. Unplugged headphones settle to built-in speakers within 2.5s -> stay paused, record standby.
+        let mut dp = DisconnectPause::new(Some("wasapi:{hp}".into()), None, t0);
+        assert!(!dp.should_resume(Some("wasapi:{spk}"), t0 + Duration::from_millis(500)));
+        assert!(!dp.should_resume(Some("wasapi:{spk}"), t0 + Duration::from_secs(10)));
+        // 3. Different headphones plugged in after standby speakers -> resume.
+        assert!(dp.should_resume(Some("wasapi:{hp2}"), t0 + Duration::from_secs(11)));
+
+        // 4. Speakerless PC: after > 2.5s, any new device -> resume.
+        let mut dp = DisconnectPause::new(Some("wasapi:{hp}".into()), None, t0);
+        assert!(dp.should_resume(Some("wasapi:{hp2}"), t0 + STANDBY_SETTLE + Duration::from_millis(10)));
+
+        // 5. Known standby speakers from DeviceLost -> stay paused until target changes.
+        let mut dp = DisconnectPause::new(Some("wasapi:{hp}".into()), Some("wasapi:{spk}".into()), t0);
+        assert!(!dp.should_resume(Some("wasapi:{spk}"), t0 + Duration::from_secs(1)));
+        assert!(dp.should_resume(Some("wasapi:{hp}"), t0 + Duration::from_secs(2)));
     }
 
     #[test]
@@ -5022,10 +5171,21 @@ mod tests {
 
         handle.send(AudioCmd::Stop);
         std::thread::sleep(Duration::from_millis(400));
-        // Close idle device or drop handle; WavTap finalizes on Drop.
+        // The engine owns a sender too. Dropping the handle alone leaves a zero-length WAV header.
+        let (done, closed) = unbounded();
+        handle.send(AudioCmd::FinishCapture(done));
+        closed.recv_timeout(Duration::from_secs(5)).expect("capture shutdown");
         drop(handle);
 
-        let wav_bytes = std::fs::read(&out_wav).expect("captured Windows WAV must exist");
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let wav_bytes = loop {
+            let bytes = std::fs::read(&out_wav).expect("captured Windows WAV must exist");
+            if bytes.len() > 44 && u32::from_le_bytes(bytes[40..44].try_into().unwrap()) as usize == bytes.len() - 44 {
+                break bytes;
+            }
+            assert!(Instant::now() < deadline, "WAV header not finalized");
+            std::thread::sleep(Duration::from_millis(40));
+        };
         assert!(wav_bytes.len() > 44, "captured WAV empty");
         let ch = u16::from_le_bytes([wav_bytes[22], wav_bytes[23]]) as usize;
         let sr = u32::from_le_bytes([wav_bytes[24], wav_bytes[25], wav_bytes[26], wav_bytes[27]]);

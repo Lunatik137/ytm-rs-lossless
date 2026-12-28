@@ -825,10 +825,9 @@ pub fn render_offline(
             let ratio = if out_pos < blend_frames {
                 plan.initial_tempo_ratio.clamp(0.96, 1.04)
             } else {
-                let u = ((out_pos - blend_frames) as f32 / post_frames.max(1) as f32).clamp(0.0, 1.0);
-                let smooth = u * u * (3.0 - 2.0 * u);
-                let r0 = plan.initial_tempo_ratio.clamp(0.96, 1.04);
-                r0 + (1.0 - r0) * smooth
+                let frames = out_rate as u64 * crate::mix::TEMPO_RECOVERY_SECONDS;
+                let progress = (out_pos - blend_frames) as f32 / frames as f32;
+                crate::mix::automix_recovery_tempo_at(progress, plan.initial_tempo_ratio)
             };
             ws.set_tempo_ratio(ratio);
             let push_n = step_frames.min(ws.available_input_space()).min(b_src_frames - in_pos);
@@ -962,6 +961,37 @@ mod tests {
         let max_abs = rendered.iter().copied().map(f32::abs).fold(0.0f32, f32::max);
         assert!(max_abs <= 0.896, "true peak ceiling exceeded: {max_abs}");
         assert!(rendered.iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn automix_recovery_is_independent_of_export_length() {
+        let rate = 16000;
+        let pcm: Vec<_> = (0..rate * 7)
+            .flat_map(|i| [0.3 * (0.000003 * (i as f32).powi(2)).sin(); 2])
+            .collect();
+        let plan = AutoMixPlan {
+            kind: MixPlanKind::BeatMatch,
+            blend_ms: 1000,
+            entry_skip_ms: 0,
+            outgoing_cue_ms: None,
+            initial_tempo_ratio: 1.03,
+            effective_b_bpm: Some(120.0),
+            matched: true,
+        };
+        let render = |seconds: usize| {
+            let cfg = MixRenderConfig {
+                output_rate: rate,
+                context_frames: seconds * rate as usize,
+                ..Default::default()
+            };
+            render_offline(&pcm, rate, &pcm, rate, &plan, &cfg)
+        };
+        let second = rate as usize * 2;
+        let short = render(2);
+        let long = render(4);
+        assert!(short[3 * second..5 * second].iter()
+            .zip(&long[5 * second..7 * second])
+            .all(|(a, b)| (a - b).abs() < 1e-5));
     }
 
     fn read_f32_le_pcm(path: &str) -> Vec<f32> {
@@ -1126,6 +1156,7 @@ mod tests {
 
     fn opts_from_ablation(tag: &str) -> crate::mix::MixPlannerOpts {
         match tag {
+            "production" => crate::mix::MixPlannerOpts::default(),
             "baseline" => crate::mix::MixPlannerOpts::baseline(),
             "A" => crate::mix::MixPlannerOpts::ablation_a(),
             "AB" => crate::mix::MixPlannerOpts::ablation_ab(),
@@ -1190,7 +1221,7 @@ mod tests {
         let cfg_path = std::env::var("YTM_OPT_BENCH_CFG").expect("YTM_OPT_BENCH_CFG missing");
         let raw = std::fs::read_to_string(&cfg_path).unwrap();
         let req: serde_json::Value = serde_json::from_str(&raw).unwrap();
-        let default_ablation = req["ablation"].as_str().unwrap_or("ABC");
+        let default_ablation = req["ablation"].as_str().unwrap_or("production");
         let default_renderer = req["renderer"].as_str().unwrap_or("shared_mixer");
         let mut results = Vec::new();
         for case in req["cases"].as_array().unwrap() {
@@ -1216,7 +1247,7 @@ mod tests {
             let a_active_frames = full_a_frames
                 .saturating_sub(canonical_trail_frames)
                 .max((rate as usize * 5).min(full_a_frames));
-            let full_a_active = &full_a[..a_active_frames * ch];
+
 
             // Planner analysis sees ONLY the configured tail_sec analysis slice (decoupled from render/scoring buffer).
             let tail_samples_want = tail_sec * rate as usize * ch;
@@ -1240,7 +1271,7 @@ mod tests {
                 opts,
             );
 
-            let plan = if let Some(fp) = case.get("forced_plan").filter(|v| v.is_object()) {
+            let mut plan = if let Some(fp) = case.get("forced_plan").filter(|v| v.is_object()) {
                 let kind = match fp["kind"].as_str().unwrap_or("AdaptiveFade") {
                     "PhraseMix" => crate::mix::MixPlanKind::PhraseMix,
                     "BeatMatch" => crate::mix::MixPlanKind::BeatMatch,
@@ -1270,6 +1301,11 @@ mod tests {
                     head_max_cue_ms,
                     opts,
                 )
+            } else if ablation == "production" {
+                crate::mix::plan_automix(
+                    crate::mix::TransitionMode::AutoMix, 4, false, false, false,
+                    Some(&tail_a), Some(&head_b), remaining_ms, head_max_cue_ms,
+                )
             } else {
                 crate::mix::plan_automix_with_opts(
                     crate::mix::TransitionMode::AutoMix,
@@ -1285,6 +1321,27 @@ mod tests {
                 )
             };
 
+            // Simulate the playback scheduler on the analysis slice clock. Rendering
+            // backwards from the trimmed end alone can put B halfway between A beats.
+            let requested_blend_ms = plan.blend_ms;
+            let mut render_end = a_active_frames;
+            if ablation == "production" && plan.matched && case["forced_plan"].is_null() {
+                let slice_origin = full_a_frames - pcm_a_analysis.len() / ch;
+                let active_ms = (a_active_frames.saturating_sub(slice_origin) as u64 * 1000)
+                    / u64::from(rate);
+                let wake = active_ms.saturating_sub(u64::from(plan.blend_ms) + 160);
+                let cue = plan.outgoing_cue_ms.or_else(|| crate::mix::outgoing_mix_beat(&tail_a, wake));
+                if let Some(start) = cue {
+                    let limit = if plan.outgoing_cue_ms.is_some() { full_a_frames } else { a_active_frames };
+                    let start_frame = slice_origin + (start * u64::from(rate) / 1000) as usize;
+                    let available_ms = limit.saturating_sub(start_frame) as u64 * 1000 / u64::from(rate);
+                    assert!(available_ms > 0, "matched cue beyond available audio");
+                    plan.blend_ms = u64::from(plan.blend_ms).min(available_ms) as u32;
+                    render_end = start_frame + (u64::from(plan.blend_ms) * u64::from(rate) / 1000) as usize;
+                }
+            }
+            let a_active_frames = render_end;
+            let full_a_active = &full_a[..render_end * ch];
             let profile = crate::mix::profile_for_with_opts(&plan, Some(&tail_a), Some(&head_b), opts);
             let context_frames = (context_ms as u64 * rate as u64 / 1000) as usize;
             let cfg = MixRenderConfig {
@@ -1382,9 +1439,13 @@ mod tests {
             results.push(serde_json::json!({
                 "pair_id": pair_id,
                 "out_raw_wav": out_wav,
+                "ablation": ablation,
                 "renderer": renderer,
                 "v3_strategy": timeline_strategy_name,
                 "planner": {
+                    "requested_blend_ms": requested_blend_ms,
+                    "beat_phase_a_ms": tail_a.beat_phase_ms,
+                    "outgoing_cue_ms": plan.outgoing_cue_ms,
                     "kind": format!("{:?}", plan.kind),
                     "blend_ms": plan.blend_ms,
                     "entry_skip_ms": plan.entry_skip_ms,

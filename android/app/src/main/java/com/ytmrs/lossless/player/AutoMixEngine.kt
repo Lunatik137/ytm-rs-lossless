@@ -1261,7 +1261,23 @@ object AutoMixPlanner {
     ): AutoMixPlan = planAutoMixWithOpts(
         mode, crossfadeSecs, repeatOne, sequentialAlbum, tailA, headB,
         remainingAMs, headBMaxSeekMs, allowBeatSync, MixPlannerOpts.default()
-    )
+    ).let { appleOverlap(it, tailA, headB) }
+
+    // The grid planner owns eligibility, tempo, phase and maximum usable audio.
+    internal fun appleOverlap(base: AutoMixPlan, a: BeatAnalysis?, b: BeatAnalysis?): AutoMixPlan {
+        if (!base.matched || a == null || b == null) return base
+        // Android launches from remaining time. Shortening a phrase moves the selected downbeat.
+        if (base.kind == MixPlanKind.PHRASE_MIX) return base
+        if ((a.rhythm?.meter ?: 4) != 4 || (b.rhythm?.meter ?: 4) != 4) return base
+        val bpm = a.bpm?.takeIf { it.isFinite() && it > 0f } ?: return base
+        val ka = a.key?.takeIf { it.confidence >= 0.12 }
+        val kb = b.key?.takeIf { it.confidence >= 0.12 }
+        val handoff = a.endRmsDb != null && b.startRmsDb != null && b.startRmsDb - a.endRmsDb >= 3f
+        val bar = 240000f / bpm
+        val limit = if (!handoff && ka != null && kb != null && ka.isCompatible(kb))
+            (2 * bar).coerceIn(2000f, 8000f) else bar
+        return base.copy(blendMs = minOf(base.blendMs, limit.toInt().coerceAtLeast(1500)))
+    }
 
     fun planAutoMixWithOpts(
         mode: TransitionMode,

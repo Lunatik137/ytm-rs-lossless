@@ -9,6 +9,9 @@ struct BeatAnalysis: Equatable, Sendable {
     var leadingSilenceMs: Int = 0
     var trailingSilenceMs: Int = 0
     var naturalFadeMs: Int = 0
+    var key: MixKey? = nil
+    var startRmsDb: Float? = nil
+    var endRmsDb: Float? = nil
 }
 
 enum MixPlanKind: Equatable, Sendable {
@@ -139,6 +142,13 @@ enum AutoMixPlanner {
             naturalFadeMs = 0
         }
 
+        let edge = max(1, 3000 / windowMs)
+        let active = levelsDb[activeStart..<activeEnd]
+        func rms(_ values: ArraySlice<Float>) -> Float? {
+            guard !values.isEmpty else { return nil }
+            let power = values.reduce(Float.zero) { $0 + powf(10, $1 / 10) }
+            return 10 * log10f(max(power / Float(values.count), 1e-10))
+        }
         return BeatAnalysis(
             bpm: res.bpm,
             confidence: res.confidence,
@@ -146,7 +156,8 @@ enum AutoMixPlanner {
             beatPeriodMs: beatPeriodMs,
             leadingSilenceMs: lead * windowMs,
             trailingSilenceMs: trail * windowMs,
-            naturalFadeMs: naturalFadeMs
+            naturalFadeMs: naturalFadeMs,
+            startRmsDb: rms(active.prefix(edge)), endRmsDb: rms(active.suffix(edge))
         )
     }
 
@@ -239,9 +250,16 @@ enum AutoMixPlanner {
                let bpmA = a.bpm, let bpmB = b.bpm,
                let (ratio, effBpm) = matchBpmRatio(bpmA: bpmA, bpmB: bpmB) {
                 let baseMs = automixTransitionMs(baseMs: 8000, naturalFadeMs: naturalFade, bpm: effBpm)
-                let phaseNudge = min(b.beatPhaseMs, min(b.beatPeriodMs, 1000))
-                let skip = min(silenceSkip + phaseNudge, headBMaxSeekMs)
-                return AutoMixPlan(kind: .beatMatch, blendMs: capBlend(baseMs), entrySkipMs: skip, initialTempoRatio: ratio, effectiveBBpm: effBpm, matched: true)
+                let compatible = a.key.flatMap { left in b.key.map { left.compatible(with: $0) } } ?? false
+                let jump = (b.startRmsDb ?? 0) - (a.endRmsDb ?? 0)
+                let handoff = a.endRmsDb != nil && b.startRmsDb != nil && jump >= 3
+                let bar = 240_000 / bpmA
+                let limit = compatible && !handoff ? min(max(2 * bar, 2000), 8000) : bar
+                // Beat phase is relative to the slice origin, including any leading silence.
+                let period = max(1, b.beatPeriodMs)
+                let delta = (b.beatPhaseMs - silenceSkip % period + period) % period
+                let skip = min(silenceSkip + delta, headBMaxSeekMs)
+                return AutoMixPlan(kind: .beatMatch, blendMs: capBlend(min(baseMs, Int(limit.rounded()))), entrySkipMs: skip, initialTempoRatio: ratio, effectiveBBpm: effBpm, matched: true)
             }
             let fallbackMs = naturalFade >= 3500 ? 3500 : 4200
             return AutoMixPlan(kind: .shortEqualPowerFallback, blendMs: capBlend(fallbackMs), entrySkipMs: silenceSkip, initialTempoRatio: 1, effectiveBBpm: tailA?.bpm, matched: false)
@@ -323,9 +341,7 @@ actor AudioPcmAnalyzerActor {
         reader.add(output)
         guard reader.startReading() else { return nil }
 
-        let sampleRate = 44_100
-        let channels = 2
-        let windowSamples = Int(Double(AutoMixPlanner.windowMs) / 1000.0 * Double(sampleRate)) * channels
+        var tonality = MixTonality()
         let maxWindows = Int(maxSec * 1000.0 / Double(AutoMixPlanner.windowMs))
         var levels: [Float] = []
         levels.reserveCapacity(maxWindows)
@@ -335,7 +351,12 @@ actor AudioPcmAnalyzerActor {
         while reader.status == .reading && levels.count < maxWindows {
             guard let sb = output.copyNextSampleBuffer() else { break }
             defer { CMSampleBufferInvalidate(sb) }
-            guard let block = CMSampleBufferGetDataBuffer(sb) else { continue }
+            guard let format = CMSampleBufferGetFormatDescription(sb),
+                  let pcm = CMAudioFormatDescriptionGetStreamBasicDescription(format)?.pointee,
+                  pcm.mSampleRate >= 8000, pcm.mSampleRate <= 384000, pcm.mChannelsPerFrame > 0,
+                  let block = CMSampleBufferGetDataBuffer(sb) else { continue }
+            let channels = Int(pcm.mChannelsPerFrame)
+            let windowSamples = Int((pcm.mSampleRate * Double(AutoMixPlanner.windowMs) / 1000).rounded()) * channels
             let len = CMBlockBufferGetDataLength(block)
             if len <= 0 { continue }
             var data = Data(count: len)
@@ -346,7 +367,10 @@ actor AudioPcmAnalyzerActor {
             }
             data.withUnsafeBytes { rawPtr in
                 let samples = rawPtr.bindMemory(to: Int16.self)
-                for sample in samples {
+                for (index, sample) in samples.enumerated() {
+                    if index % channels == 0 {
+                        tonality.add(Float(sample) / 32768, rate: pcm.mSampleRate)
+                    }
                     if levels.count >= maxWindows { break }
                     let s = Float(sample) / 32768.0
                     accSq += Double(s * s)
@@ -364,6 +388,8 @@ actor AudioPcmAnalyzerActor {
             reader.cancelReading()
         }
         guard levels.count >= 8 else { return nil }
-        return AutoMixPlanner.analyzePcmLevels(levelsDb: levels, windowMs: AutoMixPlanner.windowMs, silenceDb: AutoMixPlanner.silenceDb)
+        var result = AutoMixPlanner.analyzePcmLevels(levelsDb: levels)
+        result.key = tonality.key
+        return result
     }
 }

@@ -155,6 +155,9 @@ pub fn render_sidebar_section(app: &mut App, ui: &mut Ui, go_to: &mut Option<Pag
         {
             import_from_path(app, &path);
         }
+        if ui.small_button("Tất cả").clicked() {
+            *go_to = Some(Page::PersonalPlaylists);
+        }
     });
 
     let sort = app.personal_playlists.sort;
@@ -163,7 +166,6 @@ pub fn render_sidebar_section(app: &mut App, ui: &mut Ui, go_to: &mut Option<Pag
         store
             .sorted_playlists(sort)
             .into_iter()
-            .take(8)
             .map(|p| (p.id.clone(), p.title.clone(), p.item_summary(), store.data.pinned_ids.contains(&p.id)))
             .collect()
     };
@@ -440,6 +442,86 @@ fn render_editor_modal(app: &mut App, ctx: &Context) {
         });
     if !open {
         app.personal_playlists.editor_open = false;
+    }
+}
+
+pub fn render_index(app: &mut App, ui: &mut Ui) {
+    page_title(ui, "Playlist cá nhân");
+    ui.add_space(8.0);
+    ui.horizontal(|ui| {
+        if pill(ui, "+ Tạo playlist", Some(icon::LIST_PLUS), true).clicked() {
+            open_create(app);
+        }
+        if pill(ui, if app.personal_playlists.pinned_only { "Chỉ đã ghim ✓" } else { "Tất cả" }, Some(icon::PIN), app.personal_playlists.pinned_only).clicked() {
+            app.personal_playlists.pinned_only = !app.personal_playlists.pinned_only;
+        }
+        if pill(ui, if app.personal_playlists.grid_view { "Lưới" } else { "Danh sách" }, Some(icon::LIBRARY), app.personal_playlists.grid_view).clicked() {
+            app.personal_playlists.grid_view = !app.personal_playlists.grid_view;
+        }
+    });
+    ui.add_space(12.0);
+    let platform = app.platform;
+    let pinned_only = app.personal_playlists.pinned_only;
+    let grid = app.personal_playlists.grid_view;
+    let pinned_set = app.personal_playlists.store(platform).data.pinned_ids.clone();
+    let items: Vec<PersonalPlaylist> = app
+        .personal_playlists
+        .store(platform)
+        .sorted_playlists(app.personal_playlists.sort)
+        .into_iter()
+        .filter(|p| !pinned_only || pinned_set.contains(&p.id))
+        .cloned()
+        .collect();
+    if items.is_empty() {
+        settings_card(ui, |ui| {
+            ui.label(RichText::new("Chưa có playlist cá nhân phù hợp.").color(theme::text_dim()));
+        });
+        return;
+    }
+    if grid {
+        let gap = 14.0;
+        let w = ui.available_width();
+        let cols = ((w + gap) / (180.0 + gap)).floor().max(2.0);
+        let cw = ((w - gap * (cols - 1.0)) / cols - 0.5).max(120.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(gap, gap);
+            for pl in &items {
+                let (rect, resp) = ui.allocate_exact_size(vec2(cw, cw + 52.0), Sense::click());
+                let resp = named(resp, &pl.title).on_hover_cursor(egui::CursorIcon::PointingHand);
+                ui.painter().rect_filled(rect, 10, theme::glass(if resp.hovered() { 0.12 } else { 0.06 }));
+                let cover_rect = Rect::from_min_size(rect.min + vec2(8.0, 8.0), vec2(cw - 16.0, cw - 16.0));
+                if let Some(tex) = app.personal_playlists.texture_for(ui.ctx(), pl) {
+                    ui.painter().image(tex.id(), cover_rect, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+                } else {
+                    ui.painter().rect_filled(cover_rect, 8, Color32::from_rgb(31, 44, 58));
+                    ui.painter().text(cover_rect.center(), Align2::CENTER_CENTER, icon::LIBRARY, theme::icon_font(28.0), SPOTIFY_GREEN);
+                }
+                text_at(ui, pos2(rect.left() + 10.0, cover_rect.bottom() + 8.0), &pl.title, theme::semibold(14.0), theme::text(), cw - 20.0);
+                text_at(ui, pos2(rect.left() + 10.0, cover_rect.bottom() + 26.0), &pl.item_summary(), theme::regular(11.5), theme::text_dim(), cw - 20.0);
+                if resp.clicked() {
+                    app.actions.push(Action::Go(Page::PersonalPlaylist(pl.id.clone())));
+                }
+            }
+        });
+    } else {
+        for pl in &items {
+            let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 64.0), Sense::click());
+            let resp = named(resp, &pl.title).on_hover_cursor(egui::CursorIcon::PointingHand);
+            ui.painter().rect_filled(rect, 10, theme::glass(if resp.hovered() { 0.12 } else { 0.05 }));
+            let art = Rect::from_center_size(pos2(rect.left() + 34.0, rect.center().y), vec2(48.0, 48.0));
+            if let Some(tex) = app.personal_playlists.texture_for(ui.ctx(), pl) {
+                ui.painter().image(tex.id(), art, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+            } else {
+                ui.painter().rect_filled(art, 8, Color32::from_rgb(31, 44, 58));
+                ui.painter().text(art.center(), Align2::CENTER_CENTER, icon::LIBRARY, theme::icon_font(20.0), SPOTIFY_GREEN);
+            }
+            text_at(ui, pos2(art.right() + 12.0, rect.top() + 14.0), &pl.title, theme::semibold(14.5), theme::text(), rect.width() - 80.0);
+            text_at(ui, pos2(art.right() + 12.0, rect.top() + 34.0), &pl.item_summary(), theme::regular(12.0), theme::text_dim(), rect.width() - 80.0);
+            if resp.clicked() {
+                app.actions.push(Action::Go(Page::PersonalPlaylist(pl.id.clone())));
+            }
+            ui.add_space(4.0);
+        }
     }
 }
 

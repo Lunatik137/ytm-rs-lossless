@@ -2,6 +2,7 @@ package com.ytmrs.lossless
 
 import com.ytmrs.lossless.data.*
 import org.json.JSONObject
+import com.ytmrs.lossless.player.*
 import okhttp3.ResponseBody.Companion.toResponseBody
 import org.junit.Assert.*
 import org.junit.Assume.assumeTrue
@@ -9,6 +10,35 @@ import org.junit.Test
 import java.io.File
 
 class MobileSourcesTest {
+    @Test fun appleOverlapUsesEnergyAndKeyWithinSafeWindow() {
+        val a = BeatAnalysis(bpm = 120f, key = LocalKey(0, false, 0.9), endRmsDb = -16f)
+        val b = a.copy(startRmsDb = -15f)
+        val base = AutoMixPlan(MixPlanKind.BEAT_MATCH, 8000, 40, 1f, 120f, true)
+        assertEquals(4000, AutoMixPlanner.appleOverlap(base, a, b).blendMs)
+        assertEquals(2000, AutoMixPlanner.appleOverlap(base, a, b.copy(startRmsDb = -12f)).blendMs)
+        assertEquals(2000, AutoMixPlanner.appleOverlap(base, a, b.copy(key = LocalKey(1, false, 0.9))).blendMs)
+        assertEquals(base.copy(blendMs = 900), AutoMixPlanner.appleOverlap(base.copy(blendMs = 900), a, b))
+        assertEquals(base, AutoMixPlanner.appleOverlap(base, null, b))
+    }
+
+    @Test fun podcastSampleFindsShiftAndRejectsAmbiguousSpeech() {
+        val sentence = "one two three four five six seven eight nine ten eleven twelve"
+        val sample = listOf(PodcastPreviewCue(0.0, 8.0, sentence))
+        val full = listOf(PodcastPreviewCue(35.0, 43.0, sentence))
+        assertEquals(-15.0, TranscriptAlignment.matchSample(full, sample, 50.0)!!, 0.01)
+        assertNull(TranscriptAlignment.matchSample(full, listOf(PodcastPreviewCue(0.0, 3.0, "a a a a a a")), 50.0))
+    }
+
+    @Test fun podcastAlignmentRoundTripsAfterAnAd() {
+        val alignment = TranscriptAlignment()
+        alignment.record(0.0, 0.0)
+        alignment.record(100.0, -20.0)
+        assertEquals(60.0, alignment.correctedTime(60.0), 0.01)
+        assertEquals(110.0, alignment.correctedTime(130.0), 0.01)
+        assertEquals(130.0, alignment.seekTime(110.0, 140.0), 0.01)
+        assertFalse(AppSettings().audioTranscription)
+    }
+
     @Test fun spotifySearchIncludesShowsAndEpisodesInServerOrder() {
         val prefs = android.content.SharedPreferences::class.java
         val fake = java.lang.reflect.Proxy.newProxyInstance(prefs.classLoader, arrayOf(prefs)) { _, _, _ -> null }
@@ -202,5 +232,79 @@ class MobileSourcesTest {
         assertTrue(lyrics.isNeteaseCreditOrNotice("Producer: Example"))
         assertFalse(lyrics.isNeteaseCreditOrNotice("Tìm em giữa đêm thâu"))
         assertFalse(lyrics.isNeteaseCreditOrNotice("Hello from the other side"))
+    }
+
+    @Test fun nctLrcDecodesPlainAndRc4Hex() {
+        val plain = "[00:01.00]Xin chào Việt Nam\n[00:04.00]Đêm nay có anh"
+        assertEquals(plain, LyricsParser.decodeNctLrc(plain.toByteArray(Charsets.UTF_8)))
+
+        val key = "Lyr1cjust4nct".toByteArray(Charsets.UTF_8)
+        val s = IntArray(256) { it }
+        var j = 0
+        for (i in 0 until 256) {
+            j = (j + s[i] + (key[i % key.size].toInt() and 0xFF)) and 0xFF
+            val tmp = s[i]; s[i] = s[j]; s[j] = tmp
+        }
+        val input = plain.toByteArray(Charsets.UTF_8)
+        val enc = ByteArray(input.size)
+        var i = 0; j = 0
+        for (k in input.indices) {
+            i = (i + 1) and 0xFF
+            j = (j + s[i]) and 0xFF
+            val tmp = s[i]; s[i] = s[j]; s[j] = tmp
+            val t = (s[i] + s[j]) and 0xFF
+            enc[k] = ((input[k].toInt() and 0xFF) xor s[t]).toByte()
+        }
+        val hex = enc.joinToString("") { "%02x".format(it) }
+        assertEquals(plain, LyricsParser.decodeNctLrc(hex.toByteArray(Charsets.UTF_8)))
+    }
+
+    @Test fun captionReflowSegmentsSentencesAndCleansTypography() {
+        val ytm = YtmEngine(okhttp3.OkHttpClient())
+        val tokens = listOf(
+            YtmEngine.CaptionToken("anh", 1000, 1300),
+            YtmEngine.CaptionToken("đã", 1300, 1600),
+            YtmEngine.CaptionToken("tìm", 1600, 1900),
+            YtmEngine.CaptionToken("em.", 1900, 2300),
+            YtmEngine.CaptionToken("nhưng", 3200, 3500),
+            YtmEngine.CaptionToken("chẳng", 3500, 3800),
+            YtmEngine.CaptionToken("thấy,", 3800, 4200)
+        )
+        val lines = ytm.reflowCaptionTokens(tokens, 60_000L).filter { !it.instrumental }
+        assertEquals(2, lines.size)
+        assertEquals("Anh đã tìm em", lines[0].text)
+        assertEquals("Nhưng chẳng thấy", lines[1].text)
+        assertEquals(20, ytm.VIETNAMESE_SUBGENRES.size)
+    }
+
+    @Test fun lyricsSpeedEditParsesAndScalesLines() {
+        val parsed = LyricsSpeedEdit.parseOriginalTitle("Tìm Em (Slowed + Reverb)")
+        assertNotNull(parsed)
+        assertEquals("Tìm Em", parsed!!.first)
+        assertEquals(LyricsSpeedEdit.SLOWED, parsed.second)
+        val ratio = parsed.second.ratio(250.0, 200.0)
+        assertNotNull(ratio)
+        val scaled = LyricsSpeedEdit.scaleLines(
+            listOf(LyricLine(startMs = 1000L, endMs = 3000L, text = "Test", words = listOf(LyricWord(1000L, 500L, "Test")))),
+            ratio!!
+        )
+        assertEquals(1250L, scaled[0].startMs)
+        assertEquals(3750L, scaled[0].endMs)
+        assertEquals(625L, scaled[0].words[0].durMs)
+    }
+
+    @Test fun synthesizePlainLinesSkipsSourceFooter() {
+        val lines = LyricsParser.synthesizePlainLines("Dòng một\nDòng hai\n\nDòng ba\nNguồn: YouTube Music", 180_000L)
+            .filter { !it.instrumental }
+        assertEquals(listOf("Dòng một", "Dòng hai", "Dòng ba"), lines.map { it.text })
+        assertTrue(lines[0].startMs < lines[1].startMs && lines[1].startMs < lines[2].startMs)
+    }
+
+    @Test fun spotifyCleanPlaylistDescriptionStripsCoverCredit() {
+        val prefs = android.content.SharedPreferences::class.java
+        val fake = java.lang.reflect.Proxy.newProxyInstance(prefs.classLoader, arrayOf(prefs)) { _, _, _ -> null }
+        val engine = SpotifyEngine(okhttp3.OkHttpClient(), fake as android.content.SharedPreferences)
+        assertEquals("Những bản hit Việt mới nhất", engine.cleanPlaylistDescription("<b>Những bản hit Việt mới nhất.</b> Ảnh bìa: Dangrangto"))
+        assertEquals("Chill vibes", engine.cleanPlaylistDescription("Chill vibes | Cover: SZA"))
     }
 }

@@ -60,6 +60,7 @@ data class AppSettings(
 
     // 3. Listening - Lyrics
     val lyricsTextScale: Float = 1.0f, // 0.7..1.6
+    val audioTranscription: Boolean = false,
     val lyricsBold: Boolean = true,
     val lyricsCentered: Boolean = false,
     val lyricsGlow: Boolean = true,

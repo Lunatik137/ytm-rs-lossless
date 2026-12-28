@@ -26,6 +26,41 @@ const API: &str = "https://lyrics.api.dacubeking.com/";
 const UNISON_API: &str = "https://unison.betterlyrics.org/lyrics";
 const LRCLIB_SEARCH: &str = "https://lrclib.net/api/search";
 const NETEASE: &str = "https://music.163.com";
+pub static AUDIO_TRANSCRIPTION: AtomicBool = AtomicBool::new(false);
+
+/// Only files already downloaded by the user are eligible. No stream URLs or cookies leave the device.
+pub async fn transcribe_download(http: &reqwest::Client, path: PathBuf, track: Option<(&str, &str, &str)>) -> Option<Value> {
+    if !AUDIO_TRANSCRIPTION.load(Ordering::Relaxed) { return None; }
+    let (route, limit) = if track.is_some() { ("lyrics", 15_500_000) } else { ("podcast", 6 * 1024 * 1024) };
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    let mime = match ext.as_str() {
+        "mp3" => "audio/mpeg", "m4a" | "mp4" => "audio/mp4", "flac" => "audio/flac",
+        "aac" => "audio/aac", "opus" | "ogg" => "audio/ogg", _ => return None,
+    };
+    let audio = tokio::task::spawn_blocking(move || {
+        use std::io::Read;
+        let mut data = Vec::new();
+        let file = std::fs::File::open(path).ok()?;
+        if file.metadata().ok()?.len() > limit { return None; }
+        file.take(limit + 1).read_to_end(&mut data).ok()?;
+        (!data.is_empty() && data.len() as u64 <= limit).then_some(data)
+    }).await.ok()??;
+    let boundary = format!("Spotube{:x}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos());
+    let mut body = vec![];
+    if let Some((key, title, artist)) = track {
+        for (name, value) in [("key",key),("title",title),("artist",artist)] {
+            body.extend(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n").bytes());
+        }
+    }
+    body.extend(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"sample.{ext}\"\r\nContent-Type: {mime}\r\n\r\n").bytes());
+    body.extend(audio);
+    body.extend(format!("\r\n--{boundary}--\r\n").bytes());
+    if !AUDIO_TRANSCRIPTION.load(Ordering::Relaxed) { return None; }
+    http.post(format!("{SPOTUBE_LYRICS_WORKER}/{route}/transcribe"))
+        .header("Content-Type", format!("multipart/form-data; boundary={boundary}"))
+        .timeout(Duration::from_secs(40)).body(body).send().await.ok()?.error_for_status().ok()?.json().await.ok()
+}
+
 static NETEASE_ENABLED: AtomicBool = AtomicBool::new(false);
 
 pub fn set_netease_enabled(enabled: bool) {
@@ -47,9 +82,13 @@ pub enum Provider {
     UnisonSynced,
     BinimumSynced,
     SpotifySynced,
+    NctSynced,
     LrclibSynced,
     LegatoSynced,
     NeteaseSynced,
+    YoutubeCaptionsManual,
+    YoutubeCaptions,
+    CloudLyrics,
     OriginalRetimed,
     UnisonPlain,
     LrclibPlain,
@@ -72,7 +111,7 @@ pub enum SyncKind {
 }
 
 impl Provider {
-    pub const ALL: [Provider; 19] = [
+    pub const ALL: [Provider; 23] = [
         Provider::BLyricsRich,
         Provider::UnisonRich,
         Provider::BinimumRich,
@@ -83,9 +122,13 @@ impl Provider {
         Provider::UnisonSynced,
         Provider::BinimumSynced,
         Provider::SpotifySynced,
+        Provider::NctSynced,
         Provider::LrclibSynced,
         Provider::LegatoSynced,
         Provider::NeteaseSynced,
+        Provider::YoutubeCaptionsManual,
+        Provider::YoutubeCaptions,
+        Provider::CloudLyrics,
         Provider::OriginalRetimed,
         Provider::UnisonPlain,
         Provider::LrclibPlain,
@@ -107,9 +150,13 @@ impl Provider {
             Provider::UnisonSynced => "unison-synced",
             Provider::BinimumSynced => "binimum-synced",
             Provider::SpotifySynced => "spotify-synced",
+            Provider::NctSynced => "nct-synced",
             Provider::LrclibSynced => "lrclib-synced",
             Provider::LegatoSynced => "legato-synced",
             Provider::NeteaseSynced => "netease-synced",
+            Provider::YoutubeCaptionsManual => "yt-captions-manual",
+            Provider::YoutubeCaptions => "yt-captions",
+            Provider::CloudLyrics => "cloud-lyrics",
             Provider::OriginalRetimed => "original-retimed",
             Provider::UnisonPlain => "unison-plain",
             Provider::LrclibPlain => "lrclib-plain",
@@ -144,9 +191,13 @@ impl Provider {
             // Lyrics' names for them don't say it (#507).
             Provider::PortatoRich => "QQ Music (Portato)",
             Provider::SpotifySynced | Provider::SpotifyPlain => "Spotify",
+            Provider::NctSynced => "NCT",
             Provider::LrclibSynced | Provider::LrclibPlain => "LRCLib",
             Provider::LegatoSynced => "KuGou (Legato)",
             Provider::NeteaseWord | Provider::NeteaseSynced | Provider::NeteasePlain => "NetEase Cloud Music",
+            Provider::YoutubeCaptionsManual => "YouTube CC",
+            Provider::YoutubeCaptions => "YouTube CC (ASR)",
+            Provider::CloudLyrics => "Cloud Lyrics",
             Provider::OriginalRetimed => crate::tr!("player-lyrics-original-retimed"),
             Provider::YoutubePlain => "YouTube Music",
             Provider::MusixmatchSaved => "Musixmatch",
@@ -170,9 +221,13 @@ impl Provider {
             | Provider::UnisonSynced
             | Provider::BinimumSynced
             | Provider::SpotifySynced
+            | Provider::NctSynced
             | Provider::LrclibSynced
             | Provider::LegatoSynced
             | Provider::NeteaseSynced
+            | Provider::YoutubeCaptionsManual
+            | Provider::YoutubeCaptions
+            | Provider::CloudLyrics
             | Provider::OriginalRetimed
             | Provider::MusixmatchSaved => SyncKind::Line,
             Provider::UnisonPlain | Provider::LrclibPlain | Provider::SpotifyPlain | Provider::NeteasePlain | Provider::YoutubePlain => SyncKind::Unsynced,
@@ -483,7 +538,7 @@ impl Client {
             .chars()
             .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') { c } else { '_' })
             .collect();
-        self.cache_dir.join(format!("{safe}_n{}.json", u8::from(netease_on)))
+        self.cache_dir.join(format!("{safe}_v2_n{}_a{}.json", u8::from(netease_on), u8::from(AUDIO_TRANSCRIPTION.load(Ordering::Relaxed))))
     }
 
     fn load_disk_cache(&self, video_id: &str, netease_on: bool) -> Option<LyricsSet> {
@@ -555,6 +610,9 @@ impl Client {
         let tx_lrclib = tx.clone();
         let tx_yt = tx.clone();
         let tx_netease = tx.clone();
+        let tx_nct = tx.clone();
+        let tx_cc = tx.clone();
+        let tx_cloud = tx.clone();
         drop(tx);
 
         let f_stream = async {
@@ -647,6 +705,45 @@ impl Client {
                 }
             }
         };
+        let f_nct = async {
+            let t0 = std::time::Instant::now();
+            let s = fetch_nct_synced(&self.http, q.bare_song, q.main_artist, q.duration).await;
+            self.record_lane("nct", t0.elapsed().as_millis() as u64, !s.is_empty());
+            if !s.is_empty() {
+                let _ = tx_nct.send(s);
+            }
+        };
+        let f_cc = async {
+            let is_yt = !q.video_id.starts_with("sp:") && q.video_id.len() == 11;
+            if !is_yt {
+                return;
+            }
+            let t0 = std::time::Instant::now();
+            let dur_ms = q.duration.unwrap_or(0) as u64 * 1000;
+            let hit = crate::ytm::video_captions(&self.http, q.video_id, dur_ms).await;
+            if let Some((lines, is_manual)) = hit {
+                let prov = if is_manual { Provider::YoutubeCaptionsManual } else { Provider::YoutubeCaptions };
+                if let Some(l) = Lyrics::new(prov, lines, None, vec![]) {
+                    self.record_lane("yt_cc", t0.elapsed().as_millis() as u64, true);
+                    let _ = tx_cc.send(vec![l]);
+                    return;
+                }
+            }
+            self.record_lane("yt_cc", t0.elapsed().as_millis() as u64, false);
+        };
+        let f_cloud = async {
+            let key = if !q.video_id.starts_with("sp:") && q.video_id.len() == 11 {
+                format!("yt:{}", q.video_id)
+            } else {
+                q.video_id.to_owned()
+            };
+            let dur_ms = q.duration.unwrap_or(0) as i32 * 1000;
+            if let Some(lines) = cloud_fetch_cached_lyrics(&self.http, &key, dur_ms).await
+                && let Some(l) = Lyrics::new(Provider::CloudLyrics, lines, None, vec![])
+            {
+                let _ = tx_cloud.send(vec![l]);
+            }
+        };
 
         let mut sources: Vec<Lyrics> = Vec::new();
         let started = std::time::Instant::now();
@@ -678,9 +775,29 @@ impl Client {
         };
 
         tokio::join!(
-            async { tokio::join!(f_stream, f_unison, f_spotify, f_lrclib, f_yt, f_netease); },
+            async { tokio::join!(f_stream, f_unison, f_spotify, f_lrclib, f_yt, f_netease, f_nct, f_cc, f_cloud); },
             consumer
         );
+
+        // If only ASR YouTube Captions landed and no Cloud Lyrics / synced source did, try polishing once via Worker.
+        let has_better_than_asr = sources.iter().any(|l| {
+            l.provider != Provider::YoutubeCaptions && l.provider.sync() != SyncKind::Unsynced
+        });
+        if !has_better_than_asr
+            && let Some(asr) = sources.iter().find(|l| l.provider == Provider::YoutubeCaptions).cloned()
+        {
+            let key = if !q.video_id.starts_with("sp:") && q.video_id.len() == 11 {
+                format!("yt:{}", q.video_id)
+            } else {
+                q.video_id.to_owned()
+            };
+            let dur_ms = q.duration.unwrap_or(0) as i32 * 1000;
+            if let Some(polished) = cloud_polish_asr_lyrics(&self.http, &key, q.song, q.artist, &asr.lines, dur_ms).await
+                && let Some(l) = Lyrics::new(Provider::CloudLyrics, polished, None, vec![])
+            {
+                sources.push(l);
+            }
+        }
 
         if let Some((title, edit, duration)) = original_lookup(q, &sources) {
             match self.search_lrclib(&title, q.main_artist).await {
@@ -688,10 +805,33 @@ impl Client {
                 Err(e) => log::info!("lrclib original: {e:#}"),
             }
         }
+        if sources.iter().all(|l| l.sync == Sync::None) && AUDIO_TRANSCRIPTION.load(Ordering::Relaxed)
+            && let Some(path) = crate::downloads::path(q.video_id)
+        {
+            let key = if q.video_id.len() == 11 { format!("yt:{}", q.video_id) } else { q.video_id.to_owned() };
+            if let Some(root) = transcribe_download(&self.http, path, Some((&key, q.song, q.artist))).await
+                && let Some(lines) = parse_worker_lines(&root, (q.duration.unwrap_or(0) as i32).saturating_mul(1000))
+                && let Some(l) = Lyrics::new(Provider::CloudLyrics, lines, None, vec![])
+            {
+                sources.push(l);
+            }
+        }
         if sources.is_empty() {
             return Ok(LyricsSet::default());
         }
         sources.sort_by_key(|l| Provider::ALL.iter().position(|p| *p == l.provider));
+        if sources.iter().all(|l| l.sync == Sync::None)
+            && let Some(seconds) = q.duration.filter(|d| *d > 0)
+        {
+            for l in &mut sources {
+                let plain = l.lines.iter().map(|line| line.text.as_str()).collect::<Vec<_>>().join("\n");
+                let timed = synthesize_plain_lines(&plain, (seconds as i32).saturating_mul(1000));
+                if !timed.is_empty() {
+                    l.lines = timed;
+                    l.sync = Sync::Line;
+                }
+            }
+        }
         let set = LyricsSet { sources };
         self.save_disk_cache(q.video_id, netease_on, &set);
         let mut recent = self.recent.lock().unwrap();
@@ -1355,6 +1495,378 @@ pub fn from_spotify_lyrics(synced: bool, raw_lines: &[(i32, i32, String)], song_
     }
     let plain = cleaned.into_iter().map(|(_, _, text)| Line { text, ..Default::default() }).collect();
     Lyrics::new(Provider::SpotifyPlain, plain, None, vec![]).into_iter().collect()
+}
+
+pub const SPOTUBE_LYRICS_WORKER: &str = "https://spotube-lyrics-worker.hoangphongbq123.workers.dev";
+
+/// Decodes plain LRC or NCT's hex-encoded RC4-encrypted LRC (`"Lyr1cjust4nct"`).
+pub fn decode_nct_lrc(bytes: &[u8]) -> Option<String> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let raw = std::str::from_utf8(bytes).ok()?.trim();
+    if raw.contains('[') && raw.contains(']') {
+        return Some(raw.to_owned());
+    }
+    let hex: String = raw.chars().filter(|c| !c.is_whitespace()).collect();
+    if hex.len() < 8 || hex.len() % 2 != 0 {
+        return None;
+    }
+    let mut data = Vec::with_capacity(hex.len() / 2);
+    let hb = hex.as_bytes();
+    for pair in hb.chunks_exact(2) {
+        let s = std::str::from_utf8(pair).ok()?;
+        data.push(u8::from_str_radix(s, 16).ok()?);
+    }
+    let key = b"Lyr1cjust4nct";
+    let mut s = [0u8; 256];
+    for (i, slot) in s.iter_mut().enumerate() {
+        *slot = i as u8;
+    }
+    let mut j = 0usize;
+    for i in 0..256 {
+        j = (j + s[i] as usize + key[i % key.len()] as usize) & 0xFF;
+        s.swap(i, j);
+    }
+    let mut out = vec![0u8; data.len()];
+    let (mut i, mut j) = (0usize, 0usize);
+    for (k, &b) in data.iter().enumerate() {
+        i = (i + 1) & 0xFF;
+        j = (j + s[i] as usize) & 0xFF;
+        s.swap(i, j);
+        let t = (s[i] as usize + s[j] as usize) & 0xFF;
+        out[k] = b ^ s[t];
+    }
+    String::from_utf8(out).ok()
+}
+
+fn norm_simple(s: &str) -> String {
+    s.to_lowercase()
+        .chars()
+        .map(|c| if c.is_alphanumeric() { c } else { ' ' })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn extract_nct_lrc_url(html: &str) -> Option<String> {
+    let normalized = html.replace("\\/", "/");
+    let needle = "https://lyric.nct.vn/";
+    let mut offset = 0;
+    while let Some(pos) = normalized[offset..].find(needle) {
+        let start = offset + pos;
+        let rest = &normalized[start..];
+        let end = rest
+            .find(|c: char| matches!(c, '"' | '\'' | '<' | '>' | ' ' | '\n' | '\r' | '\t'))
+            .unwrap_or(rest.len());
+        let candidate = &rest[..end];
+        if candidate.to_ascii_lowercase().ends_with(".lrc") {
+            return Some(candidate.to_owned());
+        }
+        offset = start + needle.len();
+    }
+    None
+}
+
+async fn fetch_nct_synced(http: &reqwest::Client, clean_title: &str, clean_artist: &str, duration_secs: Option<u32>) -> Vec<Lyrics> {
+    let want_title = norm_simple(clean_title);
+    let want_artist = norm_simple(clean_artist);
+    if want_title.is_empty() {
+        return vec![];
+    }
+    let dur_ms = duration_secs.unwrap_or(0) as i32 * 1000;
+    let queries: Vec<String> = {
+        let mut q = vec![format!("{clean_title} {clean_artist}").trim().to_owned()];
+        if !clean_artist.is_empty() {
+            q.push(clean_title.trim().to_owned());
+        }
+        q.into_iter().filter(|s| !s.is_empty()).collect()
+    };
+    let mut tried = std::collections::HashSet::new();
+    for (q_idx, q) in queries.iter().enumerate() {
+        let Ok(resp) = http
+            .get("https://www.nhaccuatui.com/ajax/search")
+            .query(&[("q", q.as_str())])
+            .header("User-Agent", "Mozilla/5.0")
+            .header("Referer", "https://www.nhaccuatui.com/")
+            .timeout(Duration::from_secs(6))
+            .send()
+            .await
+        else {
+            continue;
+        };
+        if !resp.status().is_success() {
+            continue;
+        }
+        let Ok(root) = resp.json::<Value>().await else { continue };
+        let Some(songs) = root["data"]["song"].as_array() else { continue };
+        let mut ranked: Vec<(String, i32)> = songs
+            .iter()
+            .filter_map(|item| {
+                let url = item["url"].as_str()?;
+                if !url.starts_with("https://www.nhaccuatui.com/bai-hat/") || tried.contains(url) {
+                    return None;
+                }
+                let raw_name = item["name"].as_str().unwrap_or_default();
+                let t = norm_simple(raw_name);
+                let title_ok = t == want_title || (q_idx == 0 && (t.contains(&want_title) || want_title.contains(&t)));
+                if !title_ok {
+                    return None;
+                }
+                let singer = norm_simple(item["singer"].as_str().unwrap_or_default());
+                let slug = norm_simple(url);
+                let artist_hit = want_artist.is_empty() || singer.contains(&want_artist) || slug.contains(&want_artist);
+                let distinctive = clean_title.split_whitespace().count() >= 4;
+                if !artist_hit && !(t == want_title && distinctive) {
+                    return None;
+                }
+                let score = if t == want_title { 100 } else { 50 } + if artist_hit { 60 } else { 0 };
+                Some((url.to_owned(), score))
+            })
+            .collect();
+        ranked.sort_by(|a, b| b.1.cmp(&a.1));
+        for (song_url, _) in ranked.into_iter().take(2) {
+            tried.insert(song_url.clone());
+            let Ok(page_resp) = http
+                .get(&song_url)
+                .header("User-Agent", "Mozilla/5.0")
+                .timeout(Duration::from_secs(6))
+                .send()
+                .await
+            else {
+                continue;
+            };
+            if !page_resp.status().is_success() {
+                continue;
+            }
+            let Ok(html) = page_resp.text().await else { continue };
+            let Some(lrc_url) = extract_nct_lrc_url(&html) else { continue };
+            let Ok(lrc_resp) = http
+                .get(&lrc_url)
+                .header("User-Agent", "Mozilla/5.0")
+                .timeout(Duration::from_secs(6))
+                .send()
+                .await
+            else {
+                continue;
+            };
+            if !lrc_resp.status().is_success() {
+                continue;
+            }
+            let Ok(bytes) = lrc_resp.bytes().await else { continue };
+            let Some(decoded) = decode_nct_lrc(&bytes) else { continue };
+            let parsed = parse_lrc(&decoded, dur_ms);
+            let vocal_count = parsed.iter().filter(|l| !l.instrumental).count();
+            if vocal_count < 4 {
+                continue;
+            }
+            if dur_ms > 0
+                && let Some(last) = parsed.iter().rev().find(|l| !l.instrumental)
+                && last.start > dur_ms + 10_000
+            {
+                continue;
+            }
+            let paced = apply_vocal_pacing(parsed, dur_ms);
+            if let Some(l) = Lyrics::new(Provider::NctSynced, paced, None, vec![]) {
+                return vec![l];
+            }
+        }
+    }
+    vec![]
+}
+
+/// Applies iOS-parity vocal-pacing end-time capping so long instrumental gaps show dots cleanly.
+pub fn apply_vocal_pacing(mut lines: Vec<Line>, song_dur_ms: i32) -> Vec<Line> {
+    let mut vocal: Vec<Line> = lines.drain(..).filter(|l| !l.instrumental && !l.text.trim().is_empty()).collect();
+    if vocal.is_empty() {
+        return vec![];
+    }
+    vocal.sort_by_key(|l| l.start);
+    let len = vocal.len();
+    for i in 0..len {
+        let word_count = vocal[i].text.split_whitespace().count() as i32;
+        let char_count = vocal[i].text.chars().count() as i32;
+        let est_ms = (word_count * 380 + char_count * 45).clamp(1400, 6200);
+        let start = vocal[i].start;
+        let end = if i + 1 < len {
+            let ns = vocal[i + 1].start;
+            let gap = (ns - start).max(0);
+            if gap > est_ms + 5000 {
+                start + est_ms
+            } else {
+                ns
+            }
+        } else if song_dur_ms > start {
+            (start + est_ms).min(song_dur_ms)
+        } else {
+            start + est_ms
+        };
+        vocal[i].dur = (end - start).max(0);
+    }
+    let mut out = Vec::with_capacity(vocal.len() + 2);
+    if let Some(first) = vocal.first()
+        && first.start >= 3500
+    {
+        out.push(Line { start: 0, dur: first.start, instrumental: true, ..Default::default() });
+    }
+    for i in 0..vocal.len() {
+        let cur_end = vocal[i].start + vocal[i].dur;
+        out.push(vocal[i].clone());
+        if let Some(next) = vocal.get(i + 1)
+            && next.start - cur_end > 5000
+        {
+            out.push(Line { start: cur_end, dur: next.start - cur_end, instrumental: true, ..Default::default() });
+        }
+    }
+    out
+}
+
+/// Synthesizes estimated line timings for plain-text lyrics (matching iOS `synthesizePlainLines`).
+pub fn synthesize_plain_lines(plain: &str, song_dur_ms: i32) -> Vec<Line> {
+    let mut entries: Vec<(String, f64, f64)> = Vec::new();
+    let mut pending_gap = 0.0f64;
+    for raw in plain.lines() {
+        let t = raw.trim();
+        if t.is_empty() {
+            if !entries.is_empty() {
+                pending_gap = (pending_gap + 18.0).min(36.0);
+            }
+            continue;
+        }
+        let lower = t.to_lowercase();
+        if lower.starts_with("nguồn:") || lower.starts_with("source:") {
+            continue;
+        }
+        let weight = 12.0 + t.chars().count().min(50) as f64;
+        entries.push((t.to_owned(), weight, pending_gap));
+        pending_gap = 0.0;
+    }
+    if entries.is_empty() {
+        return vec![];
+    }
+    let effective_dur = if song_dur_ms > 10_000 {
+        song_dur_ms
+    } else {
+        120_000.max(entries.len() as i32 * 3500)
+    };
+    let intro_ms = if effective_dur > 25_000 { (effective_dur / 18).min(8_000) } else { 0 };
+    let outro_ms = if effective_dur > 25_000 { effective_dur - (effective_dur / 24).min(6_000) } else { effective_dur };
+    let span_ms = (outro_ms - intro_ms).max(entries.len() as i32 * 1000);
+    let total_weight = entries.iter().map(|(_, w, g)| w + g).sum::<f64>().max(1.0);
+    let mut cursor = 0.0f64;
+    let mut built = Vec::with_capacity(entries.len());
+    for (text, weight, gap) in entries {
+        cursor += gap;
+        let start = intro_ms + (span_ms as f64 * (cursor / total_weight)).round() as i32;
+        cursor += weight;
+        let end = (intro_ms + (span_ms as f64 * (cursor / total_weight)).round() as i32).max(start + 600).min(effective_dur);
+        built.push(Line { start, dur: (end - start).max(0), text, ..Default::default() });
+    }
+    apply_vocal_pacing(built, effective_dur)
+}
+
+fn parse_worker_lines(root: &Value, song_dur_ms: i32) -> Option<Vec<Line>> {
+    let arr = root["lines"].as_array()?;
+    let mut raw = Vec::with_capacity(arr.len());
+    for item in arr {
+        let text = item["text"].as_str().unwrap_or_default().trim();
+        if text.is_empty() {
+            continue;
+        }
+        let start = item["startMs"].as_i64().unwrap_or(0).max(0) as i32;
+        let end = item["endMs"].as_i64().unwrap_or((start + 1000) as i64).max((start + 300) as i64) as i32;
+        let parts: Vec<Part> = item["words"]
+            .as_array()
+            .map(|ws| {
+                ws.iter()
+                    .filter_map(|w| {
+                        let wt = w["text"].as_str().unwrap_or_default().trim();
+                        if wt.is_empty() {
+                            return None;
+                        }
+                        let ws_ms = w["startMs"].as_i64().unwrap_or(start as i64).max(0) as i32;
+                        let wd_ms = w["durMs"].as_i64().unwrap_or(120).max(1) as i32;
+                        Some(Part { start: ws_ms, dur: wd_ms, text: wt.to_owned(), bg: false })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        raw.push(Line { start, dur: (end - start).max(0), text: text.to_owned(), parts, ..Default::default() });
+    }
+    if raw.is_empty() {
+        return None;
+    }
+    Some(apply_vocal_pacing(raw, song_dur_ms))
+}
+
+async fn cloud_fetch_cached_lyrics(http: &reqwest::Client, key: &str, song_dur_ms: i32) -> Option<Vec<Line>> {
+    if key.is_empty() {
+        return None;
+    }
+    let encoded: String = key
+        .bytes()
+        .flat_map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b':' => vec![b as char],
+            _ => format!("%{b:02X}").chars().collect(),
+        })
+        .collect();
+    let url = format!("{SPOTUBE_LYRICS_WORKER}/lyrics/{encoded}");
+    let resp = http
+        .get(&url)
+        .header("User-Agent", "Spotube/Windows")
+        .timeout(Duration::from_secs(4))
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let root = resp.json::<Value>().await.ok()?;
+    parse_worker_lines(&root, song_dur_ms)
+}
+
+async fn cloud_polish_asr_lyrics(
+    http: &reqwest::Client,
+    key: &str,
+    title: &str,
+    artist: &str,
+    lines: &[Line],
+    song_dur_ms: i32,
+) -> Option<Vec<Line>> {
+    let vocal: Vec<&Line> = lines.iter().filter(|l| !l.instrumental && !l.text.trim().is_empty()).collect();
+    if key.is_empty() || vocal.is_empty() || vocal.len() > 300 {
+        return None;
+    }
+    let body = serde_json::json!({
+        "key": key,
+        "title": title,
+        "artist": artist,
+        "lines": vocal.iter().map(|l| serde_json::json!({
+            "startMs": l.start,
+            "endMs": l.start + l.dur,
+            "text": l.text,
+            "words": l.parts.iter().map(|w| serde_json::json!({
+                "startMs": w.start,
+                "durMs": w.dur,
+                "text": w.text,
+            })).collect::<Vec<_>>(),
+        })).collect::<Vec<_>>(),
+    });
+    let url = format!("{SPOTUBE_LYRICS_WORKER}/lyrics/polish");
+    let resp = http
+        .post(&url)
+        .header("User-Agent", "Spotube/Windows")
+        .json(&body)
+        .timeout(Duration::from_secs(12))
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let root = resp.json::<Value>().await.ok()?;
+    parse_worker_lines(&root, song_dur_ms)
 }
 
 /// The best of LRCLib's search hits for a song `dur_ms` long.
@@ -2928,5 +3440,46 @@ Two");
         assert_eq!(got[0].provider, Provider::LrclibSynced);
         assert_eq!(got[0].lines.iter().find(|l| !l.instrumental).unwrap().text, "matched");
         assert!(from_lrclib_relaxed(&hits, "tìm em", 160_000).is_empty());
+    }
+
+    #[test]
+    fn nct_lrc_decodes_plain_and_rc4_hex() {
+        let plain = "[00:01.00]Xin chào";
+        assert_eq!(decode_nct_lrc(plain.as_bytes()).as_deref(), Some(plain));
+
+        // Encrypt with RC4("Lyr1cjust4nct") and confirm round-trip decode.
+        let key = b"Lyr1cjust4nct";
+        let mut s = [0u8; 256];
+        for (i, slot) in s.iter_mut().enumerate() {
+            *slot = i as u8;
+        }
+        let mut j = 0usize;
+        for i in 0..256 {
+            j = (j + s[i] as usize + key[i % key.len()] as usize) & 0xFF;
+            s.swap(i, j);
+        }
+        let (mut i, mut j) = (0usize, 0usize);
+        let hex: String = plain
+            .as_bytes()
+            .iter()
+            .map(|&b| {
+                i = (i + 1) & 0xFF;
+                j = (j + s[i] as usize) & 0xFF;
+                s.swap(i, j);
+                let t = (s[i] as usize + s[j] as usize) & 0xFF;
+                format!("{:02x}", b ^ s[t])
+            })
+            .collect();
+        assert_eq!(decode_nct_lrc(hex.as_bytes()).as_deref(), Some(plain));
+    }
+
+    #[test]
+    fn synthesize_plain_lines_distributes_across_song_and_skips_source_footer() {
+        let plain = "Dòng một\nDòng hai\n\nDòng ba\nNguồn: Spotify";
+        let lines = synthesize_plain_lines(plain, 120_000);
+        let vocal: Vec<_> = lines.iter().filter(|l| !l.instrumental).collect();
+        assert_eq!(vocal.len(), 3);
+        assert!(vocal[0].start < vocal[1].start && vocal[1].start < vocal[2].start);
+        assert!(vocal.iter().all(|l| !l.text.to_lowercase().contains("nguồn:")));
     }
 }

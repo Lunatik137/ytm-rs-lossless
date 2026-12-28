@@ -33,18 +33,30 @@ fun YtmRsTheme(
     content: @Composable () -> Unit
 ) {
     val isSp = platform == PlatformMode.SPOTIFY
-    val isAmoled = preset == ThemePreset.AMOLED
-    val fallbackAccent = if (isSp) AppColors.SpotifyGreen else AppColors.YtmAccent
-    val accent = dynamicPrimary ?: fallbackAccent
-    val bg = when {
-        isAmoled -> Color.Black
-        isSp -> AppColors.SpotifyBg
-        else -> AppColors.YtmBg
+    val fallbackAccent = when (preset) {
+        ThemePreset.OCEAN -> Color(0xFF38BDF8)
+        ThemePreset.SUNSET -> Color(0xFFFF7A59)
+        ThemePreset.SPOTIFY_DARK -> AppColors.SpotifyGreen
+        ThemePreset.DEFAULT -> Color(0xFFFF5366)
+        ThemePreset.AMOLED -> Color(0xFFCEB5FF)
+        ThemePreset.KAWARP -> if (isSp) AppColors.SpotifyGreen else AppColors.YtmAccent
     }
-    val surface = when {
-        isAmoled -> Color(0xFF0C0D10)
-        isSp -> AppColors.SpotifySurface
-        else -> AppColors.YtmSurface
+    val accent = dynamicPrimary?.let { androidx.compose.ui.graphics.lerp(fallbackAccent, it, 0.45f) } ?: fallbackAccent
+    val bg = when (preset) {
+        ThemePreset.AMOLED -> Color.Black
+        ThemePreset.OCEAN -> Color(0xFF07131D)
+        ThemePreset.SUNSET -> Color(0xFF170B0E)
+        ThemePreset.SPOTIFY_DARK -> Color(0xFF121212)
+        ThemePreset.DEFAULT -> Color(0xFF090A0D)
+        ThemePreset.KAWARP -> if (isSp) AppColors.SpotifyBg else AppColors.YtmBg
+    }
+    val surface = when (preset) {
+        ThemePreset.AMOLED -> Color(0xFF0C0D10)
+        ThemePreset.OCEAN -> Color(0xFF0F2233)
+        ThemePreset.SUNSET -> Color(0xFF241317)
+        ThemePreset.SPOTIFY_DARK -> Color(0xFF1E1E1E)
+        ThemePreset.DEFAULT -> Color(0xFF14161D)
+        ThemePreset.KAWARP -> if (isSp) AppColors.SpotifySurface else AppColors.YtmSurface
     }
     val scheme = darkColorScheme(
         primary = accent,
