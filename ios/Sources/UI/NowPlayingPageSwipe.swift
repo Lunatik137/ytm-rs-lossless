@@ -153,8 +153,8 @@ struct PlayerPagePan: ViewModifier {
     func body(content: Content) -> some View {
         let pages = content.contentShape(Rectangle())
         if #available(iOS 18.0, *) {
-            pages.gesture(HorizontalPlayerPan(excludesPoint: excludesPoint, changed: changed,
-                                              ended: ended, cancelled: cancelled))
+            pages.simultaneousGesture(HorizontalPlayerPan(excludesPoint: excludesPoint, changed: changed,
+                                                          ended: ended, cancelled: cancelled))
         } else {
             pages.simultaneousGesture(legacyPageSwipe())
                 .onChange(of: legacySwipeActive) { active in
@@ -252,7 +252,7 @@ struct HorizontalPlayerPan: UIGestureRecognizerRepresentable {
 
         func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
                                shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer) -> Bool {
-            otherGestureRecognizer is UIPanGestureRecognizer && !isVerticalScrollPan(otherGestureRecognizer)
+            !isVerticalScrollPan(otherGestureRecognizer) && !(otherGestureRecognizer is UILongPressGestureRecognizer)
         }
 
         func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,

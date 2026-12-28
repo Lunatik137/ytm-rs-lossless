@@ -324,8 +324,19 @@ final class DownloadManager: NSObject, URLSessionDataDelegate {
             return false
         }
 
+        var monoLayout = AudioChannelLayout(
+            mChannelLayoutTag: kAudioChannelLayoutTag_Mono,
+            mChannelBitmap: AudioChannelBitmap(rawValue: 0),
+            mNumberChannelDescriptions: 0,
+            mChannelDescriptions: AudioChannelDescription()
+        )
+        let layoutData = Data(bytes: &monoLayout, count: MemoryLayout<AudioChannelLayout>.size)
+
         let decodeSettings: [String: Any] = [
             AVFormatIDKey: kAudioFormatLinearPCM,
+            AVNumberOfChannelsKey: 1,
+            AVSampleRateKey: 44_100,
+            AVChannelLayoutKey: layoutData,
             AVLinearPCMBitDepthKey: 16,
             AVLinearPCMIsBigEndianKey: false,
             AVLinearPCMIsFloatKey: false,
@@ -338,6 +349,7 @@ final class DownloadManager: NSObject, URLSessionDataDelegate {
             AVFormatIDKey: kAudioFormatMPEG4AAC,
             AVNumberOfChannelsKey: 1,
             AVSampleRateKey: 44_100,
+            AVChannelLayoutKey: layoutData,
             AVEncoderBitRateKey: 48_000
         ]
         let writerInput = AVAssetWriterInput(mediaType: .audio, outputSettings: encodeSettings)
@@ -355,15 +367,22 @@ final class DownloadManager: NSObject, URLSessionDataDelegate {
             var resumed = false
             var lastReported: Float = 0
             writerInput.requestMediaDataWhenReady(on: queue) { [weak self] in
+                guard !resumed else { return }
                 while writerInput.isReadyForMoreMediaData {
+                    guard !resumed else { return }
                     if self?.isCancelled(key: cancelKey) == true || Task.isCancelled {
-                        reader.cancelReading()
-                        writerInput.markAsFinished()
-                        writer.cancelWriting()
-                        if !resumed {
-                            resumed = true
-                            cont.resume(returning: false)
+                        if reader.status == .reading { reader.cancelReading() }
+                        if writer.status == .writing {
+                            writerInput.markAsFinished()
+                            writer.cancelWriting()
                         }
+                        resumed = true
+                        cont.resume(returning: false)
+                        return
+                    }
+                    guard reader.status == .reading, writer.status == .writing else {
+                        resumed = true
+                        cont.resume(returning: false)
                         return
                     }
                     if let sample = readerOutput.copyNextSampleBuffer() {
@@ -378,23 +397,21 @@ final class DownloadManager: NSObject, URLSessionDataDelegate {
                             }
                         }
                         if !writerInput.append(sample) {
-                            reader.cancelReading()
-                            writerInput.markAsFinished()
-                            writer.cancelWriting()
-                            if !resumed {
-                                resumed = true
-                                cont.resume(returning: false)
+                            if reader.status == .reading { reader.cancelReading() }
+                            if writer.status == .writing {
+                                writerInput.markAsFinished()
+                                writer.cancelWriting()
                             }
+                            resumed = true
+                            cont.resume(returning: false)
                             return
                         }
                     } else {
+                        resumed = true
                         writerInput.markAsFinished()
                         writer.finishWriting {
                             let success = (reader.status == .completed && writer.status == .completed)
-                            if !resumed {
-                                resumed = true
-                                cont.resume(returning: success)
-                            }
+                            cont.resume(returning: success)
                         }
                         return
                     }

@@ -258,31 +258,40 @@ private struct KawarpGlow: View {
     let moving: Bool
     @State private var phase = false
 
+    private func glowOrb(color: Color, peakOpacity: Double, diameter: CGFloat) -> some View {
+        Circle()
+            .fill(
+                RadialGradient(
+                    stops: [
+                        .init(color: color.opacity(peakOpacity), location: 0.0),
+                        .init(color: color.opacity(peakOpacity * 0.55), location: 0.38),
+                        .init(color: color.opacity(peakOpacity * 0.16), location: 0.72),
+                        .init(color: color.opacity(0.0), location: 1.0)
+                    ],
+                    center: .center,
+                    startRadius: 0,
+                    endRadius: diameter * 0.5
+                )
+            )
+            .frame(width: diameter, height: diameter)
+    }
+
     var body: some View {
         GeometryReader { geo in
             let w = geo.size.width
             let h = geo.size.height
             ZStack {
-                Circle()
-                    .fill(palette.primary.opacity(vivid ? 0.62 : 0.42))
-                    .frame(width: w * 0.95, height: w * 0.95)
+                glowOrb(color: palette.primary, peakOpacity: vivid ? 0.58 : 0.38, diameter: w * 1.45)
                     .offset(x: moving ? (phase ? -w * 0.22 : -w * 0.08) : -w * 0.16,
                             y: moving ? (phase ? -h * 0.22 : -h * 0.14) : -h * 0.18)
-                    .blur(radius: 75)
 
-                Circle()
-                    .fill(palette.secondary.opacity(vivid ? 0.55 : 0.36))
-                    .frame(width: w * 0.90, height: w * 0.90)
+                glowOrb(color: palette.secondary, peakOpacity: vivid ? 0.52 : 0.34, diameter: w * 1.40)
                     .offset(x: moving ? (phase ? w * 0.24 : w * 0.10) : w * 0.18,
                             y: moving ? (phase ? h * 0.10 : -h * 0.02) : h * 0.05)
-                    .blur(radius: 85)
 
-                Circle()
-                    .fill(palette.accent.opacity(vivid ? 0.30 : 0.16))
-                    .frame(width: w * 0.72, height: w * 0.72)
+                glowOrb(color: palette.accent, peakOpacity: vivid ? 0.28 : 0.15, diameter: w * 1.25)
                     .offset(x: moving ? (phase ? -w * 0.05 : w * 0.14) : 0,
                             y: moving ? (phase ? h * 0.32 : h * 0.22) : h * 0.28)
-                    .blur(radius: 90)
             }
             .frame(width: w, height: h)
         }

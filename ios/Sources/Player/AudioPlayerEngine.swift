@@ -828,7 +828,7 @@ final class AudioPlayerEngine {
         observedOwner = owner
         let interval = CMTime(seconds: 0.05, preferredTimescale: CMTimeScale(NSEC_PER_SEC))
         timeObserver = owner.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self] _ in
-            Task { @MainActor in
+            MainActor.assumeIsolated {
                 guard let self, self.observedOwner === owner else { return }
                 let posSec = CMTimeGetSeconds(owner.currentTime())
                 let posMs = (posSec.isFinite && posSec >= 0) ? Int64(posSec * 1000.0) : 0

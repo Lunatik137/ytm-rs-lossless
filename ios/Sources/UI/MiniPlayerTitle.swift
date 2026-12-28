@@ -20,7 +20,7 @@ struct MiniPlayerTitle: View {
             if reduceMotion || overflow < 1 {
                 titleText.frame(maxWidth: .infinity, alignment: .leading)
             } else {
-                TimelineView(.animation(paused: manualDrag != nil || !animatesTitle)) { timeline in
+                TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: manualDrag != nil || !animatesTitle)) { timeline in
                     let automatic = titleOffset(at: suspendedAt ?? timeline.date, overflow: overflow)
                     let offset = manualDrag.map { scrubbedOffset(from: scrubOrigin ?? automatic, drag: $0, overflow: overflow) }
                         ?? automatic

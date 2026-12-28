@@ -483,6 +483,42 @@ final class CoreLogicTests: XCTestCase {
 
         let plainNct = LyricsParser.decodeNctLrc(Data("[00:05.00]Xin chào\n[00:09.00]Thế giới".utf8))
         XCTAssertEqual(LyricsParser.parseLrc(plainNct ?? "").count, 2)
+
+        // LRC pacing: long instrumental gaps insert an instrumental break and cap word sweep duration.
+        let gappedLrc = "[00:02.00]Sabe quebrar ficar por lá\n[00:22.00]Ou se eu não dissesse"
+        let gappedLines = LyricsParser.finalizeLines(LyricsParser.parseLrc(gappedLrc), songDurMs: 120_000)
+        XCTAssertEqual(gappedLines.count, 3) // line1 + instrumental + line2
+        XCTAssertTrue(gappedLines[1].instrumental)
+        XCTAssertLessThanOrEqual(gappedLines[0].endMs - gappedLines[0].startMs, 6_200)
+        XCTAssertLessThanOrEqual(gappedLines[2].endMs - gappedLines[2].startMs, 6_200)
+    }
+
+    func testOriginalRetimedSpeedEditParsingAndScaling() {
+        let slowed = LyricsSpeedEdit.parseOriginalTitle("SABE QUEBRAR (Super Slowed)")
+        XCTAssertEqual(slowed?.originalTitle, "SABE QUEBRAR")
+        XCTAssertEqual(slowed?.edit, .slowed)
+
+        let reverb = LyricsSpeedEdit.parseOriginalTitle("Apple Vines [Slowed + Reverb]")
+        XCTAssertEqual(reverb?.originalTitle, "Apple Vines")
+        XCTAssertEqual(reverb?.edit, .slowed)
+
+        let sped = LyricsSpeedEdit.parseOriginalTitle("NIGHTCORE - Blinding Lights")
+        XCTAssertEqual(sped?.originalTitle, "Blinding Lights")
+        XCTAssertEqual(sped?.edit, .spedUp)
+
+        XCTAssertNil(LyricsSpeedEdit.parseOriginalTitle("See Tình (Cucak Remix)"))
+        XCTAssertNotNil(LyricsSpeedEdit.slowed.ratio(editDurationSec: 134, originalDurationSec: 107))
+        XCTAssertNil(LyricsSpeedEdit.slowed.ratio(editDurationSec: 90, originalDurationSec: 107))
+        XCTAssertNotNil(LyricsSpeedEdit.spedUp.ratio(editDurationSec: 85, originalDurationSec: 107))
+
+        let base = [LyricLine(startMs: 10_000, endMs: 14_000, text: "Hello world",
+                              words: [LyricWord(startMs: 10_000, durMs: 2_000, text: "Hello"),
+                                      LyricWord(startMs: 12_000, durMs: 2_000, text: "world")])]
+        let scaled = LyricsSpeedEdit.scaleLines(base, ratio: 1.25)
+        XCTAssertEqual(scaled[0].startMs, 12_500)
+        XCTAssertEqual(scaled[0].endMs, 17_500)
+        XCTAssertEqual(scaled[0].words[1].startMs, 15_000)
+        XCTAssertEqual(scaled[0].words[1].durMs, 2_500)
     }
 
     func testCaptionReflowFormatting() {

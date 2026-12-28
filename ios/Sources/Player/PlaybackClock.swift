@@ -45,12 +45,13 @@ final class PlaybackClock: ObservableObject {
     }
 }
 
-/// Keeps the last rendered time while a page is offscreen.
+/// Keeps the last rendered time while a page is offscreen or the app is backgrounded.
 @MainActor
 struct PlaybackTimeView<Content: View>: View {
     let clock: PlaybackClock
     let active: Bool
     let content: (PlaybackTime) -> Content
+    @Environment(\.scenePhase) private var scenePhase
     @State private var time: PlaybackTime
 
     init(clock: PlaybackClock, active: Bool, @ViewBuilder content: @escaping (PlaybackTime) -> Content) {
@@ -61,10 +62,13 @@ struct PlaybackTimeView<Content: View>: View {
     }
 
     var body: some View {
+        let running = active && scenePhase == .active
         let snapshot = time
-        return content(active && snapshot != clock.time ? clock.time : snapshot)
-            .task(id: active) {
-                guard active else { return }
+        return content(running && snapshot != clock.time ? clock.time : snapshot)
+            .task(id: running) {
+                guard running else { return }
+                let initial = clock.time
+                if time != initial { time = initial }
                 for await _ in clock.$time.values {
                     guard !Task.isCancelled else { return }
                     let latest = clock.time
