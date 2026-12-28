@@ -28,7 +28,7 @@ struct NowPlayingView: View {
             if s.themePreset == .AMOLED && !s.kawarpMesh {
                 Color.black.ignoresSafeArea()
             } else {
-                KawarpMeshBackground(palette: activePalette, animate: s.kawarpMesh && !reduceMotion)
+                KawarpMeshBackground(palette: activePalette, animate: s.kawarpMesh && !reduceMotion, isVisible: store.nowPlayingOpen)
             }
 
             GeometryReader { bounds in
@@ -53,9 +53,6 @@ struct NowPlayingView: View {
         .preferredColorScheme(.dark)
         .onPreferenceChange(PlayerScrubberFrameKey.self) { frame in
             pageMotion.scrubberFrame = frame
-        }
-        .onPreferenceChange(PlayerArtworkFrameKey.self) { frame in
-            pageMotion.artworkFrame = frame
         }
         .onChange(of: surfaceSwipeActive) { active in
             if !active {
@@ -95,7 +92,7 @@ struct NowPlayingView: View {
                 if reduceMotion {
                     ZStack {
                         ForEach(tabs.indices, id: \.self) { index in
-                            playerPage(tabs[index], track: track, palette: palette, width: bounds.size.width)
+                            playerPage(tabs[index], track: track, palette: palette)
                                 .frame(width: bounds.size.width, height: bounds.size.height)
                                 .opacity(index == selected ? 1 : 0)
                                 .allowsHitTesting(index == selected)
@@ -105,7 +102,7 @@ struct NowPlayingView: View {
                 } else {
                     HStack(spacing: 0) {
                         ForEach(tabs.indices, id: \.self) { index in
-                            playerPage(tabs[index], track: track, palette: palette, width: bounds.size.width)
+                            playerPage(tabs[index], track: track, palette: palette)
                                 .frame(width: bounds.size.width, height: bounds.size.height)
                                 .allowsHitTesting(index == selected)
                                 .accessibilityHidden(index != selected)
@@ -120,9 +117,9 @@ struct NowPlayingView: View {
     }
 
     @ViewBuilder
-    private func playerPage(_ tab: NowPlayingInnerTab, track: TrackItem?, palette: ArtworkPalette, width: CGFloat) -> some View {
+    private func playerPage(_ tab: NowPlayingInnerTab, track: TrackItem?, palette: ArtworkPalette) -> some View {
         switch tab {
-        case .PLAYER: playerBody(track: track, palette: palette, width: width)
+        case .PLAYER: playerBody(track: track, palette: palette)
         case .UP_NEXT:
             if store.mixedPlaylist != nil { MixedQueueView(store: store, accent: palette.accent) }
             else { upNextBody(accent: palette.accent) }
@@ -142,18 +139,18 @@ struct NowPlayingView: View {
     }
 
     private func excludesPageSwipe(_ point: CGPoint) -> Bool {
-        innerTab == .PLAYER && (pageMotion.scrubberFrame.contains(point) || pageMotion.artworkFrame.contains(point))
+        innerTab == .PLAYER && pageMotion.scrubberFrame.contains(point)
     }
 
     private func updatePageSwipe(_ translation: CGFloat, width: CGFloat) {
-        guard surfaceSwipeMode != .dismiss, !reduceMotion else { return }
+        guard surfaceSwipeMode != .dismiss, queueLift == nil, !reduceMotion else { return }
         let atEnd = (innerTab == .PLAYER && translation > 0) || (innerTab == .LYRICS && translation < 0)
         pageMotion.track(NowPlayingPageSwipe.offset(translation, width: width, atBoundary: atEnd))
     }
 
     private func finishPageSwipe(_ translation: CGFloat, projected: CGFloat, width: CGFloat) {
         let pages = NowPlayingInnerTab.allCases
-        guard surfaceSwipeMode != .dismiss, let current = pages.firstIndex(of: innerTab) else {
+        guard surfaceSwipeMode != .dismiss, queueLift == nil, let current = pages.firstIndex(of: innerTab) else {
             settlePageSwipe()
             return
         }
@@ -173,31 +170,27 @@ struct NowPlayingView: View {
         }
     }
 
-    private func surfaceSwipe(artworkPageWidth: CGFloat? = nil, alwaysAllowDismiss: Bool = false) -> some Gesture {
-        let fromArtwork = artworkPageWidth != nil
-        return DragGesture(minimumDistance: 6, coordinateSpace: .named("playerPresentation"))
+    private func surfaceSwipe(alwaysAllowDismiss: Bool = false) -> some Gesture {
+        return DragGesture(minimumDistance: 12, coordinateSpace: .global)
             .updating($surfaceSwipeActive) { _, active, _ in active = true }
             .onChanged { swipe in
                 if surfaceSwipeMode == nil {
-                    if !fromArtwork && !alwaysAllowDismiss && pageMotion.scrubberFrame.contains(swipe.startLocation) { return }
+                    if abs(pageMotion.dragOffset) > 1 { return }
+                    if !alwaysAllowDismiss && pageMotion.scrubberFrame.contains(swipe.startLocation) { return }
                     let drag = swipe.translation
                     surfaceSwipeMode = PlayerSurfaceSwipe(
-                        translation: drag, allowsPaging: fromArtwork, allowsDismissal: alwaysAllowDismiss || playerScrollAtTop
+                        translation: drag, allowsPaging: false, allowsDismissal: alwaysAllowDismiss || playerScrollAtTop
                     )
                 }
                 let drag = swipe.translation
-                if surfaceSwipeMode == .page, let artworkPageWidth {
-                    updatePageSwipe(drag.width, width: artworkPageWidth)
-                } else if surfaceSwipeMode == .dismiss {
+                if surfaceSwipeMode == .dismiss {
                     onDismissDrag(max(drag.height, 0))
                 }
             }
             .onEnded { swipe in
                 defer { surfaceSwipeMode = nil }
                 let drag = swipe.translation
-                if surfaceSwipeMode == .page, let artworkPageWidth {
-                    finishPageSwipe(drag.width, projected: swipe.predictedEndTranslation.width, width: artworkPageWidth)
-                } else if surfaceSwipeMode == .dismiss {
+                if surfaceSwipeMode == .dismiss {
                     if PlayerSurfaceSwipe.shouldDismiss(distance: drag.height, projected: swipe.predictedEndTranslation.height) {
                         store.nowPlayingOpen = false
                     } else {
@@ -278,7 +271,7 @@ struct NowPlayingView: View {
     }
 
     @ViewBuilder
-    private func playerBody(track: TrackItem?, palette: ArtworkPalette, width: CGFloat) -> some View {
+    private func playerBody(track: TrackItem?, palette: ArtworkPalette) -> some View {
         let accent = palette.accent
         let mixP = store.isMixing ? store.mixProgress.map { min(max($0, 0), 1) } : nil
         ScrollView(showsIndicators: false) {
@@ -295,14 +288,6 @@ struct NowPlayingView: View {
                 }
                 .frame(maxWidth: 330)
                 .aspectRatio(1, contentMode: .fit)
-                .background {
-                    GeometryReader { geometry in
-                        Color.clear.preference(key: PlayerArtworkFrameKey.self, value: geometry.frame(in: .global))
-                    }
-                    .allowsHitTesting(false)
-                }
-                .contentShape(Rectangle())
-                .simultaneousGesture(surfaceSwipe(artworkPageWidth: width))
                 .shadow(color: .black.opacity(0.55), radius: 24, y: 12)
                 .padding(.top, 14)
                 .padding(.horizontal, 28)
@@ -345,7 +330,7 @@ struct NowPlayingView: View {
                 .background {
                     GeometryReader { geometry in
                         Color.clear.preference(key: PlayerScrubberFrameKey.self,
-                                               value: geometry.frame(in: .named("playerPresentation")).insetBy(dx: -24, dy: -24))
+                                               value: geometry.frame(in: .global).insetBy(dx: -16, dy: -20))
                     }
                 }
 
@@ -798,14 +783,6 @@ struct QueueLift {
         if source < index && index <= destination { return -stride }
         if destination <= index && index < source { return stride }
         return 0
-    }
-}
-
-private struct PlayerArtworkFrameKey: PreferenceKey {
-    static let defaultValue = CGRect.null
-
-    static func reduce(value: inout CGRect, nextValue: () -> CGRect) {
-        value = value.union(nextValue())
     }
 }
 

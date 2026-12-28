@@ -53,8 +53,16 @@ final class LyricsEngine {
             .compactMap { $0 }
             .filter { !$0.lines.isEmpty || !($0.plain ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
 
-        let hasSynced = candidates.contains { $0.lines.contains(where: { !$0.instrumental && $0.startMs > 0 }) }
+        let hasSynced = candidates.contains { $0.lines.contains(where: { !$0.instrumental && $0.startMs > 0 }) && !isSeverelyTruncated($0, songDurMs: songDurMs) }
         if !hasSynced {
+            if let retimed = await withTimeout(6.0, op: {
+                await self.fetchOriginalRetimed(track: track, cleanTitle: cleanTitle, cleanArtist: cleanArtist)
+            }), !retimed.lines.isEmpty {
+                candidates.append(retimed)
+            }
+        }
+        let hasSyncedAfterRetimed = candidates.contains { $0.lines.contains(where: { !$0.instrumental && $0.startMs > 0 }) && !isSeverelyTruncated($0, songDurMs: songDurMs) }
+        if !hasSyncedAfterRetimed {
             if let fallbackYtm = await withTimeout(6.0, op: {
                 await self.fetchYouTubeMusicBySearch(track: track, cleanTitle: cleanTitle, cleanArtist: cleanArtist)
             }), !fallbackYtm.lines.isEmpty || !(fallbackYtm.plain ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -62,11 +70,19 @@ final class LyricsEngine {
             }
         }
 
-        guard var best = candidates.max(by: { scoreResponse($0) < scoreResponse($1) }) else {
+        guard var best = candidates.max(by: { scoreResponse($0, songDurMs: songDurMs) < scoreResponse($1, songDurMs: songDurMs) }) else {
             if let transcribed = await transcribeMissingTrackLyrics(track: track, songDurMs: songDurMs) {
                 return transcribed
             }
             return LyricsResponse()
+        }
+        if isSeverelyTruncated(best, songDurMs: songDurMs),
+           let transcribed = await transcribeMissingTrackLyrics(track: track, songDurMs: songDurMs) {
+            let bestCount = best.lines.filter { !$0.instrumental }.count
+            let newCount = transcribed.lines.filter { !$0.instrumental }.count
+            if newCount > bestCount {
+                return transcribed
+            }
         }
         if best.source == "YouTube Captions", !best.lines.isEmpty {
             let cacheKey = track.youtubeVideoID.map { "yt:\($0)" } ?? track.id
@@ -225,11 +241,12 @@ final class LyricsEngine {
         return nil
     }
 
-    private func scoreResponse(_ resp: LyricsResponse) -> Int {
+    private func scoreResponse(_ resp: LyricsResponse, songDurMs: Int64 = 0) -> Int {
+        let vocalLines = resp.lines.filter { !$0.instrumental }
         let tier: Int
-        if resp.isWordSynced && resp.lines.contains(where: { !$0.instrumental }) {
+        if resp.isWordSynced && !vocalLines.isEmpty {
             tier = 300
-        } else if resp.lines.contains(where: { !$0.instrumental && $0.startMs > 0 }) {
+        } else if vocalLines.contains(where: { $0.startMs > 0 }) {
             if resp.source == "YouTube Captions Manual" { tier = 250 }
             else if resp.source == "YouTube Captions" { tier = 180 }
             else { tier = 200 }
@@ -243,8 +260,20 @@ final class LyricsEngine {
         else if resp.source?.hasPrefix("NetEase") == true { bias = 20 }
         else if resp.source == "YouTube Music" { bias = 40 }
         else if resp.source?.hasPrefix("YouTube Captions") == true { bias = 15 }
+        else if resp.source == "Original · Retimed" { bias = 8 }
         else { bias = 10 }
-        return tier + bias
+
+        let penalty = isSeverelyTruncated(resp, songDurMs: songDurMs) ? 50 : 0
+        return tier + bias - penalty
+    }
+
+    private func isSeverelyTruncated(_ resp: LyricsResponse, songDurMs: Int64) -> Bool {
+        guard songDurMs >= 75_000 else { return false }
+        let vocalLines = resp.lines.filter { !$0.instrumental }
+        guard !vocalLines.isEmpty,
+              let lastStart = vocalLines.last?.startMs else { return false }
+        let coverage = Double(lastStart) / Double(songDurMs)
+        return (vocalLines.count < 16 && coverage < 0.55) || coverage < 0.48
     }
 
     private func fetchNct(track: TrackItem, cleanTitle: String, cleanArtist: String) async -> LyricsResponse? {
@@ -449,7 +478,11 @@ final class LyricsEngine {
             }
         }
         if !lrcRaw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            let lines = LyricsParser.finalizeLines(LyricsParser.parseLrc(lrcRaw), songDurMs: songDurMs)
+            let parsed = LyricsParser.parseLrc(lrcRaw).filter { line in
+                let t = line.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                return !t.contains("纯音乐") && !t.contains("请欣赏")
+            }
+            let lines = LyricsParser.finalizeLines(parsed, songDurMs: songDurMs)
             if lines.contains(where: { !$0.instrumental }) {
                 let plain = lines.filter { !$0.instrumental }.map { $0.text }.joined(separator: "\n")
                 return LyricsResponse(lines: lines, plain: plain, source: "NetEase", isWordSynced: false)
@@ -526,6 +559,64 @@ final class LyricsEngine {
             }
         }
         return fallbackPlain
+    }
+
+    private func fetchOriginalRetimed(track: TrackItem, cleanTitle: String, cleanArtist: String) async -> LyricsResponse? {
+        let editDurSec = Double(track.effectiveDurationSec)
+        guard editDurSec >= 30, !cleanArtist.isEmpty,
+              let parsed = LyricsSpeedEdit.parseOriginalTitle(cleanTitle) else { return nil }
+        let origTitle = parsed.originalTitle
+        let edit = parsed.edit
+        let query = [origTitle, cleanArtist].filter { !$0.isEmpty }.joined(separator: " ")
+        guard !query.isEmpty,
+              let arr = await requestJsonArray("https://lrclib.net/api/search?q=\(enc(query))") else {
+            return nil
+        }
+
+        let wantTitle = LosslessMatching.norm(origTitle)
+        let wantArtist = LosslessMatching.norm(cleanArtist)
+        var candidates: [(durSec: Double, lines: [LyricLine], plain: String)] = []
+
+        for raw in arr {
+            guard let item = JsonSafe.dict(raw) else { continue }
+            if (item["instrumental"] as? Bool) == true { continue }
+            guard let synced = JsonSafe.string(item["syncedLyrics"]),
+                  !synced.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { continue }
+            let candTitle = LosslessMatching.norm(JsonSafe.string(item["trackName"]) ?? "")
+            let candArtist = LosslessMatching.norm(JsonSafe.string(item["artistName"]) ?? "")
+            guard candTitle == wantTitle,
+                  candArtist == wantArtist || candArtist.contains(wantArtist) || wantArtist.contains(candArtist) else {
+                continue
+            }
+            guard let origDurSec = JsonSafe.double(item["duration"]), origDurSec >= 30,
+                  edit.ratio(editDurationSec: editDurSec, originalDurationSec: origDurSec) != nil else {
+                continue
+            }
+            let origDurMs = Int64((origDurSec * 1000.0).rounded())
+            let finalized = LyricsParser.finalizeLines(LyricsParser.parseLrc(synced), songDurMs: origDurMs)
+            guard finalized.contains(where: { !$0.instrumental }) else { continue }
+            let plain = finalized.filter { !$0.instrumental }.map(\.text).joined(separator: "\n")
+            let resp = LyricsResponse(lines: finalized, plain: plain, source: "Original · Retimed", isWordSynced: false)
+            guard !isSeverelyTruncated(resp, songDurMs: origDurMs) else { continue }
+            candidates.append((origDurSec, finalized, plain))
+        }
+        guard !candidates.isEmpty else { return nil }
+
+        // Consensus duration cluster (matching Desktop's from_lrclib_original):
+        // pick the duration with the most uploads within ±1s.
+        let near: (Double, Double) -> Bool = { abs($0 - $1) <= 1.0 }
+        let bestCenter = candidates.reversed().max { a, b in
+            let countA = candidates.filter { near($0.durSec, a.durSec) }.count
+            let countB = candidates.filter { near($0.durSec, b.durSec) }.count
+            return countA < countB
+        }?.durSec ?? candidates[0].durSec
+
+        guard let chosen = candidates.first(where: { near($0.durSec, bestCenter) }),
+              let ratio = edit.ratio(editDurationSec: editDurSec, originalDurationSec: chosen.durSec) else {
+            return nil
+        }
+        let scaled = LyricsSpeedEdit.scaleLines(chosen.lines, ratio: ratio)
+        return LyricsResponse(lines: scaled, plain: chosen.plain, source: "Original · Retimed", isWordSynced: false)
     }
 
     private func parseLrclibObject(_ obj: [String: Any], songDurMs: Int64) -> LyricsResponse {
@@ -620,14 +711,20 @@ final class LyricsEngine {
 
     private func isSpecialVersionTitle(_ title: String) -> Bool {
         let padded = " " + LosslessMatching.norm(title) + " "
-        let markers = ["remix", "speed up", "sped up", "slowed", "nightcore", "live",
-                       "acoustic", "lofi", "lo fi", "cover", "mashup", "8d", "instrumental", "karaoke"]
+        let markers = ["remix", "bootleg", "speed up", "sped up", "super sped up", "ultra sped up",
+                       "slowed", "super slowed", "ultra slowed", "mega slowed", "extra slowed", "extreme slowed",
+                       "reverb", "bass boosted", "nightcore", "live", "acoustic", "lofi", "lo fi",
+                       "cover", "mashup", "8d", "instrumental", "karaoke", "edm", "vinahouse",
+                       "parody", "nhac che", "nonstop"]
         return markers.contains { padded.contains(" " + $0 + " ") }
     }
 
     private func hasLyricsVersionConflict(_ lhs: String, _ rhs: String) -> Bool {
-        let markers = ["remix", "speed up", "sped up", "slowed", "nightcore", "live",
-                       "acoustic", "lofi", "lo fi", "cover", "mashup", "8d", "instrumental", "karaoke"]
+        let markers = ["remix", "bootleg", "speed up", "sped up", "super sped up", "ultra sped up",
+                       "slowed", "super slowed", "ultra slowed", "mega slowed", "extra slowed", "extreme slowed",
+                       "reverb", "bass boosted", "nightcore", "live", "acoustic", "lofi", "lo fi",
+                       "cover", "mashup", "8d", "instrumental", "karaoke", "edm", "vinahouse",
+                       "parody", "nhac che", "nonstop"]
         let a = " " + LosslessMatching.norm(lhs) + " "
         let b = " " + LosslessMatching.norm(rhs) + " "
         for marker in markers {
@@ -659,6 +756,95 @@ final class LyricsEngine {
         var allowed = CharacterSet.urlQueryAllowed
         allowed.remove(charactersIn: "&+=#?")
         return s.addingPercentEncoding(withAllowedCharacters: allowed) ?? s
+    }
+}
+
+enum LyricsSpeedEdit: Equatable {
+    case slowed
+    case spedUp
+
+    static func fromMarker(_ raw: String) -> LyricsSpeedEdit? {
+        var marker = raw
+            .replacingOccurrences(of: "-", with: " ")
+            .replacingOccurrences(of: "_", with: " ")
+            .folding(options: [.diacriticInsensitive, .caseInsensitive, .widthInsensitive], locale: .current)
+            .split(whereSeparator: \.isWhitespace)
+            .joined(separator: " ")
+        for sep in [" + ", "+", " & ", " and "] {
+            if let range = marker.range(of: sep) {
+                let tail = marker[range.upperBound...].trimmingCharacters(in: .whitespaces)
+                if tail == "reverb" || tail == "bass boosted" {
+                    marker = String(marker[..<range.lowerBound]).trimmingCharacters(in: .whitespaces)
+                    break
+                }
+            }
+        }
+        switch marker {
+        case "slowed down", "slowed", "super slowed", "ultra slowed", "mega slowed", "extra slowed", "extreme slowed", "daycore":
+            return .slowed
+        case "sped up", "speed up", "super sped up", "ultra sped up", "nightcore":
+            return .spedUp
+        default:
+            return nil
+        }
+    }
+
+    func ratio(editDurationSec: Double, originalDurationSec: Double) -> Double? {
+        guard editDurationSec > 0, originalDurationSec > 0 else { return nil }
+        let r = editDurationSec / originalDurationSec
+        let range: ClosedRange<Double> = self == .slowed ? 1.02...2.2 : 0.45...0.98
+        return range.contains(r) ? r : nil
+    }
+
+    static func parseOriginalTitle(_ title: String) -> (originalTitle: String, edit: LyricsSpeedEdit)? {
+        let brackets: [(Character, Character)] = [
+            ("(", ")"), ("[", "]"), ("{", "}"), ("<", ">"),
+            ("（", "）"), ("［", "］"), ("｛", "｝"), ("＜", "＞"),
+            ("【", "】"), ("「", "」"), ("『", "』"), ("〈", "〉"), ("《", "》"), ("〔", "〕"), ("⟨", "⟩")
+        ]
+        var idx = title.startIndex
+        while idx < title.endIndex {
+            let ch = title[idx]
+            if let (_, close) = brackets.first(where: { $0.0 == ch }) {
+                let innerStart = title.index(after: idx)
+                if let closeIdx = title[innerStart...].firstIndex(of: close) {
+                    let marker = String(title[innerStart..<closeIdx])
+                    if let edit = fromMarker(marker) {
+                        let before = title[..<idx].trimmingCharacters(in: .whitespacesAndNewlines)
+                        let after = title[title.index(after: closeIdx)...].trimmingCharacters(in: .whitespacesAndNewlines)
+                        let original = [before, after].filter { !$0.isEmpty }.joined(separator: " ")
+                        if !original.isEmpty { return (original, edit) }
+                    }
+                }
+            }
+            idx = title.index(after: idx)
+        }
+        for dash in [" - ", " – ", " — ", "-", "–", "—"] {
+            if let range = title.range(of: dash) {
+                let lead = title[..<range.lowerBound].trimmingCharacters(in: .whitespacesAndNewlines)
+                let tail = title[range.upperBound...].trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !lead.isEmpty, !tail.isEmpty else { continue }
+                if let edit = fromMarker(lead) { return (tail, edit) }
+                if let edit = fromMarker(tail) { return (lead, edit) }
+            }
+        }
+        return nil
+    }
+
+    static func scaleLines(_ lines: [LyricLine], ratio: Double) -> [LyricLine] {
+        func scale(_ ms: Int64) -> Int64 { Int64((Double(ms) * ratio).rounded()) }
+        return lines.map { line in
+            var copy = line
+            copy.startMs = max(0, scale(line.startMs))
+            copy.endMs = max(copy.startMs + 1, scale(line.endMs))
+            copy.words = line.words.map { w in
+                var wc = w
+                wc.startMs = max(0, scale(w.startMs))
+                wc.durMs = max(1, scale(w.durMs))
+                return wc
+            }
+            return copy
+        }
     }
 }
 
@@ -856,20 +1042,38 @@ enum LyricsParser {
         guard !rawLines.isEmpty else { return [] }
         let withTiming: [LyricLine] = rawLines.enumerated().map { idx, line in
             let nextStart = (idx + 1 < rawLines.count) ? rawLines[idx + 1].startMs : nil
+            let wordCount = max(1, line.text.split(whereSeparator: \.isWhitespace).count)
+            let charCount = max(1, line.text.count)
+            let estimatedVocalMs = min(max(Int64(wordCount) * 380 + Int64(charCount) * 45, 1_400), 6_200)
+            let hasExplicitEnd = line.endMs > line.startMs
             let effectiveEnd: Int64
-            if line.endMs > line.startMs {
+            let wordSweepEnd: Int64
+            if hasExplicitEnd {
                 effectiveEnd = line.endMs
+                wordSweepEnd = line.endMs
             } else if let ns = nextStart, ns > line.startMs {
-                effectiveEnd = ns
+                let gap = ns - line.startMs
+                if gap > estimatedVocalMs + 5_000 {
+                    // Long instrumental break before the next LRC line: end vocal sweep naturally
+                    // so words don't crawl across 15-30s of music and instrumental dots appear.
+                    effectiveEnd = line.startMs + estimatedVocalMs
+                    wordSweepEnd = effectiveEnd
+                } else {
+                    effectiveEnd = ns
+                    let pacedSpan = min(estimatedVocalMs, max(Int64((Double(gap) * 0.86).rounded()), min(gap, 800)))
+                    wordSweepEnd = min(ns, line.startMs + pacedSpan)
+                }
             } else if songDurMs > line.startMs {
-                effectiveEnd = songDurMs
+                effectiveEnd = min(songDurMs, line.startMs + estimatedVocalMs)
+                wordSweepEnd = effectiveEnd
             } else {
-                effectiveEnd = line.startMs + 3600
+                effectiveEnd = line.startMs + estimatedVocalMs
+                wordSweepEnd = effectiveEnd
             }
             var copy = line
             copy.endMs = effectiveEnd
             if copy.words.isEmpty {
-                copy.words = synthesizeWords(text: line.text, startMs: line.startMs, endMs: effectiveEnd)
+                copy.words = synthesizeWords(text: line.text, startMs: line.startMs, endMs: wordSweepEnd)
             }
             return copy
         }

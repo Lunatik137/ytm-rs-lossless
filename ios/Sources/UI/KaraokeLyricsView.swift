@@ -81,6 +81,7 @@ struct KaraokeLyricsView: View {
     var compact = false
     var followsPlayback = true
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.scenePhase) private var scenePhase
     @State private var userScrolledAway: Bool = false
     @State private var adjustingOffset = false
 
@@ -163,10 +164,14 @@ struct KaraokeLyricsView: View {
                         }
                         .modifier(ManualLyricsScroll(enabled: followsPlayback, scrolledAway: $userScrolledAway))
                         .onChange(of: activeIdx) { newIdx in
-                            guard followsPlayback, !userScrolledAway, !adjustingOffset, newIdx >= 0 || compact else { return }
+                            guard scenePhase == .active, followsPlayback, !userScrolledAway, !adjustingOffset, newIdx >= 0 || compact else { return }
                             withAnimation(reduceMotion ? nil : .spring(response: 0.52, dampingFraction: 0.88)) {
                                 proxy.scrollTo(max(newIdx, 0), anchor: scrollAnchor)
                             }
+                        }
+                        .onChange(of: scenePhase) { phase in
+                            guard phase == .active, followsPlayback, !userScrolledAway, !adjustingOffset, activeIdx >= 0 else { return }
+                            proxy.scrollTo(activeIdx, anchor: scrollAnchor)
                         }
                         .onChange(of: adjustingOffset) { adjusting in
                             guard !adjusting, followsPlayback, !userScrolledAway, activeIdx >= 0 else { return }
@@ -360,8 +365,11 @@ struct KaraokeLyricsView: View {
                     InactiveKaraokeWordsView(
                         line: line,
                         mainAlpha: focusIdx > idx ? 0.52 : 0.65,
-                        settings: settings
+                        textScale: settings.lyricsTextScale,
+                        bold: settings.lyricsBold,
+                        centered: settings.lyricsCentered
                     )
+                    .equatable()
                 }
 
                 if settings.lyricsRomanized {
@@ -655,25 +663,46 @@ private struct ActiveKaraokeWordsView: View {
     }
 }
 
-private struct InactiveKaraokeWordsView: View {
+private struct InactiveKaraokeWordsView: View, Equatable {
     let line: LyricLine
     let mainAlpha: Double
-    let settings: AppSettings
+    let textScale: Float
+    let bold: Bool
+    let centered: Bool
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.line.id == rhs.line.id &&
+        lhs.line.text == rhs.line.text &&
+        lhs.mainAlpha == rhs.mainAlpha &&
+        lhs.textScale == rhs.textScale &&
+        lhs.bold == rhs.bold &&
+        lhs.centered == rhs.centered
+    }
 
     var body: some View {
-        let displayWords = buildInlineDisplayWords(line)
+        let mainSize = 21.0 * CGFloat(textScale)
+        let mainWeight: Font.Weight = bold ? .bold : .semibold
+        let hasBg = line.words.contains { $0.isBg }
 
-        WordFlowLayout(horizontalSpacing: 0, verticalSpacing: 2, centered: settings.lyricsCentered) {
-            ForEach(Array(displayWords.enumerated()), id: \.offset) { _, entry in
-                let isBg = entry.word.isBg
-                let baseFontSize = (isBg ? 17.5 : 21.0) * CGFloat(settings.lyricsTextScale)
-                let weight: Font.Weight = isBg ? .medium : (settings.lyricsBold ? .bold : .semibold)
-                let opacity = isBg ? mainAlpha * 0.72 : mainAlpha
-                Text(entry.shown)
-                    .font(.system(size: baseFontSize, weight: weight))
-                    .foregroundColor(.white.opacity(opacity))
+        Group {
+            if !hasBg {
+                Text(line.text)
+                    .font(.system(size: mainSize, weight: mainWeight))
+                    .foregroundColor(.white.opacity(mainAlpha))
+            } else {
+                let displayWords = buildInlineDisplayWords(line)
+                let bgSize = 17.5 * CGFloat(textScale)
+                displayWords.reduce(Text("")) { acc, entry in
+                    let isBg = entry.word.isBg
+                    let piece = Text(entry.shown)
+                        .font(.system(size: isBg ? bgSize : mainSize, weight: isBg ? .medium : mainWeight))
+                        .foregroundColor(.white.opacity(isBg ? mainAlpha * 0.72 : mainAlpha))
+                    return acc + piece
+                }
             }
         }
+        .multilineTextAlignment(centered ? .center : .leading)
+        .frame(maxWidth: .infinity, alignment: centered ? .center : .leading)
     }
 }
 
