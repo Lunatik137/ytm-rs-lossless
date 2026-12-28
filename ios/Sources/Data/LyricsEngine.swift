@@ -96,22 +96,23 @@ final class LyricsEngine {
 
     func upgradeAsrLyricsFromAudio(track: TrackItem, fallbackAsrLines: [LyricLine] = []) async -> LyricsResponse? {
         let songDurMs = Int64(track.effectiveDurationSec) * 1000
-        if let audioTranscribed = await transcribeMissingTrackLyrics(track: track, songDurMs: songDurMs) {
-            return audioTranscribed
+        // When YouTube ASR captions already exist, polish them directly via Gemini (2-3s, keeps fine line-level
+        // timestamps and avoids Whisper singing/outro hallucinations on heavy instrumentals).
+        if !fallbackAsrLines.isEmpty {
+            let cacheKey = track.youtubeVideoID.map { "yt:\($0)" } ?? track.id
+            if let polished = await LyricsCloudClient.shared.polishYouTubeAsrLyrics(
+                key: cacheKey,
+                title: track.title,
+                artist: track.artist,
+                lines: fallbackAsrLines,
+                songDurMs: songDurMs
+            ), !polished.isEmpty {
+                let plain = polished.filter { !$0.instrumental }.map(\.text).joined(separator: "\n")
+                return LyricsResponse(lines: polished, plain: plain, source: "Cloud Lyrics", isWordSynced: polished.contains { !$0.words.isEmpty })
+            }
         }
-        // Fallback: if audio download/transcribe fails (e.g. HLS or throttled stream),
-        // still polish the YouTube ASR captions via Gemini 3.5 Flash-Lite (US Durable Object) -> KV forever.
-        guard !fallbackAsrLines.isEmpty else { return nil }
-        let cacheKey = track.youtubeVideoID.map { "yt:\($0)" } ?? track.id
-        guard let polished = await LyricsCloudClient.shared.polishYouTubeAsrLyrics(
-            key: cacheKey,
-            title: track.title,
-            artist: track.artist,
-            lines: fallbackAsrLines,
-            songDurMs: songDurMs
-        ), !polished.isEmpty else { return nil }
-        let plain = polished.filter { !$0.instrumental }.map(\.text).joined(separator: "\n")
-        return LyricsResponse(lines: polished, plain: plain, source: "Cloud Lyrics", isWordSynced: polished.contains { !$0.words.isEmpty })
+        // Only fall back to full-audio Whisper transcription when no usable captions exist.
+        return await transcribeMissingTrackLyrics(track: track, songDurMs: songDurMs)
     }
 
     private func transcribeMissingTrackLyrics(track: TrackItem, songDurMs: Int64) async -> LyricsResponse? {
@@ -136,20 +137,17 @@ final class LyricsEngine {
             }?.youtubeVideoID
         }
         guard let videoID = resolvedVideoID else { return nil }
-        guard let stream = try? await ytm.resolveAudioStream(videoId: videoID, fallbackMs: songDurMs),
-              !stream.isHls,
-              let audioURL = URL(string: stream.url),
-              audioURL.scheme == "https" else { return nil }
+        guard let direct = await ytm.resolveDirectAudioForTranscription(videoId: videoID) else { return nil }
 
-        var req = URLRequest(url: audioURL, timeoutInterval: 35)
-        for (k, v) in stream.httpHeaders {
+        var req = URLRequest(url: direct.url, timeoutInterval: 35)
+        for (k, v) in direct.headers {
             req.setValue(v, forHTTPHeaderField: k)
         }
         guard let (audioData, resp) = try? await http.data(for: req),
               let httpResp = resp as? HTTPURLResponse, (200...299).contains(httpResp.statusCode),
               !audioData.isEmpty, audioData.count <= 15_500_000 else { return nil }
 
-        let mime = (httpResp.mimeType ?? "audio/mp4").lowercased()
+        let mime = (httpResp.mimeType ?? direct.mimeType).lowercased()
         let isWebm = mime.contains("webm")
         let filename = isWebm ? "track.webm" : "track.m4a"
         let uploadMime = isWebm ? "audio/webm" : "audio/mp4"

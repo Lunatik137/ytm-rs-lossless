@@ -523,7 +523,7 @@ struct SpotifyPodcastShowTile: View {
 }
 
 struct SpotifyPodcastEpisodeCard: View {
-    let store: PlayerStore
+    @ObservedObject var store: PlayerStore
     @ObservedObject var podcasts: SpotifyPodcastStore
     let episode: SpotifyPodcastEpisode
     let onPreview: () -> Void
@@ -578,6 +578,15 @@ struct SpotifyPodcastEpisodeCard: View {
                 if inShow {
                     SpotifyEpisodeOptions(store: store, episode: episode, onShow: onShow, onDetails: onDetails)
                 }
+                CircularDownloadButton(
+                    isDownloaded: store.isPodcastDownloaded(episode.id),
+                    progress: store.podcastDownloadProgress[episode.id],
+                    accent: AppColors.spotifyGreen,
+                    size: 36
+                ) {
+                    store.downloadPodcast(episode)
+                }
+                .accessibilityLabel(store.isPodcastDownloaded(episode.id) ? "Đã tải xuống" : "Tải tập podcast")
                 Button { store.playlistEditorTarget = .episode(episode) } label: {
                     Image(systemName: saved ? "checkmark.circle.fill" : "plus.circle")
                         .font(.title3)
