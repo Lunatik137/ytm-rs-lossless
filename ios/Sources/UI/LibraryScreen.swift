@@ -803,12 +803,101 @@ struct LibraryScreen: View {
     @ViewBuilder
     private var downloadsContent: some View {
         let tracks = matchingTracks(in: providerDownloads)
-        if tracks.isEmpty {
-            empty(term.isEmpty ? "Nhạc bạn tải xuống sẽ xuất hiện ở đây." : "Không tìm thấy bài đã tải.")
+        let podcasts = store.platform == .SPOTIFY ? matchingDownloadedPodcasts : []
+        if tracks.isEmpty && podcasts.isEmpty {
+            empty(term.isEmpty ? "Nhạc và podcast bạn tải xuống sẽ xuất hiện ở đây." : "Không tìm thấy nội dung đã tải.")
                 .libraryListRow()
         } else {
-            LibraryTrackRows(store: store, tracks: tracks, onInfo: searchTrackInfo)
-                .libraryListRow()
+            if !podcasts.isEmpty {
+                Text("Podcast đã tải (\(podcasts.count))")
+                    .font(.subheadline.weight(.bold))
+                    .foregroundStyle(AppColors.textSecondary)
+                    .padding(.top, 4)
+                    .libraryListRow()
+                ForEach(podcasts) { item in
+                    downloadedPodcastRow(item)
+                        .libraryListRow()
+                }
+            }
+            if !tracks.isEmpty {
+                if !podcasts.isEmpty {
+                    Text("Nhạc đã tải (\(tracks.count))")
+                        .font(.subheadline.weight(.bold))
+                        .foregroundStyle(AppColors.textSecondary)
+                        .padding(.top, 8)
+                        .libraryListRow()
+                }
+                LibraryTrackRows(store: store, tracks: tracks, onInfo: searchTrackInfo)
+                    .libraryListRow()
+            }
+        }
+    }
+
+    private var matchingDownloadedPodcasts: [DownloadedPodcastEpisode] {
+        store.downloadedPodcasts.filter { item in
+            matches(item.episode.title, item.episode.show?.title ?? "", item.episode.description)
+        }
+    }
+
+    private func downloadedPodcastRow(_ item: DownloadedPodcastEpisode) -> some View {
+        let ep = item.episode
+        let minutes = max(1, ep.durationMs / 60_000)
+        let durText = minutes >= 60 ? "\(minutes / 60) giờ \(minutes % 60) phút" : "\(minutes) phút"
+        let sub = [ep.show?.title, ep.durationMs > 0 ? durText : nil].compactMap { $0 }.joined(separator: " · ")
+        return HStack(spacing: 12) {
+            Button {
+                store.playDownloadedPodcast(ep)
+            } label: {
+                HStack(spacing: 12) {
+                    AsyncArtworkView(urlString: ep.artwork ?? ep.show?.artwork, cornerRadius: 8, fallbackIcon: "mic")
+                        .frame(width: 50, height: 50)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(ep.title)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .lineLimit(2)
+                        if !sub.isEmpty {
+                            Text(sub)
+                                .font(.caption)
+                                .foregroundStyle(AppColors.textSecondary)
+                                .lineLimit(1)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            CircularDownloadButton(
+                isDownloaded: true,
+                progress: nil,
+                accent: store.accentColor,
+                size: 32
+            ) {
+                store.deletePodcastDownload(ep.id)
+            }
+            .accessibilityLabel("Xóa bản tải xuống")
+        }
+        .padding(.vertical, 6)
+        .swipeActions(edge: .trailing) {
+            Button(role: .destructive) {
+                store.deletePodcastDownload(ep.id)
+            } label: {
+                Label("Xóa", systemImage: "trash")
+            }
+        }
+        .contextMenu {
+            Button {
+                store.playDownloadedPodcast(ep)
+            } label: {
+                Label("Phát offline", systemImage: "play.fill")
+            }
+            Button(role: .destructive) {
+                store.deletePodcastDownload(ep.id)
+            } label: {
+                Label("Xóa bản tải xuống", systemImage: "trash")
+            }
         }
     }
 

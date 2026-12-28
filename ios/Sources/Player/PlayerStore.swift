@@ -139,6 +139,11 @@ final class PlayerStore: ObservableObject {
     @Published var downloadProgress: [String: Float] = [:]
     @Published var cancelDownloadCandidate: TrackItem? = nil
 
+    @Published var downloadedPodcasts: [DownloadedPodcastEpisode] = []
+    @Published var podcastDownloadProgress: [String: Float] = [:]
+    @Published var cancelPodcastDownloadCandidate: SpotifyPodcastEpisode? = nil
+    private var podcastDownloadTasks: [String: Task<Void, Never>] = [:]
+
     @Published private(set) var mixedPlaylist: MixedPlaylistQueue?
     @Published var queue: [TrackItem] = []
     @Published var queueIndex: Int = 0
@@ -466,9 +471,17 @@ final class PlayerStore: ObservableObject {
         Task {
             let fetched = await lyricsEngine.fetch(track: track)
             if pendingResumeMs != nil && currentTrack?.id == track.id {
-                lyrics = fetched
-                lyricsLoading = false
-                applyTranslationIfNeeded(trackId: track.id, base: fetched, lang: settings.lyricsTranslateLang)
+                if fetched.source == "YouTube Captions",
+                   let upgraded = await lyricsEngine.upgradeAsrLyricsFromAudio(track: track, fallbackAsrLines: fetched.lines),
+                   pendingResumeMs != nil && currentTrack?.id == track.id {
+                    lyrics = upgraded
+                    lyricsLoading = false
+                    applyTranslationIfNeeded(trackId: track.id, base: upgraded, lang: settings.lyricsTranslateLang)
+                } else if pendingResumeMs != nil && currentTrack?.id == track.id {
+                    lyrics = fetched
+                    lyricsLoading = false
+                    applyTranslationIfNeeded(trackId: track.id, base: fetched, lang: settings.lyricsTranslateLang)
+                }
             }
         }
     }
@@ -1243,6 +1256,15 @@ final class PlayerStore: ObservableObject {
 
     func refreshDownloads() {
         downloadedTracks = downloadManager.listDownloaded()
+        downloadedPodcasts = downloadManager.listDownloadedPodcasts()
+    }
+
+    func isPodcastDownloaded(_ episodeId: String) -> Bool {
+        downloadedPodcasts.contains { $0.id == episodeId }
+    }
+
+    func localPodcastFile(for episodeId: String) -> URL? {
+        downloadManager.localPodcastFile(episodeId: episodeId)
     }
 
     private func loadHomeIfNeeded() {
@@ -1653,6 +1675,13 @@ final class PlayerStore: ObservableObject {
     func playPodcast(_ episode: SpotifyPodcastEpisode, playlist: [SpotifyPodcastEpisode]?) {
         mixedPlaylist = nil
         startPodcast(episode, playlist: playlist)
+    }
+
+    func playDownloadedPodcast(_ episode: SpotifyPodcastEpisode) {
+        mixedPlaylist = nil
+        podcastMinimized = false
+        spotifyPodcasts.beginPlaybackQueue(episode, playlist: nil)
+        replacePodcastEpisode(episode, audioOnly: true)
     }
 
     private func startPodcast(_ episode: SpotifyPodcastEpisode, playlist: [SpotifyPodcastEpisode]?) {
@@ -2997,6 +3026,93 @@ final class PlayerStore: ObservableObject {
     func deleteDownload(_ trackId: String) {
         downloadManager.delete(trackId: trackId)
         refreshDownloads()
+    }
+
+    // MARK: - Podcast Offline Downloads
+
+    func downloadPodcast(_ episode: SpotifyPodcastEpisode) {
+        if podcastDownloadProgress[episode.id] != nil {
+            cancelPodcastDownloadCandidate = episode
+            return
+        }
+        if downloadManager.localPodcastFile(episodeId: episode.id) != nil { return }
+        podcastDownloadProgress[episode.id] = -1
+        error = nil
+
+        let task = Task {
+            do {
+                let resolved = try await resolveDownloadablePodcastAudio(episode)
+                _ = try await downloadManager.downloadPodcast(
+                    episode: episode,
+                    remoteURL: resolved.url,
+                    headers: resolved.headers
+                ) { [weak self] frac in
+                    Task { @MainActor in
+                        guard let self, self.podcastDownloadProgress[episode.id] != nil else { return }
+                        self.podcastDownloadProgress[episode.id] = frac
+                    }
+                }
+                podcastDownloadTasks.removeValue(forKey: episode.id)
+                refreshDownloads()
+                podcastDownloadProgress.removeValue(forKey: episode.id)
+                showTransientStatus("Đã tải xong podcast: \(episode.title)")
+            } catch is CancellationError {
+                podcastDownloadTasks.removeValue(forKey: episode.id)
+                podcastDownloadProgress.removeValue(forKey: episode.id)
+            } catch {
+                podcastDownloadTasks.removeValue(forKey: episode.id)
+                podcastDownloadProgress.removeValue(forKey: episode.id)
+                showTransientStatus("Không tải được tập này: \(error.localizedDescription)")
+            }
+        }
+        podcastDownloadTasks[episode.id] = task
+    }
+
+    func dismissCancelPodcastDownload() {
+        cancelPodcastDownloadCandidate = nil
+    }
+
+    func confirmCancelPodcastDownload() {
+        guard let episode = cancelPodcastDownloadCandidate else { return }
+        downloadManager.cancelPodcast(episodeId: episode.id)
+        podcastDownloadTasks.removeValue(forKey: episode.id)?.cancel()
+        podcastDownloadProgress.removeValue(forKey: episode.id)
+        cancelPodcastDownloadCandidate = nil
+        showTransientStatus("Đã huỷ tải xuống: \(episode.title)")
+    }
+
+    func deletePodcastDownload(_ episodeId: String) {
+        downloadManager.deletePodcast(episodeId: episodeId)
+        refreshDownloads()
+    }
+
+    private func resolveDownloadablePodcastAudio(_ episode: SpotifyPodcastEpisode) async throws -> (url: URL, headers: [String: String]) {
+        // Tier 1: Direct publisher RSS audio URL (MP3/M4A)
+        if let reading = try? await PublisherTranscript(episode).load(),
+           let audioURL = reading.audioURL,
+           !audioURL.absoluteString.lowercased().contains(".m3u8") {
+            return (audioURL, [:])
+        }
+        // Tier 2: YouTube full-episode audio stream fallback
+        if let show = episode.show, !show.title.isEmpty {
+            let query = "\(show.title) \(episode.title)"
+            if let res = try? await ytm.search(query) {
+                let pool = res.videos + res.tracks
+                if let match = pool.first(where: { PodcastCaptionMatch.title($0.title, for: episode) }),
+                   let vid = match.youtubeVideoID,
+                   let stream = try? await ytm.resolveAudioStream(videoId: vid),
+                   !stream.isHls,
+                   let url = URL(string: stream.url),
+                   !stream.url.lowercased().contains(".m3u8") {
+                    return (url, stream.httpHeaders)
+                }
+            }
+        }
+        throw NSError(
+            domain: "PodcastDownload",
+            code: -1,
+            userInfo: [NSLocalizedDescriptionKey: "Tập podcast này không hỗ trợ tải nguồn âm thanh trực tiếp"]
+        )
     }
 
     private func showTransientStatus(_ msg: String) {

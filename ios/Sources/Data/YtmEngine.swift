@@ -608,6 +608,72 @@ final class YtmEngine {
         throw NSError(domain: "YtmEngine", code: -2, userInfo: [NSLocalizedDescriptionKey: r1 ?? r2 ?? r3 ?? "Không tìm thấy luồng phát cho \(cleanId)"])
     }
 
+    /// Resolves a compact, direct non-HLS audio file (preferring 48–128 kbps m4a/webm)
+    /// specifically for uploading to Groq Whisper Large v3 transcription on Cloudflare Worker.
+    func resolveDirectAudioForTranscription(videoId: String) async -> (url: URL, mimeType: String, headers: [String: String])? {
+        let cleanId = (videoId.hasPrefix("yt:") ? String(videoId.dropFirst(3)) : videoId)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanId.isEmpty else { return nil }
+
+        let clients: [(body: [String: Any], clientName: String, clientVersion: String, ua: String)] = [
+            ([
+                "videoId": cleanId,
+                "context": ["client": [
+                    "clientName": "IOS_PRODUCER", "clientVersion": "0.147.945",
+                    "deviceMake": "Apple", "deviceModel": "iPhone16,2",
+                    "osName": "iOS", "osVersion": "18.3.2", "platform": "MOBILE", "hl": "en", "gl": "US"
+                ]]
+            ], "92", "0.147.945", Self.iosProducerUA),
+            ([
+                "videoId": cleanId,
+                "context": ["client": [
+                    "clientName": "ANDROID_VR", "clientVersion": "1.61.48",
+                    "deviceMake": "Oculus", "deviceModel": "Quest 3",
+                    "osName": "Android", "osVersion": "12L", "platform": "MOBILE", "hl": "en", "gl": "US"
+                ]]
+            ], "28", "1.61.48", Self.androidVrUA),
+            ([
+                "videoId": cleanId,
+                "context": ["client": [
+                    "clientName": "VISIONOS", "clientVersion": "1.02",
+                    "deviceMake": "Apple", "deviceModel": "RealityDevice17,1",
+                    "osName": "visionOS", "osVersion": "26.5.23O471", "platform": "MOBILE", "hl": "en", "gl": "US"
+                ]]
+            ], "101", "1.02", Self.visionOsUA)
+        ]
+
+        for c in clients {
+            guard let resp = try? await callPlayer(body: c.body, clientName: c.clientName, clientVersion: c.clientVersion, userAgent: c.ua),
+                  JsonSafe.string(JsonSafe.dict(resp["videoDetails"])?["videoId"]) == cleanId,
+                  let sd = JsonSafe.dict(resp["streamingData"]) else { continue }
+            let formats = JsonSafe.dictArray(sd["adaptiveFormats"])
+            var best: (url: URL, mime: String, bitrate: Int)?
+            for f in formats {
+                guard let urlStr = JsonSafe.string(f["url"]),
+                      !urlStr.lowercased().contains(".m3u8"),
+                      let url = URL(string: urlStr), url.scheme == "https",
+                      let rawMime = JsonSafe.string(f["mimeType"])?.lowercased(),
+                      rawMime.hasPrefix("audio/") else { continue }
+                let cleanMime = rawMime.split(separator: ";").first.map(String.init) ?? "audio/mp4"
+                let bitrate = JsonSafe.int(f["bitrate"]) ?? 128_000
+                // Prefer compact non-HLS audio (<= 140 kbps) so download & Whisper upload stay fast and < 15 MB.
+                if let cur = best {
+                    let curPrefer = cur.bitrate >= 40_000 && cur.bitrate <= 140_000
+                    let newPrefer = bitrate >= 40_000 && bitrate <= 140_000
+                    if (newPrefer && !curPrefer) || (newPrefer == curPrefer && bitrate < cur.bitrate) {
+                        best = (url, cleanMime, bitrate)
+                    }
+                } else {
+                    best = (url, cleanMime, bitrate)
+                }
+            }
+            if let best {
+                return (best.url, best.mime, ["User-Agent": c.ua])
+            }
+        }
+        return nil
+    }
+
     /// Prioritize Apple-compatible `audio/mp4` (itag 140, 141, 139) and `hlsManifestUrl`; skip `audio/webm` which iOS AVPlayer cannot decode.
     private func extractStreamFromPlayer(_ resp: [String: Any], videoID: String, fallbackMs: Int64) -> ResolvedAudio? {
         guard JsonSafe.string(JsonSafe.dict(resp["videoDetails"])?["videoId"]) == videoID else { return nil }

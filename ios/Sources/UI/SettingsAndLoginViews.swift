@@ -488,8 +488,12 @@ private struct SettingsDetailView: View {
                             HStack(spacing: 12) {
                                 Image(systemName: "arrow.down.circle.fill").foregroundColor(AppColors.spotifyGreen)
                                 VStack(alignment: .leading, spacing: 2) {
-                                    Text("Nhạc đã tải offline").fontWeight(.semibold).foregroundColor(.white)
-                                    Text("\(store.downloadedTracks.count) bài đã lưu trong máy")
+                                    Text(store.downloadedPodcasts.isEmpty ? "Nhạc đã tải offline" : "Nội dung đã tải offline")
+                                        .fontWeight(.semibold).foregroundColor(.white)
+                                    let subtitle = store.downloadedPodcasts.isEmpty
+                                        ? "\(store.downloadedTracks.count) bài đã lưu trong máy"
+                                        : "\(store.downloadedTracks.count) bài · \(store.downloadedPodcasts.count) tập podcast đã lưu trong máy"
+                                    Text(subtitle)
                                         .font(.system(size: 12)).foregroundColor(AppColors.textSecondary)
                                 }
                                 Spacer()

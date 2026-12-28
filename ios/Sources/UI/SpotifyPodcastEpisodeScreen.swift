@@ -106,6 +106,15 @@ struct SpotifyPodcastEpisodeScreen: View {
             PlaylistIconButton(icon: saved ? "checkmark.circle.fill" : "plus.circle", title: "Lưu tập vào danh sách phát") {
                 store.playlistEditorTarget = .episode(episode)
             }
+            CircularDownloadButton(
+                isDownloaded: store.isPodcastDownloaded(episode.id),
+                progress: store.podcastDownloadProgress[episode.id],
+                accent: AppColors.spotifyGreen,
+                size: 40
+            ) {
+                store.downloadPodcast(episode)
+            }
+            .accessibilityLabel(store.isPodcastDownloaded(episode.id) ? "Đã tải xuống" : "Tải tập podcast")
             SpotifyShareButton(url: episode.url, title: episode.title) {
                 AnimatedShareOutSquareIcon(size: 20, lineWidth: 1.9)
                     .frame(width: 44, height: 44)

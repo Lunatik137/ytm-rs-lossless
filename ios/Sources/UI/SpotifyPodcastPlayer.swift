@@ -1,5 +1,6 @@
 import AVFoundation
 import AVKit
+import Combine
 import SwiftUI
 
 struct SpotifyPodcastPlayer: View {
@@ -8,10 +9,147 @@ struct SpotifyPodcastPlayer: View {
     @State private var timer: Date?
 
     var body: some View {
-        PodcastEpisodePlayback(store: store, episode: episode, audioOnly: $store.podcastAudioOnly, timer: $timer) {
-            store.replacePodcastEpisode($0, audioOnly: store.podcastAudioOnly)
+        if let localURL = store.localPodcastFile(for: episode.id),
+           store.podcastAudioOnly || !episode.hasVideo {
+            SpotifyPodcastLocalPlayback(
+                store: store,
+                episode: episode,
+                localURL: localURL,
+                audioOnly: $store.podcastAudioOnly,
+                timer: $timer
+            ) {
+                store.replacePodcastEpisode($0, audioOnly: store.podcastAudioOnly)
+            }
+            .id("\(store.podcastPlaybackID)-local")
+        } else {
+            PodcastEpisodePlayback(store: store, episode: episode, audioOnly: $store.podcastAudioOnly, timer: $timer) {
+                store.replacePodcastEpisode($0, audioOnly: store.podcastAudioOnly)
+            }
+            .id(store.podcastPlaybackID)
         }
-        .id(store.podcastPlaybackID)
+    }
+}
+
+private struct SpotifyPodcastLocalPlayback: View {
+    @ObservedObject var store: PlayerStore
+    let episode: SpotifyPodcastEpisode
+    let localURL: URL
+    @Binding var audioOnly: Bool
+    @Binding var timer: Date?
+    let onNext: (SpotifyPodcastEpisode) -> Void
+
+    @State private var player = AVPlayer()
+    @StateObject private var videoOptions = PodcastVideoOptions()
+    @State private var muted = false
+    @State private var speed: Float = 1
+    @State private var durationSec: Double = 0
+    @State private var currentSec: Double = 0
+    @State private var isPlaying = false
+
+    private func seekPlayback(_ seconds: Double) {
+        let target = max(0, seconds.isFinite ? seconds : 0)
+        currentSec = target
+        player.seek(to: CMTime(seconds: target, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
+    }
+
+    private func togglePlayback() {
+        if isPlaying {
+            player.pause()
+            isPlaying = false
+        } else {
+            player.playImmediately(atRate: speed)
+            isPlaying = true
+        }
+    }
+
+    var body: some View {
+        let totalDur = durationSec > 0 ? durationSec : Double(episode.durationMs) / 1_000
+        PodcastPlaybackLayout(
+            store: store,
+            episode: episode,
+            canSwitchMode: episode.hasVideo,
+            videoOptions: videoOptions,
+            audioOnly: $audioOnly,
+            muted: $muted,
+            clipSource: {
+                player.pause()
+                isPlaying = false
+                return PodcastClipSource(position: currentSec, duration: totalDur, previewURL: localURL, showsVideo: false)
+            },
+            onNext: onNext,
+            hasEmbeddedPlayer: true,
+            transcriptPosition: { currentSec },
+            playback: {
+                PodcastPlaybackSnapshot(position: currentSec, duration: totalDur, playing: isPlaying, ready: true)
+            },
+            togglePlayback: togglePlayback,
+            seek: seekPlayback
+        ) { _ in
+            AsyncArtworkView(urlString: episode.artwork ?? episode.show?.artwork, cornerRadius: 0, fallbackIcon: "mic")
+        } transport: {
+            PodcastTransport(
+                position: currentSec,
+                duration: totalDur,
+                playing: isPlaying,
+                ready: true,
+                speed: speed,
+                setSpeed: { rate in
+                    speed = rate
+                    if isPlaying { player.playImmediately(atRate: rate) }
+                },
+                timer: $timer,
+                seek: seekPlayback,
+                togglePlayback: togglePlayback
+            )
+        }
+        .task(id: localURL) {
+            try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .spokenAudio)
+            try? AVAudioSession.sharedInstance().setActive(true)
+            let item = AVPlayerItem(url: localURL)
+            player.replaceCurrentItem(with: item)
+            let startMs = store.spotifyPodcasts.listeningHistory.first { $0.id == episode.id }?.resumePositionMs ?? 0
+            if startMs > 0 {
+                let sec = Double(startMs) / 1_000
+                currentSec = sec
+                _ = await player.seek(to: CMTime(seconds: sec, preferredTimescale: 600))
+            }
+            if let dur = try? await item.asset.load(.duration), dur.seconds.isFinite, dur.seconds > 0 {
+                durationSec = dur.seconds
+            }
+            if store.pendingPodcastResume == nil {
+                player.playImmediately(atRate: speed)
+                isPlaying = true
+            }
+        }
+        .onReceive(Timer.publish(every: 0.4, on: .main, in: .common).autoconnect()) { _ in
+            let sec = player.currentTime().seconds
+            if sec.isFinite && sec >= 0 { currentSec = sec }
+            let playingNow = player.timeControlStatus == .playing
+            if isPlaying != playingNow { isPlaying = playingNow }
+            let dur = durationSec > 0 ? durationSec : Double(episode.durationMs) / 1_000
+            store.updatePodcastTime(episode, position: currentSec, duration: dur, rate: playingNow ? speed : 0)
+            let update = PodcastPlaybackProgress(
+                positionMs: Int((currentSec * 1_000).rounded()),
+                durationMs: Int((dur * 1_000).rounded()),
+                paused: !playingNow,
+                buffering: false
+            )
+            store.spotifyPodcasts.recordListening(episode, progress: update)
+        }
+        .onDisappear {
+            player.pause()
+            isPlaying = false
+        }
+        .onChange(of: store.isPlaying) { if $0 { player.pause(); isPlaying = false } }
+        .task(id: timer) {
+            guard let timer else { return }
+            do {
+                try await Task.sleep(for: .seconds(max(0, timer.timeIntervalSinceNow)))
+                player.pause()
+                isPlaying = false
+                self.timer = nil
+            } catch {}
+        }
     }
 }
 
@@ -1109,6 +1247,15 @@ struct PodcastPlaybackLayout<Media: View, Transport: View>: View {
             PodcastRoutePicker().frame(width: 44, height: 44)
             Spacer(minLength: 0)
             HStack(spacing: 4) {
+                CircularDownloadButton(
+                    isDownloaded: store.isPodcastDownloaded(episode.id),
+                    progress: store.podcastDownloadProgress[episode.id],
+                    accent: palette.accent,
+                    size: 36
+                ) {
+                    store.downloadPodcast(episode)
+                }
+                .accessibilityLabel(store.isPodcastDownloaded(episode.id) ? "Đã tải xuống" : "Tải tập podcast")
                 Button {
                     let source = clipSource()
                     if source.duration.isFinite, source.duration >= 1 { clip = source }

@@ -137,6 +137,14 @@ struct RootView: View {
         ), confirmTitle: "Hủy tải", cancelTitle: "Tiếp tục tải", role: .destructive) {
             store.confirmCancelDownload()
         }
+        .appDialog("Hủy tải xuống?", message: store.cancelPodcastDownloadCandidate.map {
+            "Dừng tải xuống tập “\($0.title)”? Phần đang tải dở sẽ bị xóa."
+        }, isPresented: Binding(
+            get: { store.cancelPodcastDownloadCandidate != nil },
+            set: { if !$0 { store.dismissCancelPodcastDownload() } }
+        ), confirmTitle: "Hủy tải", cancelTitle: "Tiếp tục tải", role: .destructive) {
+            store.confirmCancelPodcastDownload()
+        }
         .sheet(item: Binding<SpotifyPodcastEpisode?>(
             get: {
                 if case .episode(let episode) = store.playlistEditorTarget { return episode }
