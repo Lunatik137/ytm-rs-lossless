@@ -1863,7 +1863,7 @@ final class PlayerStore: ObservableObject {
         searchTask = Task {
             do {
                 let res = mode == .YOUTUBE
-                    ? try await ytm.search(q)
+                    ? try await ytm.searchResults(q)
                     : try await SpotifyRequestCooldown.$intent.withValue(.search) {
                         try await submittedSpotifySearch(q)
                     }

@@ -296,7 +296,16 @@ fn search_rows(v: &Value) -> Vec<Value> {
 
 fn track_page(v: &Value) -> SearchPage {
     let (rows, continuation) = search_page_rows(v);
-    SearchPage { tracks: rows.iter().filter_map(|i| list_item(&i["musicResponsiveListItemRenderer"])).collect(), continuation }
+    let mut seen = HashSet::new();
+    let tracks = rows.iter().filter_map(|i| {
+        let row = &i["musicResponsiveListItemRenderer"];
+        // Some search rows only expose the ID on the play button or the row itself.
+        let fallback = row.pointer("/overlay/musicItemThumbnailOverlayRenderer/content/musicPlayButtonRenderer/playNavigationEndpoint/watchEndpoint/videoId")
+            .and_then(Value::as_str).filter(|id| !id.trim().is_empty())
+            .or_else(|| row["navigationEndpoint"]["watchEndpoint"]["videoId"].as_str());
+        list_item_with_fallback(row, fallback)
+    }).filter(|t| seen.insert(t.id.clone())).collect();
+    SearchPage { tracks, continuation }
 }
 
 /// The songs for a search, with the token for its next page.
@@ -2637,12 +2646,18 @@ fn explicit(badges: &Value) -> bool {
 }
 
 fn list_item(r: &Value) -> Option<Track> {
+    list_item_with_fallback(r, None)
+}
+
+fn list_item_with_fallback(r: &Value, fallback: Option<&str>) -> Option<Track> {
     let cols = arr(&r["flexColumns"]);
     let col = |i: usize| cols.get(i).map(|c| &c["musicResponsiveListItemFlexColumnRenderer"]["text"]);
     let title = text(col(0)?)?;
     let id = r["playlistItemData"]["videoId"]
         .as_str()
-        .or_else(|| runs(col(0)?).find_map(|run| run["navigationEndpoint"]["watchEndpoint"]["videoId"].as_str()))?
+        .filter(|id| !id.trim().is_empty())
+        .or_else(|| runs(col(0)?).find_map(|run| run["navigationEndpoint"]["watchEndpoint"]["videoId"].as_str().filter(|id| !id.trim().is_empty())))
+        .or(fallback).filter(|id| !id.trim().is_empty())?
         .to_owned();
     // The second column starts with the artists ("A & B", linked or not), then on
     // search rows " • Album • 3:22"; the rest hold plays, album and so on.
@@ -3701,11 +3716,27 @@ mod tests {
     }
 
     #[test]
+    fn search_handles_alternate_ids_and_preserves_first_occurrence() {
+        let mut title = json!({"flexColumns":[{"musicResponsiveListItemFlexColumnRenderer":{"text":{"runs":[{"text":"Tìm em"}]}}}]});
+        let mut direct = title.clone();
+        let mut overlay = title.clone();
+        title["playlistItemData"]["videoId"] = json!("");
+        title["flexColumns"][0]["musicResponsiveListItemFlexColumnRenderer"]["text"]["runs"][0]["navigationEndpoint"]["watchEndpoint"]["videoId"] = json!("first");
+        direct["navigationEndpoint"]["watchEndpoint"]["videoId"] = json!("second");
+        overlay["overlay"]["musicItemThumbnailOverlayRenderer"]["content"]["musicPlayButtonRenderer"]["playNavigationEndpoint"]["watchEndpoint"]["videoId"] = json!("third");
+        let rows: Vec<_> = [&title, &direct, &overlay, &title].into_iter().map(|row| json!({"musicResponsiveListItemRenderer":row})).collect();
+        let page = track_page(&json!({"continuationContents":{"musicShelfContinuation":{"contents":rows}}}));
+        assert_eq!(page.tracks.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), ["first", "second", "third"]);
+    }
+
+    #[test]
     fn search_pages_carry_their_rows_and_the_next_token() {
         let item = || json!({"musicResponsiveListItemRenderer": row(SEARCH_ROW)});
+        let mut second = item();
+        second["musicResponsiveListItemRenderer"]["playlistItemData"]["videoId"] = json!("second");
         // Filtered searches put their rows in one shelf, with the next token on it.
         let first = json!({"contents": {"tabbedSearchResultsRenderer": {"tabs": [{"tabRenderer": {"content": {"sectionListRenderer": {"contents": [{"musicShelfRenderer": {
-            "contents": [item(), item()],
+            "contents": [item(), second],
             "continuations": [{"nextContinuationData": {"continuation": "P2"}}],
         }}]}}}}]}}});
         let page = track_page(&first);
