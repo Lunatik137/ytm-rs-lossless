@@ -63,11 +63,18 @@ pub fn page(app: &mut App, ui: &mut Ui, now: f64) {
             Page::Transfer => super::transfer::page(app, ui, now),
             Page::Jam => super::jam::page(app, ui),
             Page::SpotifyHome => super::spotify::render_home(app, ui),
+            Page::SpotifyGenres => super::spotify::render_genres(app, ui),
+            Page::SpotifyGenrePage { uri, title } => super::spotify::render_genre_page(app, ui, uri, title),
             Page::SpotifyLibrary => super::spotify::render_library(app, ui),
             Page::SpotifySearch(q) => super::spotify::render_search(app, ui, q),
             Page::SpotifyPlaylist(id) => super::spotify::render_collection(app, ui, id, true),
             Page::SpotifyAlbum(id) => super::spotify::render_collection(app, ui, id, false),
             Page::SpotifyArtist(id) => super::spotify::render_artist(app, ui, id),
+            Page::SpotifyPodcasts => super::podcast::render_hub(app, ui),
+            Page::SpotifyPodcastShow(id) => super::podcast::render_show(app, ui, id),
+            Page::SpotifyPodcastPlayer => super::podcast::render_player(app, ui),
+            Page::SpotifyPodcastShorts => super::podcast::render_shorts(app, ui),
+            Page::PersonalPlaylists => super::personal_playlists::render_index(app, ui),
             Page::PersonalPlaylist(id) => super::personal_playlists::render_page(app, ui, id),
         }
         ui.add_space(40.0 + insets[1]);
@@ -687,15 +694,14 @@ pub(super) fn browse_label(title: &str) -> &str {
     }
 }
 
-/// A group of Moods & genres: its categories in as many columns as fit, each opening its page.
+/// A group of Moods & genres: rich colored gradient cards in a responsive grid.
 fn mood_grid(ui: &mut Ui, g: &crate::ytm::MoodGroup, acts: &mut Vec<Action>) {
     let arr = arrive::group(ui, ("moods", &g.title));
     arrive::item(ui, arr, 0, 10.0, |ui| shelf_header(ui, browse_label(&g.title), None, None, None));
     let gap = 14.0;
     let w = ui.available_width();
-    let cols = ((w + gap) / (190.0 + gap)).floor().max(1.0);
-    // A little under the exact share, so rounding never pushes the last one to a new line.
-    let bw = ((w - gap * (cols - 1.0)) / cols - 0.5).max(60.0);
+    let cols = ((w + gap) / (210.0 + gap)).floor().max(2.0);
+    let bw = ((w - gap * (cols - 1.0)) / cols - 0.5).max(120.0);
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = vec2(gap, gap);
         for (i, m) in g.moods.iter().enumerate() {
@@ -706,34 +712,60 @@ fn mood_grid(ui: &mut Ui, g: &crate::ytm::MoodGroup, acts: &mut Vec<Action>) {
     });
 }
 
-/// A category's button: its name, and the stripe of its own colour down the left edge.
+/// Rich Spotify/iOS-style colored gradient genre card (replacing the flat 48px left-stripe box).
 fn mood_button(ui: &mut Ui, m: &crate::ytm::Mood, w: f32) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(vec2(w, 48.0), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, 88.0), Sense::click());
     let title = browse_label(&m.title);
     let resp = named(resp, title).on_hover_cursor(egui::CursorIcon::PointingHand);
     if !ui.is_rect_visible(rect) {
         return resp;
     }
-    let h = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.15);
-    let radius = (crate::preset::active().chrome.radius * 0.4).clamp(4.0, 12.0) as u8;
-    let p = ui.painter();
-    p.rect_filled(rect, radius, theme::glass(0.08 + 0.06 * h));
+    let h = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.14);
+    let radius = 10u8;
     let [_, r, g, b] = m.color.to_be_bytes();
-    let stripe = Rect::from_min_size(rect.min, vec2(6.0, rect.height()));
-    p.rect_filled(stripe, egui::CornerRadius { nw: radius, sw: radius, ne: 0, se: 0 }, Color32::from_rgb(r, g, b));
-    let font = theme::semibold(14.5);
-    let y = rect.center().y - ui.fonts_mut(|f| f.row_height(&font)) / 2.0;
-    widgets::text_at(ui, pos2(rect.left() + 20.0, y), title, font, theme::text(), w - 28.0);
+    let max_c = r.max(g).max(b);
+    let min_c = r.min(g).min(b);
+    let base = if max_c.saturating_sub(min_c) < 18 {
+        Color32::from_rgb(71, 125, 149)
+    } else {
+        let lum = 0.299 * r as f32 + 0.587 * g as f32 + 0.114 * b as f32;
+        if lum > 155.0 {
+            let s = 132.0 / lum.max(1.0);
+            Color32::from_rgb((r as f32 * s) as u8, (g as f32 * s) as u8, (b as f32 * s) as u8)
+        } else {
+            Color32::from_rgb(r, g, b)
+        }
+    };
+    let card_rect = rect.translate(vec2(0.0, -1.5 * h));
+    let p = ui.painter();
+    p.rect_filled(card_rect, radius, base);
+    // Subtle lighter corner sheen for depth
+    p.rect_filled(
+        Rect::from_min_max(card_rect.min, pos2(card_rect.right(), card_rect.top() + 34.0)),
+        egui::CornerRadius { nw: radius, ne: radius, sw: 0, se: 0 },
+        Color32::from_rgba_unmultiplied(255, 255, 255, (20.0 + 18.0 * h) as u8),
+    );
+    // Decorative tilted translucent emblem card in bottom-right (Spotify iOS silhouette)
+    let badge_rect = Rect::from_center_size(pos2(card_rect.right() - 22.0, card_rect.bottom() - 16.0), vec2(46.0, 46.0));
+    p.rect_filled(badge_rect, 7, Color32::from_rgba_unmultiplied(0, 0, 0, 42));
+    p.rect_stroke(badge_rect, 7, egui::Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 36)), egui::StrokeKind::Inside);
+    let font = theme::bold(16.0);
+    widgets::text_at(ui, pos2(card_rect.left() + 14.0, card_rect.top() + 14.0), title, font, Color32::WHITE, w - 58.0);
     resp
 }
 
-/// A Moods & genres category: its shelves of playlists.
+/// A Moods & genres category: optional subcategories grid (Nhạc Việt 20-subgenre hub) + shelves.
 fn mood(app: &mut App, ui: &mut Ui, params: &str, now: f64) {
     let Some(m) = app.mood.as_ref().filter(|m| m.params == params) else {
         placeholder(app, ui, now, 3, CARD);
         return;
     };
     page_title(ui, browse_label(&m.title));
+    if !m.subcategories.is_empty() {
+        let sub_group = crate::ytm::MoodGroup { title: "Khám phá tiểu thể loại".to_owned(), moods: m.subcategories.clone() };
+        mood_grid(ui, &sub_group, &mut app.actions);
+        ui.add_space(16.0);
+    }
     let rows = Rows::new(app, now);
     for (i, s) in m.shelves.iter().enumerate() {
         let id = format!("{:?}", ("mood", i, &s.title, params));
@@ -2974,6 +3006,14 @@ fn settings_storage(app: &mut App, ui: &mut Ui) {
 
 /// Settings › Lyrics: the better-lyrics extension's options.
 fn settings_lyrics(app: &mut App, ui: &mut Ui) {
+    settings_section(ui, "Nhận dạng từ âm thanh", None, None, |ui| {
+        let mut allowed = crate::lyrics::AUDIO_TRANSCRIPTION.load(std::sync::atomic::Ordering::Relaxed);
+        setting_row(ui, "Gửi bản tải về cho dịch vụ nhận dạng", Some("Khi thiếu lời, gửi file nhạc tối đa 15,5 MB hoặc podcast tối đa 6 MiB đến Spotube Worker và nhà cung cấp AI. Chỉ bật với nội dung bạn có quyền chia sẻ."), |ui| {
+            if toggle(ui, &mut allowed, "Nhận dạng âm thanh").changed() {
+                crate::lyrics::AUDIO_TRANSCRIPTION.store(allowed, std::sync::atomic::Ordering::Relaxed);
+            }
+        });
+    });
     settings_section(ui, tr!("settings-lyrics"), None, None, |ui| {
         setting_row(ui, tr!("settings-romanization"), Some(tr!("settings-romanization-desc")), |ui| {
             toggle(ui, &mut app.show_roman, tr!("settings-romanization"));

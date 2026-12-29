@@ -475,8 +475,8 @@ fun NowPlayingSheet(
                         modifier = Modifier.requiredSize(40.dp)
                     ) {
                         Icon(
-                            Icons.Rounded.Info,
-                            contentDescription = "Chi tiết bài hát",
+                            Icons.Rounded.MoreVert,
+                            contentDescription = "Tùy chọn bài hát",
                             tint = Color.White.copy(alpha = 0.92f),
                             modifier = Modifier.size(22.dp)
                         )
@@ -566,6 +566,17 @@ fun NowPlayingSheet(
                                         fontSize = 15.sp,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                IconButton(
+                                    onClick = { vm.openAddTrackToPersonal(track) },
+                                    modifier = Modifier.size(38.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.PlaylistAdd,
+                                        contentDescription = "Thêm vào playlist cá nhân",
+                                        tint = Color.White.copy(alpha = 0.80f),
+                                        modifier = Modifier.size(22.dp)
                                     )
                                 }
                                 IconButton(onClick = { vm.toggleLike(track) }) {

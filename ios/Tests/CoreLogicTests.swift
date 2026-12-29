@@ -4,6 +4,44 @@ import Combine
 @testable import YtmRsLossless
 
 final class CoreLogicTests: XCTestCase {
+    func testLiveMixUsesHarmonyEnergyAndDuration() {
+        let a = BeatAnalysis(bpm: 120, confidence: 0.9, beatPeriodMs: 500,
+                             key: MixKey(root: 0, minor: false), endRmsDb: -16)
+        var b = BeatAnalysis(bpm: 120, confidence: 0.9, beatPhaseMs: 100, beatPeriodMs: 500,
+                             leadingSilenceMs: 350, key: MixKey(root: 9, minor: true), startRmsDb: -15)
+        func plan(_ remaining: Int64 = 9000) -> AutoMixPlan {
+            AutoMixPlanner.planAutoMix(mode: .AUTOMIX, crossfadeSecs: 5, repeatOne: false,
+                                       sequentialAlbum: false, tailA: a, headB: b, remainingAMs: remaining)
+        }
+        XCTAssertEqual(plan().blendMs, 4000)
+        XCTAssertEqual(plan().entrySkipMs, 600)
+        XCTAssertEqual(plan(1100).blendMs, 1100)
+        b.startRmsDb = -13
+        XCTAssertEqual(plan().blendMs, 2000)
+        b.startRmsDb = -16
+        b.key = MixKey(root: 1, minor: false)
+        XCTAssertEqual(plan().blendMs, 2000)
+        b.key = nil
+        XCTAssertEqual(plan().blendMs, 2000)
+        b.confidence = 0
+        XCTAssertEqual(plan().kind, .shortEqualPowerFallback)
+    }
+
+    func testMixTonalityAndEdgeEnergy() throws {
+        var detector = MixTonality()
+        XCTAssertNil(detector.key)
+        for i in 0..<8000 {
+            let t = Double(i) * 2 * Double.pi / 8000
+            let chord = sin(261.626 * t) + sin(329.628 * t) + sin(391.995 * t)
+            detector.add(Float(chord / 4), rate: 8000)
+        }
+        XCTAssertEqual(detector.key, MixKey(root: 0, minor: false))
+        let levels = [Float](repeating: -20, count: 60) + [Float](repeating: -16, count: 60)
+        let analysis = AutoMixPlanner.analyzePcmLevels(levelsDb: [-90] + levels + [-90])
+        XCTAssertEqual(try XCTUnwrap(analysis.startRmsDb), -20, accuracy: 0.01)
+        XCTAssertEqual(try XCTUnwrap(analysis.endRmsDb), -16, accuracy: 0.01)
+    }
+
     func testSpotifyArtworkUsesMasterThenHDThenOriginal() throws {
         let original = try XCTUnwrap(URL(string: "https://i.scdn.co/image/ab67616d00001e02abc123"))
         XCTAssertEqual(ArtworkURL.spotifyVariants(original, pixels: 1500).map { $0.lastPathComponent },

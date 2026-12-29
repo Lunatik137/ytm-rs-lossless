@@ -23,6 +23,7 @@ fn is_network_err(err: &str) -> bool {
 
 impl App {
     pub(super) fn pump(&mut self, ctx: &egui::Context, now: f64) {
+        super::podcast::poll(self, ctx);
         let cover = self.media_cover.lock().unwrap().take();
         // The listed track's art.
         if let Some((id, file)) = cover
@@ -53,7 +54,7 @@ impl App {
                     self.left_at_end();
                     if self.repeats_one() {
                         self.play_current();
-                    } else {
+                    } else if !super::podcast::advance(self) {
                         self.next();
                         // The last song ran out: radio's next songs carry on when they come.
                         self.ended = self.queue.at_end() && !self.buffering;
@@ -900,6 +901,30 @@ impl App {
                         }
                         self.spotify_ui.library_error = Some(e);
                     }
+                }
+            }
+            Resp::SpotifyBrowseAll(res) => {
+                self.spotify_ui.browse_loading = false;
+                if matches!(self.page, super::Page::SpotifyGenres) {
+                    self.loading = false;
+                }
+                match res {
+                    Ok(secs) => {
+                        self.spotify_ui.browse_error = None;
+                        self.spotify_ui.browse_sections = secs;
+                    }
+                    Err(e) => {
+                        self.spotify_ui.browse_error = Some(e);
+                    }
+                }
+            }
+            Resp::SpotifyBrowsePage { uri, result } => {
+                self.spotify_ui.browse_page_loading.remove(&uri);
+                if matches!(&self.page, super::Page::SpotifyGenrePage { uri: cur, .. } if cur == &uri) {
+                    self.loading = false;
+                }
+                if let Ok(page) = result {
+                    self.spotify_ui.browse_pages.insert(uri, page);
                 }
             }
             Resp::SpotifySearch(res) => {

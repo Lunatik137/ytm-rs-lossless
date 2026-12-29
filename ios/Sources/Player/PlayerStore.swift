@@ -597,7 +597,7 @@ final class PlayerStore: ObservableObject {
     }
 
     private func evaluateAutoMixTick(posMs: Int64, durMs: Int64) {
-        if playerEngine.isMixingActive { return }
+        if playerEngine.isMixingActive || podcastPlaybackEpisode != nil || abLoopStartMs != nil { return }
         guard let curr = currentTrack else { return }
         let mode = settings.transitionMode
         guard mode != .OFF, !repeatOne, !sleepAfterCurrentTrack, isPlaying, durMs > 6000 else { return }
@@ -711,7 +711,7 @@ final class PlayerStore: ObservableObject {
                     mode: self.settings.transitionMode,
                     crossfadeSecs: self.settings.crossfadeDurationSec,
                     repeatOne: self.repeatOne,
-                    sequentialAlbum: false,
+                    sequentialAlbum: AutoMixPlanner.isSequentialAlbumPair(curr: self.currentTrack, next: nextTrack, shuffled: self.shuffleEnabled),
                     tailA: self.tailBeat,
                     headB: headBeat,
                     remainingAMs: 16_000
@@ -1863,7 +1863,7 @@ final class PlayerStore: ObservableObject {
         searchTask = Task {
             do {
                 let res = mode == .YOUTUBE
-                    ? try await ytm.search(q)
+                    ? try await ytm.searchResults(q)
                     : try await SpotifyRequestCooldown.$intent.withValue(.search) {
                         try await submittedSpotifySearch(q)
                     }

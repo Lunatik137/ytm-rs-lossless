@@ -31,8 +31,8 @@ android {
             "android.intent.category.DEFAULT" else "android.intent.category.LAUNCHER"
         minSdk = 26
         targetSdk = 35
-        versionCode = 55
-        versionName = "0.5.14"
+        versionCode = 57
+        versionName = "0.6.7"
         check(versionName == cargoVersion) { "Run python scripts/sync-version.py before packaging" }
     }
 

@@ -101,7 +101,8 @@ class SpotifyEngine(
             "libraryV3",
             "profileAttributes",
             "addToLibrary",
-            "removeFromLibrary"
+            "removeFromLibrary",
+            "browseAll"
         )
 
         private val FALLBACK_HASHES = mapOf(
@@ -110,7 +111,8 @@ class SpotifyEngine(
             "getAlbum" to "0b6ce3511e1b02e4a40fa95440f992acbe85080eb308af9194322d708fc1914f",
             "queryArtistOverview" to "eafb1620d783ece118e72fbfede2b0064483e029d3c1aafafa1c2de0e25a89e7",
             "addToLibrary" to "896ebcb47815681340860d121cb5d494e157e2a78d3950385cd54e0393c67148",
-            "removeFromLibrary" to "896ebcb47815681340860d121cb5d494e157e2a78d3950385cd54e0393c67148"
+            "removeFromLibrary" to "896ebcb47815681340860d121cb5d494e157e2a78d3950385cd54e0393c67148",
+            "browseAll" to "dbd8b55e09a58afc52eab438bc228ba28fd72ac2f2148c6c26354980e4579001"
         )
 
         internal fun parseStrictChunkUrls(js: String): List<String> {
@@ -1367,5 +1369,282 @@ class SpotifyEngine(
         val j = text.indexOf(end, from)
         if (j < 0) return null
         return text.substring(from, j)
+    }
+
+    // ---- Browse / Genres (Spotify iOS 4-section parity) ----
+
+    suspend fun fetchBrowseAll(): List<SpotifyBrowseSection> = coroutineScope {
+        val allTask = async(Dispatchers.IO) {
+            runCatching {
+                pathfinder(
+                    "browseAll",
+                    buildJsonObject {
+                        put("pagePagination", buildJsonObject { put("offset", 0); put("limit", 10) })
+                        put("sectionPagination", buildJsonObject { put("offset", 0); put("limit", 99) })
+                        put("browseEndUserIntegration", "INTEGRATION_WEB_PLAYER")
+                    }
+                )
+            }.getOrNull()
+        }
+        val podcastCatsTask = async(Dispatchers.IO) {
+            runCatching {
+                pathfinder(
+                    "browsePage",
+                    buildJsonObject {
+                        put("pagePagination", buildJsonObject { put("offset", 0); put("limit", 15) })
+                        put("sectionPagination", buildJsonObject { put("offset", 0); put("limit", 50) })
+                        put("uri", "spotify:page:0JQ5DArNBzkmxXHCqFLx2U")
+                        put("browseEndUserIntegration", "INTEGRATION_WEB_PLAYER")
+                        put("includeEpisodeContentRatingsV2", false)
+                    }
+                )
+            }.getOrNull()
+        }
+
+        val allRoot = allTask.await()
+        val podcastRoot = podcastCatsTask.await()
+
+        val flatCats = mutableListOf<SpotifyBrowseCategory>()
+        if (allRoot != null) {
+            val data = allRoot["data"]?.objOrNull
+            val container = data?.get("browseStart")?.objOrNull ?: data?.get("browse")?.objOrNull
+            val rawSections = container?.get("sections")?.objOrNull?.get("items")?.arrOrNull.orEmpty()
+            val seen = HashSet<String>()
+            for (sec in rawSections) {
+                val items = sec.objOrNull?.get("sectionItems")?.objOrNull?.get("items")?.arrOrNull.orEmpty()
+                for (item in items) {
+                    val cat = parseBrowseCategory(item.objOrNull ?: continue) ?: continue
+                    if (seen.add(cat.uri)) flatCats.add(cat)
+                }
+            }
+        }
+
+        val podcastCats = mutableListOf<SpotifyBrowseCategory>()
+        if (podcastRoot != null) {
+            val browse = podcastRoot["data"]?.objOrNull?.get("browse")?.objOrNull
+            val rawSections = browse?.get("sections")?.objOrNull?.get("items")?.arrOrNull.orEmpty()
+            val seenPod = HashSet<String>()
+            val withArt = mutableListOf<SpotifyBrowseCategory>()
+            val withoutArt = mutableListOf<SpotifyBrowseCategory>()
+            for (sec in rawSections) {
+                val items = sec.objOrNull?.get("sectionItems")?.objOrNull?.get("items")?.arrOrNull.orEmpty()
+                for (item in items) {
+                    val cat = parseBrowseCategory(item.objOrNull ?: continue) ?: continue
+                    if (seenPod.add(cat.uri)) {
+                        if (cat.artworkUrl.isNotBlank()) withArt.add(cat) else withoutArt.add(cat)
+                    }
+                }
+            }
+            podcastCats.addAll(withArt)
+            podcastCats.addAll(withoutArt)
+        }
+
+        if (flatCats.isNotEmpty()) {
+            return@coroutineScope groupBrowseCategories(flatCats, podcastCats)
+        }
+
+        // Fallback: Spotify REST v1 browse categories (localized vi_VN)
+        val rest = runCatching {
+            webApiGet("https://api.spotify.com/v1/browse/categories?locale=vi_VN&limit=50")
+        }.getOrNull()
+        val rawItems = rest?.get("categories")?.objOrNull?.get("items")?.arrOrNull.orEmpty()
+        val palette = listOf("#477D95", "#BA5D07", "#8D1F34", "#E8115B", "#E13300", "#1E78E8", "#8D67AB", "#148A08", "#0D73EC", "#7358FF")
+        val cats = rawItems.mapIndexedNotNull { idx, el ->
+            val item = el.objOrNull ?: return@mapIndexedNotNull null
+            val id = item["id"]?.primOrNull?.contentOrNull?.takeIf { it.isNotBlank() } ?: return@mapIndexedNotNull null
+            val name = item["name"]?.primOrNull?.contentOrNull?.takeIf { it.isNotBlank() } ?: return@mapIndexedNotNull null
+            val icon = pickPfImages(item["icons"]?.arrOrNull).orEmpty()
+            SpotifyBrowseCategory(uri = "spotify:page:$id", title = name, colorHex = palette[idx % palette.size], artworkUrl = icon)
+        }
+        if (cats.isNotEmpty()) {
+            listOf(SpotifyBrowseSection(id = "browse-all", title = "Thể loại", categories = cats))
+        } else {
+            emptyList()
+        }
+    }
+
+    private fun groupBrowseCategories(
+        all: List<SpotifyBrowseCategory>,
+        podcastCategories: List<SpotifyBrowseCategory>
+    ): List<SpotifyBrowseSection> {
+        val genreOrder = listOf(
+            "spotify:page:0JQ5DAqbMKFLIOWOrpNSUR", // Nhạc Việt
+            "spotify:page:0JQ5DAqbMKFEZPnFQSFB1T", // R&B
+            "spotify:page:0JQ5DAqbMKFGvOw3O4nLAf", // K-Pop
+            "spotify:page:0JQ5DAqbMKFEC4WFtoNRpw", // Pop
+            "spotify:page:0JQ5DAqbMKFQ00XGBls6ym", // Hip-Hop
+            "spotify:page:0JQ5DAqbMKFDXXwE9BDJAr", // Rock
+            "spotify:page:0JQ5DAqbMKFxXaXKP7zcDp", // La-tinh
+            "spotify:page:0JQ5DAqbMKFHOzuVTgTizF", // Dance/Điện tử
+            "spotify:page:0JQ5DAqbMKFCWjUTdzaG0e", // Indie
+            "spotify:page:0JQ5DAqbMKFKLfwjuJMoNC", // Đồng quê
+            "spotify:page:0JQ5DAqbMKFDkd668ypn6O", // Metal
+            "spotify:page:0JQ5DAqbMKFAJ5xb0fwo9m", // Jazz
+            "spotify:page:0JQ5DAqbMKFPrEiAOxgac3", // Cổ điển
+            "spotify:page:0JQ5DAqbMKFy78wprEpAjl", // Dân gian & Acoustic
+            "spotify:page:0JQ5DAqbMKFIpEuaCnimBj", // Soul
+            "spotify:page:0JQ5DAqbMKFFoimhOqWzLB", // Trẻ em & Gia đình
+            "spotify:page:0JQ5DAqbMKFziKOShCi009", // Anime
+            "spotify:page:0JQ5DAqbMKFRieVZLLoo9m", // Nhạc không lời
+            "spotify:page:0JQ5DAqbMKFAjfauKLOZiv", // Punk
+            "spotify:page:0JQ5DAqbMKFLjmiZRss79w", // Ambient
+            "spotify:page:0JQ5DAqbMKFQiK2EHwyjcU", // Blues
+            "spotify:page:0JQ5DAqbMKFFtlLYUHv8bT", // Alternative
+            "spotify:page:0JQ5DAqbMKFObNLOHydSW8", // Caribe
+            "spotify:page:0JQ5DAqbMKFNQ0fGp4byGU", // Gốc Phi
+            "spotify:page:0JQ5DAqbMKFFsW9N8maB6z", // Funk
+            "spotify:page:0JQ5DAqbMKFDKyRxRDLIbk"  // Nghỉ lễ vui vẻ
+        )
+        val moodUris = setOf(
+            "spotify:page:0JQ5DAqbMKFzHmL4tf05da", "spotify:page:0JQ5DAqbMKFFzDl7qN9Apr",
+            "spotify:page:0JQ5DAqbMKFCuoRTxhYWow", "spotify:page:0JQ5DAqbMKFA6SOHvT3gck",
+            "spotify:page:0JQ5DAqbMKFx0uLQR2okcc", "spotify:page:0JQ5DAqbMKFCbimwdOYlsl",
+            "spotify:page:0JQ5DAqbMKFAXlCG6QvYQ4", "spotify:page:0JQ5DAqbMKFAUsdyVjCQuL",
+            "spotify:page:0JQ5DAqbMKFCfObibaOZbv", "spotify:page:0JQ5DAqbMKFLb2EqgLtpjC",
+            "spotify:page:0JQ5DAqbMKFRY5ok2pxXJ0", "spotify:page:0JQ5DAqbMKFAQy4HL4XU2D",
+            "spotify:page:0JQ5DAqbMKFI3pNLtYMD9S", "spotify:page:0JQ5DAqbMKFNwFFRSG0HRv",
+            "spotify:page:0JQ5DAqbMKFIVNxQgRNSg0"
+        )
+        val podcastUris = setOf(
+            "spotify:page:0JQ5DArNBzkmxXHCqFLx2J", "spotify:page:0JQ5DAqbMKFDr3oFeQnVxq",
+            "spotify:page:0JQ5IMCbQBLl5gxKLgufp8", "spotify:page:0JQ5IMCbQBLjfX9OdDrA5X",
+            "spotify:page:0JQ5IMCbQBLyUJhSxhaPc6"
+        )
+        val skipWrapperUris = setOf("spotify:page:0JQ5DAqbMKFSi39LMRT0Cy")
+
+        val byUri = all.associateBy { it.uri }
+        val genreSet = genreOrder.toSet()
+        val genres = genreOrder.mapNotNull { byUri[it] }
+        val moods = mutableListOf<SpotifyBrowseCategory>()
+        val discover = mutableListOf<SpotifyBrowseCategory>()
+        val extraPodcasts = mutableListOf<SpotifyBrowseCategory>()
+        for (cat in all) {
+            if (cat.uri in genreSet || cat.uri in skipWrapperUris) continue
+            when (cat.uri) {
+                in moodUris -> moods.add(cat)
+                in podcastUris -> extraPodcasts.add(cat)
+                else -> discover.add(cat)
+            }
+        }
+        val mergedPodcasts = mutableListOf<SpotifyBrowseCategory>()
+        val seenPod = HashSet<String>()
+        for (cat in podcastCategories + extraPodcasts) {
+            if (cat.uri == "spotify:page:0JQ5DArNBzkmxXHCqFLx2J") continue
+            if (seenPod.add(cat.uri)) mergedPodcasts.add(cat)
+        }
+        val out = mutableListOf<SpotifyBrowseSection>()
+        if (genres.isNotEmpty()) out.add(SpotifyBrowseSection("genres", "Thể loại", genres))
+        if (mergedPodcasts.isNotEmpty()) out.add(SpotifyBrowseSection("podcasts", "Podcast", mergedPodcasts))
+        if (moods.isNotEmpty()) out.add(SpotifyBrowseSection("moods", "Tâm trạng và hoạt động", moods))
+        if (discover.isNotEmpty()) out.add(SpotifyBrowseSection("discover", "Khám phá thêm", discover))
+        if (out.isEmpty()) out.add(SpotifyBrowseSection("browse-all", "Thể loại", all))
+        return out
+    }
+
+    suspend fun fetchBrowsePage(uri: String, fallbackTitle: String = ""): SpotifyBrowsePage = withContext(Dispatchers.IO) {
+        val root = pathfinder(
+            "browsePage",
+            buildJsonObject {
+                put("pagePagination", buildJsonObject { put("offset", 0); put("limit", 15) })
+                put("sectionPagination", buildJsonObject { put("offset", 0); put("limit", 20) })
+                put("uri", uri)
+                put("browseEndUserIntegration", "INTEGRATION_WEB_PLAYER")
+                put("includeEpisodeContentRatingsV2", false)
+            }
+        )
+        val browse = root["data"]?.objOrNull?.get("browse")?.objOrNull
+        val headerData = browse?.get("header")?.objOrNull?.get("data")?.objOrNull
+        val pageTitle = headerData?.get("title")?.objOrNull?.get("transformedLabel")?.primOrNull?.contentOrNull
+            ?: headerData?.get("title")?.primOrNull?.contentOrNull
+            ?: fallbackTitle
+
+        val subcategories = mutableListOf<SpotifyBrowseCategory>()
+        val shelves = mutableListOf<ShelfItem>()
+        val rawSections = browse?.get("sections")?.objOrNull?.get("items")?.arrOrNull.orEmpty()
+        for (secEl in rawSections) {
+            val sec = secEl.objOrNull ?: continue
+            val secData = sec["data"]?.objOrNull
+            val secTitle = secData?.get("title")?.objOrNull?.get("transformedLabel")?.primOrNull?.contentOrNull
+                ?: secData?.get("title")?.primOrNull?.contentOrNull.orEmpty()
+            val items = sec["sectionItems"]?.objOrNull?.get("items")?.arrOrNull.orEmpty()
+            val cats = items.mapNotNull { it.objOrNull?.let(::parseBrowseCategory) }
+            if (cats.isNotEmpty()) {
+                subcategories.addAll(cats)
+                continue
+            }
+            val cards = items.mapNotNull { it.objOrNull?.let(::parseBrowseContentCard) }
+            if (cards.isNotEmpty()) {
+                shelves.add(ShelfItem(title = secTitle.ifBlank { pageTitle }, cards = cards))
+            }
+        }
+        SpotifyBrowsePage(uri = uri, title = pageTitle, subcategories = subcategories, shelves = shelves)
+    }
+
+    private fun parseBrowseCategory(item: JsonObject): SpotifyBrowseCategory? {
+        val content = item["content"]?.objOrNull ?: item
+        val outer = content["data"]?.objOrNull ?: content
+        val inner = outer["data"]?.objOrNull ?: outer
+        val card = inner["cardRepresentation"]?.objOrNull ?: outer["cardRepresentation"]?.objOrNull ?: return null
+        val title = card["title"]?.objOrNull?.get("transformedLabel")?.primOrNull?.contentOrNull
+            ?: card["title"]?.primOrNull?.contentOrNull.orEmpty()
+        val uri = item["uri"]?.primOrNull?.contentOrNull
+            ?: outer["uri"]?.primOrNull?.contentOrNull
+            ?: inner["uri"]?.primOrNull?.contentOrNull
+            ?: outer["featureUri"]?.primOrNull?.contentOrNull
+            ?: inner["featureUri"]?.primOrNull?.contentOrNull.orEmpty()
+        if (title.isBlank() || uri.isBlank()) return null
+        val colorHex = card["backgroundColor"]?.objOrNull?.get("hex")?.primOrNull?.contentOrNull ?: "#477D95"
+        val art = pickPfImages(card["artwork"]?.objOrNull?.get("sources")?.arrOrNull).orEmpty()
+        return SpotifyBrowseCategory(uri = uri, title = title, colorHex = colorHex, artworkUrl = art)
+    }
+
+    private fun parseBrowseContentCard(item: JsonObject): CardItem? {
+        val content = item["content"]?.objOrNull ?: item
+        val wrapper = content["data"]?.objOrNull ?: content
+        val typename = wrapper["__typename"]?.primOrNull?.contentOrNull.orEmpty()
+        val inner = wrapper["data"]?.objOrNull ?: wrapper
+        val uri = inner["uri"]?.primOrNull?.contentOrNull.orEmpty()
+        if (typename.contains("Playlist") || uri.startsWith("spotify:playlist:")) {
+            val card = parsePfPlaylistCard(inner) ?: return null
+            val cleanDesc = cleanPlaylistDescription(inner["description"]?.primOrNull?.contentOrNull)
+            return if (!cleanDesc.isNullOrBlank()) card.copy(subtitle = cleanDesc) else card
+        }
+        if (typename.contains("Album") || uri.startsWith("spotify:album:")) {
+            return parsePfAlbumCard(inner)
+        }
+        if (typename.contains("Artist") || uri.startsWith("spotify:artist:")) {
+            return parsePfArtistCard(inner)
+        }
+        if (typename.contains("Podcast") || uri.startsWith("spotify:show:")) {
+            val name = inner["name"]?.primOrNull?.contentOrNull?.takeIf { it.isNotBlank() } ?: return null
+            val id = uri.substringAfterLast(':')
+            val pub = inner["publisher"]?.objOrNull?.get("name")?.primOrNull?.contentOrNull ?: "Podcast"
+            val thumb = pickPfImages(inner["coverArt"]?.objOrNull?.get("sources")?.arrOrNull)
+            return CardItem(title = name, subtitle = pub, thumb = thumb, kind = "podcast", id = id)
+        }
+        return null
+    }
+
+    internal fun cleanPlaylistDescription(raw: String?): String? {
+        var s = raw?.trim().orEmpty()
+        if (s.isEmpty()) return null
+        s = s.replace(Regex("<[^>]+>"), "")
+            .replace("&amp;", "&")
+            .replace("&quot;", "\"")
+            .replace("&#x27;", "'")
+            .replace("&#39;", "'")
+            .replace("&apos;", "'")
+        val lower = s.lowercase()
+        for (marker in listOf("ảnh bìa:", "cover:")) {
+            val pos = lower.lastIndexOf(marker)
+            if (pos >= 0) {
+                s = s.substring(0, pos)
+                break
+            }
+        }
+        while (s.isNotEmpty() && (s.last().isWhitespace() || s.last() in charArrayOf('.', '|', '-', '•', '·'))) {
+            s = s.dropLast(1)
+        }
+        return s.trim().ifEmpty { null }
     }
 }

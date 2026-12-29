@@ -53,6 +53,18 @@ pub struct SpotifyUiState {
     // Per-platform isolated search history & live suggestions
     pub recent_searches: Vec<String>,
     pub suggest: (String, Vec<String>, Vec<crate::model::Card>),
+
+    // Spotify Genres & Categories browse state
+    pub browse_sections: Vec<crate::spotify::BrowseSection>,
+    pub browse_loading: bool,
+    pub browse_error: Option<String>,
+    pub browse_pages: std::collections::HashMap<String, crate::spotify::BrowsePage>,
+    pub browse_page_loading: std::collections::HashSet<String>,
+
+    // Phase 2 UI state: Library tabs/filter & Search scope
+    pub library_tab: u8,
+    pub library_filter: String,
+    pub search_scope: u8,
 }
 
 impl SpotifyUiState {
@@ -224,6 +236,40 @@ pub fn render_home(app: &mut App, ui: &mut Ui) {
         return;
     }
 
+    // Compact 2x3 shortcut grid at top of Spotify Home (matching iOS/Android)
+    let shortcuts: Vec<SpotifyCard> = home
+        .shelves
+        .first()
+        .map(|s| s.cards.iter().take(6).cloned().collect::<Vec<_>>())
+        .filter(|v| v.len() >= 4)
+        .unwrap_or_default();
+    if !shortcuts.is_empty() {
+        let gap = 10.0;
+        let w = ui.available_width();
+        let cols = if w >= 720.0 { 3.0 } else { 2.0 };
+        let tw = ((w - gap * (cols - 1.0)) / cols - 0.5).max(160.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(gap, gap);
+            for c in &shortcuts {
+                let (rect, resp) = ui.allocate_exact_size(vec2(tw, 56.0), Sense::click());
+                let resp = named(resp, &c.title).on_hover_cursor(egui::CursorIcon::PointingHand);
+                let h = theme::anim_bool(ui.ctx(), resp.id.with("sc"), resp.hovered(), 0.14);
+                ui.painter().rect_filled(rect, 8, theme::glass(0.08 + 0.06 * h));
+                let art_r = Rect::from_min_size(rect.min, vec2(56.0, 56.0));
+                paint_cover(ui, art_r, &thumbs_for(&c.art), 8.0, 1.0);
+                text_at(ui, pos2(art_r.right() + 10.0, rect.center().y - 9.0), &c.title, theme::semibold(13.5), theme::text(), tw - 74.0);
+                if resp.clicked() {
+                    match &c.kind {
+                        SpotifyCardKind::Playlist(id) => app.actions.push(Action::Go(Page::SpotifyPlaylist(id.clone()))),
+                        SpotifyCardKind::Album(id) => app.actions.push(Action::Go(Page::SpotifyAlbum(id.clone()))),
+                        SpotifyCardKind::Artist(id) => app.actions.push(Action::Go(Page::SpotifyArtist(id.clone()))),
+                    }
+                }
+            }
+        });
+        ui.add_space(16.0);
+    }
+
     for shelf in home.shelves.iter().take(2) {
         section_label(ui, &shelf.title, None);
         ui.add_space(6.0);
@@ -341,18 +387,50 @@ pub fn render_library(app: &mut App, ui: &mut Ui) {
         });
     });
 
-    ui.add_space(16.0);
-    if !lib.playlists.is_empty() {
-        section_label(ui, crate::tr!("nav-playlists"), None);
-        ui.add_space(6.0);
-        render_card_shelf(app, ui, &lib.playlists);
-        ui.add_space(16.0);
-    }
+    ui.add_space(12.0);
+    ui.horizontal_wrapped(|ui| {
+        for (idx, label) in [(0u8, "Tất cả"), (1, "Playlist"), (2, "Bài hát đã thích"), (3, "Playlist cá nhân")] {
+            if pill(ui, label, None, app.spotify_ui.library_tab == idx).clicked() {
+                app.spotify_ui.library_tab = idx;
+            }
+        }
+        ui.add_space(8.0);
+        ui.add(
+            egui::TextEdit::singleline(&mut app.spotify_ui.library_filter)
+                .hint_text("Lọc thư viện…")
+                .desired_width(180.0),
+        );
+    });
+    ui.add_space(12.0);
 
-    if !lib.liked_tracks.is_empty() {
-        section_label(ui, crate::tr!("transfer-liked-songs"), None);
-        ui.add_space(6.0);
-        render_track_list(app, ui, &lib.liked_tracks, false);
+    let tab = app.spotify_ui.library_tab;
+    let filt = app.spotify_ui.library_filter.trim().to_lowercase();
+    if tab == 3 {
+        super::personal_playlists::render_index(app, ui);
+        return;
+    }
+    if (tab == 0 || tab == 1) && !lib.playlists.is_empty() {
+        let pls: Vec<SpotifyCard> = lib.playlists.iter()
+            .filter(|c| filt.is_empty() || c.title.to_lowercase().contains(&filt))
+            .cloned()
+            .collect();
+        if !pls.is_empty() {
+            section_label(ui, crate::tr!("nav-playlists"), None);
+            ui.add_space(6.0);
+            render_card_shelf(app, ui, &pls);
+            ui.add_space(16.0);
+        }
+    }
+    if (tab == 0 || tab == 2) && !lib.liked_tracks.is_empty() {
+        let liked: Vec<SpotifyTrack> = lib.liked_tracks.iter()
+            .filter(|t| filt.is_empty() || t.title.to_lowercase().contains(&filt) || t.artist_line().to_lowercase().contains(&filt))
+            .cloned()
+            .collect();
+        if !liked.is_empty() {
+            section_label(ui, crate::tr!("transfer-liked-songs"), None);
+            ui.add_space(6.0);
+            render_track_list(app, ui, &liked, false);
+        }
     }
 }
 
@@ -380,37 +458,52 @@ pub fn render_search(app: &mut App, ui: &mut Ui, q: &str) {
         return;
     };
 
-    render_search_hits(app, ui, crate::tr!("nav-top-result"), &res.top);
-    if !res.tracks.is_empty() {
+    ui.horizontal_wrapped(|ui| {
+        for (idx, label) in [(0u8, "Tất cả"), (1, "Bài hát"), (2, "Nghệ sĩ"), (3, "Album"), (4, "Playlist"), (5, "Podcast")] {
+            if pill(ui, label, None, app.spotify_ui.search_scope == idx).clicked() {
+                app.spotify_ui.search_scope = idx;
+            }
+        }
+    });
+    ui.add_space(10.0);
+    let scope = app.spotify_ui.search_scope;
+
+    if scope == 0 {
+        render_search_hits(app, ui, crate::tr!("nav-top-result"), &res.top);
+    }
+    if (scope == 0 || scope == 1) && !res.tracks.is_empty() {
         section_label(ui, crate::tr!("nav-songs"), None);
         ui.add_space(6.0);
-        render_track_list(app, ui, &res.tracks[..res.tracks.len().min(4)], true);
+        let limit = if scope == 1 { res.tracks.len() } else { res.tracks.len().min(4) };
+        render_track_list(app, ui, &res.tracks[..limit], true);
         ui.add_space(16.0);
     }
-    if !res.artists.is_empty() {
+    if (scope == 0 || scope == 2) && !res.artists.is_empty() {
         section_label(ui, crate::tr!("nav-artists"), None);
         ui.add_space(6.0);
         render_card_shelf(app, ui, &res.artists);
         ui.add_space(16.0);
     }
-    if !res.albums.is_empty() {
+    if (scope == 0 || scope == 3) && !res.albums.is_empty() {
         section_label(ui, crate::tr!("nav-albums"), None);
         ui.add_space(6.0);
         render_card_shelf(app, ui, &res.albums);
         ui.add_space(16.0);
     }
-    if res.tracks.len() > 4 {
+    if scope == 0 && res.tracks.len() > 4 {
         section_label(ui, crate::tr!("nav-more-songs"), None);
         render_track_list(app, ui, &res.tracks[4..], true);
         ui.add_space(16.0);
     }
-    if !res.playlists.is_empty() {
+    if (scope == 0 || scope == 4) && !res.playlists.is_empty() {
         section_label(ui, crate::tr!("nav-playlists"), None);
         ui.add_space(6.0);
         render_card_shelf(app, ui, &res.playlists);
     }
-    render_search_hits(app, ui, crate::tr!("nav-podcasts"), &res.shows);
-    render_search_hits(app, ui, crate::tr!("nav-episodes"), &res.episodes);
+    if scope == 0 || scope == 5 {
+        render_search_hits(app, ui, crate::tr!("nav-podcasts"), &res.shows);
+        render_search_hits(app, ui, crate::tr!("nav-episodes"), &res.episodes);
+    }
 }
 
 fn render_search_hits(app: &mut App, ui: &mut Ui, title: &str, hits: &[SearchHit]) {
@@ -439,7 +532,18 @@ fn render_search_hits(app: &mut App, ui: &mut Ui, title: &str, hits: &[SearchHit
                             SpotifyCardKind::Album(id) => Page::SpotifyAlbum(id.clone()),
                             SpotifyCardKind::Playlist(id) => Page::SpotifyPlaylist(id.clone()),
                         })),
-                        SearchHit::Spoken { url, .. } => ui.ctx().open_url(egui::OpenUrl::new_tab(url)),
+                        SearchHit::Spoken { url, title, subtitle, art } => {
+                            let id = url.rsplit('/').next().unwrap_or_default();
+                            if url.contains("/show/") {
+                                super::podcast::open_show(app, &crate::podcast::SpotifyPodcastShow {
+                                    id: id.to_owned(), title: title.clone(), publisher: subtitle.clone(), artwork: art.clone(), ..Default::default()
+                                });
+                            } else {
+                                super::podcast::play_episode(app, &crate::podcast::SpotifyPodcastEpisode {
+                                    id: id.to_owned(), title: title.clone(), artwork: art.clone(), ..Default::default()
+                                });
+                            }
+                        }
                     }
                 }
             }
@@ -977,12 +1081,21 @@ fn render_spotify_rows(app: &mut App, ui: &mut Ui, tracks: &[SpotifyTrack], sing
             );
         }
 
+        let mut add_personal = false;
         widgets::context_popup(&resp)
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
             .show(|ui| {
                 app.backend.remember_track(&ytm_t);
                 widgets::song_menu(ui, &ytm_t, None, is_liked, None, &mut app.actions);
+                ui.separator();
+                if ui.button("Lưu vào playlist cá nhân").clicked() {
+                    add_personal = true;
+                    ui.close();
+                }
             });
+        if add_personal {
+            super::personal_playlists::open_add_track(app, ytm_t.clone());
+        }
 
         if resp.clicked() && !heart_resp.hovered() && !add_resp.hovered() && !dl_resp.hovered() {
             play_idx = Some(idx);
@@ -1069,6 +1182,136 @@ fn error_retry(ui: &mut Ui, err: &str, retry: impl FnOnce()) {
             retry();
         }
     });
+}
+
+fn parse_hex_color(hex: &str) -> Color32 {
+    let cleaned = hex.trim().trim_start_matches('#');
+    if cleaned.len() == 6
+        && let Ok(v) = u32::from_str_radix(cleaned, 16)
+    {
+        return Color32::from_rgb(((v >> 16) & 0xFF) as u8, ((v >> 8) & 0xFF) as u8, (v & 0xFF) as u8);
+    }
+    Color32::from_rgb(71, 125, 149)
+}
+
+fn genre_tile(ui: &mut Ui, cat: &crate::spotify::BrowseCategory, w: f32) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, 98.0), Sense::click());
+    let resp = named(resp, &cat.title).on_hover_cursor(egui::CursorIcon::PointingHand);
+    if !ui.is_rect_visible(rect) {
+        return resp;
+    }
+    let h = theme::anim_bool(ui.ctx(), resp.id.with("gh"), resp.hovered(), 0.14);
+    let base = parse_hex_color(&cat.color_hex);
+    let card_rect = rect.translate(vec2(0.0, -1.5 * h));
+    let p = ui.painter();
+    p.rect_filled(card_rect, 10, base);
+    p.rect_filled(
+        Rect::from_min_max(card_rect.min, pos2(card_rect.right(), card_rect.top() + 36.0)),
+        egui::CornerRadius { nw: 10, ne: 10, sw: 0, se: 0 },
+        Color32::from_rgba_unmultiplied(255, 255, 255, (20.0 + 18.0 * h) as u8),
+    );
+    if !cat.artwork_url.is_empty() {
+        let art_rect = Rect::from_min_size(pos2(card_rect.right() - 72.0, card_rect.bottom() - 68.0), vec2(66.0, 66.0));
+        widgets::paint_remote(ui, &cat.artwork_url, art_rect, 8.0, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+    }
+    text_at(ui, pos2(card_rect.left() + 14.0, card_rect.top() + 14.0), &cat.title, theme::bold(16.0), Color32::WHITE, w - 78.0);
+    resp
+}
+
+pub fn render_genres(app: &mut App, ui: &mut Ui) {
+    if app.spotify_ui.browse_sections.is_empty() && !app.spotify_ui.browse_loading && app.spotify_ui.browse_error.is_none() {
+        app.spotify_ui.browse_loading = true;
+        app.backend.request(Req::SpotifyBrowseAll);
+    }
+    ui.horizontal(|ui| {
+        page_title(ui, "Thể loại");
+        ui.add_space(12.0);
+        if pill(ui, crate::tr!("nav-refresh"), None, false).clicked() {
+            app.spotify_ui.browse_loading = true;
+            app.spotify_ui.browse_error = None;
+            app.backend.request(Req::SpotifyBrowseAll);
+        }
+    });
+    ui.add_space(8.0);
+    if app.spotify_ui.browse_loading && app.spotify_ui.browse_sections.is_empty() {
+        ui.label(RichText::new("Đang tải thể loại Spotify…").color(theme::text_dim()));
+        return;
+    }
+    if let Some(err) = app.spotify_ui.browse_error.clone()
+        && app.spotify_ui.browse_sections.is_empty()
+    {
+        error_retry(ui, &err, || {
+            app.spotify_ui.browse_loading = true;
+            app.spotify_ui.browse_error = None;
+            app.backend.request(Req::SpotifyBrowseAll);
+        });
+        return;
+    }
+    let sections = app.spotify_ui.browse_sections.clone();
+    for sec in sections {
+        section_label(ui, &sec.title, None);
+        ui.add_space(6.0);
+        let gap = 14.0;
+        let w = ui.available_width();
+        let cols = ((w + gap) / (210.0 + gap)).floor().max(2.0);
+        let bw = ((w - gap * (cols - 1.0)) / cols - 0.5).max(120.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(gap, gap);
+            for cat in &sec.categories {
+                if genre_tile(ui, cat, bw).clicked() {
+                    app.actions.push(Action::Go(Page::SpotifyGenrePage {
+                        uri: cat.uri.clone(),
+                        title: cat.title.clone(),
+                    }));
+                }
+            }
+        });
+        ui.add_space(18.0);
+    }
+}
+
+pub fn render_genre_page(app: &mut App, ui: &mut Ui, uri: &str, title: &str) {
+    if ui.button("← Thể loại").clicked() {
+        app.actions.push(Action::Go(Page::SpotifyGenres));
+    }
+    if let Some(page) = app.spotify_ui.browse_pages.get(uri).cloned() {
+        page_title(ui, if page.title.is_empty() { title } else { &page.title });
+        ui.add_space(8.0);
+        if !page.subcategories.is_empty() {
+            let gap = 14.0;
+            let w = ui.available_width();
+            let cols = ((w + gap) / (210.0 + gap)).floor().max(2.0);
+            let bw = ((w - gap * (cols - 1.0)) / cols - 0.5).max(120.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(gap, gap);
+                for cat in &page.subcategories {
+                    if genre_tile(ui, cat, bw).clicked() {
+                        app.actions.push(Action::Go(Page::SpotifyGenrePage {
+                            uri: cat.uri.clone(),
+                            title: cat.title.clone(),
+                        }));
+                    }
+                }
+            });
+            ui.add_space(16.0);
+        }
+        for shelf in &page.shelves {
+            if !shelf.cards.is_empty() {
+                section_label(ui, &shelf.title, None);
+                ui.add_space(4.0);
+                render_card_shelf(app, ui, &shelf.cards);
+                ui.add_space(14.0);
+            }
+        }
+    } else {
+        page_title(ui, title);
+        ui.add_space(8.0);
+        if !app.spotify_ui.browse_page_loading.contains(uri) {
+            app.spotify_ui.browse_page_loading.insert(uri.to_owned());
+            app.backend.request(Req::SpotifyBrowsePage { uri: uri.to_owned(), title: title.to_owned() });
+        }
+        ui.label(RichText::new("Đang tải danh mục…").color(theme::text_dim()));
+    }
 }
 
 #[cfg(test)]

@@ -165,6 +165,8 @@ pub enum Req {
     WarmTrack(Track),
     SpotifyHome,
     SpotifyLibrary,
+    SpotifyBrowseAll,
+    SpotifyBrowsePage { uri: String, title: String },
     SpotifySearch(String),
     SpotifySuggest { query: String, round: u64 },
     SpotifyPlaylist(String),
@@ -237,7 +239,7 @@ impl Req {
             Req::Reachable => crate::tr!("settings-network"),
             Req::TestExt(_) => crate::tr!("settings-extensions"),
             Req::WarmTrack(_) => crate::tr!("settings-playback"),
-            Req::SpotifyHome | Req::SpotifyLibrary | Req::SpotifySearch(_) | Req::SpotifyPlaylist(_) | Req::SpotifyAlbum(_) | Req::SpotifyArtist(_) | Req::SpotifySetLiked { .. } | Req::SpotifyCreatePlaylist { .. } | Req::SpotifyAddToPlaylist { .. } | Req::SpotifyMoveInPlaylist { .. } => "Spotify",
+            Req::SpotifyHome | Req::SpotifyLibrary | Req::SpotifyBrowseAll | Req::SpotifyBrowsePage { .. } | Req::SpotifySearch(_) | Req::SpotifyPlaylist(_) | Req::SpotifyAlbum(_) | Req::SpotifyArtist(_) | Req::SpotifySetLiked { .. } | Req::SpotifyCreatePlaylist { .. } | Req::SpotifyAddToPlaylist { .. } | Req::SpotifyMoveInPlaylist { .. } => "Spotify",
             Req::StoreAddRepo(_) | Req::StoreRefreshAll | Req::StoreInstall(_) => crate::tr!("ext-store-title"),
         }
     }
@@ -643,6 +645,8 @@ pub enum Resp {
     ExtNotice { ext: String, msg: String },
     SpotifyHome(Box<Result<crate::spotify::SpotifyHome, String>>),
     SpotifyLibrary(Result<crate::spotify::SpotifyLibrary, String>),
+    SpotifyBrowseAll(Result<Vec<crate::spotify::BrowseSection>, String>),
+    SpotifyBrowsePage { uri: String, result: Result<crate::spotify::BrowsePage, String> },
     SpotifySearch(Result<crate::spotify::SpotifySearchResults, String>),
     SpotifySuggest { query: String, round: u64, terms: Vec<String>, hits: Vec<Card> },
     SpotifyCollection(Result<crate::spotify::SpotifyCollection, String>),
@@ -1332,6 +1336,7 @@ pub struct Backend {
     batch: Arc<std::sync::Mutex<DownloadQueue>>,
     ext: Arc<crate::ext::ExtManager>,
     spotify: Arc<crate::spotify::SpotifyService>,
+    podcast_sources: Arc<std::sync::Mutex<std::collections::VecDeque<crate::podcast::SpotifyPodcastEpisode>>>,
     tracks: Arc<std::sync::Mutex<HashMap<String, Track>>>,
     hot_streams: Arc<std::sync::Mutex<std::collections::VecDeque<(String, Arc<Shared>)>>>,
 }
@@ -1377,7 +1382,7 @@ impl Backend {
             notify_cb,
         );
         let spotify = crate::spotify::SpotifyService::new(data_dir.clone());
-        let backend = Self { rt: Arc::new(rt), api, tx, audio, wake, prefetched: Default::default(), staged: Default::default(), current: Default::default(), data_dir, lyrics, translate, jsc, premium: Arc::new(tokio::sync::Mutex::new(Err(None))), hq: Default::default(), backup_stream: Default::default(), clean: Default::default(), visionos_hls: Default::default(), songs: Default::default(), batch: Default::default(), ext, spotify, tracks: Default::default(), hot_streams: Default::default() };
+        let backend = Self { rt: Arc::new(rt), api, tx, audio, wake, prefetched: Default::default(), staged: Default::default(), current: Default::default(), data_dir, lyrics, translate, jsc, premium: Arc::new(tokio::sync::Mutex::new(Err(None))), hq: Default::default(), backup_stream: Default::default(), clean: Default::default(), visionos_hls: Default::default(), songs: Default::default(), batch: Default::default(), ext, spotify, podcast_sources: Default::default(), tracks: Default::default(), hot_streams: Default::default() };
         backend.keep_signed_in();
         Ok(backend)
     }
@@ -1556,6 +1561,13 @@ impl Backend {
         self.remember_track(track);
         let (path, _) = self.download(track, None, false, None, true).await?;
         Ok(path)
+    }
+
+    pub fn remember_episode(&self, ep: &crate::podcast::SpotifyPodcastEpisode) {
+        let mut sources = self.podcast_sources.lock().unwrap();
+        sources.retain(|x| x.id != ep.id);
+        sources.push_front(ep.clone());
+        sources.truncate(128);
     }
 
     pub fn remember_track(&self, track: &Track) {
@@ -2122,7 +2134,8 @@ impl Backend {
                 Req::Upload(files) => self.upload(&files).await?,
                 Req::Lyrics(track) => {
                     let video_id = track.id.clone();
-                    Resp::Lyrics { lyrics: self.lyrics_for(&track).await, video_id }
+                    let lyrics = if video_id.starts_with("sp_ep:") { LyricsSet::default() } else { self.lyrics_for(&track).await };
+                    Resp::Lyrics { lyrics, video_id }
                 }
                 Req::Comments { video_id } => {
                     let page = ytm::comments(api, &video_id, me).await.map(|p| p.unwrap_or_else(|| serde_json::json!({ "commentsOff": true })));
@@ -2494,6 +2507,11 @@ impl Backend {
                 }
                 Req::SpotifyHome => Resp::SpotifyHome(Box::new(self.handle_spotify_res("home", self.spotify.home().await))),
                 Req::SpotifyLibrary => Resp::SpotifyLibrary(self.handle_spotify_res("library", self.spotify.library().await)),
+                Req::SpotifyBrowseAll => Resp::SpotifyBrowseAll(self.handle_spotify_res("browse", self.spotify.browse_all().await)),
+                Req::SpotifyBrowsePage { uri, title } => Resp::SpotifyBrowsePage {
+                    uri: uri.clone(),
+                    result: self.handle_spotify_res("browse_page", self.spotify.browse_page(&uri, &title).await),
+                },
                 Req::SpotifySearch(q) => Resp::SpotifySearch(self.handle_spotify_res("search", self.spotify.search(&q).await)),
                 Req::SpotifySuggest { query, round } => {
                     let (terms, hits) = self.spotify.suggest(&query).await?;
@@ -2926,7 +2944,7 @@ impl Backend {
         let mut early = EarlyVideo(None);
         let mut song = match carried {
             Some(song) => Some(song),
-            None if listed.starts_with("sp:") => None,
+            None if listed.starts_with("sp:") || listed.starts_with("sp_ep:") => None,
             None => {
                 let lookup = self.song_version(listed, song_of, PLAY_SONG_WAIT);
                 tokio::pin!(lookup);
@@ -3043,7 +3061,7 @@ impl Backend {
         // header); from the top, the non-seekable one starts sooner.
         let seek = !at.is_zero();
         let shared2 = shared.clone();
-        let report = (report && !video_id.starts_with("sp:") && self.is_logged_in() && reports_plays()).then(|| (self.clone(), video_id.to_owned()));
+        let report = (report && !video_id.starts_with("sp:") && !video_id.starts_with("sp_ep:") && self.is_logged_in() && reports_plays()).then(|| (self.clone(), video_id.to_owned()));
         let open = move || -> anyhow::Result<crate::audio::TrackDecoder> {
             let mut d = stream::decoder(shared.clone(), seek)?;
             if seek {
@@ -3388,6 +3406,20 @@ impl Backend {
 
     /// The saved download, an extension lossless FLAC stream, or a YouTube stream fallback.
     async fn find_stream(&self, video_id: &str, ahead: bool) -> anyhow::Result<Found> {
+        if let Some(id) = video_id.strip_prefix("sp_ep:") {
+            let ep = self.podcast_sources.lock().unwrap().iter().find(|x| x.id == id).cloned()
+                .unwrap_or_else(|| crate::podcast::SpotifyPodcastEpisode { id: id.to_owned(), ..Default::default() });
+            let duration = ep.duration_ms.max(0) as u64;
+            if let Some(path) = crate::podcast::local_podcast_file(&self.data_dir, id) {
+                let data = tokio::task::spawn_blocking(move || std::fs::read(path)).await??;
+                anyhow::ensure!(!data.is_empty(), "Empty episode");
+                return Ok(Found::Saved(Shared::podcast_bytes(data, duration)));
+            }
+            let url = crate::podcast::audio_url(&self.http(), &ep).await?;
+            return self.probe_direct_ext(video_id, &url, &[], duration, ahead, stream::StreamSourceInfo {
+                source_label: "Podcast".into(), codec: "Audio".into(), ..Default::default()
+            }).await;
+        }
         let id = video_id.to_owned();
         if let Some(shared) = tokio::task::spawn_blocking(move || crate::downloads::open(&id)).await? {
             if shared.get_info().is_none() {
@@ -3664,7 +3696,7 @@ impl Backend {
         match stream::probe_ext_stream(&self.http(), url, headers, !lossless).await? {
             stream::ExtProbeResult::Range { url: final_url, total, first_block } => {
                 enrich(&mut info, first_block.as_deref(), Some(total), &final_url);
-                let shared = Shared::ext_feed(total, duration_ms, ahead, lossless);
+                let shared = if video_id.starts_with("sp_ep:") { Shared::feed(total, duration_ms, ahead) } else { Shared::ext_feed(total, duration_ms, ahead, lossless) };
                 if let Some(b0) = first_block {
                     shared.put_block(0, b0);
                 }
@@ -3680,7 +3712,7 @@ impl Backend {
             }
             stream::ExtProbeResult::Streaming200 { total, initial, resp } => {
                 enrich(&mut info, Some(&initial), Some(total), url);
-                let shared = Shared::ext_feed(total, duration_ms, ahead, lossless);
+                let shared = if video_id.starts_with("sp_ep:") { Shared::feed(total, duration_ms, ahead) } else { Shared::ext_feed(total, duration_ms, ahead, lossless) };
                 shared.set_info(info.clone());
                 let feeder = shared.clone();
                 self.rt.spawn(async move {
@@ -3710,7 +3742,7 @@ impl Backend {
                     info.provider.as_deref().unwrap_or(&info.source_label),
                     info.source_label
                 );
-                let shared = Shared::ext_bytes(bytes, duration_ms, lossless);
+                let shared = if video_id.starts_with("sp_ep:") { Shared::podcast_bytes(bytes, duration_ms) } else { Shared::ext_bytes(bytes, duration_ms, lossless) };
                 shared.set_info(info);
                 Ok(Found::Saved(shared))
             }

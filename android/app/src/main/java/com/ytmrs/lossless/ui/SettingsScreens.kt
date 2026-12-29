@@ -421,19 +421,48 @@ private fun SettingsDetailView(
                     }
                     if (s.transitionMode == TransitionMode.AUTOMIX) {
                         item {
-                            ToggleTile("Phân tích nhịp Beat This!", "Dùng mô hình ONNX cục bộ nếu bản cài có gói mô hình. Áp dụng cho các lần chuyển tiếp theo.", s.onnxRhythmAnalysis, accent) { v ->
-                                vm.updateSettings { it.copy(onnxRhythmAnalysis = v) }
-                            }
-                        }
-                        if (!s.sharedPcmMixer) {
-                            item {
-                                ToggleTile("Mixer PCM thử nghiệm", "Phối fade trên cùng clock cho hai tệp local cùng định dạng.", s.experimentalLocalPcmMixer, accent) { v ->
-                                    vm.updateSettings { it.copy(experimentalLocalPcmMixer = v) }
-                                }
-                            }
-                            item {
-                                ToggleTile("Đồng bộ nhịp thử nghiệm", "Hai trình phát có thể lệch nhịp. Áp dụng cho lần chuyển tiếp theo", s.experimentalDualClockBeatMix, accent) { v ->
-                                    vm.updateSettings { it.copy(experimentalDualClockBeatMix = v) }
+                            var showAdvancedMix by remember { mutableStateOf(s.onnxRhythmAnalysis || s.experimentalLocalPcmMixer || s.experimentalDualClockBeatMix) }
+                            Surface(
+                                shape = RoundedCornerShape(14.dp),
+                                color = Color.White.copy(alpha = 0.05f),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Column {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clickable { showAdvancedMix = !showAdvancedMix }
+                                            .padding(horizontal = 14.dp, vertical = 12.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Column(Modifier.weight(1f)) {
+                                            Text("Nâng cao (Thử nghiệm)", color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                                            Text("Tùy chọn kỹ thuật AutoMix & ONNX cục bộ", color = AppColors.TextSecondary, fontSize = 11.5.sp)
+                                        }
+                                        Icon(
+                                            if (showAdvancedMix) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                                            contentDescription = null,
+                                            tint = AppColors.TextSecondary
+                                        )
+                                    }
+                                    if (showAdvancedMix) {
+                                        Column(
+                                            modifier = Modifier.padding(start = 10.dp, end = 10.dp, bottom = 10.dp),
+                                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                                        ) {
+                                            ToggleTile("Phân tích nhịp Beat This!", "Dùng mô hình ONNX cục bộ nếu bản cài có gói mô hình. Áp dụng cho các lần chuyển tiếp theo.", s.onnxRhythmAnalysis, accent) { v ->
+                                                vm.updateSettings { it.copy(onnxRhythmAnalysis = v) }
+                                            }
+                                            if (!s.sharedPcmMixer) {
+                                                ToggleTile("Mixer PCM thử nghiệm", "Phối fade trên cùng clock cho hai tệp local cùng định dạng.", s.experimentalLocalPcmMixer, accent) { v ->
+                                                    vm.updateSettings { it.copy(experimentalLocalPcmMixer = v) }
+                                                }
+                                                ToggleTile("Đồng bộ nhịp thử nghiệm", "Hai trình phát có thể lệch nhịp. Áp dụng cho lần chuyển tiếp theo", s.experimentalDualClockBeatMix, accent) { v ->
+                                                    vm.updateSettings { it.copy(experimentalDualClockBeatMix = v) }
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -613,6 +642,9 @@ private fun SettingsDetailView(
                         }
                     }
                     item {
+                        ToggleTile("Nhận dạng từ âm thanh", "Khi thiếu lời, gửi file nhạc tối đa 15,5 MB hoặc podcast tối đa 6 MiB đến Spotube Worker và nhà cung cấp AI. Chỉ bật với nội dung bạn có quyền chia sẻ.", s.audioTranscription, accent) { enabled ->
+                            vm.updateSettings { it.copy(audioTranscription = enabled) }
+                        }
                         SettingsLabel("Nguồn lời bài hát (ưu tiên từ trên xuống)")
                         val order = (s.lyricsSourceOrder.distinct() + LyricSourceId.entries).distinct()
                         val enabledCount = order.count { it !in s.disabledLyricsSources }

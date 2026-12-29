@@ -667,6 +667,8 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
     };
     if app.platform == super::Platform::Spotify {
         nav(ui, icon::HOUSE, crate::tr!("spotify-home-title"), Page::SpotifyHome, p == Page::SpotifyHome, &mut go_to);
+        nav(ui, icon::COMPASS, "Thể loại", Page::SpotifyGenres, matches!(p, Page::SpotifyGenres | Page::SpotifyGenrePage { .. }), &mut go_to);
+        nav(ui, icon::MIC_VOCAL, "Podcast", Page::SpotifyPodcasts, matches!(p, Page::SpotifyPodcasts | Page::SpotifyPodcastShow(_) | Page::SpotifyPodcastPlayer | Page::SpotifyPodcastShorts), &mut go_to);
         nav(ui, icon::LIBRARY, crate::tr!("spotify-library-title"), Page::SpotifyLibrary, p == Page::SpotifyLibrary, &mut go_to);
     } else {
         nav(ui, icon::HOUSE, crate::tr!("settings-home"), Page::Home, p == Page::Home, &mut go_to);

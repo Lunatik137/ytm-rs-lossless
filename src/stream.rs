@@ -358,9 +358,20 @@ impl Shared {
 
     /// A buffer holding a full extension audio file in memory (non-range fallback).
     pub fn ext_bytes(data: Vec<u8>, duration_ms: u64, lossless: bool) -> Arc<Self> {
+        Self::filled(data, duration_ms, Some(lossless))
+    }
+
+    pub fn podcast_bytes(data: Vec<u8>, duration_ms: u64) -> Arc<Self> {
+        Self::filled(data, duration_ms, None)
+    }
+
+    fn filled(data: Vec<u8>, duration_ms: u64, music: Option<bool>) -> Arc<Self> {
         let total = data.len() as u64;
         let data = Bytes::from(data);
-        let shared = Self::ext_feed(total, duration_ms, false, lossless);
+        let shared = match music {
+            Some(lossless) => Self::ext_feed(total, duration_ms, false, lossless),
+            None => Self::feed(total, duration_ms, false),
+        };
         let n = shared.inner.lock().unwrap().blocks.len();
         let blocks: Vec<Option<Bytes>> = (0..n)
             .map(|i| Some(data.slice(block_start(i) as usize..block_start(i + 1).min(total) as usize)))
@@ -2206,6 +2217,9 @@ mod tests {
     fn extension_music_can_mix_but_podcasts_stay_excluded() {
         use super::Shared;
         assert!(!Shared::feed(1024, 20_000, false).supports_transition());
+        let local = Shared::podcast_bytes(vec![7; 1024], 20_000);
+        assert!(!local.supports_transition());
+        assert_eq!(local.bytes().unwrap(), vec![7; 1024]);
         for lossless in [false, true] {
             assert!(Shared::ext_feed(1024, 20_000, true, lossless).supports_transition());
             assert!(Shared::ext_bytes(vec![0; 1024], 20_000, lossless).supports_transition());

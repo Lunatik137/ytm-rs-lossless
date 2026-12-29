@@ -10,6 +10,7 @@ enum class PlatformMode {
 
 enum class MainTab {
     HOME,
+    GENRES,
     SEARCH,
     LIBRARY,
     SETTINGS
@@ -151,10 +152,38 @@ data class CollectionDetail(
 enum class LyricSourceId(val key: String, val label: String, val syncDesc: String) {
     UNISON("unison", "Unison", "Theo từ / Đồng bộ"),
     SPOTIFY("spotify", "Spotify", "Đồng bộ / Văn bản"),
+    NCT("nct", "NCT", "Đồng bộ dòng (RC4)"),
     NETEASE("netease", "NetEase Cloud Music", "Theo từ / Đồng bộ"),
     LRCLIB("lrclib", "LRCLIB", "Theo dòng / Văn bản"),
+    YOUTUBE_CC("youtube_cc", "YouTube CC", "Phụ đề đồng bộ"),
+    CLOUD("cloud", "Cloud Lyrics", "AI hiệu đính / KV"),
     YOUTUBE("youtube", "YouTube Music", "Văn bản gốc")
 }
+
+@Serializable
+data class SpotifyBrowseCategory(
+    val uri: String,
+    val title: String,
+    val colorHex: String,
+    val artworkUrl: String = ""
+) {
+    val id: String get() = uri
+}
+
+@Serializable
+data class SpotifyBrowseSection(
+    val id: String,
+    val title: String,
+    val categories: List<SpotifyBrowseCategory>
+)
+
+@Serializable
+data class SpotifyBrowsePage(
+    val uri: String,
+    val title: String,
+    val subcategories: List<SpotifyBrowseCategory> = emptyList(),
+    val shelves: List<ShelfItem> = emptyList()
+)
 
 @Serializable
 data class LyricWord(

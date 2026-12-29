@@ -743,7 +743,7 @@ impl App {
         if !normal {
             self.transpose = self.transpose.max(crate::audio::tempo::lowest_semitones(self.speed, self.keep_pitch));
         }
-        self.audio.set_speed(if normal { 1.0 } else { self.speed });
+        self.audio.set_speed(if self.podcast_ui.on_air && !self.bit_perfect && !self.jam.active() { self.podcast_ui.speed } else if normal { 1.0 } else { self.speed });
         self.audio.set_keep_pitch(self.keep_pitch);
         self.audio.set_pitch(if normal { 0 } else { self.transpose });
         self.audio.set_reverb(if normal { 0 } else { self.reverb }, self.reverb_room);

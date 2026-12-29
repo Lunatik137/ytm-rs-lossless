@@ -3,7 +3,9 @@ package com.ytmrs.lossless.ui
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.basicMarquee
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
@@ -132,9 +134,6 @@ fun PlatformTopBar(state: AppUiState, vm: PlayerViewModel) {
                     Icon(Icons.Rounded.Download, contentDescription = "Bản tải xuống", tint = Color.White)
                 }
             }
-            IconButton(onClick = { vm.refreshAll() }) {
-                Icon(Icons.Rounded.Refresh, contentDescription = "Làm mới", tint = AppColors.TextSecondary)
-            }
         }
     }
 }
@@ -164,7 +163,11 @@ private val guestCharts = ShelfItem("Bảng xếp hạng Spotify", cards = listO
 ))
 
 @Composable
-fun HomeScreen(state: AppUiState, vm: PlayerViewModel) {
+fun HomeScreen(
+    state: AppUiState,
+    vm: PlayerViewModel,
+    bottomPadding: androidx.compose.ui.unit.Dp = 156.dp
+) {
     val isSp = state.platform == PlatformMode.SPOTIFY
     val accent = rememberAnimatedPalette(state.artworkPalette).primary
     val downloadedIds = remember(state.downloadedTracks) { state.downloadedTracks.map { it.id }.toSet() }
@@ -230,9 +233,37 @@ fun HomeScreen(state: AppUiState, vm: PlayerViewModel) {
         }
     }
 
+    if (isSp && state.selectedSpotifyFilter == "Podcast") {
+        Column(modifier = Modifier.fillMaxSize()) {
+            LazyRow(
+                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                items(listOf("Tất cả", "Nhạc", "Playlist", "Podcast")) { filter ->
+                    val active = filter == state.selectedSpotifyFilter
+                    Surface(
+                        shape = RoundedCornerShape(50),
+                        color = if (active) AppColors.SpotifyGreen else Color(0xFF282A30),
+                        modifier = Modifier.clickable { vm.selectSpotifyFilter(filter) }
+                    ) {
+                        Text(
+                            text = filter,
+                            color = if (active) Color(0xFF07140B) else Color.White,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 7.dp)
+                        )
+                    }
+                }
+            }
+            SpotifyPodcastFeedContent(state, vm, bottomPadding = bottomPadding)
+        }
+        return
+    }
+
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(bottom = 148.dp)
+        contentPadding = PaddingValues(bottom = bottomPadding)
     ) {
         if (state.error != null) {
             item {
@@ -247,7 +278,7 @@ fun HomeScreen(state: AppUiState, vm: PlayerViewModel) {
                     contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    items(listOf("Tất cả", "Nhạc", "Playlist")) { filter ->
+                    items(listOf("Tất cả", "Nhạc", "Playlist", "Podcast")) { filter ->
                         val active = filter == state.selectedSpotifyFilter
                         Surface(
                             shape = RoundedCornerShape(50),
@@ -473,12 +504,20 @@ fun HomeScreen(state: AppUiState, vm: PlayerViewModel) {
 }
 
 @Composable
-fun SearchScreen(state: AppUiState, vm: PlayerViewModel) {
-    val uri = androidx.compose.ui.platform.LocalUriHandler.current
+fun SearchScreen(
+    state: AppUiState,
+    vm: PlayerViewModel,
+    bottomPadding: androidx.compose.ui.unit.Dp = 156.dp
+) {
+    LaunchedEffect(state.platform) {
+        vm.loadBrowseIfNeeded()
+    }
     fun openResult(card: CardItem) {
-        if (card.kind == "show" || card.kind == "episode") {
-            uri.openUri("https://open.spotify.com/${card.kind}/${card.id}")
-        } else vm.openSearchHit(card)
+        when (card.kind) {
+            "show" -> vm.openPodcastShow(SpotifyPodcastShow(card.id, card.title, card.subtitle, card.thumb))
+            "episode" -> vm.playPodcastEpisode(SpotifyPodcastEpisode(card.id, card.title, artwork = card.thumb))
+            else -> vm.openSearchHit(card)
+        }
     }
     val accent = rememberAnimatedPalette(state.artworkPalette).primary
     val focusManager = LocalFocusManager.current
@@ -571,7 +610,7 @@ fun SearchScreen(state: AppUiState, vm: PlayerViewModel) {
             modifier = Modifier
                 .fillMaxSize()
                 .pointerInput(Unit) { detectTapGestures(onTap = { dismissKeyboard() }) },
-            contentPadding = PaddingValues(bottom = 148.dp)
+            contentPadding = PaddingValues(bottom = bottomPadding)
         ) {
             if (state.error != null) {
                 item {
@@ -630,6 +669,38 @@ fun SearchScreen(state: AppUiState, vm: PlayerViewModel) {
                         InstantHitRow(hit) {
                             dismissKeyboard()
                             openResult(hit)
+                        }
+                    }
+                }
+                if (state.searchQuery.isBlank()) {
+                    val discoveryCats = state.activeBrowseSections.firstOrNull()?.categories?.take(6).orEmpty()
+                    if (discoveryCats.isNotEmpty()) {
+                        item {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 16.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Text("Khám phá thể loại", color = Color.White, fontSize = 19.sp, fontWeight = FontWeight.Bold)
+                                Text(
+                                    "Xem tất cả",
+                                    color = AppColors.TextSecondary,
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    modifier = Modifier.clickable {
+                                        dismissKeyboard()
+                                        vm.selectTab(MainTab.GENRES)
+                                    }
+                                )
+                            }
+                        }
+                        item {
+                            GenreTwoColumnGrid(discoveryCats) { cat ->
+                                dismissKeyboard()
+                                vm.submitSearch(cat.title)
+                            }
                         }
                     }
                 }
@@ -693,7 +764,11 @@ fun SearchScreen(state: AppUiState, vm: PlayerViewModel) {
 }
 
 @Composable
-fun LibraryScreen(state: AppUiState, vm: PlayerViewModel) {
+fun LibraryScreen(
+    state: AppUiState,
+    vm: PlayerViewModel,
+    bottomPadding: androidx.compose.ui.unit.Dp = 156.dp
+) {
     val isSp = state.platform == PlatformMode.SPOTIFY
     val accent = rememberAnimatedPalette(state.artworkPalette).primary
     val signedIn = if (isSp) state.spotifySignedIn else state.ytmSignedIn
@@ -705,7 +780,7 @@ fun LibraryScreen(state: AppUiState, vm: PlayerViewModel) {
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(bottom = 148.dp)
+        contentPadding = PaddingValues(bottom = bottomPadding)
     ) {
         if (!signedIn) {
             item {
@@ -835,6 +910,21 @@ fun LibraryScreen(state: AppUiState, vm: PlayerViewModel) {
                         Text("+ Tạo", color = AppColors.SpotifyGreen, fontWeight = FontWeight.Bold, fontSize = 12.sp)
                     }
                 }
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    items(LibrarySortOrder.entries) { order ->
+                        val active = state.personalSort == order
+                        FilterChip(
+                            selected = active,
+                            onClick = { vm.setPersonalSort(order) },
+                            label = { Text(order.label, fontSize = 12.sp, maxLines = 1) },
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = accent.copy(alpha = 0.22f),
+                                selectedLabelColor = Color.White,
+                                labelColor = AppColors.TextSecondary
+                            )
+                        )
+                    }
+                }
                 if (state.personalPlaylists.isNotEmpty()) {
                     state.personalPlaylists.forEach { pl ->
                         Surface(
@@ -918,7 +1008,8 @@ fun LibraryScreen(state: AppUiState, vm: PlayerViewModel) {
 fun CollectionDetailScreen(
     detail: CollectionDetail,
     state: AppUiState,
-    vm: PlayerViewModel
+    vm: PlayerViewModel,
+    bottomPadding: androidx.compose.ui.unit.Dp = 156.dp
 ) {
     val palette = rememberAnimatedPalette(state.artworkPalette)
     val accent = palette.primary
@@ -963,7 +1054,7 @@ fun CollectionDetailScreen(
 
         LazyColumn(
             modifier = Modifier.fillMaxSize(),
-            contentPadding = PaddingValues(bottom = 148.dp)
+            contentPadding = PaddingValues(bottom = bottomPadding)
         ) {
             item {
                 Column(
@@ -1109,21 +1200,51 @@ fun MiniPlayerBar(
     vm: PlayerViewModel,
     onOpenNowPlaying: () -> Unit
 ) {
+    state.podcastActiveEpisode?.let { episode ->
+        Surface(color = Color(0xFF17221F), shape = RoundedCornerShape(14.dp),
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp)
+                .clickable { vm.setPodcastPlayerOpen(true) }) {
+            Row(Modifier.height(60.dp).padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text(episode.title, color = Color.White, maxLines = 1, modifier = Modifier.weight(1f).basicMarquee())
+                IconButton(onClick = { vm.togglePlayPause() }) {
+                    Icon(if (state.isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow, "Phát hoặc dừng", tint = Color.White)
+                }
+                IconButton(onClick = { vm.nextTrack() }, enabled = state.podcastQueue.isNotEmpty()) {
+                    Icon(Icons.Rounded.SkipNext, "Tập tiếp", tint = Color.White)
+                }
+            }
+        }
+        return
+    }
     val track = state.currentTrack ?: return
     val palette = rememberAnimatedPalette(state.artworkPalette)
     val accent = palette.primary
     val liked = track.id in state.likedIds
 
-    // Album-art tinted solid floating pill matching Spotify/YTM mobile
-    val surfaceBg = palette.deep.copy(alpha = 1f)
+    // Album-art tinted floating glass pill with horizontal swipe-to-skip
+    val surfaceBg = palette.deep.copy(alpha = 0.94f)
+    var swipeAccum by remember(track.id) { mutableFloatStateOf(0f) }
 
     Surface(
-        shape = RoundedCornerShape(12.dp),
+        shape = RoundedCornerShape(14.dp),
         color = surfaceBg,
-        tonalElevation = 6.dp,
+        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.12f)),
+        shadowElevation = 10.dp,
         modifier = Modifier
             .fillMaxWidth()
             .padding(horizontal = 8.dp, vertical = 4.dp)
+            .pointerInput(track.id) {
+                detectHorizontalDragGestures(
+                    onDragStart = { swipeAccum = 0f },
+                    onDragEnd = {
+                        if (swipeAccum < -90f) vm.nextTrack()
+                        else if (swipeAccum > 90f) vm.prevTrack()
+                        swipeAccum = 0f
+                    },
+                    onDragCancel = { swipeAccum = 0f },
+                    onHorizontalDrag = { _, dragAmount -> swipeAccum += dragAmount }
+                )
+            }
             .clickable(onClick = onOpenNowPlaying)
     ) {
         Column {
@@ -1150,7 +1271,7 @@ fun MiniPlayerBar(
                         fontSize = 14.sp,
                         fontWeight = FontWeight.SemiBold,
                         maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
+                        modifier = Modifier.basicMarquee()
                     )
                     Text(
                         text = buildString {
@@ -1553,19 +1674,28 @@ private fun TrackActionButtons(
     onInfo: () -> Unit
 ) {
     Row(verticalAlignment = Alignment.CenterVertically) {
-        CircularDownloadButton(
-            progress = downloadProgress,
-            isDownloaded = isDownloaded,
-            accent = accent
-        ) {
-            if (isDownloaded) onDeleteDownload() else onDownload()
-        }
-        IconButton(onClick = onInfo, modifier = Modifier.size(32.dp)) {
+        if (downloadProgress != null) {
+            CircularDownloadButton(
+                progress = downloadProgress,
+                isDownloaded = isDownloaded,
+                accent = accent
+            ) {
+                if (isDownloaded) onDeleteDownload() else onDownload()
+            }
+        } else if (isDownloaded) {
             Icon(
-                Icons.Rounded.Info,
-                contentDescription = "Chi tiết",
-                tint = AppColors.TextSecondary.copy(alpha = 0.8f),
-                modifier = Modifier.size(17.dp)
+                Icons.Rounded.DownloadDone,
+                contentDescription = "Đã tải offline",
+                tint = AppColors.SpotifyGreen,
+                modifier = Modifier.size(16.dp).padding(end = 2.dp)
+            )
+        }
+        IconButton(onClick = onInfo, modifier = Modifier.size(34.dp)) {
+            Icon(
+                Icons.Rounded.MoreVert,
+                contentDescription = "Tùy chọn bài hát",
+                tint = AppColors.TextSecondary,
+                modifier = Modifier.size(20.dp)
             )
         }
     }

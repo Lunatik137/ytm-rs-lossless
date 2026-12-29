@@ -85,6 +85,7 @@ pub struct MoodGroup {
 }
 
 /// One of its categories: its browse params, and the colour of its stripe (ARGB).
+#[derive(Clone)]
 pub struct Mood {
     pub title: String,
     pub params: String,
@@ -95,6 +96,7 @@ pub struct Mood {
 pub struct MoodPage {
     pub params: String,
     pub title: String,
+    pub subcategories: Vec<Mood>,
     pub shelves: Vec<Shelf>,
 }
 
@@ -109,7 +111,7 @@ fn parse_moods(v: &Value) -> Vec<MoodGroup> {
         .filter_map(|s| {
             let g = &s["gridRenderer"];
             let title = text(&g["header"]["gridHeaderRenderer"]["title"])?;
-            let moods: Vec<Mood> = arr(&g["items"])
+            let mut moods: Vec<Mood> = arr(&g["items"])
                 .iter()
                 .filter_map(|i| {
                     let b = &i["musicNavigationButtonRenderer"];
@@ -117,19 +119,89 @@ fn parse_moods(v: &Value) -> Vec<MoodGroup> {
                     Some(Mood { title: text(&b["buttonText"])?, params, color: b["solid"]["leftStripeColor"].as_u64().unwrap_or(0) as u32 })
                 })
                 .collect();
+            let low = title.to_lowercase();
+            if (low.contains("genre") || low.contains("dòng nhạc")) && !moods.iter().any(|m| m.params == "vn_hub") {
+                moods.insert(0, Mood { title: "Nhạc Việt".to_owned(), params: "vn_hub".to_owned(), color: 0xFF47_7D95 });
+            }
             (!moods.is_empty()).then_some(MoodGroup { title, moods })
         })
         .collect()
 }
 
 pub async fn mood(api: &Api, params: &str, auth: bool) -> anyhow::Result<MoodPage> {
+    if params == "vn_hub" {
+        return vietnamese_music_hub(api, auth).await;
+    }
+    if let Some(rest) = params.strip_prefix("vn_sub|") {
+        let mut parts = rest.splitn(2, '|');
+        let title = parts.next().unwrap_or("Nhạc Việt");
+        let query = parts.next().unwrap_or(title);
+        return vietnamese_subgenre_page(api, query, title, auth).await;
+    }
     let v = api.call("browse", json!({ "browseId": "FEmusic_moods_and_genres_category", "params": params }), auth).await?;
     Ok(parse_mood(&v, params))
 }
 
+async fn vietnamese_music_hub(api: &Api, auth: bool) -> anyhow::Result<MoodPage> {
+    let mut shelves = Vec::new();
+    let subcategories: Vec<Mood> = VIETNAMESE_SUBGENRES
+        .iter()
+        .map(|(title, query, color)| {
+            let rgb = u32::from_str_radix(color.trim_start_matches('#'), 16).unwrap_or(0x47_7D95);
+            Mood {
+                title: (*title).to_owned(),
+                params: format!("vn_sub|{title}|{query}"),
+                color: 0xFF00_0000 | rgb,
+            }
+        })
+        .collect();
+    let (pls, albums) = tokio::join!(
+        search_cards(api, "playlist nhạc Việt hot nhất", Filter::Playlists, auth),
+        search_cards(api, "album nhạc Việt mới nhất", Filter::Albums, auth),
+    );
+    if let Ok(cards) = pls && !cards.is_empty() {
+        shelves.push(Shelf {
+            title: "Playlist Nhạc Việt nổi bật".to_owned(),
+            strapline: None,
+            strap_thumb: None,
+            own: false,
+            kind: ShelfKind::Cards(cards),
+        });
+    }
+    if let Ok(cards) = albums && !cards.is_empty() {
+        shelves.push(Shelf {
+            title: "Album Nhạc Việt".to_owned(),
+            strapline: None,
+            strap_thumb: None,
+            own: false,
+            kind: ShelfKind::Cards(cards),
+        });
+    }
+    Ok(MoodPage { params: "vn_hub".to_owned(), title: "Nhạc Việt".to_owned(), subcategories, shelves })
+}
+
+async fn vietnamese_subgenre_page(api: &Api, query: &str, title: &str, auth: bool) -> anyhow::Result<MoodPage> {
+    let mut shelves = Vec::new();
+    let (pls, albums, songs) = tokio::join!(
+        search_cards(api, query, Filter::Playlists, auth),
+        search_cards(api, query, Filter::Albums, auth),
+        search_songs_page(api, query, auth),
+    );
+    if let Ok(cards) = pls && !cards.is_empty() {
+        shelves.push(Shelf { title: format!("Playlist {title}"), strapline: None, strap_thumb: None, own: false, kind: ShelfKind::Cards(cards) });
+    }
+    if let Ok(cards) = albums && !cards.is_empty() {
+        shelves.push(Shelf { title: "Album nổi bật".to_owned(), strapline: None, strap_thumb: None, own: false, kind: ShelfKind::Cards(cards) });
+    }
+    if let Ok(page) = songs && !page.tracks.is_empty() {
+        shelves.push(Shelf { title: "Bài hát thịnh hành".to_owned(), strapline: None, strap_thumb: None, own: false, kind: ShelfKind::Songs { tracks: page.tracks, rows: 4 } });
+    }
+    Ok(MoodPage { params: format!("vn_sub|{title}|{query}"), title: title.to_owned(), subcategories: Vec::new(), shelves })
+}
+
 fn parse_mood(v: &Value, params: &str) -> MoodPage {
     let sec = &v["contents"]["singleColumnBrowseResultsRenderer"]["tabs"][0]["tabRenderer"]["content"]["sectionListRenderer"];
-    MoodPage { params: params.to_owned(), title: text(&v["header"]["musicHeaderRenderer"]["title"]).unwrap_or_default(), shelves: shelves(&sec["contents"]) }
+    MoodPage { params: params.to_owned(), title: text(&v["header"]["musicHeaderRenderer"]["title"]).unwrap_or_default(), subcategories: Vec::new(), shelves: shelves(&sec["contents"]) }
 }
 
 // ----------------------------------------------------------------------- search
@@ -224,7 +296,16 @@ fn search_rows(v: &Value) -> Vec<Value> {
 
 fn track_page(v: &Value) -> SearchPage {
     let (rows, continuation) = search_page_rows(v);
-    SearchPage { tracks: rows.iter().filter_map(|i| list_item(&i["musicResponsiveListItemRenderer"])).collect(), continuation }
+    let mut seen = HashSet::new();
+    let tracks = rows.iter().filter_map(|i| {
+        let row = &i["musicResponsiveListItemRenderer"];
+        // Some search rows only expose the ID on the play button or the row itself.
+        let fallback = row.pointer("/overlay/musicItemThumbnailOverlayRenderer/content/musicPlayButtonRenderer/playNavigationEndpoint/watchEndpoint/videoId")
+            .and_then(Value::as_str).filter(|id| !id.trim().is_empty())
+            .or_else(|| row["navigationEndpoint"]["watchEndpoint"]["videoId"].as_str());
+        list_item_with_fallback(row, fallback)
+    }).filter(|t| seen.insert(t.id.clone())).collect();
+    SearchPage { tracks, continuation }
 }
 
 /// The songs for a search, with the token for its next page.
@@ -2565,12 +2646,18 @@ fn explicit(badges: &Value) -> bool {
 }
 
 fn list_item(r: &Value) -> Option<Track> {
+    list_item_with_fallback(r, None)
+}
+
+fn list_item_with_fallback(r: &Value, fallback: Option<&str>) -> Option<Track> {
     let cols = arr(&r["flexColumns"]);
     let col = |i: usize| cols.get(i).map(|c| &c["musicResponsiveListItemFlexColumnRenderer"]["text"]);
     let title = text(col(0)?)?;
     let id = r["playlistItemData"]["videoId"]
         .as_str()
-        .or_else(|| runs(col(0)?).find_map(|run| run["navigationEndpoint"]["watchEndpoint"]["videoId"].as_str()))?
+        .filter(|id| !id.trim().is_empty())
+        .or_else(|| runs(col(0)?).find_map(|run| run["navigationEndpoint"]["watchEndpoint"]["videoId"].as_str().filter(|id| !id.trim().is_empty())))
+        .or(fallback).filter(|id| !id.trim().is_empty())?
         .to_owned();
     // The second column starts with the artists ("A & B", linked or not), then on
     // search rows " • Album • 3:22"; the rest hold plays, album and so on.
@@ -2816,6 +2903,453 @@ pub fn uploaded(id: &str) -> bool {
 /// An uploaded song's artist or album run, read as the artist or album it names.
 fn upload_page(run: &Value) -> Option<&'static str> {
     upload_kind(run["navigationEndpoint"]["browseEndpoint"]["browseId"].as_str()?)
+}
+
+/// Fetches YouTube Music caption tracks (`json3` / `srv3` XML / WebVTT) and reflows them into natural lyric lines.
+pub async fn video_captions(http: &reqwest::Client, video_id: &str, song_dur_ms: u64) -> Option<(Vec<crate::lyrics::Line>, bool)> {
+    if video_id.len() != 11 || !video_id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') {
+        return None;
+    }
+    const ANDROID_UA: &str = "com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip";
+    let body = json!({
+        "context": {
+            "client": {
+                "clientName": "ANDROID",
+                "clientVersion": "20.10.38",
+                "hl": "vi",
+                "gl": "VN"
+            }
+        },
+        "videoId": video_id
+    });
+    let resp = http
+        .post("https://www.youtube.com/youtubei/v1/player?prettyPrint=false")
+        .header("User-Agent", ANDROID_UA)
+        .header("Content-Type", "application/json; charset=utf-8")
+        .json(&body)
+        .timeout(std::time::Duration::from_secs(8))
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let root = resp.json::<Value>().await.ok()?;
+    let tracks = root["captions"]["playerCaptionsTracklistRenderer"]["captionTracks"].as_array()?;
+    if tracks.is_empty() {
+        return None;
+    }
+    let mut ranked: Vec<&Value> = tracks.iter().collect();
+    ranked.sort_by_key(|t| {
+        let is_manual = t["kind"].as_str() != Some("asr");
+        let is_vi = t["languageCode"].as_str().is_some_and(|l| l.to_ascii_lowercase().starts_with("vi"));
+        (!is_manual, !is_vi)
+    });
+    for trk in ranked.into_iter().take(2) {
+        let is_manual = trk["kind"].as_str() != Some("asr");
+        let Some(base) = trk["baseUrl"].as_str().filter(|u| u.starts_with("https://")) else { continue };
+        let Ok(c_resp) = http
+            .get(base)
+            .header("User-Agent", ANDROID_UA)
+            .timeout(std::time::Duration::from_secs(8))
+            .send()
+            .await
+        else {
+            continue;
+        };
+        if !c_resp.status().is_success() {
+            continue;
+        }
+        let Ok(text) = c_resp.text().await else { continue };
+        if text.trim().is_empty() {
+            continue;
+        }
+        let lines = if let Ok(obj) = serde_json::from_str::<Value>(&text) {
+            parse_yt_json3_captions(&obj, song_dur_ms as i32)
+        } else if text.contains("<timedtext") || text.contains("<transcript") {
+            parse_yt_xml_captions(&text, song_dur_ms as i32)
+        } else {
+            parse_yt_vtt_captions(&text, song_dur_ms as i32)
+        };
+        if lines.iter().any(|l| !l.instrumental) {
+            return Some((lines, is_manual));
+        }
+    }
+    None
+}
+
+#[derive(Clone, Debug)]
+pub struct CaptionToken {
+    pub text: String,
+    pub start_ms: i64,
+    pub end_ms: i64,
+}
+
+fn clean_caption_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut in_bracket = false;
+    for ch in raw.chars() {
+        match ch {
+            '[' => {
+                in_bracket = true;
+                out.push(' ');
+            }
+            ']' if in_bracket => {
+                in_bracket = false;
+                out.push(' ');
+            }
+            '\n' | '\r' => out.push(' '),
+            _ if !in_bracket => out.push(ch),
+            _ => {}
+        }
+    }
+    let decoded = out
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&#39;", "'")
+        .replace("&#x27;", "'")
+        .replace("&nbsp;", " ");
+    let trimmed = decoded.trim().trim_start_matches(">>").trim();
+    trimmed.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn parse_yt_json3_captions(root: &Value, song_dur_ms: i32) -> Vec<crate::lyrics::Line> {
+    let Some(events) = root["events"].as_array() else { return vec![] };
+    let mut tokens = Vec::new();
+    for (idx, ev) in events.iter().enumerate() {
+        let Some(ev_start) = ev["tStartMs"].as_i64().filter(|&v| v >= 0) else { continue };
+        let Some(segs) = ev["segs"].as_array().filter(|s| !s.is_empty()) else { continue };
+        let raw_dur = ev["dDurationMs"].as_i64().unwrap_or(0);
+        let next_start = events.get(idx + 1).and_then(|n| n["tStartMs"].as_i64()).unwrap_or(0);
+        let ev_end = if raw_dur > 0 {
+            ev_start + raw_dur
+        } else if next_start > ev_start {
+            (ev_start + 6000).min(next_start)
+        } else {
+            ev_start + 2500
+        };
+        let mut items: Vec<(String, i64)> = Vec::new();
+        for seg in segs {
+            let Some(utf8) = seg["utf8"].as_str() else { continue };
+            let cleaned = clean_caption_text(utf8);
+            if cleaned.is_empty() {
+                continue;
+            }
+            let off = seg["tOffsetMs"].as_i64().unwrap_or(0).max(0);
+            for w in cleaned.split_whitespace() {
+                items.push((w.to_owned(), ev_start + off));
+            }
+        }
+        push_caption_seg_tokens(&mut tokens, items, ev_start, ev_end);
+    }
+    reflow_caption_tokens(tokens, song_dur_ms)
+}
+
+fn xml_attr(attrs: &str, name: &str) -> Option<String> {
+    for quote in ['"', '\''] {
+        let pat = format!("{name}={quote}");
+        if let Some(pos) = attrs.find(&pat) {
+            let after = &attrs[pos + pat.len()..];
+            if let Some(end) = after.find(quote) {
+                return Some(after[..end].to_owned());
+            }
+        }
+    }
+    None
+}
+
+fn parse_yt_xml_captions(xml: &str, song_dur_ms: i32) -> Vec<crate::lyrics::Line> {
+    let mut tokens = Vec::new();
+    let mut cursor = 0usize;
+    while cursor < xml.len() {
+        let Some(rel_p) = xml[cursor..].find("<p ").or_else(|| xml[cursor..].find("<text ")) else { break };
+        let start_idx = cursor + rel_p;
+        let is_p = xml[start_idx..].starts_with("<p ");
+        let close_tag = if is_p { "</p>" } else { "</text>" };
+        let Some(open_end_rel) = xml[start_idx..].find('>') else { break };
+        let attrs = &xml[start_idx..start_idx + open_end_rel];
+        let content_start = start_idx + open_end_rel + 1;
+        let Some(close_rel) = xml[content_start..].find(close_tag) else { break };
+        let inner = &xml[content_start..content_start + close_rel];
+        cursor = content_start + close_rel + close_tag.len();
+
+        let (p_start, p_dur) = if is_p {
+            (
+                xml_attr(attrs, "t").and_then(|s| s.parse::<i64>().ok()).unwrap_or(0),
+                xml_attr(attrs, "d").and_then(|s| s.parse::<i64>().ok()).unwrap_or(0),
+            )
+        } else {
+            (
+                (xml_attr(attrs, "start").and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0) * 1000.0).round() as i64,
+                (xml_attr(attrs, "dur").and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0) * 1000.0).round() as i64,
+            )
+        };
+        let mut items: Vec<(String, i64)> = Vec::new();
+        if inner.contains("<s") {
+            let mut sc = 0usize;
+            while let Some(s_rel) = inner[sc..].find("<s") {
+                let s_idx = sc + s_rel;
+                let Some(s_open_end) = inner[s_idx..].find('>') else { break };
+                let s_attrs = &inner[s_idx..s_idx + s_open_end];
+                let s_text_start = s_idx + s_open_end + 1;
+                let Some(s_close_rel) = inner[s_text_start..].find("</s>") else { break };
+                let raw_s = &inner[s_text_start..s_text_start + s_close_rel];
+                sc = s_text_start + s_close_rel + 4;
+                let off = xml_attr(s_attrs, "t").and_then(|s| s.parse::<i64>().ok()).unwrap_or(0).max(0);
+                let cleaned = clean_caption_text(raw_s);
+                for w in cleaned.split_whitespace() {
+                    items.push((w.to_owned(), p_start + off));
+                }
+            }
+        }
+        if items.is_empty() {
+            let cleaned = clean_caption_text(inner);
+            for w in cleaned.split_whitespace() {
+                items.push((w.to_owned(), p_start));
+            }
+        }
+        let span = if p_dur > 0 { p_dur } else { items.len() as i64 * 280 }.max(250);
+        push_caption_seg_tokens(&mut tokens, items, p_start, p_start + span);
+    }
+    reflow_caption_tokens(tokens, song_dur_ms)
+}
+
+fn parse_vtt_ts_ms(s: &str) -> Option<i64> {
+    let clean = s.trim().replace(',', ".");
+    let parts: Vec<&str> = clean.split(':').collect();
+    match parts.as_slice() {
+        [m, sec] => Some(m.parse::<i64>().ok()? * 60_000 + (sec.parse::<f64>().ok()? * 1000.0).round() as i64),
+        [h, m, sec] => Some(h.parse::<i64>().ok()? * 3_600_000 + m.parse::<i64>().ok()? * 60_000 + (sec.parse::<f64>().ok()? * 1000.0).round() as i64),
+        _ => None,
+    }
+}
+
+fn parse_yt_vtt_captions(raw: &str, song_dur_ms: i32) -> Vec<crate::lyrics::Line> {
+    let mut lines = Vec::new();
+    let mut cur_start: Option<i64> = None;
+    let mut cur_end: i64 = 0;
+    let mut buf: Vec<String> = Vec::new();
+    for line in raw.lines().chain(std::iter::once("")) {
+        let t = line.trim();
+        if t.contains("-->") {
+            let mut it = t.split("-->");
+            cur_start = it.next().and_then(parse_vtt_ts_ms);
+            cur_end = it.next().and_then(|s| s.split_whitespace().next()).and_then(parse_vtt_ts_ms).unwrap_or(0);
+            buf.clear();
+        } else if t.is_empty() {
+            if let Some(st) = cur_start.take() {
+                let text = clean_caption_text(&buf.join(" "));
+                if !text.is_empty() {
+                    let dur = (cur_end - st).max(300);
+                    lines.push(crate::lyrics::Line { start: st as i32, dur: dur as i32, text, ..Default::default() });
+                }
+            }
+            buf.clear();
+        } else if cur_start.is_some() {
+            buf.push(t.to_owned());
+        }
+    }
+    crate::lyrics::apply_vocal_pacing(lines, song_dur_ms)
+}
+
+fn push_caption_seg_tokens(tokens: &mut Vec<CaptionToken>, items: Vec<(String, i64)>, ev_start: i64, ev_end: i64) {
+    if items.is_empty() {
+        return;
+    }
+    let span = (ev_end - ev_start).max(200);
+    let n = items.len() as i64;
+    for (idx, (text, raw_start)) in items.iter().enumerate() {
+        let w_start = if *raw_start > ev_start || idx == 0 {
+            *raw_start
+        } else {
+            ev_start + (span * idx as i64) / n
+        };
+        let w_end = items
+            .get(idx + 1)
+            .filter(|(_, ns)| *ns > w_start)
+            .map(|(_, ns)| *ns)
+            .unwrap_or_else(|| (ev_start + (span * (idx as i64 + 1)) / n).max(w_start + 120));
+        if tokens.last().is_some_and(|l| l.text == *text && (l.start_ms - w_start).abs() < 120) {
+            continue;
+        }
+        tokens.push(CaptionToken { text: text.clone(), start_ms: w_start, end_ms: w_end });
+    }
+}
+
+/// 3-pass natural sentence reflow for YouTube captions (matches iOS `YtmEngine.reflowCaptionTokens`).
+pub fn reflow_caption_tokens(mut tokens: Vec<CaptionToken>, song_dur_ms: i32) -> Vec<crate::lyrics::Line> {
+    if tokens.len() < 2 {
+        return vec![];
+    }
+    tokens.sort_by_key(|t| t.start_ms);
+    let is_end = |w: &str| {
+        let Some(last) = w.chars().last() else { return false };
+        if !matches!(last, '.' | '!' | '?' | '…') {
+            return false;
+        }
+        !matches!(w.to_lowercase().as_str(), "mr." | "mrs." | "ms." | "dr." | "st." | "jr." | "sr." | "vs." | "no.")
+    };
+    let mut sentences: Vec<Vec<CaptionToken>> = Vec::new();
+    let mut cur: Vec<CaptionToken> = Vec::new();
+    for tok in tokens {
+        if let Some(prev) = cur.last()
+            && tok.start_ms - prev.end_ms >= 1400
+        {
+            sentences.push(std::mem::take(&mut cur));
+        }
+        let end = is_end(&tok.text);
+        cur.push(tok);
+        if end {
+            sentences.push(std::mem::take(&mut cur));
+        }
+    }
+    if !cur.is_empty() {
+        sentences.push(cur);
+    }
+    let mut merged: Vec<Vec<CaptionToken>> = Vec::new();
+    for sent in sentences {
+        let should_merge = merged.last().zip(sent.first()).is_some_and(|(prev, sf)| {
+            sent.len() <= 2 && prev.last().is_some_and(|pl| !is_end(&pl.text) && sf.start_ms - pl.end_ms < 2500)
+        });
+        if should_merge {
+            merged.last_mut().unwrap().extend(sent);
+        } else {
+            merged.push(sent);
+        }
+    }
+    let clause_starters = ["nhưng", "mà", "nên", "vì", "khi", "nếu", "để", "rồi", "hay", "hoặc", "còn", "thì", "but", "and", "when", "while", "because", "so", "if", "though"];
+    let dangling_enders = ["của", "và", "với", "cho", "từ", "đến", "ở", "tại", "trong", "trên", "dưới", "là", "đã", "đang", "sẽ", "không", "chưa", "cũng", "rất", "hơn", "cả", "những", "các", "một", "the", "a", "an", "to", "of", "in", "on", "for", "with", "at", "by"];
+    let char_len = |s: &[CaptionToken]| s.iter().map(|t| t.text.chars().count()).sum::<usize>() + s.len().saturating_sub(1);
+
+    let mut raw_lines = Vec::new();
+    for sent in merged {
+        let total_chars = char_len(&sent);
+        let mut chunks: Vec<&[CaptionToken]> = Vec::new();
+        if sent.len() <= 12 && total_chars <= 58 {
+            chunks.push(&sent);
+        } else {
+            let by_chars = (total_chars as f64 / 44.0).ceil() as usize;
+            let by_words = (sent.len() as f64 / 10.0).ceil() as usize;
+            let mut left = by_chars.max(by_words).max(2);
+            let mut rem = sent.as_slice();
+            while left > 1 && rem.len() >= 7 {
+                let ideal = char_len(rem) as f64 / left as f64;
+                let min_w = 4.min(rem.len() / 2);
+                let max_w = min_w.max(rem.len().saturating_sub((left - 1).saturating_mul(4).max(4)));
+                let mut best_cut = min_w;
+                let mut best_score = f64::NEG_INFINITY;
+                let mut prefix = 0usize;
+                for off in 0..max_w {
+                    let tok = &rem[off];
+                    prefix += tok.text.chars().count() + usize::from(off > 0);
+                    let cut = off + 1;
+                    if cut < min_w {
+                        continue;
+                    }
+                    let mut score = -(prefix as f64 - ideal).abs();
+                    if tok.text.chars().last().is_some_and(|c| matches!(c, ',' | ';' | ':')) {
+                        score += 18.0;
+                    }
+                    let next = &rem[cut];
+                    let gap = next.start_ms - tok.end_ms;
+                    if gap >= 350 {
+                        score += (gap as f64 / 40.0).min(18.0);
+                    }
+                    let next_l = next.text.trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase();
+                    if clause_starters.contains(&next_l.as_str()) {
+                        score += 8.0;
+                    }
+                    let cur_l = tok.text.trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase();
+                    if dangling_enders.contains(&cur_l.as_str()) {
+                        score -= 12.0;
+                    }
+                    if score > best_score {
+                        best_score = score;
+                        best_cut = cut;
+                    }
+                }
+                chunks.push(&rem[..best_cut]);
+                rem = &rem[best_cut..];
+                left -= 1;
+            }
+            if !rem.is_empty() {
+                chunks.push(rem);
+            }
+        }
+        for chunk in chunks {
+            let (Some(first), Some(last)) = (chunk.first(), chunk.last()) else { continue };
+            let start_ms = first.start_ms.max(0);
+            let end_ms = last.end_ms.max(start_ms + 300);
+            let mut texts = Vec::with_capacity(chunk.len());
+            let mut parts = Vec::with_capacity(chunk.len());
+            for (idx, tok) in chunk.iter().enumerate() {
+                let mut d = tok.text.clone();
+                if idx + 1 == chunk.len() && d.chars().count() > 1 && !d.ends_with("...")
+                    && d.chars().last().is_some_and(|c| matches!(c, '.' | ',' | ';' | ':'))
+                {
+                    d.pop();
+                }
+                if idx == 0 {
+                    let mut chars = d.chars();
+                    if let Some(c) = chars.next() {
+                        d = format!("{}{}", c.to_uppercase(), chars.as_str());
+                    }
+                }
+                let ws = tok.start_ms.max(start_ms).min(end_ms - 1);
+                let ns = chunk.get(idx + 1).map(|n| n.start_ms.max(ws + 1)).unwrap_or(end_ms);
+                let we = ns.min(end_ms);
+                parts.push(crate::lyrics::Part { start: ws as i32, dur: (we - ws).max(1) as i32, text: d.clone(), bg: false });
+                texts.push(d);
+            }
+            raw_lines.push(crate::lyrics::Line {
+                start: start_ms as i32,
+                dur: (end_ms - start_ms).max(1) as i32,
+                text: texts.join(" "),
+                parts,
+                ..Default::default()
+            });
+        }
+    }
+    if raw_lines.is_empty() {
+        return vec![];
+    }
+    for i in 0..raw_lines.len().saturating_sub(1) {
+        let next_start = raw_lines[i + 1].start;
+        if raw_lines[i].start + raw_lines[i].dur > next_start {
+            raw_lines[i].dur = (next_start - raw_lines[i].start).max(1);
+        }
+    }
+    crate::lyrics::apply_vocal_pacing(raw_lines, song_dur_ms)
+}
+
+pub const VIETNAMESE_SUBGENRES: &[(&str, &str, &str)] = &[
+    ("V-Pop", "V-Pop Hits nhạc Việt", "#477D95"),
+    ("Rap Việt", "Rap Việt Hip-Hop", "#E13300"),
+    ("Ballad Việt", "Ballad Việt buồn nhẹ nhàng", "#8D1F34"),
+    ("Indie Việt", "Indie Việt Nam", "#8D67AB"),
+    ("R&B Việt", "R&B Việt Nam chill", "#BA5D07"),
+    ("Remix & Vinahouse", "Nhạc trẻ Remix Vinahouse", "#E8115B"),
+    ("Lofi Việt", "Lofi Việt Nam chill thư giãn", "#0D73EC"),
+    ("Acoustic Việt", "Acoustic Việt Nam mộc mạc", "#148A08"),
+    ("Rock Việt", "Rock Việt Nam", "#B91C1C"),
+    ("Bolero & Trữ tình", "Bolero trữ tình Việt Nam", "#9A3412"),
+    ("Nhạc Trịnh & Xưa", "Nhạc Trịnh Công Sơn xưa", "#535353"),
+    ("Nhạc 8x 9x", "Nhạc trẻ 8x 9x bất hủ", "#6D28D9"),
+    ("Nhạc Phim Việt", "Nhạc phim OST Việt Nam", "#0F766E"),
+    ("Nhạc Hoa Lời Việt", "Nhạc Hoa lời Việt hay nhất", "#9F1239"),
+    ("Dân Ca & Quê Hương", "Dân ca quê hương Việt Nam", "#15803D"),
+    ("Nhạc Đỏ & Cách Mạng", "Nhạc đỏ cách mạng hào hùng", "#991B1B"),
+    ("Nhạc Chế & Parody", "Nhạc chế hài hước Việt Nam", "#A16207"),
+    ("Nhạc Không Lời Việt", "Nhạc không lời piano Việt Nam", "#334155"),
+    ("Nhạc Tết & Xuân", "Nhạc Tết mùa xuân Việt Nam", "#DC2626"),
+    ("Nhạc Thiếu Nhi", "Nhạc thiếu nhi Việt Nam vui nhộn", "#0284C7"),
+];
+
+pub fn vietnamese_hub_mood_page(shelves: Vec<Shelf>) -> MoodPage {
+    MoodPage { params: "vn_hub".to_owned(), title: "Nhạc Việt".to_owned(), subcategories: Vec::new(), shelves }
 }
 
 #[cfg(test)]
@@ -3182,11 +3716,27 @@ mod tests {
     }
 
     #[test]
+    fn search_handles_alternate_ids_and_preserves_first_occurrence() {
+        let mut title = json!({"flexColumns":[{"musicResponsiveListItemFlexColumnRenderer":{"text":{"runs":[{"text":"Tìm em"}]}}}]});
+        let mut direct = title.clone();
+        let mut overlay = title.clone();
+        title["playlistItemData"]["videoId"] = json!("");
+        title["flexColumns"][0]["musicResponsiveListItemFlexColumnRenderer"]["text"]["runs"][0]["navigationEndpoint"]["watchEndpoint"]["videoId"] = json!("first");
+        direct["navigationEndpoint"]["watchEndpoint"]["videoId"] = json!("second");
+        overlay["overlay"]["musicItemThumbnailOverlayRenderer"]["content"]["musicPlayButtonRenderer"]["playNavigationEndpoint"]["watchEndpoint"]["videoId"] = json!("third");
+        let rows: Vec<_> = [&title, &direct, &overlay, &title].into_iter().map(|row| json!({"musicResponsiveListItemRenderer":row})).collect();
+        let page = track_page(&json!({"continuationContents":{"musicShelfContinuation":{"contents":rows}}}));
+        assert_eq!(page.tracks.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), ["first", "second", "third"]);
+    }
+
+    #[test]
     fn search_pages_carry_their_rows_and_the_next_token() {
         let item = || json!({"musicResponsiveListItemRenderer": row(SEARCH_ROW)});
+        let mut second = item();
+        second["musicResponsiveListItemRenderer"]["playlistItemData"]["videoId"] = json!("second");
         // Filtered searches put their rows in one shelf, with the next token on it.
         let first = json!({"contents": {"tabbedSearchResultsRenderer": {"tabs": [{"tabRenderer": {"content": {"sectionListRenderer": {"contents": [{"musicShelfRenderer": {
-            "contents": [item(), item()],
+            "contents": [item(), second],
             "continuations": [{"nextContinuationData": {"continuation": "P2"}}],
         }}]}}}}]}}});
         let page = track_page(&first);
@@ -4557,5 +5107,29 @@ mod podcast_tests {
         assert!(matches!(&shelves[1].kind, ShelfKind::Cards(c) if c.len() == 1 && c[0].title == "Chill Mix"));
         assert_eq!(shelves[2].title, "Similar artists");
         assert!(matches!(&shelves[2].kind, ShelfKind::Cards(c) if c.len() == 1 && c[0].title == "Artist B"));
+    }
+
+    #[test]
+    fn caption_reflow_segments_and_formats_vietnamese_sentences() {
+        let tokens = vec![
+            CaptionToken { text: "xin".into(), start_ms: 1000, end_ms: 1300 },
+            CaptionToken { text: "chào".into(), start_ms: 1300, end_ms: 1600 },
+            CaptionToken { text: "bạn.".into(), start_ms: 1600, end_ms: 2000 },
+            CaptionToken { text: "hôm".into(), start_ms: 4000, end_ms: 4300 },
+            CaptionToken { text: "nay".into(), start_ms: 4300, end_ms: 4600 },
+            CaptionToken { text: "thật".into(), start_ms: 4600, end_ms: 4900 },
+            CaptionToken { text: "vui".into(), start_ms: 4900, end_ms: 5300 },
+        ];
+        let lines = reflow_caption_tokens(tokens, 20_000);
+        let vocal: Vec<_> = lines.iter().filter(|l| !l.instrumental).collect();
+        assert_eq!(vocal.len(), 2);
+        assert_eq!(vocal[0].text, "Xin chào bạn");
+        assert_eq!(vocal[1].text, "Hôm nay thật vui");
+    }
+
+    #[test]
+    fn vietnamese_subgenre_catalog_has_twenty_entries() {
+        assert_eq!(VIETNAMESE_SUBGENRES.len(), 20);
+        assert_eq!(VIETNAMESE_SUBGENRES[0].0, "V-Pop");
     }
 }

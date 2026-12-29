@@ -112,6 +112,14 @@ data class AppUiState(
     val selectedYtmMood: String = "Tất cả",
     val selectedSpotifyFilter: String = "Tất cả",
 
+    // Browse / Genres (Spotify 4-section & YTM Moods/Vietnamese Hub)
+    val spotifyBrowseSections: List<SpotifyBrowseSection> = emptyList(),
+    val ytmBrowseSections: List<SpotifyBrowseSection> = emptyList(),
+    val loadingSpotifyBrowse: Boolean = false,
+    val loadingYtmBrowse: Boolean = false,
+    val browsePages: Map<String, SpotifyBrowsePage> = emptyMap(),
+    val loadingBrowsePages: Set<String> = emptySet(),
+
     // Home, Library & Detail Navigation
     val ytmHome: YtmHomeResponse = YtmHomeResponse(),
     val spotifyHome: SpotifyHomeResponse = SpotifyHomeResponse(),
@@ -198,6 +206,27 @@ data class AppUiState(
     val addToPersonalTrack: TrackItem? = null,
     val sharePersonalPlaylistId: String? = null,
 
+    // Spotify Podcasts (Local Redesign + Offline Downloads)
+    val podcastFeed: SpotifyPodcastFeed = SpotifyPodcastFeed(),
+    val podcastFollowing: List<SpotifyPodcastShow> = emptyList(),
+    val podcastLoading: Boolean = false,
+    val podcastShow: SpotifyPodcastShow? = null,
+    val podcastShowEpisodes: List<SpotifyPodcastEpisode> = emptyList(),
+    val podcastShowLoading: Boolean = false,
+    val podcastShowFollowing: Boolean = false,
+    val podcastActiveEpisode: SpotifyPodcastEpisode? = null,
+    val podcastPlayerOpen: Boolean = false,
+    val podcastShorts: List<SpotifyPodcastEpisode>? = null,
+    val podcastShortsIndex: Int = 0,
+    val podcastTranscriptCues: List<PodcastPreviewCue> = emptyList(),
+    val podcastTranscriptOffsetSec: Double = 0.0,
+    val podcastSpeed: Float = 1.0f,
+    val podcastQueue: List<SpotifyPodcastEpisode> = emptyList(),
+    val podcastRecent: List<SpotifyPodcastEpisode> = emptyList(),
+    val podcastDownloadedEntries: List<DownloadedPodcastEntry> = emptyList(),
+    val podcastDownloadedIds: Set<String> = emptySet(),
+    val podcastDownloadProgress: Map<String, Float> = emptyMap(),
+
     // App Self-Update state
     val updateState: AppUpdateState = AppUpdateState.Idle,
     val lastUpdateCheckMs: Long = 0L
@@ -220,6 +249,12 @@ data class AppUiState(
 
     val recentSearchEntries: List<RecentSearchEntry>
         get() = if (platform == PlatformMode.SPOTIFY) recentSearchEntriesSp else recentSearchEntriesYt
+
+    val activeBrowseSections: List<SpotifyBrowseSection>
+        get() = if (platform == PlatformMode.SPOTIFY) spotifyBrowseSections else ytmBrowseSections
+
+    val loadingActiveBrowse: Boolean
+        get() = if (platform == PlatformMode.SPOTIFY) loadingSpotifyBrowse else loadingYtmBrowse
 }
 
 class PlayerViewModel(app: Application) : AndroidViewModel(app) {
@@ -260,9 +295,16 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         losslessResolver.clearCache()
         updateSettings { it.copy(pinnedSource = it.pinnedSource?.takeUnless { id -> id == AudioSourceId.NCT }) }
     }
-    private val lyricsEngine = LyricsEngine(http, ytm, app.cacheDir, spotify)
+    private val lyricsEngine = LyricsEngine(http, ytm, app.cacheDir, spotify, downloadManager::getLocalFile)
     private val personalLibrarySp = PersonalLibrary(app.filesDir, PlatformMode.SPOTIFY)
     private val personalLibraryYt = PersonalLibrary(app.filesDir, PlatformMode.YOUTUBE)
+    private val podcastEngine = SpotifyPodcastEngine(http, spotify, app.filesDir)
+    private val podcastTranscripts = PodcastTranscriptEngine(http, spotify, ytm, app.cacheDir)
+    private var podcastJob: Job? = null
+    private var clipEndMs: Long? = null
+    private var lastPodcastSave = 0L
+    private var alignment = TranscriptAlignment()
+    private val podcastDownloads = PodcastDownloadManager(app, http)
 
     private fun activePersonalLibrary(): PersonalLibrary =
         if (_ui.value.platform == PlatformMode.SPOTIFY) personalLibrarySp else personalLibraryYt
@@ -525,7 +567,10 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
             if (forward) nextTrack() else prevTrack()
         }
         viewModelScope.launch {
-            _ui.map { Triple(it.queue.size, it.queueIndex, it.repeat) to (it.positionMs > 3_000L) }
+            _ui.map {
+                if (it.podcastActiveEpisode != null) Triple(it.podcastQueue.size + 1, 0, QueueRepeat.TRACK) to (it.positionMs > 3_000L)
+                else Triple(it.queue.size, it.queueIndex, it.repeat) to (it.positionMs > 3_000L)
+            }
                 .distinctUntilChanged()
                 .collect { (qInfo, pastThreeSec) ->
                     val (size, idx, rep) = qInfo
@@ -560,6 +605,19 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
 
                         override fun onPlaybackStateChanged(playbackState: Int) {
                             if (_ui.value.isResolving) return
+                            val pod = _ui.value.podcastActiveEpisode
+                            if (pod != null && mc.currentMediaItem?.mediaId == "pod:" + pod.id) {
+                                _ui.update { it.copy(isBuffering = playbackState == Player.STATE_BUFFERING) }
+                                if (playbackState == Player.STATE_ENDED && mc.playbackState == Player.STATE_ENDED) {
+                                    prefs.edit().remove("podcastResume:" + pod.id).apply()
+                                    if (clipEndMs != null || _ui.value.sleepAfterCurrentTrack) {
+                                        clipEndMs = null
+                                        mc.pause()
+                                        _ui.update { it.copy(sleepAfterCurrentTrack = false) }
+                                    } else nextTrack(true)
+                                }
+                                return
+                            }
                             if (playbackState == Player.STATE_ENDED &&
                                 (mc.playbackState != Player.STATE_ENDED || mc.currentMediaItem?.mediaId != _ui.value.currentTrack?.id)) return
                             if (playbackState == Player.STATE_ENDED && AutoMixDeckBridge.isMixing()) {
@@ -598,6 +656,11 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
 
                         override fun onPlayerError(error: PlaybackException) {
                             val st = _ui.value
+                            if (st.podcastActiveEpisode != null && mc.currentMediaItem?.mediaId == "pod:" + st.podcastActiveEpisode.id) {
+                                _ui.update { it.copy(isResolving = false, isPlaying = false, isBuffering = false) }
+                                showToast("Không phát được tập này. Kiểm tra nguồn hoặc bản tải.")
+                                return
+                            }
                             if (mc.currentMediaItem?.mediaId != st.currentTrack?.id || st.isResolving) return
                             manualSeek = null
                             losslessResolver.clearCache()
@@ -631,6 +694,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
                 val st = _ui.value
                 val mc = controller
                 val tickMs = when {
+                    clipEndMs != null -> 30L
                     AutoMixDeckBridge.isMixing() -> 25L
                     st.mixState == MixLifecycleState.READY && st.durationMs - st.positionMs <= 12_000L -> 15L
                     else -> 250L
@@ -638,7 +702,18 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
                 if (mc != null && !st.isResolving) {
                     val active = AutoMixDeckBridge.currentPrimary() ?: mc
                     val mediaMatches = shouldTickAutoMixForMedia(active.currentMediaItem?.mediaId, st.currentTrack?.id)
-                    if (mediaMatches) {
+                    if (st.podcastActiveEpisode != null && mc.currentMediaItem?.mediaId == "pod:" + st.podcastActiveEpisode.id) {
+                        val pos = mc.currentPosition.coerceAtLeast(0L)
+                        if (mc.isPlaying && kotlin.math.abs(pos - lastPodcastSave) >= 5000) {
+                            lastPodcastSave = pos
+                            prefs.edit().putLong("podcastResume:" + st.podcastActiveEpisode.id, pos).apply()
+                        }
+                        clipEndMs?.let { end ->
+                            if (pos >= end) { clipEndMs = null; mc.pause(); mc.seekTo(end) }
+                        }
+                        _ui.update { it.copy(positionMs = pos, durationMs = mc.duration.takeIf { d -> d > 0 } ?: it.durationMs,
+                            podcastTranscriptOffsetSec = alignment.offsetAt(pos / 1000.0)) }
+                    } else if (mediaMatches) {
                         val pos = active.currentPosition.coerceAtLeast(0L)
                         val playerDur = active.duration.takeIf { it > 0L }
                         if (manualSeek != null && active.playbackState == Player.STATE_READY) finishSeekMeasurement(active)
@@ -1299,7 +1374,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         if (prev.lyricsTranslateLang != next.lyricsTranslateLang) {
             applyTranslationIfNeeded(_ui.value.currentTrack?.id, _ui.value.lyrics, next.lyricsTranslateLang)
         }
-        if (prev.lyricsSourceOrder != next.lyricsSourceOrder || prev.disabledLyricsSources != next.disabledLyricsSources) {
+        if (prev.audioTranscription != next.audioTranscription || prev.lyricsSourceOrder != next.lyricsSourceOrder || prev.disabledLyricsSources != next.disabledLyricsSources) {
             val track = _ui.value.currentTrack
             if (track != null) {
                 viewModelScope.launch {
@@ -1411,6 +1486,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         _ui.update { it.copy(tab = tab, downloadsOpen = false, collectionDetail = null, loadingCollection = false, error = null) }
         when (tab) {
             MainTab.HOME -> loadHomeIfNeeded()
+            MainTab.GENRES -> loadBrowseIfNeeded()
             MainTab.LIBRARY -> {
                 refreshDownloads()
                 loadLibraryIfNeeded()
@@ -2257,6 +2333,9 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         retryResolution: Boolean = false
     ) {
         val track = _ui.value.currentTrack ?: return
+        podcastJob?.cancel()
+        clipEndMs = null
+        _ui.update { it.copy(podcastActiveEpisode = null, podcastPlayerOpen = false, podcastTranscriptCues = emptyList()) }
         val mySeq = playSeq.incrementAndGet()
         activePlaySeq = mySeq
 
@@ -2486,6 +2565,12 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         val st = _ui.value
         val duration = player.duration.takeIf { it > 0L } ?: st.durationMs
         val target = if (duration > 0L) targetMs.coerceIn(0L, duration) else targetMs.coerceAtLeast(0L)
+        if (st.podcastActiveEpisode != null) {
+            clipEndMs = null
+            player.seekTo(target)
+            _ui.update { it.copy(positionMs = target) }
+            return
+        }
         cancelMixState()
         markSeekOutro(st.queueVersion, target, duration)
         manualSeek = if (target != player.currentPosition)
@@ -2513,6 +2598,12 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun nextTrack(afterEnd: Boolean = false) {
+        if (_ui.value.podcastActiveEpisode != null) {
+            val next = _ui.value.podcastQueue.firstOrNull()
+            if (next != null) playPodcastEpisode(next)
+            else if (afterEnd) _ui.update { it.copy(isPlaying = false) }
+            return
+        }
         cancelMixState()
         val st = _ui.value
         if (st.queue.isEmpty()) return
@@ -2525,6 +2616,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun prevTrack() {
+        if (_ui.value.podcastActiveEpisode != null) { seekToMs(0); return }
         cancelMixState()
         val st = _ui.value
         if (st.positionMs > 3_000L) {
@@ -3166,6 +3258,115 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         super.onCleared()
     }
 
+    // Browse / Genres with 15-min SharedPreferences cache
+    private val browseCacheTtlMs = 15L * 60L * 1000L
+
+    fun loadBrowseIfNeeded() {
+        val plat = _ui.value.platform
+        val cur = if (plat == PlatformMode.SPOTIFY) _ui.value.spotifyBrowseSections else _ui.value.ytmBrowseSections
+        if (cur.isNotEmpty()) return
+        val key = if (plat == PlatformMode.SPOTIFY) "browse_cache_sp_v1" else "browse_cache_yt_v1"
+        val tsKey = "${key}_ts"
+        val cachedRaw = prefs.getString(key, null)
+        val cachedAt = prefs.getLong(tsKey, 0L)
+        if (!cachedRaw.isNullOrBlank() && System.currentTimeMillis() - cachedAt < browseCacheTtlMs) {
+            val decoded = runCatching { cacheJson.decodeFromString<List<SpotifyBrowseSection>>(cachedRaw) }.getOrNull()
+            if (!decoded.isNullOrEmpty()) {
+                _ui.update {
+                    if (plat == PlatformMode.SPOTIFY) it.copy(spotifyBrowseSections = decoded)
+                    else it.copy(ytmBrowseSections = decoded)
+                }
+                return
+            }
+        }
+        refreshBrowse(plat)
+    }
+
+    fun refreshBrowse(plat: PlatformMode = _ui.value.platform) {
+        val isSp = plat == PlatformMode.SPOTIFY
+        if (isSp && _ui.value.loadingSpotifyBrowse) return
+        if (!isSp && _ui.value.loadingYtmBrowse) return
+        _ui.update {
+            if (isSp) it.copy(loadingSpotifyBrowse = true) else it.copy(loadingYtmBrowse = true)
+        }
+        viewModelScope.launch {
+            val fetched = runCatching {
+                if (isSp) spotify.fetchBrowseAll() else ytm.fetchMoodsAndGenres()
+            }.getOrDefault(emptyList())
+            if (fetched.isNotEmpty()) {
+                val key = if (isSp) "browse_cache_sp_v1" else "browse_cache_yt_v1"
+                runCatching {
+                    prefs.edit()
+                        .putString(key, cacheJson.encodeToString(fetched))
+                        .putLong("${key}_ts", System.currentTimeMillis())
+                        .apply()
+                }
+            }
+            _ui.update {
+                if (isSp) it.copy(
+                    spotifyBrowseSections = fetched.ifEmpty { it.spotifyBrowseSections },
+                    loadingSpotifyBrowse = false
+                ) else it.copy(
+                    ytmBrowseSections = fetched.ifEmpty { it.ytmBrowseSections },
+                    loadingYtmBrowse = false
+                )
+            }
+            if (!isSp && fetched.isNotEmpty()) {
+                fetched.firstOrNull()?.categories?.take(8)?.let { hydrateYtmBrowseArtwork(it) }
+            }
+        }
+    }
+
+    fun loadBrowsePage(uri: String, fallbackTitle: String = "", force: Boolean = false) {
+        if (!force && uri in _ui.value.browsePages) return
+        if (uri in _ui.value.loadingBrowsePages) return
+        _ui.update { it.copy(loadingBrowsePages = it.loadingBrowsePages + uri) }
+        viewModelScope.launch {
+            val page = runCatching {
+                if (uri.startsWith("ytm:genre:")) ytm.fetchMoodGenrePage(uri, fallbackTitle)
+                else spotify.fetchBrowsePage(uri, fallbackTitle)
+            }.getOrNull()
+            _ui.update { cur ->
+                val nextPages = if (page != null) cur.browsePages + (uri to page) else cur.browsePages
+                cur.copy(browsePages = nextPages, loadingBrowsePages = cur.loadingBrowsePages - uri)
+            }
+        }
+    }
+
+    private val hydratedYtmUris = java.util.Collections.synchronizedSet(HashSet<String>())
+
+    fun hydrateYtmBrowseArtwork(categories: List<SpotifyBrowseCategory>) {
+        val pending = categories.filter { it.artworkUrl.isBlank() && it.uri.startsWith("ytm:genre:") && hydratedYtmUris.add(it.uri) }
+        if (pending.isEmpty()) return
+        viewModelScope.launch {
+            for (chunk in pending.chunked(4)) {
+                val updates = HashMap<String, String>()
+                chunk.forEach { cat ->
+                    val thumb = runCatching {
+                        if (cat.uri == "ytm:genre:vn_hub|") {
+                            ytm.search("playlist nhạc Việt hot nhất").playlists.firstOrNull()?.thumb
+                        } else {
+                            val page = ytm.fetchMoodGenrePage(cat.uri, cat.title)
+                            page.shelves.firstNotNullOfOrNull { s -> s.cards.firstOrNull { !it.thumb.isNullOrBlank() }?.thumb }
+                        }
+                    }.getOrNull()
+                    if (!thumb.isNullOrBlank()) updates[cat.uri] = thumb
+                }
+                if (updates.isNotEmpty()) {
+                    _ui.update { cur ->
+                        val updated = cur.ytmBrowseSections.map { sec ->
+                            sec.copy(categories = sec.categories.map { c ->
+                                val art = updates[c.uri]
+                                if (art != null) c.copy(artworkUrl = art) else c
+                            })
+                        }
+                        cur.copy(ytmBrowseSections = updated)
+                    }
+                }
+            }
+        }
+    }
+
     // Personal Library CRUD (.spotubeplaylist)
     fun showToast(message: String) { _ui.update { it.copy(statusMessage = message) } }
     fun refreshPersonalPlaylists() = syncPersonalLibraryUi()
@@ -3253,6 +3454,289 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
             showToast("Đã nhập \"${pl.title}\"")
         }.onFailure { e ->
             showToast("Lỗi nhập playlist: ${e.message ?: "không hợp lệ"}")
+        }
+    }
+
+    // ---- Spotify Podcasts (Local Redesign + Offline Downloads + Cloudflare KV offset sync) ----
+
+    fun refreshPodcastDownloads() {
+        val entries = podcastDownloads.listDownloaded()
+        _ui.update {
+            it.copy(
+                podcastDownloadedEntries = entries,
+                podcastDownloadedIds = entries.mapTo(HashSet()) { e -> e.episode.id }
+            )
+        }
+    }
+
+    private fun recentPodcasts(): List<SpotifyPodcastEpisode> = runCatching {
+        Json.decodeFromString<List<SpotifyPodcastEpisode>>(prefs.getString("podcastRecent", null) ?: "[]")
+    }.getOrDefault(emptyList())
+
+    fun loadPodcastFeed(force: Boolean = false) {
+        _ui.update { it.copy(podcastRecent = recentPodcasts()) }
+        if (_ui.value.podcastLoading) return
+        loadPodcastFollowing()
+        if (!force && _ui.value.podcastFeed.episodes.isNotEmpty()) return
+        refreshPodcastDownloads()
+        _ui.update { it.copy(podcastLoading = true) }
+        viewModelScope.launch {
+            val feed = runCatching { podcastEngine.homeFeed() }.getOrDefault(SpotifyPodcastFeed())
+            _ui.update {
+                it.copy(
+                    podcastFeed = if (feed.episodes.isNotEmpty() || feed.shows.isNotEmpty()) feed else it.podcastFeed,
+                    podcastLoading = false
+                )
+            }
+        }
+    }
+
+    fun loadPodcastFollowing() {
+        viewModelScope.launch {
+            val list = runCatching { podcastEngine.followedShows() }.getOrDefault(emptyList())
+            _ui.update { st -> st.copy(podcastFollowing = list, podcastShowFollowing = list.any { it.id == st.podcastShow?.id }) }
+        }
+    }
+
+    fun openPodcastShow(show: SpotifyPodcastShow) {
+        val isFollowing = _ui.value.podcastFollowing.any { it.id == show.id }
+        _ui.update {
+            it.copy(
+                podcastShow = show,
+                podcastShowEpisodes = emptyList(),
+                podcastShowLoading = true,
+                podcastShowFollowing = isFollowing
+            )
+        }
+        viewModelScope.launch {
+            val res = runCatching { podcastEngine.showAndEpisodes(show.id, 0, 25) }.getOrNull()
+            _ui.update {
+                if (it.podcastShow?.id != show.id) it
+                else if (res != null) it.copy(podcastShow = res.first, podcastShowEpisodes = res.second, podcastShowLoading = false)
+                else it.copy(podcastShowLoading = false)
+            }
+        }
+    }
+
+    fun closePodcastShow() {
+        _ui.update { it.copy(podcastShow = null, podcastShowEpisodes = emptyList(), podcastShowLoading = false) }
+    }
+
+    fun toggleFollowPodcastShow(show: SpotifyPodcastShow) {
+        val next = !_ui.value.podcastShowFollowing
+        _ui.update { it.copy(podcastShowFollowing = next) }
+        viewModelScope.launch {
+            val ok = podcastEngine.setShowFollowed(show.id, next)
+            if (ok) {
+                loadPodcastFollowing()
+                showToast(if (next) "Đã theo dõi ${show.title}" else "Đã bỏ theo dõi ${show.title}")
+            } else {
+                _ui.update { if (it.podcastShow?.id == show.id) it.copy(podcastShowFollowing = !next) else it }
+                showToast("Hãy đăng nhập Spotify để theo dõi podcast")
+            }
+        }
+    }
+
+    fun openPodcastShorts(episodes: List<SpotifyPodcastEpisode>, index: Int) {
+        _ui.update { it.copy(podcastShorts = episodes, podcastShortsIndex = index.coerceIn(0, (episodes.size - 1).coerceAtLeast(0))) }
+    }
+
+    fun closePodcastShorts() {
+        _ui.update { it.copy(podcastShorts = null) }
+    }
+
+    fun setPodcastPlayerOpen(open: Boolean) {
+        _ui.update { it.copy(podcastPlayerOpen = open) }
+    }
+
+    fun enqueuePodcastEpisode(ep: SpotifyPodcastEpisode) {
+        _ui.update { cur ->
+            if (cur.podcastQueue.any { it.id == ep.id }) cur
+            else cur.copy(podcastQueue = cur.podcastQueue + ep)
+        }
+        showToast("Đã thêm \"${ep.title}\" vào hàng đợi podcast")
+    }
+
+    fun removePodcastQueueAt(index: Int) {
+        _ui.update { cur ->
+            if (index !in cur.podcastQueue.indices) cur
+            else cur.copy(podcastQueue = cur.podcastQueue.toMutableList().also { it.removeAt(index) })
+        }
+    }
+
+    fun movePodcastQueue(from: Int, to: Int) {
+        _ui.update { cur ->
+            if (from !in cur.podcastQueue.indices || to !in cur.podcastQueue.indices) cur
+            else {
+                val list = cur.podcastQueue.toMutableList()
+                val item = list.removeAt(from)
+                list.add(to, item)
+                cur.copy(podcastQueue = list)
+            }
+        }
+    }
+
+    fun seekPodcastByDelta(deltaMs: Long) {
+        val target = (_ui.value.positionMs + deltaMs).coerceAtLeast(0L)
+        seekToMs(target)
+    }
+
+    fun setPodcastSpeed(speed: Float) {
+        val clamped = speed.coerceIn(0.5f, 2.5f)
+        _ui.update { it.copy(podcastSpeed = clamped) }
+        controller?.setPlaybackSpeed(clamped)
+    }
+
+    fun snapPodcastTranscriptHere(cueStartSec: Double) {
+        val ep = _ui.value.podcastActiveEpisode ?: return
+        val posSec = _ui.value.positionMs / 1000.0
+        val newOffset = (cueStartSec - posSec).coerceIn(-1800.0, 1800.0)
+        alignment.record(posSec, newOffset)
+        prefs.edit().putString("podcastAlignment:" + ep.id, Json.encodeToString(alignment)).apply()
+        _ui.update { it.copy(podcastTranscriptOffsetSec = newOffset) }
+        viewModelScope.launch {
+            podcastTranscripts.saveCloudPodcastOffset(ep.id, newOffset, posSec)
+        }
+        showToast("Đã khớp lời thoại (${"%.1f".format(newOffset)}s)")
+    }
+
+    fun seekPodcastCue(start: Double) {
+        seekToMs((alignment.seekTime(start, _ui.value.positionMs / 1000.0) * 1000).toLong())
+    }
+
+    fun savedClip(id: String): PodcastClipRange? = runCatching {
+        Json.decodeFromString<PodcastClipRange>(prefs.getString("clip:" + id, null) ?: return null)
+    }.getOrNull()
+
+    fun saveClip(id: String, start: Int, end: Int) {
+        if (start < 0 || end <= start) return
+        prefs.edit().putString("clip:" + id, Json.encodeToString(PodcastClipRange(start, end))).apply()
+        showToast("Đã lưu đoạn nghe trên máy")
+    }
+
+    fun previewPodcastClip(start: Long, end: Long) {
+        if (end <= start || _ui.value.podcastActiveEpisode == null) return
+        seekToMs(start)
+        clipEndMs = end
+        controller?.play()
+    }
+
+    fun playPodcastEpisode(episode: SpotifyPodcastEpisode) {
+        podcastJob?.cancel()
+        playJob?.cancel()
+        activePlaySeq = playSeq.incrementAndGet()
+        cancelMixState()
+        clipEndMs = null
+        controller?.pause()
+        controller?.clearMediaItems()
+        alignment = runCatching {
+            Json.decodeFromString<TranscriptAlignment>(prefs.getString("podcastAlignment:" + episode.id, null) ?: "{}")
+        }.getOrDefault(TranscriptAlignment())
+        _ui.update {
+            it.copy(
+                podcastActiveEpisode = episode, nowPlayingOpen = false, positionMs = 0L, durationMs = episode.durationMs, isPlaying = false, isBuffering = false,
+                podcastPlayerOpen = true,
+                podcastTranscriptCues = emptyList(),
+                podcastTranscriptOffsetSec = 0.0,
+                isResolving = true,
+                error = null
+            )
+        }
+        podcastJob = viewModelScope.launch {
+            val localFile = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { podcastDownloads.localFileFor(episode.id) }
+            val uriStr = localFile?.let { Uri.fromFile(it).toString() }
+                ?: runCatching { podcastEngine.audioUrl(episode) }.getOrNull()
+                ?: episode.shortVideoURL?.takeIf { it.startsWith("https://") }
+            val mc = controller ?: withTimeoutOrNull(10000L) { controllerReady.await() }
+            ensureActive()
+            if (uriStr != null && mc != null) {
+                val mediaItem = MediaItem.Builder()
+                    .setMediaId("pod:${episode.id}")
+                    .setUri(uriStr)
+                    .setMediaMetadata(
+                        MediaMetadata.Builder()
+                            .setTitle(episode.title)
+                            .setArtist(episode.show?.title ?: "Spotify Podcast")
+                            .setArtworkUri((episode.artwork ?: episode.show?.artwork)?.let { Uri.parse(it) })
+                            .build()
+                    )
+                    .build()
+                mc.apply {
+                    val saved = prefs.getLong("podcastResume:" + episode.id, 0L)
+                    lastPodcastSave = if (saved > 0 && saved + 5000 < episode.durationMs && (localFile != null || episode.id.startsWith("rss-"))) saved else 0L
+                    setMediaItem(mediaItem, lastPodcastSave)
+                    setPlaybackSpeed(_ui.value.podcastSpeed)
+                    prepare()
+                    play()
+                }
+                val recent = (listOf(episode.copy(audioPreviewURL = null, previewURL = null, videoPreview = false)) +
+                    recentPodcasts().filterNot { it.id == episode.id }).take(24)
+                prefs.edit().putString("podcastRecent", Json.encodeToString(recent)).apply()
+                _ui.update {
+                    it.copy(
+                        isResolving = false,
+                        isPlaying = mc.isPlaying,
+                        podcastRecent = recent,
+                        podcastQueue = it.podcastQueue.filterNot { e -> e.id == episode.id },
+                        durationMs = mc.duration.takeIf { d -> d > 0 } ?: episode.durationMs,
+                        qualityBadge = if (localFile != null) "OFFLINE" else "PODCAST"
+                    )
+                }
+            } else {
+                _ui.update { it.copy(isResolving = false, podcastActiveEpisode = null, podcastPlayerOpen = false) }
+                showToast("Không có nguồn phát cho tập này.")
+                return@launch
+            }
+            launch {
+                val point = runCatching { podcastTranscripts.fetchCloudPodcastOffset(episode.id) }.getOrNull()
+                ensureActive()
+                if (point != null && alignment.points.isEmpty()) alignment.record(point.second, point.first)
+            }
+            val bundle = runCatching { podcastTranscripts.fetchBest(episode, audio = localFile?.takeIf { _ui.value.settings.audioTranscription }) }.getOrNull()
+            ensureActive()
+            _ui.update { it.copy(podcastTranscriptCues = bundle?.cues.orEmpty()) }
+            if (localFile != null && bundle != null && bundle.cues.isNotEmpty() && bundle.source != "Cloud ASR") {
+                val duration = episode.durationMs
+                for (ms in listOf(10000L, duration / 2, duration - 45000L).distinct()) {
+                    ensureActive()
+                    if (!_ui.value.settings.audioTranscription) break
+                    val at = ms / 1000.0
+                    if (ms < 0 || ms + 20000 > duration || alignment.points.any { kotlin.math.abs(it.position - at) < 4 }) continue
+                    val shift = runCatching { podcastTranscripts.measureOffset(localFile, bundle.cues, ms) }.getOrNull() ?: continue
+                    ensureActive()
+                    if (alignment.points.none { kotlin.math.abs(it.position - at) < 4 } && kotlin.math.abs(shift) <= 1800) {
+                        alignment.transition(at, shift)
+                        prefs.edit().putString("podcastAlignment:" + episode.id, Json.encodeToString(alignment)).apply()
+                    }
+                }
+            }
+        }
+    }
+
+    fun downloadPodcastEpisode(episode: SpotifyPodcastEpisode) {
+        if (episode.id in _ui.value.podcastDownloadProgress) return
+        _ui.update { it.copy(podcastDownloadProgress = it.podcastDownloadProgress + (episode.id to -1f)) }
+        viewModelScope.launch {
+            runCatching {
+                val streamUrl = podcastEngine.audioUrl(episode) ?: error("Không có nguồn audio trực tiếp")
+                podcastDownloads.download(episode, streamUrl) { p ->
+                    _ui.update { cur -> cur.copy(podcastDownloadProgress = cur.podcastDownloadProgress + (episode.id to p)) }
+                }
+            }.onSuccess {
+                _ui.update { cur -> cur.copy(podcastDownloadProgress = cur.podcastDownloadProgress - episode.id) }
+                refreshPodcastDownloads()
+                showToast("Đã tải offline \"${episode.title}\"")
+            }.onFailure { e ->
+                _ui.update { cur -> cur.copy(podcastDownloadProgress = cur.podcastDownloadProgress - episode.id) }
+                showToast("Tải podcast thất bại: ${e.message ?: "lỗi mạng"}")
+            }
+        }
+    }
+
+    fun deletePodcastDownload(episodeId: String) {
+        if (podcastDownloads.delete(episodeId)) {
+            refreshPodcastDownloads()
+            showToast("Đã xóa bản tải podcast")
         }
     }
 }

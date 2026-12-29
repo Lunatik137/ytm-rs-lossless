@@ -187,6 +187,9 @@ class MainActivity : ComponentActivity() {
 
             BackHandler(
                 enabled = state.activeLogin != null ||
+                    state.podcastShorts != null ||
+                    state.podcastPlayerOpen ||
+                    state.podcastShow != null ||
                     state.openPersonalPlaylistId != null ||
                     state.sourceSheetOpen ||
                     state.detailTrack != null ||
@@ -197,6 +200,9 @@ class MainActivity : ComponentActivity() {
             ) {
                 when {
                     state.activeLogin != null -> vm.dismissLogin()
+                    state.podcastShorts != null -> vm.closePodcastShorts()
+                    state.podcastPlayerOpen -> vm.setPodcastPlayerOpen(false)
+                    state.podcastShow != null -> vm.closePodcastShow()
                     state.openPersonalPlaylistId != null -> vm.closePersonalPlaylist()
                     state.sourceSheetOpen -> vm.openSourceSwitcher(false)
                     state.detailTrack != null -> vm.openTrackDetail(null)
@@ -210,10 +216,11 @@ class MainActivity : ComponentActivity() {
             YtmRsTheme(
                 platform = state.platform,
                 preset = state.settings.themePreset,
-                dynamicPrimary = animPalette.primary
+                dynamicPrimary = animPalette.primary.takeIf { state.settings.dynamicColor }
             ) {
                 val accent = animPalette.primary
-                val solidBottom = if (isAmoled) Color.Black else AppColors.SolidChrome
+                val bottomChromeBg = MaterialTheme.colorScheme.background
+                val dynamicBottomPadding = if (state.currentTrack != null || state.podcastActiveEpisode != null) 156.dp else 88.dp
 
                 Box(
                     modifier = Modifier
@@ -234,14 +241,15 @@ class MainActivity : ComponentActivity() {
                         Box(modifier = Modifier.weight(1f)) {
                             if (state.downloadsOpen) {
                                 screenState.SaveableStateProvider("downloads") {
-                                    DownloadsScreen(state, vm)
+                                    DownloadsScreen(state, vm, bottomPadding = dynamicBottomPadding)
                                 }
                             } else {
                                 screenState.SaveableStateProvider("browse") {
                                     when (state.tab) {
-                                        MainTab.HOME -> HomeScreen(state, vm)
-                                        MainTab.SEARCH -> SearchScreen(state, vm)
-                                        MainTab.LIBRARY -> LibraryScreen(state, vm)
+                                        MainTab.HOME -> HomeScreen(state, vm, bottomPadding = dynamicBottomPadding)
+                                        MainTab.GENRES -> GenresScreen(state, vm, bottomPadding = dynamicBottomPadding)
+                                        MainTab.SEARCH -> SearchScreen(state, vm, bottomPadding = dynamicBottomPadding)
+                                        MainTab.LIBRARY -> LibraryScreen(state, vm, bottomPadding = dynamicBottomPadding)
                                         MainTab.SETTINGS -> SettingsScreen(state, vm)
                                     }
                                     androidx.compose.animation.AnimatedVisibility(
@@ -250,7 +258,7 @@ class MainActivity : ComponentActivity() {
                                         exit = fadeOut(tween(180)) + slideOutVertically(tween(200)) { it / 6 }
                                     ) {
                                         state.collectionDetail?.let { detail ->
-                                            CollectionDetailScreen(detail, state, vm)
+                                            CollectionDetailScreen(detail, state, vm, bottomPadding = dynamicBottomPadding)
                                         }
                                     }
                                 }
@@ -258,18 +266,33 @@ class MainActivity : ComponentActivity() {
                         }
                     }
 
-                    // Bottom chrome: 100% solid opaque bar + Mini-Player
+                    // Bottom chrome: smooth translucent gradient fade behind floating pill Mini-Player + M3 NavigationBar
                     Column(
                         modifier = Modifier
                             .align(Alignment.BottomCenter)
                             .fillMaxWidth()
-                            .background(solidBottom)
+                            .background(
+                                Brush.verticalGradient(
+                                    colorStops = arrayOf(
+                                        0.0f to Color.Transparent,
+                                        0.28f to bottomChromeBg.copy(alpha = 0.86f),
+                                        0.62f to bottomChromeBg.copy(alpha = 0.96f),
+                                        1.0f to bottomChromeBg
+                                    )
+                                )
+                            )
                             .navigationBarsPadding()
                     ) {
                         MiniPlayerBar(state, vm) { vm.setNowPlayingOpen(true) }
-                        NavigationBar(modifier = Modifier.height(60.dp), windowInsets = WindowInsets(0, 0, 0, 0), containerColor = solidBottom) {
+                        NavigationBar(
+                            modifier = Modifier.height(74.dp),
+                            windowInsets = WindowInsets(0, 0, 0, 0),
+                            containerColor = Color.Transparent,
+                            tonalElevation = 0.dp
+                        ) {
                             val tabs = listOf(
                                 Triple(MainTab.HOME, "Trang chủ", Icons.Rounded.Home),
+                                Triple(MainTab.GENRES, "Thể loại", Icons.Rounded.GridView),
                                 Triple(MainTab.SEARCH, "Tìm kiếm", Icons.Rounded.Search),
                                 Triple(MainTab.LIBRARY, "Thư viện", Icons.Rounded.LibraryMusic),
                                 Triple(MainTab.SETTINGS, "Cài đặt", Icons.Rounded.Settings)
@@ -282,8 +305,8 @@ class MainActivity : ComponentActivity() {
                                         keyboardController?.hide()
                                         vm.selectTab(tab)
                                     },
-                                    icon = { Icon(icon, contentDescription = label) },
-                                    label = { Text(label, maxLines = 1) },
+                                    icon = { Icon(icon, contentDescription = label, modifier = Modifier.size(22.dp)) },
+                                    label = { Text(label, maxLines = 1, fontSize = 10.5.sp) },
                                     colors = NavigationBarItemDefaults.colors(
                                         selectedIconColor = accent,
                                         selectedTextColor = accent,
@@ -302,6 +325,23 @@ class MainActivity : ComponentActivity() {
                         exit = slideOutVertically(tween(240)) { it } + fadeOut(tween(180))
                     ) {
                         NowPlayingSheet(state, vm) { vm.setNowPlayingOpen(false) }
+                    }
+
+                    // Spotify Podcast overlays (Ground-up Material 3 + iOS Liquid Glass redesign)
+                    state.podcastShow?.let { show ->
+                        SpotifyPodcastShowScreen(show, state, vm) { vm.closePodcastShow() }
+                    }
+                    AnimatedVisibility(
+                        visible = state.podcastPlayerOpen && state.podcastActiveEpisode != null,
+                        enter = slideInVertically(tween(260)) { it } + fadeIn(tween(200)),
+                        exit = slideOutVertically(tween(240)) { it } + fadeOut(tween(180))
+                    ) {
+                        state.podcastActiveEpisode?.let { ep ->
+                            SpotifyPodcastPlayerSheet(ep, state, vm) { vm.setPodcastPlayerOpen(false) }
+                        }
+                    }
+                    state.podcastShorts?.let { shorts ->
+                        SpotifyPodcastShortsScreen(shorts, state.podcastShortsIndex, state, vm) { vm.closePodcastShorts() }
                     }
 
                     // Personal Playlist (.spotubeplaylist) overlays

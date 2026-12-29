@@ -2,15 +2,37 @@ import XCTest
 @testable import YtmRsLossless
 
 final class ArtistSearchTests: XCTestCase {
-    func testYouTubeSearchIncludesRowsWithOnlyTitleWatchLinks() {
+    func testYouTubeSearchIncludesRowsWithOnlyTitleWatchLinks() throws {
         let engine = YtmEngine(session: .shared)
         let rows: [[String: Any]] = ["first", "second", "third", "first"].map { id in
             let run: [String: Any] = ["text": "Tìm em", "navigationEndpoint": ["watchEndpoint": ["videoId": id]]]
             let column: [String: Any] = ["musicResponsiveListItemFlexColumnRenderer": ["text": ["runs": [run]]]]
-            return ["musicResponsiveListItemRenderer": ["flexColumns": [column]]]
+            return ["musicResponsiveListItemRenderer": ["flexColumns": [column], "playlistItemData": ["videoId": ""]]]
         }
         let songs = engine.parseSearchSongs(["musicShelfRenderer": ["contents": rows]])
         XCTAssertEqual(songs.map(\.id), ["first", "second", "third"])
+        let first = try XCTUnwrap(songs.first)
+        var result = SearchResponse(query: " tìm em ", tracks: songs)
+        XCTAssertEqual(result.youtubeTop, .song(first))
+        let artist = CardItem(title: "Tìm Em", kind: "artist", id: "UCfirst")
+        result.artists = [artist]
+        XCTAssertEqual(result.youtubeTop, .music(artist))
+        result.query = "tìm"
+        XCTAssertEqual(result.youtubeTop, .song(first))
+        XCTAssertNil(SearchResponse().youtubeTop)
+    }
+
+    func testYouTubeFilteredCardsKeepOrderAndSeparateKinds() {
+        let engine = YtmEngine(session: .shared)
+        let rows: [[String: Any]] = ["UCfirst", "MPREalbum", "VLlist", "UCsecond", "UCfirst"].map { id in
+            let column: [String: Any] = ["musicResponsiveListItemFlexColumnRenderer": ["text": ["runs": [["text": id]]]]]
+            let row: [String: Any] = ["flexColumns": [column], "navigationEndpoint": ["browseEndpoint": ["browseId": id]]]
+            return ["musicResponsiveListItemRenderer": row]
+        }
+        let page: [String: Any] = ["musicShelfRenderer": ["contents": rows]]
+        XCTAssertEqual(engine.parseSearchCards(page, kind: "artist").map(\.id), ["UCfirst", "UCsecond"])
+        XCTAssertEqual(engine.parseSearchCards(page, kind: "album").map(\.id), ["MPREalbum"])
+        XCTAssertEqual(engine.parseSearchCards(page, kind: "playlist").map(\.id), ["VLlist"])
     }
 
     func testLocalSpotifyMatchesWithoutAccentsAndDeduplicates() {

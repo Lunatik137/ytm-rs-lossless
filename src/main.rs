@@ -50,6 +50,8 @@ mod node;
 mod notify;
 mod opus;
 mod personal_library;
+mod podcast;
+mod podcast_transcript;
 mod preset;
 mod recognize;
 mod remote;

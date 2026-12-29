@@ -196,6 +196,13 @@ struct SearchResponse: Codable, Hashable {
     var community: [CardItem]?
     var podcasts: SpotifyPodcastMatches?
 
+    var youtubeTop: SpotifySearchHit? {
+        if let artist = artists.first, artist.title.lowercased() == query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+            return .music(artist)
+        }
+        return tracks.first.map { .song($0) }
+    }
+
     var musicOnly: SearchResponse {
         var result = self
         result.spotifyTop = spotifyTop?.filter { hit in

@@ -17,7 +17,7 @@ use crate::transfer::spotify as base;
 
 const VAULT_KEY: &str = "spotify sp_dc";
 const TOKEN_TTL: Duration = Duration::from_secs(35 * 60);
-pub(crate) const EXTRA_OPS: [&str; 8] = [
+pub(crate) const EXTRA_OPS: [&str; 10] = [
     "home",
     "searchDesktop",
     "getAlbum",
@@ -26,7 +26,32 @@ pub(crate) const EXTRA_OPS: [&str; 8] = [
     "removeFromLibrary",
     "addToPlaylist",
     "areEntitiesInLibrary",
+    "browseAll",
+    "browsePage",
 ];
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BrowseCategory {
+    pub uri: String,
+    pub title: String,
+    pub color_hex: String,
+    pub artwork_url: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BrowseSection {
+    pub id: String,
+    pub title: String,
+    pub categories: Vec<BrowseCategory>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct BrowsePage {
+    pub uri: String,
+    pub title: String,
+    pub subcategories: Vec<BrowseCategory>,
+    pub shelves: Vec<SpotifyShelf>,
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SpotifyTrack {
@@ -509,6 +534,31 @@ impl SpotifyService {
             }
             Err(e) => Err(e),
         }
+    }
+
+    pub async fn raw_spclient_get(&self, url: &str) -> Result<Option<Vec<u8>>> {
+        let (client, _) = self.connect(false).await?;
+        let resp = client
+            .http
+            .get(url)
+            .bearer_auth(&client.access_token)
+            .header("Client-Token", &client.client_token)
+            .header("Spotify-App-Version", &client.client_version)
+            .timeout(Duration::from_secs(12))
+            .send()
+            .await?;
+        if !resp.status().is_success() {
+            return Ok(None);
+        }
+        Ok(Some(resp.bytes().await?.to_vec()))
+    }
+
+    pub async fn pathfinder_call(&self, op: &str, vars: Value) -> Result<Option<Value>> {
+        let (client, hashes) = self.connect(false).await?;
+        let Some(hash) = hashes.get(op) else {
+            return Ok(None);
+        };
+        Ok(Some(client.query_v2(op, hash, vars).await?))
     }
 
     pub async fn home(&self) -> Result<SpotifyHome> {
@@ -1885,6 +1935,268 @@ impl SpotifyService {
             .send().await?.error_for_status().context("Spotify playlist reorder failed")?;
         Ok(())
     }
+
+    pub async fn browse_all(&self) -> Result<Vec<BrowseSection>> {
+        const FALLBACK_BROWSE_ALL: &str = "dbd8b55e09a58afc52eab438bc228ba28fd72ac2f2148c6c26354980e4579001";
+        let (client, hashes) = self.connect(false).await?;
+        let all_hash = hashes.get("browseAll").map(String::as_str).unwrap_or(FALLBACK_BROWSE_ALL);
+        let page_hash = hashes.get("browsePage").map(String::as_str);
+
+        let all_fut = client.query_v2(
+            "browseAll",
+            all_hash,
+            json!({
+                "pagePagination": { "offset": 0, "limit": 10 },
+                "sectionPagination": { "offset": 0, "limit": 99 },
+                "browseEndUserIntegration": "INTEGRATION_WEB_PLAYER"
+            }),
+        );
+        let pod_fut = async {
+            if let Some(h) = page_hash {
+                client.query_v2(
+                    "browsePage",
+                    h,
+                    json!({
+                        "pagePagination": { "offset": 0, "limit": 15 },
+                        "sectionPagination": { "offset": 0, "limit": 50 },
+                        "uri": "spotify:page:0JQ5DArNBzkmxXHCqFLx2U",
+                        "browseEndUserIntegration": "INTEGRATION_WEB_PLAYER",
+                        "includeEpisodeContentRatingsV2": false
+                    }),
+                ).await.ok()
+            } else {
+                None
+            }
+        };
+        let (all_res, pod_root) = tokio::join!(all_fut, pod_fut);
+
+        let mut flat = Vec::new();
+        if let Ok(root) = all_res {
+            let container = if root["data"]["browseStart"].is_object() {
+                &root["data"]["browseStart"]
+            } else {
+                &root["data"]["browse"]
+            };
+            let mut seen = HashSet::new();
+            for sec in container["sections"]["items"].as_array().into_iter().flatten() {
+                for item in sec["sectionItems"]["items"].as_array().into_iter().flatten() {
+                    if let Some(cat) = parse_browse_category(item) && seen.insert(cat.uri.clone()) {
+                        flat.push(cat);
+                    }
+                }
+            }
+        }
+
+        let mut pod_with_art = Vec::new();
+        let mut pod_no_art = Vec::new();
+        if let Some(root) = pod_root {
+            let mut seen = HashSet::new();
+            for sec in root["data"]["browse"]["sections"]["items"].as_array().into_iter().flatten() {
+                for item in sec["sectionItems"]["items"].as_array().into_iter().flatten() {
+                    if let Some(cat) = parse_browse_category(item) && seen.insert(cat.uri.clone()) {
+                        if cat.artwork_url.is_empty() { pod_no_art.push(cat); } else { pod_with_art.push(cat); }
+                    }
+                }
+            }
+        }
+        pod_with_art.extend(pod_no_art);
+
+        if !flat.is_empty() {
+            return Ok(group_browse_categories(flat, pod_with_art));
+        }
+
+        // REST fallback
+        let palette = ["#477D95", "#BA5D07", "#8D1F34", "#E8115B", "#E13300", "#1E78E8", "#8D67AB", "#148A08", "#0D73EC", "#7358FF"];
+        if let Ok(rest) = self.web_get("https://api.spotify.com/v1/browse/categories?locale=vi_VN&limit=50").await {
+            let cats: Vec<BrowseCategory> = rest["categories"]["items"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .enumerate()
+                .filter_map(|(i, item)| {
+                    let id = item["id"].as_str().filter(|s| !s.is_empty())?;
+                    let title = item["name"].as_str().filter(|s| !s.is_empty())?;
+                    let art = pick_pf_sources(&item["icons"]).unwrap_or_default();
+                    Some(BrowseCategory {
+                        uri: format!("spotify:page:{id}"),
+                        title: title.to_owned(),
+                        color_hex: palette[i % palette.len()].to_owned(),
+                        artwork_url: art,
+                    })
+                })
+                .collect();
+            if !cats.is_empty() {
+                return Ok(vec![BrowseSection { id: "browse-all".to_owned(), title: "Thể loại".to_owned(), categories: cats }]);
+            }
+        }
+        Ok(Vec::new())
+    }
+
+    pub async fn browse_page(&self, uri: &str, fallback_title: &str) -> Result<BrowsePage> {
+        let (client, hashes) = self.connect(false).await?;
+        let Some(page_hash) = hashes.get("browsePage") else {
+            return Ok(BrowsePage { uri: uri.to_owned(), title: fallback_title.to_owned(), ..Default::default() });
+        };
+        let root = client.query_v2(
+            "browsePage",
+            page_hash,
+            json!({
+                "pagePagination": { "offset": 0, "limit": 15 },
+                "sectionPagination": { "offset": 0, "limit": 20 },
+                "uri": uri,
+                "browseEndUserIntegration": "INTEGRATION_WEB_PLAYER",
+                "includeEpisodeContentRatingsV2": false
+            }),
+        ).await?;
+        let browse = &root["data"]["browse"];
+        let header = &browse["header"]["data"];
+        let page_title = header["title"]["transformedLabel"]
+            .as_str()
+            .or_else(|| header["title"].as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(fallback_title)
+            .to_owned();
+
+        let mut subcategories = Vec::new();
+        let mut shelves = Vec::new();
+        for sec in browse["sections"]["items"].as_array().into_iter().flatten() {
+            let sec_title = sec["data"]["title"]["transformedLabel"]
+                .as_str()
+                .or_else(|| sec["data"]["title"].as_str())
+                .unwrap_or_default();
+            let items = sec["sectionItems"]["items"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+            let cats: Vec<BrowseCategory> = items.iter().filter_map(parse_browse_category).collect();
+            if !cats.is_empty() {
+                subcategories.extend(cats);
+                continue;
+            }
+            let cards: Vec<SpotifyCard> = items
+                .iter()
+                .filter_map(|item| {
+                    let mut card = parse_pf_card_wrapper(item)?;
+                    if matches!(card.kind, SpotifyCardKind::Playlist(_)) {
+                        let desc = clean_playlist_description(&card.subtitle);
+                        if !desc.is_empty() { card.subtitle = desc; }
+                    }
+                    Some(card)
+                })
+                .collect();
+            if !cards.is_empty() {
+                shelves.push(SpotifyShelf {
+                    title: if sec_title.is_empty() { page_title.clone() } else { sec_title.to_owned() },
+                    cards,
+                });
+            }
+        }
+        Ok(BrowsePage { uri: uri.to_owned(), title: page_title, subcategories, shelves })
+    }
+}
+
+fn parse_browse_category(item: &Value) -> Option<BrowseCategory> {
+    let content = if item["content"].is_object() { &item["content"] } else { item };
+    let outer = if content["data"].is_object() { &content["data"] } else { content };
+    let inner = if outer["data"].is_object() { &outer["data"] } else { outer };
+    let card = if inner["cardRepresentation"].is_object() {
+        &inner["cardRepresentation"]
+    } else if outer["cardRepresentation"].is_object() {
+        &outer["cardRepresentation"]
+    } else {
+        return None;
+    };
+    let title = card["title"]["transformedLabel"]
+        .as_str()
+        .or_else(|| card["title"].as_str())?
+        .trim();
+    let uri = item["uri"]
+        .as_str()
+        .or_else(|| outer["uri"].as_str())
+        .or_else(|| inner["uri"].as_str())
+        .or_else(|| outer["featureUri"].as_str())
+        .or_else(|| inner["featureUri"].as_str())?
+        .trim();
+    if title.is_empty() || uri.is_empty() { return None; }
+    let color_hex = card["backgroundColor"]["hex"].as_str().unwrap_or("#477D95").to_owned();
+    let artwork_url = pick_pf_sources(&card["artwork"]["sources"]).unwrap_or_default();
+    Some(BrowseCategory { uri: uri.to_owned(), title: title.to_owned(), color_hex, artwork_url })
+}
+
+fn group_browse_categories(all: Vec<BrowseCategory>, podcasts: Vec<BrowseCategory>) -> Vec<BrowseSection> {
+    const GENRE_ORDER: &[&str] = &[
+        "spotify:page:0JQ5DAqbMKFLIOWOrpNSUR", "spotify:page:0JQ5DAqbMKFEZPnFQSFB1T",
+        "spotify:page:0JQ5DAqbMKFGvOw3O4nLAf", "spotify:page:0JQ5DAqbMKFEC4WFtoNRpw",
+        "spotify:page:0JQ5DAqbMKFQ00XGBls6ym", "spotify:page:0JQ5DAqbMKFDXXwE9BDJAr",
+        "spotify:page:0JQ5DAqbMKFxXaXKP7zcDp", "spotify:page:0JQ5DAqbMKFHOzuVTgTizF",
+        "spotify:page:0JQ5DAqbMKFCWjUTdzaG0e", "spotify:page:0JQ5DAqbMKFKLfwjuJMoNC",
+        "spotify:page:0JQ5DAqbMKFDkd668ypn6O", "spotify:page:0JQ5DAqbMKFAJ5xb0fwo9m",
+        "spotify:page:0JQ5DAqbMKFPrEiAOxgac3", "spotify:page:0JQ5DAqbMKFy78wprEpAjl",
+        "spotify:page:0JQ5DAqbMKFIpEuaCnimBj", "spotify:page:0JQ5DAqbMKFFoimhOqWzLB",
+        "spotify:page:0JQ5DAqbMKFziKOShCi009", "spotify:page:0JQ5DAqbMKFRieVZLLoo9m",
+        "spotify:page:0JQ5DAqbMKFAjfauKLOZiv", "spotify:page:0JQ5DAqbMKFLjmiZRss79w",
+        "spotify:page:0JQ5DAqbMKFQiK2EHwyjcU", "spotify:page:0JQ5DAqbMKFFtlLYUHv8bT",
+        "spotify:page:0JQ5DAqbMKFObNLOHydSW8", "spotify:page:0JQ5DAqbMKFNQ0fGp4byGU",
+        "spotify:page:0JQ5DAqbMKFFsW9N8maB6z", "spotify:page:0JQ5DAqbMKFDKyRxRDLIbk",
+    ];
+    const MOODS: &[&str] = &[
+        "spotify:page:0JQ5DAqbMKFzHmL4tf05da", "spotify:page:0JQ5DAqbMKFFzDl7qN9Apr",
+        "spotify:page:0JQ5DAqbMKFCuoRTxhYWow", "spotify:page:0JQ5DAqbMKFA6SOHvT3gck",
+        "spotify:page:0JQ5DAqbMKFx0uLQR2okcc", "spotify:page:0JQ5DAqbMKFCbimwdOYlsl",
+        "spotify:page:0JQ5DAqbMKFAXlCG6QvYQ4", "spotify:page:0JQ5DAqbMKFAUsdyVjCQuL",
+        "spotify:page:0JQ5DAqbMKFCfObibaOZbv", "spotify:page:0JQ5DAqbMKFLb2EqgLtpjC",
+        "spotify:page:0JQ5DAqbMKFRY5ok2pxXJ0", "spotify:page:0JQ5DAqbMKFAQy4HL4XU2D",
+        "spotify:page:0JQ5DAqbMKFI3pNLtYMD9S", "spotify:page:0JQ5DAqbMKFNwFFRSG0HRv",
+        "spotify:page:0JQ5DAqbMKFIVNxQgRNSg0",
+    ];
+    const PODS: &[&str] = &[
+        "spotify:page:0JQ5DArNBzkmxXHCqFLx2J", "spotify:page:0JQ5DAqbMKFDr3oFeQnVxq",
+        "spotify:page:0JQ5IMCbQBLl5gxKLgufp8", "spotify:page:0JQ5IMCbQBLjfX9OdDrA5X",
+        "spotify:page:0JQ5IMCbQBLyUJhSxhaPc6",
+    ];
+    let by_uri: HashMap<&str, &BrowseCategory> = all.iter().map(|c| (c.uri.as_str(), c)).collect();
+    let genre_set: HashSet<&str> = GENRE_ORDER.iter().copied().collect();
+    let mood_set: HashSet<&str> = MOODS.iter().copied().collect();
+    let pod_set: HashSet<&str> = PODS.iter().copied().collect();
+
+    let genres: Vec<BrowseCategory> = GENRE_ORDER.iter().filter_map(|u| by_uri.get(u).map(|c| (*c).clone())).collect();
+    let mut mood_list = Vec::new();
+    let mut discover = Vec::new();
+    let mut extra_pods = Vec::new();
+    for cat in &all {
+        if genre_set.contains(cat.uri.as_str()) || cat.uri == "spotify:page:0JQ5DAqbMKFSi39LMRT0Cy" {
+            continue;
+        }
+        if mood_set.contains(cat.uri.as_str()) {
+            mood_list.push(cat.clone());
+        } else if pod_set.contains(cat.uri.as_str()) {
+            extra_pods.push(cat.clone());
+        } else {
+            discover.push(cat.clone());
+        }
+    }
+    let mut merged_pods = Vec::new();
+    let mut seen_pod = HashSet::new();
+    for cat in podcasts.into_iter().chain(extra_pods) {
+        if cat.uri == "spotify:page:0JQ5DArNBzkmxXHCqFLx2J" { continue; }
+        if seen_pod.insert(cat.uri.clone()) { merged_pods.push(cat); }
+    }
+    let mut out = Vec::new();
+    if !genres.is_empty() { out.push(BrowseSection { id: "genres".to_owned(), title: "Thể loại".to_owned(), categories: genres }); }
+    if !merged_pods.is_empty() { out.push(BrowseSection { id: "podcasts".to_owned(), title: "Podcast".to_owned(), categories: merged_pods }); }
+    if !mood_list.is_empty() { out.push(BrowseSection { id: "moods".to_owned(), title: "Tâm trạng và hoạt động".to_owned(), categories: mood_list }); }
+    if !discover.is_empty() { out.push(BrowseSection { id: "discover".to_owned(), title: "Khám phá thêm".to_owned(), categories: discover }); }
+    if out.is_empty() { out.push(BrowseSection { id: "browse-all".to_owned(), title: "Thể loại".to_owned(), categories: all }); }
+    out
+}
+
+pub fn clean_playlist_description(raw: &str) -> String {
+    let mut s = clean_spotify_html(raw);
+    let lower = s.to_lowercase();
+    for marker in ["ảnh bìa:", "cover:"] {
+        if let Some(pos) = lower.rfind(marker) {
+            s.truncate(pos);
+            break;
+        }
+    }
+    s.trim_end_matches(|c: char| c.is_whitespace() || matches!(c, '.' | '|' | '-' | '•' | '·')).trim().to_owned()
 }
 
 fn spotify_playlist_rows_match(rows: &[Value], shown: &[String]) -> bool {
@@ -2028,6 +2340,7 @@ async fn load_or_discover_hashes(client: &base::Client, cache_path: &PathBuf) ->
         && stored.ops.contains_key("addToLibrary")
         && stored.ops.contains_key("addToPlaylist")
         && stored.ops.contains_key("areEntitiesInLibrary")
+        && stored.ops.contains_key("browseAll")
     {
         return stored.ops;
     }

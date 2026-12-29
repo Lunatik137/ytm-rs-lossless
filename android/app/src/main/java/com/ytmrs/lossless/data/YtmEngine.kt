@@ -20,8 +20,14 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import java.io.ByteArrayInputStream
 import java.net.URI
 import java.security.MessageDigest
+import javax.xml.parsers.SAXParserFactory
+import org.xml.sax.Attributes
+import org.xml.sax.helpers.DefaultHandler
+import kotlin.math.abs
+import kotlin.math.ceil
 
 class YtmEngine(private val http: OkHttpClient) {
     @Volatile
@@ -1070,4 +1076,636 @@ class YtmEngine(private val http: OkHttpClient) {
         val first = arr?.firstOrNull()?.objOrNull?.get("musicResponsiveListItemFixedColumnRenderer")?.objOrNull?.get("text")
         return parseDurationFromSub(runsText(first))
     }
+
+    // ---- Moods & Genres Browse (with Vietnamese 20-subgenre Hub) ----
+
+    suspend fun fetchMoodsAndGenres(): List<SpotifyBrowseSection> = withContext(Dispatchers.IO) {
+        val root = callWebRemix("browse", buildJsonObject { put("browseId", "FEmusic_moods_and_genres") }, signedIn = isSignedIn)
+        val tabs = root["contents"]?.objOrNull
+            ?.get("singleColumnBrowseResultsRenderer")?.objOrNull
+            ?.get("tabs")?.arrOrNull.orEmpty()
+        val sectionContents = tabs.firstOrNull()?.objOrNull
+            ?.get("tabRenderer")?.objOrNull
+            ?.get("content")?.objOrNull
+            ?.get("sectionListRenderer")?.objOrNull
+            ?.get("contents")?.arrOrNull.orEmpty()
+
+        val sections = mutableListOf<SpotifyBrowseSection>()
+        for (sec in sectionContents) {
+            val grid = sec.objOrNull?.get("gridRenderer")?.objOrNull ?: continue
+            val header = grid["header"]?.objOrNull?.get("gridHeaderRenderer")?.objOrNull
+            val secTitle = runsText(header?.get("title")).trim()
+            val rawItems = grid["items"]?.arrOrNull.orEmpty()
+            val cats = mutableListOf<SpotifyBrowseCategory>()
+            val seen = HashSet<String>()
+            for (item in rawItems) {
+                val btn = item.objOrNull?.get("musicNavigationButtonRenderer")?.objOrNull ?: continue
+                val title = runsText(btn["buttonText"]).trim()
+                val endpoint = btn["clickCommand"]?.objOrNull?.get("browseEndpoint")?.objOrNull
+                val browseId = endpoint?.get("browseId")?.primOrNull?.contentOrNull.orEmpty()
+                val params = endpoint?.get("params")?.primOrNull?.contentOrNull.orEmpty()
+                if (title.isEmpty() || browseId.isEmpty()) continue
+                val uri = "ytm:genre:$browseId|$params"
+                if (!seen.add(uri)) continue
+                val rawColor = btn["solid"]?.objOrNull?.get("leftStripeColor")?.primOrNull?.intOrNull
+                val colorHex = ytmGenreColorHex(rawColor, cats.size + sections.size * 5)
+                cats.add(SpotifyBrowseCategory(uri = uri, title = title, colorHex = colorHex, artworkUrl = ""))
+            }
+            if (cats.isNotEmpty()) {
+                val finalTitle = secTitle.ifBlank { "Thể loại" }
+                val isGenresSection = finalTitle.contains("dòng nhạc", ignoreCase = true) ||
+                    finalTitle.contains("genre", ignoreCase = true)
+                if (isGenresSection && cats.none { it.uri == "ytm:genre:vn_hub|" }) {
+                    cats.add(
+                        0,
+                        SpotifyBrowseCategory(
+                            uri = "ytm:genre:vn_hub|",
+                            title = "Nhạc Việt",
+                            colorHex = "#477D95",
+                            artworkUrl = ""
+                        )
+                    )
+                }
+                sections.add(
+                    SpotifyBrowseSection(
+                        id = "ytm-genre-${sections.size}-$finalTitle",
+                        title = finalTitle,
+                        categories = cats
+                    )
+                )
+            }
+        }
+        sections
+    }
+
+    suspend fun fetchMoodGenrePage(uri: String, fallbackTitle: String = ""): SpotifyBrowsePage = withContext(Dispatchers.IO) {
+        val stripped = uri.removePrefix("ytm:genre:")
+        val sepIdx = stripped.indexOf('|')
+        val browseId = if (sepIdx >= 0) stripped.substring(0, sepIdx) else stripped
+        val params = if (sepIdx >= 0) stripped.substring(sepIdx + 1) else ""
+        if (browseId.isEmpty()) return@withContext SpotifyBrowsePage(uri = uri, title = fallbackTitle)
+        if (browseId == "vn_hub") return@withContext fetchVietnameseMusicHub(uri)
+        if (browseId == "vn_sub") return@withContext fetchVietnameseSubgenrePage(uri, params, fallbackTitle)
+
+        val body = buildJsonObject {
+            put("browseId", browseId)
+            if (params.isNotEmpty()) put("params", params)
+        }
+        val root = callWebRemix("browse", body, signedIn = isSignedIn)
+        val shelves = mutableListOf<ShelfItem>()
+        collectShelves(root, shelves)
+        collectGridCardShelves(root, shelves)
+        val headerTitle = findHeaderText(root, "title")?.trim().orEmpty()
+        SpotifyBrowsePage(
+            uri = uri,
+            title = headerTitle.ifBlank { fallbackTitle },
+            shelves = shelves
+        )
+    }
+
+    private suspend fun fetchVietnameseMusicHub(uri: String): SpotifyBrowsePage = coroutineScope {
+        val hubSearch = async { runCatching { search("playlist nhạc Việt hot nhất") }.getOrNull() }
+        val chartsTask = async {
+            runCatching {
+                callWebRemix("browse", buildJsonObject { put("browseId", "FEmusic_charts") }, signedIn = isSignedIn)
+            }.getOrNull()
+        }
+
+        val subcats = VIETNAMESE_SUBGENRES.map { spec ->
+            SpotifyBrowseCategory(
+                uri = "ytm:genre:vn_sub|${spec.query}",
+                title = spec.title,
+                colorHex = spec.color,
+                artworkUrl = ""
+            )
+        }.toMutableList()
+
+        // Hydrate subgenre artwork in bounded batches of 5.
+        for (chunk in VIETNAMESE_SUBGENRES.indices.chunked(5)) {
+            val jobs = chunk.map { idx ->
+                val spec = VIETNAMESE_SUBGENRES[idx]
+                async(Dispatchers.IO) {
+                    val res = runCatching { search(spec.query) }.getOrNull()
+                    val thumb = res?.playlists?.firstOrNull { !it.thumb.isNullOrBlank() }?.thumb
+                        ?: res?.albums?.firstOrNull { !it.thumb.isNullOrBlank() }?.thumb
+                        ?: res?.tracks?.firstOrNull { !it.thumb.isNullOrBlank() }?.thumb
+                    idx to thumb
+                }
+            }
+            for (job in jobs) {
+                val (idx, thumb) = job.await()
+                if (!thumb.isNullOrBlank()) {
+                    subcats[idx] = subcats[idx].copy(artworkUrl = thumb)
+                }
+            }
+        }
+
+        val shelves = mutableListOf<ShelfItem>()
+        hubSearch.await()?.let { res ->
+            if (res.playlists.isNotEmpty()) {
+                shelves.add(ShelfItem(title = "Playlist Nhạc Việt nổi bật", cards = res.playlists.take(15)))
+            }
+            if (res.albums.isNotEmpty()) {
+                shelves.add(ShelfItem(title = "Album Nhạc Việt", cards = res.albums.take(15)))
+            }
+        }
+        chartsTask.await()?.let { chartsRoot ->
+            val chartShelves = mutableListOf<ShelfItem>()
+            collectShelves(chartsRoot, chartShelves)
+            shelves.addAll(chartShelves.filter { it.cards.isNotEmpty() })
+        }
+        SpotifyBrowsePage(uri = uri, title = "Nhạc Việt", subcategories = subcats, shelves = shelves)
+    }
+
+    private suspend fun fetchVietnameseSubgenrePage(uri: String, query: String, title: String): SpotifyBrowsePage {
+        val q = query.ifBlank { title }
+        val res = runCatching { search(q) }.getOrNull()
+            ?: return SpotifyBrowsePage(uri = uri, title = title)
+        val shelves = mutableListOf<ShelfItem>()
+        if (res.playlists.isNotEmpty()) {
+            shelves.add(ShelfItem(title = "Playlist $title", cards = res.playlists.take(18)))
+        }
+        if (res.albums.isNotEmpty()) {
+            shelves.add(ShelfItem(title = "Album nổi bật", cards = res.albums.take(15)))
+        }
+        if (res.tracks.isNotEmpty()) {
+            val songCards = res.tracks.take(15).map { tr ->
+                CardItem(title = tr.title, subtitle = tr.artist, thumb = tr.thumb, kind = "song", id = tr.id, track = tr)
+            }
+            shelves.add(ShelfItem(title = "Bài hát thịnh hành", cards = songCards, tracks = res.tracks.take(15)))
+        }
+        return SpotifyBrowsePage(uri = uri, title = title, shelves = shelves)
+    }
+
+    private fun collectGridCardShelves(el: JsonElement, out: MutableList<ShelfItem>) {
+        when (el) {
+            is JsonObject -> {
+                el["gridRenderer"]?.objOrNull?.let { grid ->
+                    val headerTitle = runsText(grid["header"]?.objOrNull?.get("gridHeaderRenderer")?.objOrNull?.get("title"))
+                    val cards = grid["items"]?.arrOrNull.orEmpty().mapNotNull { raw ->
+                        raw.objOrNull?.get("musicTwoRowItemRenderer")?.objOrNull?.let { parseTwoRowItem(it) }
+                    }
+                    if (cards.isNotEmpty()) {
+                        val title = headerTitle.ifBlank { "Playlist nổi bật" }
+                        if (out.none { it.title == title }) {
+                            out.add(ShelfItem(title = title, cards = cards))
+                        }
+                    }
+                    return
+                }
+                for (v in el.values) collectGridCardShelves(v, out)
+            }
+            is JsonArray -> el.forEach { collectGridCardShelves(it, out) }
+            else -> {}
+        }
+    }
+
+    // ---- YouTube Video Captions (json3 / srv3 XML / WebVTT + 3-pass reflow) ----
+
+    data class CaptionToken(
+        val text: String,
+        val startMs: Long,
+        val endMs: Long
+    )
+
+    suspend fun videoCaptions(videoId: String, songDurMs: Long): Pair<List<LyricLine>, Boolean> = withContext(Dispatchers.IO) {
+        if (!Regex("^[A-Za-z0-9_-]{11}$").matches(videoId)) return@withContext emptyList<LyricLine>() to false
+        val androidUa = "com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip"
+        val payload = buildJsonObject {
+            put("context", buildJsonObject {
+                put("client", buildJsonObject {
+                    put("clientName", "ANDROID")
+                    put("clientVersion", "20.10.38")
+                    put("hl", "vi")
+                    put("gl", "VN")
+                })
+            })
+            put("videoId", videoId)
+        }
+        val root = runCatching {
+            val req = Request.Builder()
+                .url("https://www.youtube.com/youtubei/v1/player?prettyPrint=false")
+                .post(payload.toString().toRequestBody(jsonMime))
+                .header("Content-Type", "application/json; charset=utf-8")
+                .header("User-Agent", androidUa)
+                .build()
+            http.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@use null
+                json.parseToJsonElement(resp.body?.string() ?: return@use null).objOrNull
+            }
+        }.getOrNull() ?: return@withContext emptyList<LyricLine>() to false
+
+        val tracks = root["captions"]?.objOrNull
+            ?.get("playerCaptionsTracklistRenderer")?.objOrNull
+            ?.get("captionTracks")?.arrOrNull
+            ?.mapNotNull { it as? JsonObject }.orEmpty()
+        if (tracks.isEmpty()) return@withContext emptyList<LyricLine>() to false
+
+        val ranked = tracks.sortedWith(
+            compareByDescending<JsonObject> { it["kind"]?.primOrNull?.contentOrNull != "asr" }
+                .thenByDescending { it["languageCode"]?.primOrNull?.contentOrNull?.lowercase()?.startsWith("vi") == true }
+        )
+
+        for (track in ranked.take(2)) {
+            val isManual = track["kind"]?.primOrNull?.contentOrNull != "asr"
+            val baseUrl = track["baseUrl"]?.primOrNull?.contentOrNull?.takeIf { it.startsWith("https://") } ?: continue
+            val rawBytes = runCatching {
+                val req = Request.Builder()
+                    .url(baseUrl)
+                    .header("User-Agent", androidUa)
+                    .build()
+                http.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) return@use null
+                    resp.body?.bytes()?.takeIf { it.isNotEmpty() }
+                }
+            }.getOrNull() ?: continue
+
+            val text = rawBytes.toString(Charsets.UTF_8)
+            val lines = when {
+                text.trimStart().startsWith("{") -> {
+                    val obj = runCatching { json.parseToJsonElement(text).objOrNull }.getOrNull()
+                    if (obj != null) parseYouTubeJson3Captions(obj, songDurMs) else emptyList()
+                }
+                text.contains("<timedtext") || text.contains("<transcript") -> parseYouTubeXmlCaptions(rawBytes, songDurMs)
+                else -> parseWebVttCaptions(text, songDurMs)
+            }
+            if (lines.any { !it.instrumental }) {
+                return@withContext lines to isManual
+            }
+        }
+        emptyList<LyricLine>() to false
+    }
+
+    internal fun parseYouTubeJson3Captions(root: JsonObject, songDurMs: Long): List<LyricLine> {
+        val events = root["events"]?.arrOrNull?.mapNotNull { it as? JsonObject }.orEmpty()
+        if (events.isEmpty()) return emptyList()
+        val tokens = mutableListOf<CaptionToken>()
+        for (idx in events.indices) {
+            val event = events[idx]
+            val eventStart = event["tStartMs"]?.primOrNull?.longOrNull ?: continue
+            if (eventStart < 0L) continue
+            val segs = event["segs"]?.arrOrNull?.mapNotNull { it as? JsonObject }.orEmpty()
+            if (segs.isEmpty()) continue
+            val rawDur = event["dDurationMs"]?.primOrNull?.longOrNull ?: 0L
+            val nextEventStart = events.getOrNull(idx + 1)?.get("tStartMs")?.primOrNull?.longOrNull ?: 0L
+            val eventEnd = when {
+                rawDur > 0L -> eventStart + rawDur
+                nextEventStart > eventStart -> minOf(nextEventStart, eventStart + 6_000L)
+                else -> eventStart + 2_500L
+            }
+            val segItems = mutableListOf<Pair<String, Long>>()
+            for (seg in segs) {
+                val raw = seg["utf8"]?.primOrNull?.contentOrNull ?: continue
+                val cleaned = cleanCaptionText(raw)
+                if (cleaned.isEmpty()) continue
+                val offset = (seg["tOffsetMs"]?.primOrNull?.longOrNull ?: 0L).coerceAtLeast(0L)
+                val start = eventStart + offset
+                for (part in cleaned.split(Regex("""\s+""")).filter { it.isNotEmpty() }) {
+                    segItems.add(part to start)
+                }
+            }
+            if (segItems.isEmpty()) continue
+            val span = (eventEnd - eventStart).coerceAtLeast(200L)
+            segItems.forEachIndexed { wIdx, (word, start) ->
+                val wStart = if (start > eventStart || wIdx == 0) start else eventStart + (span * wIdx) / segItems.size
+                val wEnd = if (wIdx + 1 < segItems.size && segItems[wIdx + 1].second > wStart) {
+                    segItems[wIdx + 1].second
+                } else {
+                    maxOf(wStart + 120L, eventStart + (span * (wIdx + 1)) / segItems.size)
+                }
+                val last = tokens.lastOrNull()
+                if (last == null || last.text != word || abs(last.startMs - wStart) >= 120L) {
+                    tokens.add(CaptionToken(word, wStart, wEnd))
+                }
+            }
+        }
+        return reflowCaptionTokens(tokens, songDurMs)
+    }
+
+    internal fun parseYouTubeXmlCaptions(data: ByteArray, songDurMs: Long): List<LyricLine> {
+        val tokens = mutableListOf<CaptionToken>()
+        runCatching {
+            val factory = SAXParserFactory.newInstance().apply {
+                isNamespaceAware = false
+                runCatching { setFeature("http://apache.org/xml/features/disallow-doctype-decl", true) }
+                runCatching { setFeature("http://xml.org/sax/features/external-general-entities", false) }
+                runCatching { setFeature("http://xml.org/sax/features/external-parameter-entities", false) }
+            }
+            val parser = factory.newSAXParser()
+            parser.parse(ByteArrayInputStream(data), object : DefaultHandler() {
+                private var inP = false
+                private var pStart = 0L
+                private var pDur = 0L
+                private var inS = false
+                private var sOffset = 0L
+                private val sText = StringBuilder()
+                private val pText = StringBuilder()
+                private val pSegs = mutableListOf<Pair<String, Long>>()
+
+                override fun startElement(uri: String?, localName: String?, qName: String?, attrs: Attributes?) {
+                    when (qName) {
+                        "p" -> {
+                            inP = true
+                            pStart = attrs?.getValue("t")?.toLongOrNull() ?: 0L
+                            pDur = attrs?.getValue("d")?.toLongOrNull() ?: 0L
+                            pText.setLength(0)
+                            pSegs.clear()
+                        }
+                        "text" -> {
+                            inP = true
+                            pStart = ((attrs?.getValue("start")?.toDoubleOrNull() ?: 0.0) * 1000.0).toLong()
+                            pDur = ((attrs?.getValue("dur")?.toDoubleOrNull() ?: 0.0) * 1000.0).toLong()
+                            pText.setLength(0)
+                            pSegs.clear()
+                        }
+                        "s" -> if (inP) {
+                            inS = true
+                            sOffset = (attrs?.getValue("t")?.toLongOrNull() ?: 0L).coerceAtLeast(0L)
+                            sText.setLength(0)
+                        }
+                    }
+                }
+
+                override fun characters(ch: CharArray?, start: Int, length: Int) {
+                    if (ch == null) return
+                    if (inS) sText.append(ch, start, length)
+                    else if (inP) pText.append(ch, start, length)
+                }
+
+                override fun endElement(uri: String?, localName: String?, qName: String?) {
+                    if (qName == "s" && inS) {
+                        inS = false
+                        val cleaned = cleanCaptionText(sText.toString())
+                        if (cleaned.isNotEmpty()) {
+                            for (part in cleaned.split(Regex("""\s+""")).filter { it.isNotEmpty() }) {
+                                pSegs.add(part to (pStart + sOffset))
+                            }
+                        }
+                    } else if ((qName == "p" || qName == "text") && inP) {
+                        inP = false
+                        if (pSegs.isEmpty()) {
+                            val cleaned = cleanCaptionText(pText.toString())
+                            if (cleaned.isNotEmpty()) {
+                                for (part in cleaned.split(Regex("""\s+""")).filter { it.isNotEmpty() }) {
+                                    pSegs.add(part to pStart)
+                                }
+                            }
+                        }
+                        if (pSegs.isEmpty()) return
+                        val span = if (pDur > 0L) pDur.coerceAtLeast(250L) else maxOf(250L, pSegs.size * 280L)
+                        pSegs.forEachIndexed { idx, (word, start) ->
+                            val wStart = if (start > pStart || idx == 0) start else pStart + (span * idx) / pSegs.size
+                            val wEnd = if (idx + 1 < pSegs.size && pSegs[idx + 1].second > wStart) {
+                                pSegs[idx + 1].second
+                            } else {
+                                maxOf(wStart + 120L, pStart + (span * (idx + 1)) / pSegs.size)
+                            }
+                            val last = tokens.lastOrNull()
+                            if (last == null || last.text != word || abs(last.startMs - wStart) >= 120L) {
+                                tokens.add(CaptionToken(word, wStart, wEnd))
+                            }
+                        }
+                    }
+                }
+            })
+        }
+        return reflowCaptionTokens(tokens, songDurMs)
+    }
+
+    private fun parseWebVttCaptions(raw: String, songDurMs: Long): List<LyricLine> {
+        val timeLine = Regex("""((?:\d{1,2}:)?\d{2}:\d{2}[.,]\d{1,3})\s*-->\s*((?:\d{1,2}:)?\d{2}:\d{2}[.,]\d{1,3})""")
+        val stripTags = Regex("""<[^>]+>""")
+        val out = mutableListOf<LyricLine>()
+        val rows = raw.lines()
+        var i = 0
+        while (i < rows.size) {
+            val m = timeLine.find(rows[i])
+            if (m == null) {
+                i++
+                continue
+            }
+            val startMs = parseVttTimeMs(m.groupValues[1])
+            val endMs = parseVttTimeMs(m.groupValues[2])
+            i++
+            val textParts = mutableListOf<String>()
+            while (i < rows.size && rows[i].isNotBlank()) {
+                val cleaned = cleanCaptionText(rows[i].replace(stripTags, " "))
+                if (cleaned.isNotEmpty()) textParts.add(cleaned)
+                i++
+            }
+            val text = textParts.joinToString(" ").trim()
+            if (text.isNotEmpty() && endMs > startMs) {
+                out.add(LyricLine(startMs = startMs, endMs = endMs, text = text))
+            }
+        }
+        return LyricsParser.finalizeLines(out.sortedBy { it.startMs }, songDurMs)
+    }
+
+    private fun parseVttTimeMs(ts: String): Long {
+        val norm = ts.trim().replace(',', '.')
+        val parts = norm.split(':')
+        return when (parts.size) {
+            2 -> ((parts[0].toLongOrNull() ?: 0L) * 60_000L) + ((parts[1].toDoubleOrNull() ?: 0.0) * 1000.0).toLong()
+            3 -> ((parts[0].toLongOrNull() ?: 0L) * 3_600_000L) +
+                ((parts[1].toLongOrNull() ?: 0L) * 60_000L) +
+                ((parts[2].toDoubleOrNull() ?: 0.0) * 1000.0).toLong()
+            else -> 0L
+        }
+    }
+
+    data class VietnameseSubgenreSpec(val title: String, val query: String, val color: String)
+
+    val VIETNAMESE_SUBGENRES = listOf(
+        VietnameseSubgenreSpec("V-Pop", "V-Pop Hits nhạc Việt", "#477D95"),
+        VietnameseSubgenreSpec("Rap Việt", "Rap Việt Hip-Hop", "#E13300"),
+        VietnameseSubgenreSpec("Ballad Việt", "Ballad Việt buồn nhẹ nhàng", "#8D1F34"),
+        VietnameseSubgenreSpec("Indie Việt", "Indie Việt Nam", "#8D67AB"),
+        VietnameseSubgenreSpec("R&B Việt", "R&B Việt Nam chill", "#BA5D07"),
+        VietnameseSubgenreSpec("Remix & Vinahouse", "Nhạc trẻ Remix Vinahouse", "#E8115B"),
+        VietnameseSubgenreSpec("Lofi Việt", "Lofi Việt Nam chill thư giãn", "#0D73EC"),
+        VietnameseSubgenreSpec("Acoustic Việt", "Acoustic Việt Nam mộc", "#148A08"),
+        VietnameseSubgenreSpec("Rock Việt", "Rock Việt Nam ban nhạc", "#C82333"),
+        VietnameseSubgenreSpec("Bolero & Trữ tình", "Nhạc vàng Bolero trữ tình", "#1E78E8"),
+        VietnameseSubgenreSpec("Nhạc Trịnh & Xưa", "Nhạc Trịnh Công Sơn bất hủ", "#6B4E3D"),
+        VietnameseSubgenreSpec("Nhạc 8x 9x", "Nhạc trẻ 8x 9x bất hủ Việt Nam", "#7358FF"),
+        VietnameseSubgenreSpec("Nhạc Phim Việt", "Nhạc phim Việt Nam OST hay nhất", "#2D6A4F"),
+        VietnameseSubgenreSpec("Nhạc Hoa Lời Việt", "Nhạc Hoa lời Việt bất hủ", "#B5651D"),
+        VietnameseSubgenreSpec("Dân Ca & Quê Hương", "Nhạc dân ca quê hương Việt Nam", "#2A9D8F"),
+        VietnameseSubgenreSpec("Nhạc Đỏ & Cách Mạng", "Nhạc đỏ cách mạng hào hùng", "#B91C1C"),
+        VietnameseSubgenreSpec("Nhạc Chế & Parody", "Nhạc chế hài hước Việt Nam", "#D97706"),
+        VietnameseSubgenreSpec("Nhạc Không Lời Việt", "Nhạc không lời piano guitar Việt Nam", "#4F46E5"),
+        VietnameseSubgenreSpec("Nhạc Tết & Xuân", "Nhạc xuân Tết Việt Nam rộn ràng", "#DC2626"),
+        VietnameseSubgenreSpec("Nhạc Thiếu Nhi", "Nhạc thiếu nhi Việt Nam vui nhộn", "#0284C7")
+    )
+
+    internal fun ytmGenreColorHex(argb: Int?, fallbackIndex: Int): String {
+        val palette = listOf("#477D95", "#BA5D07", "#8D1F34", "#E8115B", "#E13300", "#1E78E8", "#8D67AB", "#148A08", "#0D73EC", "#7358FF")
+        if (argb == null) return palette[fallbackIndex % palette.size]
+        var r = ((argb ushr 16) and 0xFF) / 255.0
+        var g = ((argb ushr 8) and 0xFF) / 255.0
+        var b = (argb and 0xFF) / 255.0
+        val maxC = maxOf(r, g, b)
+        val minC = minOf(r, g, b)
+        if (maxC - minC < 0.08) return palette[fallbackIndex % palette.size]
+        val lum = 0.299 * r + 0.587 * g + 0.114 * b
+        if (lum > 0.58) {
+            val scale = 0.52 / lum.coerceAtLeast(0.01)
+            r = (r * scale).coerceIn(0.0, 1.0)
+            g = (g * scale).coerceIn(0.0, 1.0)
+            b = (b * scale).coerceIn(0.0, 1.0)
+        } else if (lum < 0.16) {
+            r = (r * 1.45 + 0.05).coerceIn(0.0, 1.0)
+            g = (g * 1.45 + 0.05).coerceIn(0.0, 1.0)
+            b = (b * 1.45 + 0.05).coerceIn(0.0, 1.0)
+        }
+        return "#%02X%02X%02X".format((r * 255.0).toInt().coerceIn(0, 255), (g * 255.0).toInt().coerceIn(0, 255), (b * 255.0).toInt().coerceIn(0, 255))
+    }
+
+    internal fun reflowCaptionTokens(input: List<CaptionToken>, songDurMs: Long): List<LyricLine> {
+        if (input.size < 2) return emptyList()
+        val tokens = input.sortedBy { it.startMs }
+        val abbrevs = setOf("mr.", "mrs.", "ms.", "dr.", "st.", "jr.", "sr.", "vs.", "no.")
+        fun isSentenceEnd(word: String): Boolean {
+            val last = word.lastOrNull() ?: return false
+            if (last !in ".!?…") return false
+            return word.lowercase() !in abbrevs
+        }
+
+        // Pass 1: Segment into natural sentences.
+        val sentences = mutableListOf<MutableList<CaptionToken>>()
+        var current = mutableListOf<CaptionToken>()
+        for (tok in tokens) {
+            val prev = current.lastOrNull()
+            if (prev != null && tok.startMs - prev.endMs >= 1_400L) {
+                sentences.add(current)
+                current = mutableListOf()
+            }
+            current.add(tok)
+            if (isSentenceEnd(tok.text)) {
+                sentences.add(current)
+                current = mutableListOf()
+            }
+        }
+        if (current.isNotEmpty()) sentences.add(current)
+
+        val merged = mutableListOf<MutableList<CaptionToken>>()
+        for (sent in sentences) {
+            val prev = merged.lastOrNull()
+            val prevLast = prev?.lastOrNull()
+            val sentFirst = sent.firstOrNull()
+            if (prev != null && prevLast != null && sentFirst != null &&
+                sent.size <= 2 && !isSentenceEnd(prevLast.text) &&
+                sentFirst.startMs - prevLast.endMs < 2_500L
+            ) {
+                prev.addAll(sent)
+            } else {
+                merged.add(sent)
+            }
+        }
+
+        // Pass 2: Balance long sentences into even lyric lines.
+        val clauseStarters = setOf(
+            "nhưng", "mà", "nên", "vì", "khi", "nếu", "để", "rồi", "hay", "hoặc", "còn", "thì",
+            "but", "and", "when", "while", "because", "so", "if", "though"
+        )
+        val danglingEnders = setOf(
+            "của", "và", "với", "cho", "từ", "đến", "ở", "tại", "trong", "trên", "dưới",
+            "là", "đã", "đang", "sẽ", "không", "chưa", "cũng", "rất", "hơn", "cả", "những", "các", "một",
+            "the", "a", "an", "to", "of", "in", "on", "for", "with", "at", "by"
+        )
+        fun charLen(list: List<CaptionToken>): Int =
+            list.sumOf { it.text.length } + (list.size - 1).coerceAtLeast(0)
+        fun stripPunct(s: String): String =
+            s.lowercase().trim { !it.isLetterOrDigit() }
+
+        fun balanceSentence(sent: List<CaptionToken>): List<List<CaptionToken>> {
+            val totalChars = charLen(sent)
+            if (sent.size <= 12 && totalChars <= 58) return listOf(sent)
+            var chunksLeft = maxOf(2, maxOf(ceil(totalChars / 44.0).toInt(), ceil(sent.size / 10.0).toInt()))
+            var remaining = sent
+            val result = mutableListOf<List<CaptionToken>>()
+            while (chunksLeft > 1 && remaining.size >= 7) {
+                val idealChars = charLen(remaining).toDouble() / chunksLeft.toDouble()
+                val minWords = minOf(4, remaining.size / 2)
+                val maxWords = maxOf(minWords, remaining.size - maxOf(4, (chunksLeft - 1) * 4))
+                var bestCut = minWords
+                var bestScore = Double.NEGATIVE_INFINITY
+                var prefixChars = 0
+                for (offset in 0 until maxWords) {
+                    val tok = remaining[offset]
+                    prefixChars += tok.text.length + if (offset > 0) 1 else 0
+                    val cut = offset + 1
+                    if (cut < minWords) continue
+                    var score = -abs(prefixChars.toDouble() - idealChars)
+                    val lc = tok.text.lastOrNull()
+                    if (lc == ',' || lc == ';' || lc == ':') score += 18.0
+                    val nextTok = remaining[cut]
+                    val gap = nextTok.startMs - tok.endMs
+                    if (gap >= 350L) score += minOf(18.0, gap / 40.0)
+                    if (stripPunct(nextTok.text) in clauseStarters) score += 8.0
+                    if (stripPunct(tok.text) in danglingEnders) score -= 12.0
+                    if (score > bestScore) {
+                        bestScore = score
+                        bestCut = cut
+                    }
+                }
+                result.add(remaining.subList(0, bestCut).toList())
+                remaining = remaining.subList(bestCut, remaining.size)
+                chunksLeft--
+            }
+            if (remaining.isNotEmpty()) result.add(remaining.toList())
+            return result
+        }
+
+        // Pass 3: Format typography & non-overlapping word timings.
+        fun formatWord(raw: String, isFirst: Boolean, isLast: Boolean): String {
+            var s = raw
+            if (isLast && s.length > 1 && !s.endsWith("...") && s.last() in charArrayOf('.', ',', ';', ':')) {
+                s = s.dropLast(1)
+            }
+            if (isFirst) {
+                val idx = s.indexOfFirst { it.isLetter() }
+                if (idx >= 0) {
+                    s = s.substring(0, idx) + s[idx].uppercaseChar() + s.substring(idx + 1)
+                }
+            }
+            return s
+        }
+
+        val rawLines = mutableListOf<LyricLine>()
+        for (sent in merged) {
+            for (chunk in balanceSentence(sent)) {
+                val first = chunk.firstOrNull() ?: continue
+                val last = chunk.last()
+                val startMs = first.startMs
+                val endMs = maxOf(startMs + 300L, last.endMs)
+                val displays = ArrayList<String>(chunk.size)
+                val words = ArrayList<LyricWord>(chunk.size)
+                chunk.forEachIndexed { idx, tok ->
+                    val disp = formatWord(tok.text, isFirst = idx == 0, isLast = idx == chunk.lastIndex)
+                    displays.add(disp)
+                    val wStart = tok.startMs.coerceIn(startMs, endMs - 1L)
+                    val nextStart = if (idx + 1 < chunk.size) maxOf(wStart + 1L, chunk[idx + 1].startMs) else endMs
+                    val wEnd = minOf(endMs, nextStart)
+                    words.add(LyricWord(startMs = wStart, durMs = (wEnd - wStart).coerceAtLeast(1L), text = disp))
+                }
+                rawLines.add(LyricLine(startMs = startMs, endMs = endMs, text = displays.joinToString(" "), words = words))
+            }
+        }
+        if (rawLines.isEmpty()) return emptyList()
+        for (idx in 0 until rawLines.lastIndex) {
+            val nextStart = rawLines[idx + 1].startMs
+            if (rawLines[idx].endMs > nextStart) {
+                rawLines[idx] = rawLines[idx].copy(endMs = maxOf(rawLines[idx].startMs + 1L, nextStart))
+            }
+        }
+        return LyricsParser.finalizeLines(rawLines, songDurMs)
+    }
+
+    private fun cleanCaptionText(raw: String): String =
+        raw.replace('\n', ' ')
+            .replace(Regex("""\[[^\]]*\]"""), " ")
+            .replace(Regex("""^\s*>>\s*"""), "")
+            .replace(Regex("""\s+"""), " ")
+            .trim()
 }

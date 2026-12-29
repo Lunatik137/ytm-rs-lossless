@@ -33,6 +33,7 @@ mod pace;
 mod pages;
 mod palette;
 mod personal_playlists;
+mod podcast;
 mod playback;
 mod queue;
 mod ratings;
@@ -104,11 +105,18 @@ pub enum Page {
     Jam,
     /// Native Spotify workspace views.
     SpotifyHome,
+    SpotifyGenres,
+    SpotifyGenrePage { uri: String, title: String },
     SpotifyLibrary,
     SpotifySearch(String),
     SpotifyPlaylist(String),
     SpotifyAlbum(String),
     SpotifyArtist(String),
+    SpotifyPodcasts,
+    SpotifyPodcastShow(String),
+    SpotifyPodcastPlayer,
+    SpotifyPodcastShorts,
+    PersonalPlaylists,
     PersonalPlaylist(String),
 }
 
@@ -531,6 +539,7 @@ pub struct App {
     platform: Platform,
     spotify_ui: spotify::SpotifyUiState,
     personal_playlists: personal_playlists::PersonalPlaylistsState,
+    podcast_ui: podcast::PodcastUiState,
     yt_last_page: Page,
     sp_last_page: Page,
     yt_search_text: String,
@@ -1093,6 +1102,7 @@ impl App {
             dl_fmt,
             get("download_opus_only").is_some_and(|v| v == "1"),
         );
+        crate::lyrics::AUDIO_TRANSCRIPTION.store(get("audio_transcription").is_some_and(|v| v == "1"), std::sync::atomic::Ordering::Relaxed);
         crate::lastfm::init(backend.data_dir());
         let logged_in = backend.is_logged_in();
         // Before any request: a song started at launch (dev hooks) must see this setting.
@@ -1183,6 +1193,7 @@ impl App {
                 ..Default::default()
             },
             personal_playlists,
+            podcast_ui: podcast::PodcastUiState::new(),
             yt_last_page: Page::Home,
             sp_last_page: Page::SpotifyHome,
             yt_search_text: String::new(),
@@ -1796,18 +1807,24 @@ impl App {
     fn page_loaded(&mut self) {
         match &self.page {
             Page::SpotifyHome
+            | Page::SpotifyGenres
+            | Page::SpotifyGenrePage { .. }
             | Page::SpotifyLibrary
             | Page::SpotifySearch(_)
             | Page::SpotifyPlaylist(_)
             | Page::SpotifyAlbum(_)
-            | Page::SpotifyArtist(_) => {
+            | Page::SpotifyArtist(_)
+            | Page::SpotifyPodcasts
+            | Page::SpotifyPodcastShow(_)
+            | Page::SpotifyPodcastPlayer
+            | Page::SpotifyPodcastShorts => {
                 self.platform = Platform::Spotify;
                 self.sp_last_page = self.page.clone();
                 if let Page::SpotifySearch(q) = &self.page {
                     self.spotify_ui.record_search(q);
                 }
             }
-            Page::PersonalPlaylist(_) | Page::Library(LibTab::Downloads) | Page::Settings | Page::Transfer => {}
+            Page::PersonalPlaylists | Page::PersonalPlaylist(_) | Page::Library(LibTab::Downloads) | Page::Settings | Page::Transfer => {}
             Page::Home | Page::Explore | Page::Mood(_) | Page::Library(_) | Page::Search(_) | Page::Album(_) | Page::Playlist(_) | Page::Artist(_) | Page::Jam => {
                 self.platform = Platform::YouTube;
                 self.yt_last_page = self.page.clone();
@@ -1913,6 +1930,22 @@ impl App {
                 self.spotify_ui.collection_error = None;
                 Some(Req::SpotifyAlbum(id.clone()))
             }
+            Page::SpotifyGenres => {
+                if self.spotify_ui.browse_sections.is_empty() && !self.spotify_ui.browse_loading {
+                    self.spotify_ui.browse_loading = true;
+                    Some(Req::SpotifyBrowseAll)
+                } else {
+                    None
+                }
+            }
+            Page::SpotifyGenrePage { uri, title } => {
+                if !self.spotify_ui.browse_pages.contains_key(uri) {
+                    self.spotify_ui.browse_page_loading.insert(uri.clone());
+                    Some(Req::SpotifyBrowsePage { uri: uri.clone(), title: title.clone() })
+                } else {
+                    None
+                }
+            }
             Page::SpotifyArtist(id) => {
                 self.spotify_ui.artist_loading = true;
                 self.spotify_ui.artist_error = None;
@@ -1934,12 +1967,15 @@ impl App {
             Page::Library(LibTab::Downloads) => true,
             Page::Library(_) => self.library.is_some(),
             Page::SpotifyHome => self.spotify_ui.home.is_some(),
+            Page::SpotifyGenres => !self.spotify_ui.browse_sections.is_empty(),
+            Page::SpotifyGenrePage { uri, .. } => self.spotify_ui.browse_pages.contains_key(uri),
             Page::SpotifyLibrary => self.spotify_ui.library.is_some(),
             Page::SpotifySearch(q) => self.spotify_ui.search.as_ref().is_some_and(|s| &s.query == q),
             Page::SpotifyPlaylist(id) => self.spotify_ui.collection.as_ref().is_some_and(|c| c.is_playlist && &c.id == id),
             Page::SpotifyAlbum(id) => self.spotify_ui.collection.as_ref().is_some_and(|c| !c.is_playlist && &c.id == id),
             Page::SpotifyArtist(id) => self.spotify_ui.artist.as_ref().is_some_and(|a| &a.id == id),
-            Page::PersonalPlaylist(_) => true,
+            Page::SpotifyPodcasts | Page::SpotifyPodcastShow(_) | Page::SpotifyPodcastPlayer | Page::SpotifyPodcastShorts => true,
+            Page::PersonalPlaylists | Page::PersonalPlaylist(_) => true,
             _ => false,
         };
         let coming = self.page_list().is_some_and(|id| self.lists.loading(id));
@@ -2901,6 +2937,7 @@ impl eframe::App for App {
         storage.set_string("tempo", b(self.tempo_on));
         storage.set_string("keep_pitch", b(self.keep_pitch));
         storage.set_string("reverb_room", self.reverb_room.key().to_owned());
+        storage.set_string("audio_transcription", b(crate::lyrics::AUDIO_TRANSCRIPTION.load(std::sync::atomic::Ordering::Relaxed)));
         storage.set_string("show_roman", b(self.show_roman));
         storage.set_string("show_trans", b(self.show_trans));
         storage.set_string("quick_lyric_scroll", b(self.quick_lyric_scroll));
