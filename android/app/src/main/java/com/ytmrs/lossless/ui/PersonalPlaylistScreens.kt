@@ -467,7 +467,7 @@ fun AddToPersonalPlaylistDialog(state: AppUiState, vm: PlayerViewModel) {
                 Surface(
                     shape = RoundedCornerShape(12.dp),
                     color = Color.White.copy(alpha = 0.07f),
-                    modifier = Modifier.fillMaxWidth().clickable {
+                    modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).clickable {
                         vm.addTrackToPersonalPlaylist(pl.id, track)
                         vm.closeAddToPersonal()
                     }

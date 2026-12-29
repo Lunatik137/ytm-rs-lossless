@@ -254,12 +254,16 @@ class PodcastTranscriptEngine(
         if (!refresh) {
             readDisk(episode.id, episode.durationMs)?.let { if (!needsRecovery(it.cues, episode.durationMs)) return@withContext it }
         }
+        val official = runCatching { fetchSpotifyOfficial(episode) }.getOrNull()
+        if (official != null && !needsRecovery(official.cues, episode.durationMs)) {
+            saveDisk(episode.id, episode.durationMs, official)
+            return@withContext official
+        }
         val candidates = coroutineScope {
-            val sp = async { runCatching { fetchSpotifyOfficial(episode) }.getOrNull() }
             val pub = async { runCatching { fetchPublisherOrCdn(episode) }.getOrNull() }
             val whip = async { runCatching { fetchWhipscribe(episode) }.getOrNull() }
             val pods = async { runCatching { fetchPodScripts(episode) }.getOrNull() }
-            listOfNotNull(sp.await(), pub.await(), whip.await(), pods.await())
+            listOfNotNull(official, pub.await(), whip.await(), pods.await())
         }
         var best = TranscriptBundle()
         var fallbackAudio: String? = null
@@ -567,6 +571,28 @@ class PodcastTranscriptEngine(
                         endIsEstimated = if (markEstimated) (end == null) else null)
                 }
                 if (cues.isNotEmpty()) return cues
+                val sections = obj["section"]?.arrOrNull.orEmpty() + obj["sections"]?.arrOrNull.orEmpty()
+                val rows = sections.mapNotNull { element ->
+                    val section = element.objOrNull ?: return@mapNotNull null
+                    val text = section["text"]?.objOrNull
+                    val sentence = (text?.get("sentence") ?: section["sentence"])?.objOrNull
+                    fun millis(o: JsonObject?, key: String) =
+                        (o?.get(key + "Ms") ?: o?.get(key + "TimeMs") ?: o?.get(key + "_ms"))
+                            ?.primOrNull?.doubleOrNull?.takeIf { it.isFinite() && it >= 0 }?.div(1000)
+                    val start = millis(sentence, "start")?.takeIf { it > 0 } ?: millis(section, "start")
+                        ?: millis(sentence, "start") ?: return@mapNotNull null
+                    val end = millis(sentence, "end") ?: millis(section, "end")
+                    val line = (sentence?.get("text") ?: text?.get("text") ?: section["text"]?.primOrNull
+                        ?: section["title"]?.objOrNull?.get("text") ?: section["fallback"]?.objOrNull?.get("text"))
+                        ?.primOrNull?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() } ?: return@mapNotNull null
+                    Triple(start, end, line)
+                }.sortedBy { it.first }
+                return rows.mapIndexed { index, (start, end, line) ->
+                    val stop = end?.takeIf { it > start } ?: rows.getOrNull(index + 1)?.first?.takeIf { it > start }
+                        ?: (durationMs / 1000.0).takeIf { it > start } ?: (start + 3.5)
+                    PodcastPreviewCue(start, stop, line, startIsEstimated = if (markEstimated) false else null,
+                        endIsEstimated = if (markEstimated) end == null else null)
+                }
             }
             if ("-->" in raw) return parseVttOrSrt(raw, durationMs, markEstimated)
             return emptyList()

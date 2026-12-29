@@ -1161,6 +1161,12 @@ impl App {
     }
 
     pub(super) fn next(&mut self) {
+        if !self.jam.active() && self.current_id().is_some_and(|id| id.starts_with("sp_ep:")) {
+            if let Some(next) = self.podcast_ui.queue.first().cloned() {
+                super::podcast::play_episode(self, &next);
+            } else { self.toast("Hàng đợi podcast trống"); }
+            return;
+        }
         if self.jam.guest() {
             return jam::request(self, crate::jam::Cmd::Skip);
         }

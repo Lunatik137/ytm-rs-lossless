@@ -100,7 +100,7 @@ fun PlatformTopBar(state: AppUiState, vm: PlayerViewModel) {
             Surface(
                 shape = RoundedCornerShape(50),
                 color = animPalette.primary.copy(alpha = 0.18f),
-                modifier = Modifier.clickable {
+                modifier = Modifier.clip(RoundedCornerShape(50)).clickable {
                     vm.selectTab(MainTab.SETTINGS)
                     vm.openSettingsSection("playback")
                 }
@@ -143,7 +143,7 @@ private fun PlatformPill(label: String, selected: Boolean, accent: Color, onClic
     Surface(
         shape = RoundedCornerShape(50),
         color = if (selected) accent else Color.Transparent,
-        modifier = Modifier.clickable(onClick = onClick)
+        modifier = Modifier.clip(RoundedCornerShape(50)).clickable(onClick = onClick)
     ) {
         Text(
             text = label,
@@ -201,7 +201,7 @@ fun HomeScreen(
         if (state.selectedSpotifyFilter == "Playlist") emptyList()
         else {
             val songCards = state.spotifyHome.shelves.flatMap { it.cards }.mapNotNull { it.track }
-            (state.spotifyHome.recommendedTracks + state.spotifyHome.recentlyPlayed + songCards)
+            (state.spotifyHome.recommendedTracks + songCards)
                 .distinctBy { it.id }
         }
     }
@@ -234,30 +234,7 @@ fun HomeScreen(
     }
 
     if (isSp && state.selectedSpotifyFilter == "Podcast") {
-        Column(modifier = Modifier.fillMaxSize()) {
-            LazyRow(
-                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                items(listOf("Tất cả", "Nhạc", "Playlist", "Podcast")) { filter ->
-                    val active = filter == state.selectedSpotifyFilter
-                    Surface(
-                        shape = RoundedCornerShape(50),
-                        color = if (active) AppColors.SpotifyGreen else Color(0xFF282A30),
-                        modifier = Modifier.clickable { vm.selectSpotifyFilter(filter) }
-                    ) {
-                        Text(
-                            text = filter,
-                            color = if (active) Color(0xFF07140B) else Color.White,
-                            fontSize = 13.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 7.dp)
-                        )
-                    }
-                }
-            }
-            SpotifyPodcastFeedContent(state, vm, bottomPadding = bottomPadding)
-        }
+        SpotifyPodcastFeedContent(state, vm, bottomPadding = bottomPadding)
         return
     }
 
@@ -283,7 +260,7 @@ fun HomeScreen(
                         Surface(
                             shape = RoundedCornerShape(50),
                             color = if (active) AppColors.SpotifyGreen else Color(0xFF282A30),
-                            modifier = Modifier.clickable { vm.selectSpotifyFilter(filter) }
+                            modifier = Modifier.clip(RoundedCornerShape(50)).clickable { vm.selectSpotifyFilter(filter) }
                         ) {
                             Text(
                                 text = filter,
@@ -322,14 +299,19 @@ fun HomeScreen(
                 }
             }
 
-            if (filteredSpotifyTracks.isNotEmpty()) {
+            val recent = if (state.spotifySignedIn && state.selectedSpotifyFilter != "Playlist")
+                state.spotifyHome.recentlyPlayed.take(8) else emptyList()
+            val suggestions = filteredSpotifyTracks.filterNot { t -> recent.any { it.id == t.id } }
+                .take(if (state.selectedSpotifyFilter == "Nhạc") 14 else 8)
+            for (shownTracks in listOf(recent, suggestions)) {
+                if (shownTracks.isEmpty()) continue
                 item {
-                    SpotifySectionHeader(
+                    if (shownTracks === recent) SectionHeader("Nghe gần đây")
+                    else SpotifySectionHeader(
                         eyebrow = if (state.selectedSpotifyFilter == "Nhạc") "Tuyển chọn nhạc" else "Gợi ý hôm nay",
                         title = state.spotifyHome.greeting.ifBlank { "Dành riêng cho bạn" }
                     )
                 }
-                val shownTracks = filteredSpotifyTracks.take(if (state.selectedSpotifyFilter == "Nhạc") 14 else 8)
                 itemsIndexed(shownTracks) { idx, t ->
                     TrackRow(
                         track = t,
@@ -370,7 +352,7 @@ fun HomeScreen(
                         Surface(
                             shape = RoundedCornerShape(10.dp),
                             color = if (active) Color.White else Color.White.copy(alpha = 0.11f),
-                            modifier = Modifier.clickable { vm.selectYtmMood(chip) }
+                            modifier = Modifier.clip(RoundedCornerShape(10.dp)).clickable { vm.selectYtmMood(chip) }
                         ) {
                             Text(
                                 text = chip,
@@ -404,7 +386,7 @@ fun HomeScreen(
                             shape = RoundedCornerShape(50),
                             color = Color.Transparent,
                             border = BorderStroke(1.dp, Color.White.copy(alpha = 0.28f)),
-                            modifier = Modifier.clickable {
+                            modifier = Modifier.clip(RoundedCornerShape(50)).clickable {
                                 vm.playQueue(state.ytmHome.quickPicks, 0)
                             }
                         ) {
@@ -439,7 +421,7 @@ fun HomeScreen(
                                         color = if (active) Color.White.copy(alpha = 0.12f) else Color.Transparent,
                                         modifier = Modifier
                                             .fillMaxWidth()
-                                            .clickable { vm.playQueue(state.ytmHome.quickPicks, globalIdx) }
+                                            .clip(RoundedCornerShape(10.dp)).clickable { vm.playQueue(state.ytmHome.quickPicks, globalIdx) }
                                     ) {
                                         Row(
                                             modifier = Modifier.padding(horizontal = 4.dp, vertical = 6.dp),
@@ -541,67 +523,9 @@ fun SearchScreen(
             .fillMaxSize()
             .pointerInput(Unit) { detectTapGestures(onTap = { dismissKeyboard() }) }
     ) {
-        // Guaranteed single-line compact search bar (fixes 2-line wrapping on mobile)
-        Surface(
-            shape = RoundedCornerShape(24.dp),
-            color = Color(0xFF1E2028),
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 6.dp)
-                .height(46.dp)
-        ) {
-            Row(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(horizontal = 14.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Icon(
-                    Icons.Rounded.Search,
-                    contentDescription = null,
-                    tint = AppColors.TextSecondary,
-                    modifier = Modifier.size(20.dp)
-                )
-                Spacer(Modifier.width(10.dp))
-                Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
-                    if (state.searchQuery.isEmpty()) {
-                        Text(
-                            text = hint,
-                            color = AppColors.TextSecondary,
-                            fontSize = 14.5.sp,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-                    BasicTextField(
-                        value = state.searchQuery,
-                        onValueChange = { vm.onSearchQueryChanged(it) },
-                        singleLine = true,
-                        maxLines = 1,
-                        textStyle = TextStyle(color = Color.White, fontSize = 15.sp),
-                        cursorBrush = SolidColor(accent),
-                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-                        keyboardActions = KeyboardActions(onSearch = {
-                            dismissKeyboard()
-                            vm.submitSearch()
-                        }),
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                }
-                if (state.searchQuery.isNotEmpty()) {
-                    IconButton(
-                        onClick = { vm.onSearchQueryChanged("") },
-                        modifier = Modifier.size(30.dp)
-                    ) {
-                        Icon(
-                            Icons.Rounded.Close,
-                            contentDescription = "Xoá",
-                            tint = AppColors.TextSecondary,
-                            modifier = Modifier.size(18.dp)
-                        )
-                    }
-                }
-            }
+        CompactSearchBar(state.searchQuery, vm::onSearchQueryChanged, hint, accent) {
+            dismissKeyboard()
+            vm.submitSearch()
         }
 
         val downloadedIds = remember(state.downloadedTracks) { state.downloadedTracks.map { it.id }.toSet() }
@@ -930,7 +854,7 @@ fun LibraryScreen(
                         Surface(
                             shape = RoundedCornerShape(12.dp),
                             color = Color.White.copy(alpha = 0.06f),
-                            modifier = Modifier.fillMaxWidth().clickable { vm.openPersonalPlaylist(pl.id) }
+                            modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).clickable { vm.openPersonalPlaylist(pl.id) }
                         ) {
                             Row(Modifier.padding(10.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                                 PersonalCoverImage(pl.cover, Modifier.size(48.dp).clip(RoundedCornerShape(8.dp)))
@@ -1203,9 +1127,22 @@ fun MiniPlayerBar(
     state.podcastActiveEpisode?.let { episode ->
         Surface(color = Color(0xFF17221F), shape = RoundedCornerShape(14.dp),
             modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp)
-                .clickable { vm.setPodcastPlayerOpen(true) }) {
+                .clip(RoundedCornerShape(14.dp)).clickable { vm.setPodcastPlayerOpen(true) }) {
             Row(Modifier.height(60.dp).padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-                Text(episode.title, color = Color.White, maxLines = 1, modifier = Modifier.weight(1f).basicMarquee())
+                Box(Modifier.size(44.dp).clip(RoundedCornerShape(7.dp)).background(Color(0xFF303936)), contentAlignment = Alignment.Center) {
+                    Icon(Icons.Rounded.Podcasts, null, tint = Color.White)
+                    AsyncImage(model = episode.artwork ?: episode.videoArtwork ?: episode.show?.artwork,
+                        contentDescription = null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
+                    if (state.isPlaying && !state.podcastPlayerOpen) {
+                        episode.shortVideoURL?.takeIf { it.startsWith("https://") }?.let { VideoPreview(it, Modifier.fillMaxSize()) }
+                    }
+                }
+                Spacer(Modifier.width(10.dp))
+                Column(Modifier.weight(1f)) {
+                    Text(episode.title, color = Color.White, fontWeight = FontWeight.SemiBold, maxLines = 1, modifier = Modifier.basicMarquee())
+                    Text(episode.show?.title ?: "Podcast", color = AppColors.TextSecondary, maxLines = 1,
+                        fontSize = 12.sp, overflow = TextOverflow.Ellipsis)
+                }
                 IconButton(onClick = { vm.togglePlayPause() }) {
                     Icon(if (state.isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow, "Phát hoặc dừng", tint = Color.White)
                 }
@@ -1522,7 +1459,7 @@ private fun SpotifyShortcutTile(card: CardItem, modifier: Modifier = Modifier, o
         color = AppColors.SpotifyTile,
         modifier = modifier
             .height(52.dp)
-            .clickable(onClick = onClick)
+            .clip(RoundedCornerShape(6.dp)).clickable(onClick = onClick)
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             AsyncImage(
@@ -1772,6 +1709,74 @@ private fun ErrorBanner(message: String, onRetry: () -> Unit) {
             Text(message, color = Color(0xFFFFB4B4), fontSize = 12.5.sp, modifier = Modifier.weight(1f))
             TextButton(onClick = onRetry) {
                 Text("Thử lại", color = Color.White)
+            }
+        }
+    }
+}
+
+@Composable
+internal fun CompactSearchBar(
+    query: String, onQuery: (String) -> Unit, hint: String, accent: Color,
+    inset: androidx.compose.ui.unit.Dp = 16.dp, onSearch: () -> Unit
+) {
+    // Guaranteed single-line compact search bar (fixes 2-line wrapping on mobile)
+    Surface(
+        shape = RoundedCornerShape(24.dp),
+        color = Color(0xFF1E2028),
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = inset, vertical = 6.dp)
+            .height(46.dp)
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(horizontal = 14.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Icon(
+                Icons.Rounded.Search,
+                contentDescription = null,
+                tint = AppColors.TextSecondary,
+                modifier = Modifier.size(20.dp)
+            )
+            Spacer(Modifier.width(10.dp))
+            Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
+                if (query.isEmpty()) {
+                    Text(
+                        text = hint,
+                        color = AppColors.TextSecondary,
+                        fontSize = 14.5.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                BasicTextField(
+                    value = query,
+                    onValueChange = { onQuery(it) },
+                    singleLine = true,
+                    maxLines = 1,
+                    textStyle = TextStyle(color = Color.White, fontSize = 15.sp),
+                    cursorBrush = SolidColor(accent),
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                    keyboardActions = KeyboardActions(onSearch = {
+                        onSearch()
+                    }),
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+            if (query.isNotEmpty()) {
+                IconButton(
+                    onClick = { onQuery("") },
+                    modifier = Modifier.size(30.dp)
+                ) {
+                    Icon(
+                        Icons.Rounded.Close,
+                        contentDescription = "Xoá",
+                        tint = AppColors.TextSecondary,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
             }
         }
     }

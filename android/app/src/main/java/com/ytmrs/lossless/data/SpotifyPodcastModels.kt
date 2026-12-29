@@ -84,6 +84,13 @@ data class SpotifyPodcastFeed(
     val recentEpisodes: List<SpotifyPodcastEpisode> = emptyList(),
     val sections: List<SpotifyPodcastSection> = emptyList()
 ) {
+    val accountHistory: List<SpotifyPodcastEpisode>
+        get() {
+            val byId = episodes.associateBy { it.id }
+            return sections.filter { it.title.trim().lowercase() in setOf("recently played", "nghe gần đây", "đã nghe gần đây", "đã phát gần đây") }
+                .flatMap { it.episodeIds }.distinct().mapNotNull { byId[it] }.take(8)
+        }
+
     val videos: List<SpotifyPodcastEpisode> get() = episodes.filter { it.hasVideo }
 
     val recommendedShorts: List<SpotifyPodcastEpisode>
@@ -236,7 +243,7 @@ class PodcastPlaybackQueue(
     }
 
     fun enqueue(episode: SpotifyPodcastEpisode) {
-        upcoming.removeAll { it.id == episode.id }
+        if (current?.id == episode.id || upcoming.any { it.id == episode.id }) return
         excluded.add(episode.id)
         upcoming.add(episode)
     }

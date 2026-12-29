@@ -549,6 +549,14 @@ fn cover_picker(ui: &mut Ui, thumbs: &[crate::model::Thumb], change: Option<&New
 /// The playlist picker's search box, focused as it opens so typing narrows the list at once.
 /// Whether the query changed.
 pub(super) fn search_field(ui: &mut Ui, query: &mut String, height: f32) -> bool {
+    let edit = search_input(ui, query, height, &crate::tr!("dialog-search-playlists"));
+    if ui.memory(|m| m.focused().is_none()) {
+        edit.request_focus();
+    }
+    edit.changed()
+}
+
+pub(super) fn search_input(ui: &mut Ui, query: &mut String, height: f32, hint: &str) -> egui::Response {
     use egui::{Sense, pos2, vec2};
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
     ui.painter().rect_filled(rect, height / 2.0, theme::glass(0.08));
@@ -557,16 +565,13 @@ pub(super) fn search_field(ui: &mut Ui, query: &mut String, height: f32) -> bool
     let edit = ui.put(
         inner,
         egui::TextEdit::singleline(query)
-            .hint_text(egui::RichText::new(crate::tr!("dialog-search-playlists")).color(theme::text_faint()))
+            .hint_text(egui::RichText::new(hint).color(theme::text_faint()))
             .font(theme::regular(14.0))
             .frame(egui::Frame::NONE)
             .align(egui::Align2::LEFT_CENTER)
             .desired_width(inner.width()),
     );
-    if ui.memory(|m| m.focused().is_none()) {
-        edit.request_focus();
-    }
-    edit.changed()
+    edit
 }
 
 /// A labelled text box on a glass fill, like the jam and transfer pages' inputs.

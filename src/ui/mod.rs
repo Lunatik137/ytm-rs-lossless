@@ -1716,6 +1716,7 @@ impl App {
     /// the last few minutes and the search already shown.
     fn refresh(&mut self) {
         self.backend.clear_api_backoff();
+        podcast::refresh(self);
         let liked_out = matches!(self.page, Page::Library(LibTab::Songs | LibTab::Saved)) && !self.logged_in;
         if let Some(id) = self.page_list().filter(|_| !liked_out).map(str::to_owned)
             && let Some(s) = self.lists.load(&id, matches!(self.page, Page::Album(_)), false)
@@ -2157,7 +2158,7 @@ impl App {
     /// How long the toast stays before it fades: long enough to reach its Undo, if it has one.
     fn toast_hold(&self) -> f32 {
         let secs = self.look().app.toast_look.secs.max(1.5);
-        if self.undo.is_some() { secs.max(7.0) } else { secs }
+        if self.undo.is_some() { secs.max(7.0) } else { (2.0 - theme::secs(0.4) as f32).max(0.0) }
     }
 
     /// Settings › Storage's Clear cache, once asked. An update that's downloading or
@@ -2342,7 +2343,7 @@ impl eframe::App for App {
         };
         ctx.data_mut(|d| d.insert_temp(widgets::NowPlaying::id(), np));
         let hold = f64::from(self.toast_hold()) + theme::secs(0.4);
-        let toast_hovered = !self.window_hidden && shell::toast_hovered(ctx);
+        let toast_hovered = self.undo.is_some() && !self.window_hidden && shell::toast_hovered(ctx);
         if let Some((_, t)) = &mut self.toast {
             if *t < 0.0 {
                 *t = now;

@@ -193,7 +193,7 @@ fun KaraokeLyricsView(
                     shape = RoundedCornerShape(50),
                     color = Color.White.copy(alpha = 0.08f),
                     border = BorderStroke(1.dp, Color.White.copy(alpha = 0.12f)),
-                    modifier = Modifier.clickable { showSourcePicker = true }
+                    modifier = Modifier.clip(RoundedCornerShape(50)).clickable { showSourcePicker = true }
                 ) {
                     Row(
                         modifier = Modifier.padding(horizontal = 11.dp, vertical = 5.dp),
@@ -234,7 +234,7 @@ fun KaraokeLyricsView(
                 Surface(
                     shape = RoundedCornerShape(50),
                     color = palette.primary.copy(alpha = 0.28f),
-                    modifier = Modifier.clickable {
+                    modifier = Modifier.clip(RoundedCornerShape(50)).clickable {
                         userScrolledAway = false
                         scope.launch {
                             val layoutInfo = listState.layoutInfo
@@ -602,7 +602,7 @@ fun KaraokeLyricsView(
                         border = BorderStroke(1.dp, Color.White.copy(alpha = 0.08f)),
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clickable {
+                            .clip(RoundedCornerShape(14.dp)).clickable {
                                 showSourcePicker = false
                                 onOpenLyricsSettings()
                             }
@@ -862,7 +862,7 @@ private fun QuickLyricsPill(
     Surface(
         shape = RoundedCornerShape(50),
         color = if (active) accent.copy(alpha = 0.28f) else Color.White.copy(alpha = 0.1f),
-        modifier = Modifier.clickable(onClick = onClick)
+        modifier = Modifier.clip(RoundedCornerShape(50)).clickable(onClick = onClick)
     ) {
         Text(
             text = label,

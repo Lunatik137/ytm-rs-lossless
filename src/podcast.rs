@@ -178,6 +178,15 @@ pub struct SpotifyPodcastFeed {
 }
 
 impl SpotifyPodcastFeed {
+    pub fn account_history(&self) -> Vec<SpotifyPodcastEpisode> {
+        let mut seen = HashSet::new();
+        self.sections.iter().filter(|section| matches!(section.title.trim().to_lowercase().as_str(),
+            "recently played" | "nghe gần đây" | "đã nghe gần đây" | "đã phát gần đây"))
+            .flat_map(|section| &section.episode_ids)
+            .filter(|id| seen.insert(id.as_str()))
+            .filter_map(|id| self.episodes.iter().find(|ep| ep.id == *id)).take(8).cloned().collect()
+    }
+
     pub fn videos(&self) -> Vec<SpotifyPodcastEpisode> {
         self.episodes.iter().filter(|e| e.has_video()).cloned().collect()
     }
@@ -409,7 +418,7 @@ impl PodcastPlaybackQueue {
     }
 
     pub fn enqueue(&mut self, episode: SpotifyPodcastEpisode) {
-        self.upcoming.retain(|e| e.id != episode.id);
+        if self.current.as_ref().is_some_and(|ep| ep.id == episode.id) || self.upcoming.iter().any(|ep| ep.id == episode.id) { return; }
         self.excluded.insert(episode.id.clone());
         self.upcoming.push(episode);
     }
@@ -1069,32 +1078,44 @@ pub fn parse_itunes_duration_ms(raw: &str) -> i64 {
 }
 
 pub async fn fetch_public_discovery(http: &reqwest::Client) -> anyhow::Result<SpotifyPodcastFeed> {
-    let chart_url = "https://podcastcharts.byspotify.com/api/charts/top-podcasts?region=vn";
-    let ep_chart_url = "https://podcastcharts.byspotify.com/api/charts/top-episodes?region=vn";
-    let (shows_res, eps_res) = tokio::join!(
-        http.get(chart_url).timeout(Duration::from_secs(8)).send(),
-        http.get(ep_chart_url).timeout(Duration::from_secs(8)).send(),
-    );
-    let mut shows = Vec::new();
-    let mut episodes = Vec::new();
-    let mut show_ids = HashSet::new();
-    let mut ep_ids = HashSet::new();
-
-    for &(id, title, publisher) in VN_CURATED_SHOWS {
-        if show_ids.insert(id.to_owned()) {
-            shows.push(SpotifyPodcastShow {
+    async fn chart(http: &reqwest::Client, name: &str) -> Vec<Value> {
+        for region in ["vn", "us"] {
+            let url = format!("https://podcastcharts.byspotify.com/api/charts/{name}?region={region}");
+            if let Ok(resp) = http.get(url).timeout(Duration::from_secs(5)).send().await
+                && resp.status().is_success()
+                && let Ok(rows) = resp.json::<Vec<Value>>().await
+                && !rows.is_empty()
+            {
+                return rows;
+            }
+        }
+        Vec::new()
+    }
+    let local = futures_util::future::join_all(VN_CURATED_SHOWS.iter().map(|&(id, title, publisher)| async move {
+        match fetch_public_show_page(http, id).await {
+            Ok((show, episodes, _)) => (show, episodes),
+            Err(_) => (SpotifyPodcastShow {
                 id: id.to_owned(),
                 title: title.to_owned(),
                 publisher: publisher.to_owned(),
                 ..Default::default()
-            });
+            }, Vec::new()),
         }
+    }));
+    let (shows_res, eps_res, pages) = tokio::join!(chart(http, "top-podcasts"), chart(http, "top-episodes"), local);
+    let mut shows = Vec::new();
+    let mut episodes = Vec::new();
+    let mut show_ids = HashSet::new();
+    let mut ep_ids = HashSet::new();
+    for (show, rows) in pages {
+        if show_ids.insert(show.id.clone()) {
+            shows.push(show);
+        }
+        episodes.extend(rows.into_iter().take(3).filter(|e| ep_ids.insert(e.id.clone())));
     }
 
-    if let Ok(resp) = shows_res
-        && let Ok(arr) = resp.json::<Vec<Value>>().await
     {
-        for item in arr.iter().take(20) {
+        for item in shows_res.iter().take(20) {
             let Some(uri) = item.get("showUri").and_then(Value::as_str) else { continue };
             let Some(id) = spotify_entity_id(uri, "show") else { continue };
             let title = item.get("showName").and_then(Value::as_str).unwrap_or_default().trim().to_owned();
@@ -1112,10 +1133,8 @@ pub async fn fetch_public_discovery(http: &reqwest::Client) -> anyhow::Result<Sp
         }
     }
 
-    if let Ok(resp) = eps_res
-        && let Ok(arr) = resp.json::<Vec<Value>>().await
     {
-        for item in arr.iter().take(20) {
+        for item in eps_res.iter().take(20) {
             let Some(uri) = item.get("episodeUri").and_then(Value::as_str) else { continue };
             let Some(id) = spotify_entity_id(uri, "episode") else { continue };
             let title = item.get("episodeName").and_then(Value::as_str).unwrap_or_default().trim().to_owned();
@@ -1429,6 +1448,17 @@ mod tests {
     }
 
     #[test]
+    fn podcast_history_uses_account_order_not_recommendations() {
+        let feed = SpotifyPodcastFeed {
+            episodes: ["a","b","c"].into_iter().map(|id| SpotifyPodcastEpisode { id: id.into(), ..Default::default() }).collect(),
+            sections: vec![SpotifyPodcastSection { title: "Recently played".into(),
+                episode_ids: ["b","a","b"].map(String::from).to_vec(), ..Default::default() }],
+            ..Default::default()
+        };
+        assert_eq!(feed.account_history().into_iter().map(|ep| ep.id).collect::<Vec<_>>(), ["b","a"]);
+    }
+
+    #[test]
     fn podcast_queue_and_mixed_queue_preserve_order_and_shuffle() {
         let make_ep = |id: &str| SpotifyPodcastEpisode {
             id: id.to_owned(),
@@ -1436,6 +1466,8 @@ mod tests {
             ..Default::default()
         };
         let mut pq = PodcastPlaybackQueue::new(Some(make_ep("a")), Some(vec![make_ep("a"), make_ep("b"), make_ep("c")]));
+        pq.enqueue(make_ep("a"));
+        pq.enqueue(make_ep("b"));
         assert!(pq.starts_in_audio_mode);
         assert_eq!(pq.upcoming.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), vec!["b", "c"]);
         pq.move_item(0, 1);

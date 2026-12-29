@@ -21,6 +21,33 @@ import java.nio.file.Files
 
 class CoreLogicTest {
     @Test
+    fun podcastHistoryAndQueuePreserveAccountAndSelectionOrder() {
+        val a = SpotifyPodcastEpisode("a", "First")
+        val b = SpotifyPodcastEpisode("b", "Second")
+        val c = SpotifyPodcastEpisode("c", "Third")
+        val feed = SpotifyPodcastFeed(episodes = listOf(a, b, c),
+            sections = listOf(SpotifyPodcastSection("history", "Recently played", listOf("b","a","b"))))
+        assertEquals(listOf(b, a), feed.accountHistory)
+        val queue = PodcastPlaybackQueue(a)
+        listOf(a, b, c, b).forEach { queue.enqueue(it) }
+        assertEquals(listOf(b,c), queue.upcoming)
+        queue.move(1,0)
+        assertEquals(c, queue.take("c"))
+        assertEquals(listOf(b), queue.upcoming)
+    }
+
+    @Test
+    fun spotifySectionTranscriptUsesOuterTimeAndNextSentence() {
+        val cues = PodcastTranscriptEngine.parseSpotifyTranscript("""{"data":{"transcript":{"section":[
+            {"startMs":"1000","text":{"sentence":{"startMs":0,"text":"Một"}}},
+            {"startMs":4200,"text":{"sentence":{"text":"Hai"}}}
+        ]}}}""", 8000)
+        assertEquals(listOf("Một", "Hai"), cues.map { it.text })
+        assertEquals(listOf(1.0, 4.2), cues.map { it.start })
+        assertEquals(listOf(4.2, 8.0), cues.map { it.end })
+    }
+
+    @Test
     fun mediaTapOpensCurrentPlayerWithoutChangingQueueOrNavigation() {
         val empty = AppUiState(tab = MainTab.SEARCH)
         assertSame(empty, empty.fromMediaSession())

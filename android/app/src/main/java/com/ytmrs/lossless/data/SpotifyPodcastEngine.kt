@@ -35,7 +35,14 @@ class SpotifyPodcastEngine(
         SpotifyPodcastShow("5J2nTzOEHjr5lQd48cEr34", "Hêu Podcast", "Hêu Podcast")
     )
 
+    private val showCache = android.util.LruCache<String, Pair<Long, Pair<SpotifyPodcastShow, List<SpotifyPodcastEpisode>>>>(8)
+
+    suspend fun cachedDiscovery(): SpotifyPodcastFeed? = withContext(Dispatchers.IO) {
+        readCache("discovery")?.let { runCatching { json.decodeFromString<SpotifyPodcastFeed>(it) }.getOrNull() }
+    }
+
     suspend fun homeFeed(): SpotifyPodcastFeed = withContext(Dispatchers.IO) {
+        val discovery = async { runCatching { publicDiscovery() }.getOrNull() }
         var feed = if (spotify.isSignedIn) {
             runCatching {
                 val vars = buildJsonObject {
@@ -51,8 +58,8 @@ class SpotifyPodcastEngine(
             }.getOrDefault(SpotifyPodcastFeed())
         } else SpotifyPodcastFeed()
 
-        val pub = runCatching { publicDiscovery() }.getOrNull()
-        if (pub != null) {
+        val pub = discovery.await()
+        if (pub != null && (pub.episodes.isNotEmpty() || pub.shows.any { it.artwork != null })) {
             val showIds = feed.shows.map { it.id }.toMutableSet()
             val epIds = feed.episodes.map { it.id }.toMutableSet()
             feed = feed.copy(
@@ -61,25 +68,28 @@ class SpotifyPodcastEngine(
             )
         }
         if (feed.shows.isNotEmpty() || feed.episodes.isNotEmpty()) {
-            writeCache("home", json.encodeToString(feed))
+            if (pub != null && pub.episodes.isNotEmpty()) writeCache("discovery", json.encodeToString(pub))
             feed
         } else {
-            readCache("home")?.let { runCatching { json.decodeFromString<SpotifyPodcastFeed>(it) }.getOrNull() }
+            cachedDiscovery()
                 ?: SpotifyPodcastFeed(shows = vnCuratedShows)
         }
     }
 
     suspend fun publicDiscovery(): SpotifyPodcastFeed = coroutineScope {
-        val showsJob = async(Dispatchers.IO) {
-            httpGet("https://podcastcharts.byspotify.com/api/charts/top-podcasts?region=vn")
+        fun chart(name: String) = async(Dispatchers.IO) {
+            val url = "https://podcastcharts.byspotify.com/api/charts/$name?region="
+            httpGet(url + "vn")?.takeUnless { it.trim() == "[]" } ?: httpGet(url + "us")
         }
-        val epsJob = async(Dispatchers.IO) {
-            httpGet("https://podcastcharts.byspotify.com/api/charts/top-episodes?region=vn")
-        }
-        val shows = vnCuratedShows.toMutableList()
+        val showsJob = chart("top-podcasts")
+        val epsJob = chart("top-episodes")
+        val local = vnCuratedShows.map { show -> async(Dispatchers.IO) {
+            runCatching { publicPage(show.id, show) }.getOrNull() ?: (show to emptyList())
+        } }.map { it.await() }
+        val shows = local.map { it.first }.toMutableList()
         val showIds = shows.map { it.id }.toMutableSet()
-        val episodes = mutableListOf<SpotifyPodcastEpisode>()
-        val epIds = HashSet<String>()
+        val episodes = local.flatMap { it.second.take(3) }.distinctBy { it.id }.toMutableList()
+        val epIds = episodes.map { it.id }.toMutableSet()
 
         showsJob.await()?.let { raw ->
             runCatching { json.parseToJsonElement(raw) as? JsonArray }.getOrNull()?.take(20)?.forEach { el ->
@@ -132,7 +142,7 @@ class SpotifyPodcastEngine(
         if (!spotify.isSignedIn) return@withContext emptyList()
         runCatching {
             val v = spotify.webApiGet("https://api.spotify.com/v1/me/shows?limit=50&offset=0")
-            v["items"]?.arrOrNull.orEmpty().mapNotNull { el ->
+            (v["items"]?.arrOrNull ?: error("Missing Spotify library")).mapNotNull { el ->
                 el.objOrNull?.get("show")?.objOrNull?.let { SpotifyPodcastPayload.show(it) }
             }
         }.getOrElse {
@@ -146,27 +156,50 @@ class SpotifyPodcastEngine(
                     put("flatten", false)
                     put("includeFoldersWhenFlattening", true)
                 })
-                pf["data"]?.objOrNull?.get("me")?.objOrNull?.get("libraryV3")?.objOrNull?.get("items")?.arrOrNull.orEmpty()
+                (pf["data"]?.objOrNull?.get("me")?.objOrNull?.get("libraryV3")?.objOrNull?.get("items")?.arrOrNull
+                    ?: error("Missing Spotify shows"))
                     .mapNotNull { el -> el.objOrNull?.get("item")?.objOrNull?.let { SpotifyPodcastPayload.show(it) } }
-            }.getOrDefault(emptyList())
+            }.getOrThrow()
         }
+    }
+
+    private val latestCache = android.util.LruCache<String, Pair<Long, List<SpotifyPodcastEpisode>>>(50)
+
+    suspend fun latestEpisodes(show: SpotifyPodcastShow): List<SpotifyPodcastEpisode> = withContext(Dispatchers.IO) {
+        val id = spotifyEntityId(show.id, "show") ?: return@withContext emptyList()
+        latestCache.get(id)?.let { (time, cached) ->
+            if (android.os.SystemClock.elapsedRealtime() - time < 120_000) return@withContext cached
+        }
+        publicPage(id, show)?.second.orEmpty().take(3)
+    }
+
+    private fun publicPage(id: String, fallback: SpotifyPodcastShow? = null): Pair<SpotifyPodcastShow, List<SpotifyPodcastEpisode>>? {
+        val uri = "spotify:show:$id"
+        val page = httpGet("https://open.spotify.com/show/$id")?.let { extractInitialState(it, uri) } ?: return null
+        val show = SpotifyPodcastPayload.show(page, uri) ?: fallback ?: return null
+        val rows = page["pages"]?.objOrNull?.get("items")?.arrOrNull.orEmpty().mapNotNull { el ->
+            val data = el.objOrNull?.get("entity")?.objOrNull ?: el.objOrNull ?: return@mapNotNull null
+            SpotifyPodcastPayload.episode(data, fallbackShow = show)
+        }
+        if (rows.isNotEmpty()) latestCache.put(id, android.os.SystemClock.elapsedRealtime() to rows.take(3))
+        return show to rows
     }
 
     suspend fun showAndEpisodes(showId: String, offset: Int = 0, limit: Int = 20): Pair<SpotifyPodcastShow, List<SpotifyPodcastEpisode>> =
         withContext(Dispatchers.IO) {
             val bare = spotifyEntityId(showId, "show") ?: error("Mã podcast không hợp lệ")
+            val cacheKey = "$bare:$offset:$limit"
+            showCache.get(cacheKey)?.let { (stamp, result) ->
+                if (android.os.SystemClock.elapsedRealtime() - stamp < 180_000) return@withContext result
+            }
             var resolvedShow: SpotifyPodcastShow? = null
             var episodes: List<SpotifyPodcastEpisode> = emptyList()
 
             if (offset == 0) {
                 runCatching {
-                    val html = httpGet("https://open.spotify.com/show/$bare") ?: return@runCatching
-                    val entity = extractInitialState(html, "spotify:show:$bare") ?: return@runCatching
-                    resolvedShow = SpotifyPodcastPayload.show(entity, "spotify:show:$bare")
-                    val rows = entity["pages"]?.objOrNull?.get("items")?.arrOrNull.orEmpty()
-                    episodes = rows.mapNotNull { el ->
-                        val obj = el.objOrNull?.get("entity")?.objOrNull ?: el.objOrNull ?: return@mapNotNull null
-                        SpotifyPodcastPayload.episode(obj, fallbackShow = resolvedShow)
+                    publicPage(bare)?.let { (details, rows) ->
+                        resolvedShow = details
+                        episodes = rows
                     }
                 }
             }
@@ -219,7 +252,9 @@ class SpotifyPodcastEngine(
                 }
                 episodes = (merged + feed).distinctBy { it.title.trim().lowercase() }.take(limit)
             }
-            show to episodes
+            val result = show to episodes
+            if (episodes.isNotEmpty()) showCache.put(cacheKey, android.os.SystemClock.elapsedRealtime() to result)
+            result
         }
 
     suspend fun audioUrl(ep: SpotifyPodcastEpisode): String? = withContext(Dispatchers.IO) {
@@ -312,7 +347,11 @@ class SpotifyPodcastEngine(
             put("libraryItemUris", buildJsonArray { add(JsonPrimitive("spotify:show:$id")) })
             if (follow) put("interactionId", kotlinx.serialization.json.JsonNull)
         }
-        runCatching { spotify.pathfinder(op, vars); true }.getOrElse {
+        runCatching {
+            val response = spotify.pathfinder(op, vars)
+            check(response["data"]?.objOrNull != null && response["errors"]?.arrOrNull.orEmpty().isEmpty())
+            true
+        }.getOrElse {
             runCatching {
                 spotify.webApiRequest("https://api.spotify.com/v1/me/library?uris=spotify:show:$id", if (follow) "PUT" else "DELETE")
                 true

@@ -28,6 +28,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
@@ -89,6 +90,9 @@ internal fun pendingDownloads(
     }
     return pending
 }
+
+// Identity distinguishes repeated notices with the same text.
+class StatusNotice(val text: String)
 
 data class AppUiState(
     val platform: PlatformMode = PlatformMode.YOUTUBE,
@@ -154,7 +158,7 @@ data class AppUiState(
     val sourceSheetOpen: Boolean = false,
     val detailTrack: TrackItem? = null,
     val cancelDownloadCandidate: TrackItem? = null,
-    val statusMessage: String? = null,
+    val notice: StatusNotice? = null,
 
     // Playback state
     val queue: List<TrackItem> = emptyList(),
@@ -208,6 +212,10 @@ data class AppUiState(
 
     // Spotify Podcasts (Local Redesign + Offline Downloads)
     val podcastFeed: SpotifyPodcastFeed = SpotifyPodcastFeed(),
+    val podcastFollowingLoading: Boolean = false,
+    val podcastFollowingFailed: Boolean = false,
+    val podcastTranscriptSource: String = "",
+    val podcastTranscriptLoading: Boolean = false,
     val podcastFollowing: List<SpotifyPodcastShow> = emptyList(),
     val podcastLoading: Boolean = false,
     val podcastShow: SpotifyPodcastShow? = null,
@@ -231,6 +239,7 @@ data class AppUiState(
     val updateState: AppUpdateState = AppUpdateState.Idle,
     val lastUpdateCheckMs: Long = 0L
 ) {
+    val statusMessage: String? get() = notice?.text
     val repeatOne: Boolean get() = repeat == QueueRepeat.TRACK
 
     val currentTrack: TrackItem?
@@ -257,6 +266,7 @@ data class AppUiState(
         get() = if (platform == PlatformMode.SPOTIFY) loadingSpotifyBrowse else loadingYtmBrowse
 }
 
+@OptIn(UnstableApi::class)
 class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     private val prefs = app.getSharedPreferences("ytm_rs_android", Context.MODE_PRIVATE)
     private val cacheJson = Json { ignoreUnknownKeys = true; isLenient = true; encodeDefaults = true }
@@ -452,6 +462,14 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     init {
+        viewModelScope.launch {
+            _ui.map { it.notice }.distinctUntilChanged().collectLatest { notice ->
+                if (notice != null) {
+                    delay(2_000)
+                    _ui.update { if (it.notice === notice) it.copy(notice = null) else it }
+                }
+            }
+        }
         viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
             runCatching {
                 nct.reconcileCache()
@@ -1307,7 +1325,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
             val related = results.filter { it.id.isNotBlank() && it.title.isNotBlank() && queuedIds.add(it.id) }
             if (related.isEmpty()) {
                 if (awaitingRadioAtEnd && radioAttempts >= 4) {
-                    _ui.update { it.copy(statusMessage = "Chưa tìm được bài tiếp theo. Kiểm tra kết nối hoặc chọn bài khác.") }
+                    _ui.update { it.copy(notice = StatusNotice("Chưa tìm được bài tiếp theo. Kiểm tra kết nối hoặc chọn bài khác.")) }
                 }
                 return@launch
             }
@@ -1545,6 +1563,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
 
     fun onSpotifySignedIn(spDc: String) {
         losslessResolver.clearCache()
+        resetPodcastAccount()
         spotify.spDc = spDc
         spotify.invalidateSession()
         prefs.edit().putString("spotify_sp_dc", spDc).apply()
@@ -1554,6 +1573,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun signOutSpotify() {
+        resetPodcastAccount()
         losslessResolver.clearCache()
         spotify.spDc = null
         spotify.invalidateSession()
@@ -1589,6 +1609,10 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun refreshAll() {
+        if (_ui.value.platform == PlatformMode.SPOTIFY && _ui.value.selectedSpotifyFilter == "Podcast") {
+            loadPodcastFeed(force = true)
+            return
+        }
         loadHome(force = true)
         loadLibrary(force = true)
     }
@@ -1641,7 +1665,8 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         } else {
             st.ytmHome.shelves.isEmpty() && st.ytmHome.quickPicks.isEmpty()
         }
-        if (empty) loadHome(force = false)
+        if (empty || (st.platform == PlatformMode.SPOTIFY && st.spotifySignedIn &&
+            (homeFetchedAt == 0L || android.os.SystemClock.elapsedRealtime() - homeFetchedAt > 120_000))) loadHome(force = false)
     }
 
     fun loadHome(force: Boolean = true, moodOverride: String? = null) {
@@ -1665,6 +1690,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
                 }
             }.onSuccess { result ->
                 if (!isActive) return@onSuccess
+                if (result is SpotifyHomeResponse) homeFetchedAt = android.os.SystemClock.elapsedRealtime()
                 _ui.update { st ->
                     when (result) {
                         is YtmHomeResponse -> {
@@ -1765,7 +1791,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         val platform = if (track.isSpotify) PlatformMode.SPOTIFY else PlatformMode.YOUTUBE
         val playlist = _ui.value.devicePlaylists.firstOrNull { it.platform == platform && it.id == id } ?: return
         if (playlist.tracks.any { it.id == track.id }) {
-            _ui.update { it.copy(statusMessage = "Bài hát đã có trong " + playlist.title) }
+            _ui.update { it.copy(notice = StatusNotice("Bài hát đã có trong " + playlist.title)) }
             return
         }
         saveDevicePlaylist(playlist.copy(thumb = playlist.thumb ?: track.thumb, tracks = playlist.tracks + track))
@@ -1775,12 +1801,12 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     private fun playlistSaved(id: String, message: String) {
         val recent = (listOf(id) + _ui.value.recentPlaylistIds.filterNot { it == id }).take(12)
         prefs.edit().putString("recent_playlist_ids", recent.joinToString("\n")).apply()
-        _ui.update { it.copy(recentPlaylistIds = recent, statusMessage = message) }
+        _ui.update { it.copy(recentPlaylistIds = recent, notice = StatusNotice(message)) }
     }
 
     fun addToAccountPlaylist(track: TrackItem, card: CardItem) {
         if (playlistWrite?.isActive == true) {
-            _ui.update { it.copy(statusMessage = "Đang lưu thay đổi playlist khác, hãy thử lại...") }
+            _ui.update { it.copy(notice = StatusNotice("Đang lưu thay đổi playlist khác, hãy thử lại...")) }
             return
         }
         playlistWrite = viewModelScope.launch {
@@ -1804,7 +1830,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
                     st.copy(collectionDetail = detail)
                 }
                 playlistSaved(card.id, "Đã thêm vào " + card.title)
-            }.onFailure { err -> _ui.update { it.copy(statusMessage = err.message ?: "Không thể thêm vào playlist") } }
+            }.onFailure { err -> _ui.update { it.copy(notice = StatusNotice(err.message ?: "Không thể thêm vào playlist")) } }
         }
     }
 
@@ -1905,7 +1931,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
                     })
                 }
             }.onSuccess { _ui.update { if (it.collectionDetail == playlist) it.copy(collectionDetail = changed) else it } }
-                .onFailure { err -> _ui.update { it.copy(statusMessage = err.message ?: "Không thể đổi vị trí bài hát") } }
+                .onFailure { err -> _ui.update { it.copy(notice = StatusNotice(err.message ?: "Không thể đổi vị trí bài hát")) } }
         }
     }
 
@@ -2138,7 +2164,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     fun saveStudio(pair: StudioPair, plan: AutoMixPlan?, config: StudioMixConfig? = null) {
         val key = studioKey(pair.first, pair.second)
         if (key != pair.assetKey) {
-            _ui.update { it.copy(statusMessage = "Tệp nguồn đã thay đổi. Hãy mở lại phần chỉnh chuyển tiếp.") }
+            _ui.update { it.copy(notice = StatusNotice("Tệp nguồn đã thay đổi. Hãy mở lại phần chỉnh chuyển tiếp.")) }
             return
         }
         if (plan == null) prefs.edit().remove(key).apply()
@@ -2261,7 +2287,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun dismissStatusMessage() {
-        _ui.update { it.copy(statusMessage = null) }
+        _ui.update { it.copy(notice = null) }
     }
 
     fun setPlaybackSourceMode(mode: AudioQualityMode, pinned: AudioSourceId? = null) {
@@ -2284,7 +2310,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
 
     fun switchActiveSource(sourceId: AudioSourceId) {
         if (sourceId == AudioSourceId.NCT && !nctConnected) {
-            _ui.update { it.copy(statusMessage = "Đăng nhập NCT Flow trong Cài đặt → Tài khoản & Nguồn nhạc") }
+            _ui.update { it.copy(notice = StatusNotice("Đăng nhập NCT Flow trong Cài đặt → Tài khoản & Nguồn nhạc")) }
             return
         }
         when (sourceId) {
@@ -2699,7 +2725,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
                 st.copy(
                     likedIds = if (nowLiked) st.likedIds + track.id else st.likedIds - track.id,
                     spotifyLibrary = updatedLib,
-                    statusMessage = if (nowLiked) "Đã thêm vào Bài hát đã thích" else "Đã bỏ khỏi Bài hát đã thích"
+                    notice = StatusNotice(if (nowLiked) "Đã thêm vào Bài hát đã thích" else "Đã bỏ khỏi Bài hát đã thích")
                 )
             }
         } else {
@@ -2720,7 +2746,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
                 st.copy(
                     likedIds = if (nowLiked) st.likedIds + track.id else st.likedIds - track.id,
                     ytmLibrary = updatedLib,
-                    statusMessage = if (nowLiked) "Đã thêm vào Bài hát đã thích" else "Đã bỏ khỏi Bài hát đã thích"
+                    notice = StatusNotice(if (nowLiked) "Đã thêm vào Bài hát đã thích" else "Đã bỏ khỏi Bài hát đã thích")
                 )
             }
         }
@@ -2923,11 +2949,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
                 markTransfer(id, CollectionTrackStatus.SAVED)
                 if (notify) {
                     val message = "Đã tải xong: ${track.title}"
-                    _ui.update { it.copy(statusMessage = message) }
-                    viewModelScope.launch {
-                        delay(2800)
-                        _ui.update { if (it.statusMessage == message) it.copy(statusMessage = null) else it }
-                    }
+                    _ui.update { it.copy(notice = StatusNotice(message)) }
                 }
             } catch (e: CancellationException) {
                 throw e
@@ -2972,14 +2994,8 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         _ui.update { st ->
             st.copy(
                 cancelDownloadCandidate = null,
-                statusMessage = "Đã huỷ tải xuống: ${track.title}"
+                notice = StatusNotice("Đã huỷ tải xuống: ${track.title}")
             )
-        }
-        viewModelScope.launch {
-            delay(2500)
-            _ui.update { st ->
-                if (st.statusMessage == "Đã huỷ tải xuống: ${track.title}") st.copy(statusMessage = null) else st
-            }
         }
     }
 
@@ -3024,7 +3040,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
                         _ui.update {
                             it.copy(
                                 updateState = AppUpdateState.UpToDate(System.currentTimeMillis()),
-                                statusMessage = "Cập nhật ứng dụng thành công"
+                                notice = StatusNotice("Cập nhật ứng dụng thành công")
                             )
                         }
                     }
@@ -3368,7 +3384,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     // Personal Library CRUD (.spotubeplaylist)
-    fun showToast(message: String) { _ui.update { it.copy(statusMessage = message) } }
+    fun showToast(message: String) { _ui.update { it.copy(notice = StatusNotice(message)) } }
     fun refreshPersonalPlaylists() = syncPersonalLibraryUi()
     fun nextPersonalPlaylistTitle(): String = activePersonalLibrary().nextTitle()
     fun setPersonalSort(sort: LibrarySortOrder) { _ui.update { it.copy(personalSort = sort) }; syncPersonalLibraryUi() }
@@ -3473,15 +3489,43 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         Json.decodeFromString<List<SpotifyPodcastEpisode>>(prefs.getString("podcastRecent", null) ?: "[]")
     }.getOrDefault(emptyList())
 
+    private var followingJob: Job? = null
+    private var feedAt = 0L
+    private var followingAt = 0L
+    private var showJob: Job? = null
+    private var podcastFeedJob: Job? = null
+    private var homeFetchedAt = 0L
+    private fun resetPodcastAccount() {
+        followingJob?.cancel()
+        podcastFeedJob?.cancel()
+        showJob?.cancel()
+        feedAt = 0
+        followingAt = 0
+        homeFetchedAt = 0
+        prefs.edit().remove("cache_sp_home").apply()
+        _ui.update { it.copy(podcastFollowing = emptyList(), podcastFollowingLoading = false,
+            podcastFollowingFailed = false, podcastShowFollowing = false, podcastShowLoading = false,
+            podcastFeed = SpotifyPodcastFeed(), podcastLoading = false, spotifyHome = SpotifyHomeResponse()) }
+    }
+
+    suspend fun podcastSuggestions(query: String) = podcastEngine.searchShows(query)
+    suspend fun latestEpisodes(show: SpotifyPodcastShow) = podcastEngine.latestEpisodes(show)
+
     fun loadPodcastFeed(force: Boolean = false) {
         _ui.update { it.copy(podcastRecent = recentPodcasts()) }
         if (_ui.value.podcastLoading) return
-        loadPodcastFollowing()
-        if (!force && _ui.value.podcastFeed.episodes.isNotEmpty()) return
+        loadPodcastFollowing(force)
+        if (!force && feedAt != 0L && android.os.SystemClock.elapsedRealtime() - feedAt < 120_000) return
         refreshPodcastDownloads()
         _ui.update { it.copy(podcastLoading = true) }
-        viewModelScope.launch {
+        podcastFeedJob = viewModelScope.launch {
+            if (_ui.value.podcastFeed.episodes.isEmpty()) podcastEngine.cachedDiscovery()?.let { cached ->
+                ensureActive()
+                _ui.update { it.copy(podcastFeed = cached) }
+            }
             val feed = runCatching { podcastEngine.homeFeed() }.getOrDefault(SpotifyPodcastFeed())
+            ensureActive()
+            if (feed.episodes.isNotEmpty()) feedAt = android.os.SystemClock.elapsedRealtime()
             _ui.update {
                 it.copy(
                     podcastFeed = if (feed.episodes.isNotEmpty() || feed.shows.isNotEmpty()) feed else it.podcastFeed,
@@ -3491,25 +3535,35 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun loadPodcastFollowing() {
-        viewModelScope.launch {
-            val list = runCatching { podcastEngine.followedShows() }.getOrDefault(emptyList())
-            _ui.update { st -> st.copy(podcastFollowing = list, podcastShowFollowing = list.any { it.id == st.podcastShow?.id }) }
+    fun loadPodcastFollowing(force: Boolean = false) {
+        if (!spotify.isSignedIn || followingJob?.isActive == true) return
+        if (!force && followingAt != 0L && android.os.SystemClock.elapsedRealtime() - followingAt < 120_000) return
+        _ui.update { it.copy(podcastFollowingLoading = true, podcastFollowingFailed = false) }
+        followingJob = viewModelScope.launch {
+            val list = runCatching { podcastEngine.followedShows() }.getOrNull()
+            ensureActive()
+            if (list != null) followingAt = android.os.SystemClock.elapsedRealtime()
+            _ui.update { st -> st.copy(podcastFollowing = list ?: st.podcastFollowing,
+                podcastFollowingLoading = false, podcastFollowingFailed = list == null,
+                podcastShowFollowing = list?.any { it.id == st.podcastShow?.id } ?: st.podcastShowFollowing) }
         }
     }
 
     fun openPodcastShow(show: SpotifyPodcastShow) {
+        loadPodcastFollowing()
         val isFollowing = _ui.value.podcastFollowing.any { it.id == show.id }
         _ui.update {
             it.copy(
                 podcastShow = show,
-                podcastShowEpisodes = emptyList(),
+                podcastShowEpisodes = it.podcastFeed.episodes.filter { ep -> ep.show?.id == show.id },
                 podcastShowLoading = true,
                 podcastShowFollowing = isFollowing
             )
         }
-        viewModelScope.launch {
+        showJob?.cancel()
+        showJob = viewModelScope.launch {
             val res = runCatching { podcastEngine.showAndEpisodes(show.id, 0, 25) }.getOrNull()
+            ensureActive()
             _ui.update {
                 if (it.podcastShow?.id != show.id) it
                 else if (res != null) it.copy(podcastShow = res.first, podcastShowEpisodes = res.second, podcastShowLoading = false)
@@ -3519,20 +3573,27 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun closePodcastShow() {
+        showJob?.cancel()
         _ui.update { it.copy(podcastShow = null, podcastShowEpisodes = emptyList(), podcastShowLoading = false) }
     }
 
     fun toggleFollowPodcastShow(show: SpotifyPodcastShow) {
-        val next = !_ui.value.podcastShowFollowing
-        _ui.update { it.copy(podcastShowFollowing = next) }
-        viewModelScope.launch {
-            val ok = podcastEngine.setShowFollowed(show.id, next)
+        if (followingJob?.isActive == true) return
+        val next = _ui.value.podcastFollowing.none { it.id == show.id }
+        _ui.update { it.copy(podcastFollowingLoading = true) }
+        followingJob = viewModelScope.launch {
+            val ok = runCatching { podcastEngine.setShowFollowed(show.id, next) }.getOrDefault(false)
+            ensureActive()
+            _ui.update { st ->
+                val rows = if (!ok) st.podcastFollowing else if (next) listOf(show) + st.podcastFollowing
+                    else st.podcastFollowing.filterNot { it.id == show.id }
+                st.copy(podcastFollowing = rows, podcastFollowingLoading = false,
+                    podcastShowFollowing = rows.any { it.id == st.podcastShow?.id })
+            }
             if (ok) {
-                loadPodcastFollowing()
                 showToast(if (next) "Đã theo dõi ${show.title}" else "Đã bỏ theo dõi ${show.title}")
             } else {
-                _ui.update { if (it.podcastShow?.id == show.id) it.copy(podcastShowFollowing = !next) else it }
-                showToast("Hãy đăng nhập Spotify để theo dõi podcast")
+                showToast(if (spotify.isSignedIn) "Không cập nhật được danh sách theo dõi" else "Hãy đăng nhập Spotify để theo dõi podcast")
             }
         }
     }
@@ -3550,10 +3611,10 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun enqueuePodcastEpisode(ep: SpotifyPodcastEpisode) {
-        _ui.update { cur ->
-            if (cur.podcastQueue.any { it.id == ep.id }) cur
-            else cur.copy(podcastQueue = cur.podcastQueue + ep)
-        }
+        val current = _ui.value
+        if (current.podcastActiveEpisode?.id == ep.id) { showToast("Tập này đang phát"); return }
+        if (current.podcastQueue.any { it.id == ep.id }) { showToast("Tập đã có trong hàng đợi"); return }
+        _ui.update { it.copy(podcastQueue = it.podcastQueue + ep) }
         showToast("Đã thêm \"${ep.title}\" vào hàng đợi podcast")
     }
 
@@ -3636,7 +3697,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
             it.copy(
                 podcastActiveEpisode = episode, nowPlayingOpen = false, positionMs = 0L, durationMs = episode.durationMs, isPlaying = false, isBuffering = false,
                 podcastPlayerOpen = true,
-                podcastTranscriptCues = emptyList(),
+                podcastTranscriptCues = emptyList(), podcastTranscriptSource = "", podcastTranscriptLoading = true,
                 podcastTranscriptOffsetSec = 0.0,
                 isResolving = true,
                 error = null
@@ -3694,7 +3755,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
             }
             val bundle = runCatching { podcastTranscripts.fetchBest(episode, audio = localFile?.takeIf { _ui.value.settings.audioTranscription }) }.getOrNull()
             ensureActive()
-            _ui.update { it.copy(podcastTranscriptCues = bundle?.cues.orEmpty()) }
+            _ui.update { it.copy(podcastTranscriptCues = bundle?.cues.orEmpty(), podcastTranscriptSource = bundle?.source.orEmpty(), podcastTranscriptLoading = false) }
             if (localFile != null && bundle != null && bundle.cues.isNotEmpty() && bundle.source != "Cloud ASR") {
                 val duration = episode.durationMs
                 for (ms in listOf(10000L, duration / 2, duration - 45000L).distinct()) {

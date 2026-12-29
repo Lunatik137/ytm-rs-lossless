@@ -174,7 +174,7 @@ fun SourceSwitcherSheet(
                                 ),
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .clickable {
+                                    .clip(RoundedCornerShape(14.dp)).clickable {
                                         vm.switchActiveSource(src)
                                         onDismiss()
                                     }
@@ -638,7 +638,7 @@ fun TrackDetailSheet(
                     border = BorderStroke(1.dp, Color.White.copy(alpha = 0.08f)),
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clickable {
+                        .clip(RoundedCornerShape(14.dp)).clickable {
                             accountPlaylistName = ""
                             pickingPlaylist = true
                         }
@@ -804,7 +804,7 @@ fun TrackDetailSheet(
                                         shape = RoundedCornerShape(50),
                                         color = if (selected) accent.copy(alpha = 0.22f) else Color.White.copy(alpha = 0.08f),
                                         border = BorderStroke(1.dp, if (selected) accent.copy(alpha = 0.6f) else Color.White.copy(alpha = 0.12f)),
-                                        modifier = Modifier.clickable { vm.switchActiveSource(sid) }
+                                        modifier = Modifier.clip(RoundedCornerShape(50)).clickable { vm.switchActiveSource(sid) }
                                     ) {
                                         Text(
                                             text = "$shortName$badge",
@@ -829,7 +829,7 @@ fun TrackDetailSheet(
                         color = Color.White.copy(alpha = 0.06f),
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clickable { showTrace = !showTrace }
+                            .clip(RoundedCornerShape(16.dp)).clickable { showTrace = !showTrace }
                     ) {
                         Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
