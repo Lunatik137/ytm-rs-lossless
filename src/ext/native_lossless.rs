@@ -1562,14 +1562,14 @@ pub fn build_youtube_fallback_queries(target: &ExtTrackInput) -> Vec<String> {
         target.artist.split([',', ';', '、']).map(|a| a.trim().to_owned()).filter(|a| !a.is_empty()).collect()
     };
     let mut out = Vec::new();
-    let mut push_unique = |q: String| {
+    let push_unique = |out: &mut Vec<String>, q: String| {
         let q = q.trim().to_owned();
-        if !q.is_empty() && !out.iter().any(|x: &String| x.eq_ignore_ascii_case(&q)) {
+        if !q.is_empty() && !out.iter().any(|x| x.eq_ignore_ascii_case(&q)) {
             out.push(q);
         }
     };
     if let Some(first) = artists.first() {
-        push_unique(format!("{bare} {first}"));
+        push_unique(&mut out, format!("{bare} {first}"));
     }
     // If title itself has a "Song - Remix/Version" or "Song (OST ...)" suffix, also try the core title + first/second artist
     let core_opt = bare
@@ -1580,17 +1580,17 @@ pub fn build_youtube_fallback_queries(target: &ExtTrackInput) -> Vec<String> {
         .filter(|c| !c.is_empty());
     if let Some(core) = core_opt {
         if let Some(first) = artists.first() {
-            push_unique(format!("{core} {first}"));
+            push_unique(&mut out, format!("{core} {first}"));
         }
         if let Some(second) = artists.get(1) {
-            push_unique(format!("{core} {second}"));
+            push_unique(&mut out, format!("{core} {second}"));
         }
     } else if let Some(second) = artists.get(1) {
-        push_unique(format!("{bare} {second}"));
+        push_unique(&mut out, format!("{bare} {second}"));
     }
     let distinctive = bare.split_whitespace().count() >= 3 || norm(&bare).len() >= 10;
     if distinctive || out.is_empty() {
-        push_unique(bare);
+        push_unique(&mut out, bare);
     }
     out.truncate(4);
     out

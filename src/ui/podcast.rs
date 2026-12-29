@@ -382,7 +382,7 @@ pub(super) fn play_episode(app: &mut App, ep: &SpotifyPodcastEpisode) {
     if app.current_id() == Some(target_id.as_str()) {
         app.podcast_ui.active_episode = Some(ep.clone());
         if !app.audio.status.playing.load(std::sync::atomic::Ordering::Relaxed) {
-            app.actions.push(Action::Toggle);
+            app.toggle();
         }
         if !matches!(app.page, Page::SpotifyPodcastPlayer) {
             app.actions.push(Action::Go(Page::SpotifyPodcastPlayer));
@@ -1210,7 +1210,7 @@ pub fn render_player(app: &mut App, ui: &mut Ui) {
         1 => {
             let now = app.audio.status.position().as_secs_f64();
             let raw_pos_sec = app.podcast_ui.alignment.corrected_time(now);
-            let pending_id = ui.id().with(("pod-lyr-pending-seek", &ep.id));
+            let pending_id = ui.scope_id().with(("pod-lyr-pending-seek", &ep.id));
             let wall_now = ui.input(|i| i.time);
             let pos_sec = if let Some((target_s, started_at)) = ui.ctx().data(|d| d.get_temp::<(f64, f64)>(pending_id)) {
                 if (raw_pos_sec - target_s).abs() <= 1.5 || wall_now - started_at > 4.0 {
@@ -1260,7 +1260,7 @@ pub fn render_player(app: &mut App, ui: &mut Ui) {
                     ui.ctx().request_repaint_after(std::time::Duration::from_millis(80));
                 }
                 let focus_idx = active_idx.unwrap_or(0);
-                let last_scroll_id = ui.id().with(("pod-lyr-scroll", &ep.id));
+                let last_scroll_id = ui.scope_id().with(("pod-lyr-scroll", &ep.id));
                 let prev_focus: Option<usize> = ui.ctx().data(|d| d.get_temp(last_scroll_id));
                 let should_scroll = active_idx.is_some() && prev_focus != active_idx;
                 if should_scroll {
