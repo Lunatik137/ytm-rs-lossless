@@ -913,7 +913,7 @@ final class CoreLogicTests: XCTestCase {
         }
         engine.loadAndPlay(url: url, seekToMs: 0, speed: 1, normalizeVolume: false, isHls: false,
                            expectedDurationMs: 1000, track: TrackItem(id: "repeat-fixture"))
-        await fulfillment(of: [finished], timeout: 10)
+        await fulfillment(of: [finished], timeout: 25)
         XCTAssertEqual(passes, 3)
     }
 

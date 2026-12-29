@@ -1215,28 +1215,28 @@ enum LosslessMatching {
             .map { norm($0) }
             .filter { !$0.isEmpty }
 
-        let exactTitle = (tCand1 == tTarget) || (tCand2 == tTarget) || (tCandFull == tTarget) || candSegments.contains(tTarget)
-        let containedFull = !exactTitle
-            && (tTarget.count >= 6 || tTarget.split(separator: " ").count >= 2)
-            && paddedCand.contains(" \(tTarget) ")
-        let containedCore = !exactTitle
-            && !containedFull
-            && (tCore.count >= 5 || tCore.split(separator: " ").count >= 2)
-            && (candSegments.contains(tCore) || paddedCand.contains(" \(tCore) "))
+        let exactTitle: Bool = (tCand1 == tTarget) || (tCand2 == tTarget) || (tCandFull == tTarget) || candSegments.contains(tTarget)
+        let targetWordCount = tTarget.split(separator: " ").count
+        let coreWordCount = tCore.split(separator: " ").count
+        let targetLongEnough = tTarget.count >= 6 || targetWordCount >= 2
+        let coreLongEnough = tCore.count >= 5 || coreWordCount >= 2
+        let containedFull: Bool = !exactTitle && targetLongEnough && paddedCand.contains(" \(tTarget) ")
+        let hasCoreSegment: Bool = candSegments.contains(tCore)
+        let hasCoreInTitle: Bool = paddedCand.contains(" \(tCore) ")
+        let containedCore: Bool = !exactTitle && !containedFull && coreLongEnough && (hasCoreSegment || hasCoreInTitle)
 
-        let targetTokens = tTarget.split(separator: " ").map(String.init).filter { $0.count >= 2 || tTarget.split(separator: " ").count <= 3 }
+        let targetTokens: [String] = tTarget.split(separator: " ").map(String.init).filter { $0.count >= 2 || targetWordCount <= 3 }
         let candHaystack = " \(tCandFull) \(norm(candArtist)) "
         let tokenCov: Double = {
             guard !targetTokens.isEmpty else { return 0.0 }
             let hits = targetTokens.filter { candHaystack.contains(" \($0) ") }.count
             return Double(hits) / Double(targetTokens.count)
         }()
-        let coreTokensOk = tCore.split(separator: " ").allSatisfy { paddedCand.contains(" \($0) ") }
+        let coreTokensOk: Bool = tCore.split(separator: " ").allSatisfy { paddedCand.contains(" \($0) ") }
 
-        let titleOk = exactTitle
-            || containedFull
-            || (containedCore && (tokenCov >= 0.65 || tTarget.contains("remix") || tCandFull == tCore || candSegments.contains(tCore)))
-            || (targetTokens.count >= 3 && tokenCov >= 0.75 && coreTokensOk)
+        let coreMatchStrong: Bool = tokenCov >= 0.65 || tTarget.contains("remix") || (tCandFull == tCore) || hasCoreSegment
+        let tokenMatchStrong: Bool = targetTokens.count >= 3 && tokenCov >= 0.75 && coreTokensOk
+        let titleOk: Bool = exactTitle || containedFull || (containedCore && coreMatchStrong) || tokenMatchStrong
         guard titleOk else { return 0.0 }
 
         let credits = splitArtists(candArtist).map { norm(stripTopicSuffix($0)) }
