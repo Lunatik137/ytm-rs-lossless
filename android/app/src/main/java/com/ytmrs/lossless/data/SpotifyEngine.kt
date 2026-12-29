@@ -1541,6 +1541,8 @@ class SpotifyEngine(
         val discover = mutableListOf<SpotifyBrowseCategory>()
         val extraPodcasts = mutableListOf<SpotifyBrowseCategory>()
         for (cat in all) {
+            val lower = cat.title.lowercase()
+            if (lower.contains("sách nói") || lower.contains("audiobook") || cat.uri == "spotify:page:0JQ5DAixnpI6dkTTgG4G74") continue
             if (cat.uri in genreSet || cat.uri in skipWrapperUris) continue
             when (cat.uri) {
                 in moodUris -> moods.add(cat)

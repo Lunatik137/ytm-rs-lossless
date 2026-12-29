@@ -1570,6 +1570,10 @@ impl Backend {
         sources.truncate(128);
     }
 
+    pub fn find_episode(&self, id: &str) -> Option<crate::podcast::SpotifyPodcastEpisode> {
+        self.podcast_sources.lock().unwrap().iter().find(|x| x.id == id).cloned()
+    }
+
     pub fn remember_track(&self, track: &Track) {
         let mut map = self.tracks.lock().unwrap();
         if map.len() >= 2000 {

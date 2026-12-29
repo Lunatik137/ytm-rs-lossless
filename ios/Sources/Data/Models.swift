@@ -433,6 +433,8 @@ struct ResolvedAudio: Hashable, Identifiable {
     var streamHost: String? = nil
     var resolveMs: Int64 = 0
     var httpHeaders: [String: String] = [:]
+    /// Resolved YouTube video ID when playback matched a YouTube Music stream (shared with LyricsEngine for AI alignment).
+    var resolvedVideoId: String? = nil
 
     var id: String { "\(sourceId.rawValue):\(url)" }
 

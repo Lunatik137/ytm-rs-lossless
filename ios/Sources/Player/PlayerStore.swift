@@ -957,7 +957,6 @@ final class PlayerStore: ObservableObject {
         platform = to
         defaults.set(to.rawValue, forKey: "catalog_platform")
         if searchActive { searchActive = false }
-        if !searchQuery.isEmpty { searchQuery = "" }
         if loadingSuggestions { loadingSuggestions = false }
         if loadingSearch { loadingSearch = false }
         if searchError != nil { searchError = nil }
@@ -2291,6 +2290,9 @@ final class PlayerStore: ObservableObject {
                 resolveMs = res.totalMs
                 qualityBadge = stream.qualityBadge()
                 sourceLabel = stream.sourceLabel
+                if lyrics.isSynthesizedPlain, let plain = lyrics.plain, !plain.isEmpty {
+                    triggerBackgroundPlainAlignment(track: track, plain: plain, seq: mySeq)
+                }
 
                 if let url = URL(string: stream.url) {
                     playerEngine.loadAndPlay(
@@ -2325,11 +2327,18 @@ final class PlayerStore: ObservableObject {
         }
     }
 
+    private var aligningTrackId: String? = nil
+
     private func triggerBackgroundPlainAlignment(track: TrackItem, plain: String, seq: UInt64? = nil) {
+        if aligningTrackId == track.id { return }
+        aligningTrackId = track.id
         Task(priority: .utility) {
-            // Wait briefly for LosslessResolver to populate `activeAudio` so Spotify/Remix tracks reuse the exact playing stream.
+            defer {
+                if self.aligningTrackId == track.id { self.aligningTrackId = nil }
+            }
+            // Wait up to 3s for LosslessResolver to populate `activeAudio` (with `resolvedVideoId`) for newly started tracks.
             if self.activeAudio == nil && self.currentTrack?.id == track.id {
-                for _ in 0..<6 {
+                for _ in 0..<12 {
                     try? await Task.sleep(nanoseconds: 250_000_000)
                     if self.activeAudio != nil || self.currentTrack?.id != track.id { break }
                 }

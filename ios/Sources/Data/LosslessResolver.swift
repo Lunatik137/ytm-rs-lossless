@@ -245,8 +245,9 @@ final class LosslessResolver {
             case .YOUTUBE:
                 let vid = try await resolveYtmVideoId(track)
                 let expectedMs = Int64(track.effectiveDurationSec) * 1000
-                let stream = try await ytm.resolveAudioStream(videoId: vid, fallbackMs: expectedMs)
+                var stream = try await ytm.resolveAudioStream(videoId: vid, fallbackMs: expectedMs)
                 if track.youtubeVideoID != nil || !PlaybackDuration.isInflated(stream.durationMs, relativeTo: expectedMs) {
+                    stream.resolvedVideoId = vid
                     resolved = stream
                 }
             case .OFFLINE:

@@ -554,18 +554,17 @@ fn render_search_hits(app: &mut App, ui: &mut Ui, title: &str, hits: &[SearchHit
 }
 
 pub fn render_collection(app: &mut App, ui: &mut Ui, id: &str, is_playlist: bool) {
-    if app.spotify_ui.collection_loading
-        && app
-            .spotify_ui
-            .collection
-            .as_ref()
-            .is_none_or(|c| c.id != id || c.is_playlist != is_playlist)
-    {
+    let collection_matches = app
+        .spotify_ui
+        .collection
+        .as_ref()
+        .is_some_and(|c| c.id == id && c.is_playlist == is_playlist);
+    if app.spotify_ui.collection_loading && !collection_matches {
         widgets::loader(ui);
         return;
     }
     if let Some(err) = app.spotify_ui.collection_error.clone()
-        && app.spotify_ui.collection.is_none()
+        && !collection_matches
     {
         error_retry(ui, &err, || {
             app.spotify_ui.collection_loading = true;
@@ -580,6 +579,15 @@ pub fn render_collection(app: &mut App, ui: &mut Ui, id: &str, is_playlist: bool
     }
     let Some(col) = app.spotify_ui.collection.as_ref()
         .filter(|col| col.id == id && col.is_playlist == is_playlist).cloned() else {
+        // Trigger a fresh fetch instead of rendering a blank page if state was cleared or stale.
+        app.spotify_ui.collection_loading = true;
+        app.spotify_ui.collection_error = None;
+        app.backend.request(if is_playlist {
+            Req::SpotifyPlaylist(id.to_owned())
+        } else {
+            Req::SpotifyAlbum(id.to_owned())
+        });
+        widgets::loader(ui);
         return;
     };
 
@@ -648,14 +656,13 @@ pub fn render_collection(app: &mut App, ui: &mut Ui, id: &str, is_playlist: bool
 }
 
 pub fn render_artist(app: &mut App, ui: &mut Ui, id: &str) {
-    if app.spotify_ui.artist_loading
-        && app.spotify_ui.artist.as_ref().is_none_or(|a| a.id != id)
-    {
+    let artist_matches = app.spotify_ui.artist.as_ref().is_some_and(|a| a.id == id);
+    if app.spotify_ui.artist_loading && !artist_matches {
         widgets::loader(ui);
         return;
     }
     if let Some(err) = app.spotify_ui.artist_error.clone()
-        && app.spotify_ui.artist.is_none()
+        && !artist_matches
     {
         error_retry(ui, &err, || {
             app.spotify_ui.artist_loading = true;
@@ -664,7 +671,11 @@ pub fn render_artist(app: &mut App, ui: &mut Ui, id: &str) {
         });
         return;
     }
-    let Some(artist) = app.spotify_ui.artist.clone() else {
+    let Some(artist) = app.spotify_ui.artist.as_ref().filter(|a| a.id == id).cloned() else {
+        app.spotify_ui.artist_loading = true;
+        app.spotify_ui.artist_error = None;
+        app.backend.request(Req::SpotifyArtist(id.to_owned()));
+        widgets::loader(ui);
         return;
     };
 
@@ -1082,21 +1093,12 @@ fn render_spotify_rows(app: &mut App, ui: &mut Ui, tracks: &[SpotifyTrack], sing
             );
         }
 
-        let mut add_personal = false;
         widgets::context_popup(&resp)
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
             .show(|ui| {
                 app.backend.remember_track(&ytm_t);
                 widgets::song_menu(ui, &ytm_t, None, is_liked, None, &mut app.actions);
-                ui.separator();
-                if ui.button("Lưu vào playlist cá nhân").clicked() {
-                    add_personal = true;
-                    ui.close();
-                }
             });
-        if add_personal {
-            super::personal_playlists::open_add_track(app, ytm_t.clone());
-        }
 
         if resp.clicked() && !heart_resp.hovered() && !add_resp.hovered() && !dl_resp.hovered() {
             play_idx = Some(idx);

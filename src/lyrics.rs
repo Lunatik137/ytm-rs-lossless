@@ -33,6 +33,52 @@ pub async fn transcribe_download(http: &reqwest::Client, path: PathBuf, track: O
     transcribe_download_with_reference(http, path, track, None, 0).await
 }
 
+async fn post_transcribe_bytes(
+    http: &reqwest::Client,
+    route: &str,
+    audio: Vec<u8>,
+    ext: &str,
+    mime: &str,
+    track: Option<(&str, &str, &str)>,
+    reference_lyrics: Option<&[String]>,
+    duration_ms: i32,
+) -> Option<Value> {
+    if audio.is_empty() || audio.len() > 15_500_000 {
+        return None;
+    }
+    let boundary = format!("Spotube{:x}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos());
+    let mut body = vec![];
+    if let Some((key, title, artist)) = track {
+        for (name, value) in [("key", key), ("title", title), ("artist", artist)] {
+            body.extend(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n").bytes());
+        }
+        if duration_ms > 0 {
+            body.extend(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"durationMs\"\r\n\r\n{duration_ms}\r\n").bytes());
+        }
+        if let Some(refs) = reference_lyrics
+            && refs.len() >= 3
+            && let Ok(ref_json) = serde_json::to_string(&refs[..refs.len().min(220)])
+        {
+            body.extend(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"referenceLyrics\"\r\n\r\n{ref_json}\r\n").bytes());
+        }
+    }
+    body.extend(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"sample.{ext}\"\r\nContent-Type: {mime}\r\n\r\n").bytes());
+    body.extend(audio);
+    body.extend(format!("\r\n--{boundary}--\r\n").bytes());
+    http.post(format!("{SPOTUBE_LYRICS_WORKER}/{route}/transcribe"))
+        .header("Content-Type", format!("multipart/form-data; boundary={boundary}"))
+        .timeout(Duration::from_secs(45))
+        .body(body)
+        .send()
+        .await
+        .ok()?
+        .error_for_status()
+        .ok()?
+        .json()
+        .await
+        .ok()
+}
+
 /// Same as `transcribe_download`, optionally attaching `reference_lyrics` so the Worker
 /// runs forced-alignment (100% verbatim original text + Whisper word timestamps) and upgrades
 /// any older ASR-only cache entry in `LYRICS_KV` to `quality: "ref-aligned"`.
@@ -58,29 +104,60 @@ pub async fn transcribe_download_with_reference(
         file.take(limit + 1).read_to_end(&mut data).ok()?;
         (!data.is_empty() && data.len() as u64 <= limit).then_some(data)
     }).await.ok()??;
-    let boundary = format!("Spotube{:x}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos());
-    let mut body = vec![];
-    if let Some((key, title, artist)) = track {
-        for (name, value) in [("key",key),("title",title),("artist",artist)] {
-            body.extend(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n").bytes());
-        }
-        if duration_ms > 0 {
-            body.extend(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"durationMs\"\r\n\r\n{duration_ms}\r\n").bytes());
-        }
-        if let Some(refs) = reference_lyrics
-            && refs.len() >= 3
-            && let Ok(ref_json) = serde_json::to_string(&refs[..refs.len().min(220)])
-        {
-            body.extend(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"referenceLyrics\"\r\n\r\n{ref_json}\r\n").bytes());
-        }
-    }
-    body.extend(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"sample.{ext}\"\r\nContent-Type: {mime}\r\n\r\n").bytes());
-    body.extend(audio);
-    body.extend(format!("\r\n--{boundary}--\r\n").bytes());
     if !AUDIO_TRANSCRIPTION.load(Ordering::Relaxed) { return None; }
-    http.post(format!("{SPOTUBE_LYRICS_WORKER}/{route}/transcribe"))
-        .header("Content-Type", format!("multipart/form-data; boundary={boundary}"))
-        .timeout(Duration::from_secs(45)).body(body).send().await.ok()?.error_for_status().ok()?.json().await.ok()
+    post_transcribe_bytes(http, route, audio, &ext, mime, track, reference_lyrics, duration_ms).await
+}
+
+/// Downloads a lightweight direct audio stream for a YouTube Music track (<= 15.5 MB)
+/// and runs reference-guided forced-alignment on the Worker so YouTube plain lyrics
+/// become accurately word-synced and cached in `LYRICS_KV` for Desktop & iOS.
+async fn align_youtube_stream_with_reference(
+    http: &reqwest::Client,
+    video_id: &str,
+    song: &str,
+    artist: &str,
+    reference_lyrics: &[String],
+    duration_ms: i32,
+) -> Option<Value> {
+    if video_id.len() != 11 || video_id.starts_with("sp:") || reference_lyrics.len() < 3 {
+        return None;
+    }
+    let (stream, ua) = match crate::innertube::audio_stream(http, video_id, "", crate::innertube::Want::Aac).await {
+        Ok(s) => (s, crate::innertube::UA),
+        Err(_) => match crate::innertube::ios_producer_audio_stream(http, video_id, "").await {
+            Ok(s) => (s, crate::innertube::IOS_PRODUCER_UA),
+            Err(_) => return None,
+        },
+    };
+    if stream.size > 15_500_000 {
+        return None;
+    }
+    let resp = http
+        .get(&stream.url)
+        .header(reqwest::header::USER_AGENT, ua)
+        .timeout(Duration::from_secs(25))
+        .send()
+        .await
+        .ok()?
+        .error_for_status()
+        .ok()?;
+    let bytes = resp.bytes().await.ok()?;
+    if bytes.is_empty() || bytes.len() > 15_500_000 {
+        return None;
+    }
+    let (ext, mime) = if stream.opus { ("webm", "audio/webm") } else { ("m4a", "audio/mp4") };
+    let key = format!("yt:{video_id}");
+    post_transcribe_bytes(
+        http,
+        "lyrics",
+        bytes.to_vec(),
+        ext,
+        mime,
+        Some((&key, song, artist)),
+        Some(reference_lyrics),
+        duration_ms,
+    )
+    .await
 }
 
 /// Extracts clean non-empty human lyric lines from the best available plain source
@@ -863,35 +940,48 @@ impl Client {
                 Err(e) => log::info!("lrclib original: {e:#}"),
             }
         }
-        if sources.iter().all(|l| l.sync == Sync::None) && AUDIO_TRANSCRIPTION.load(Ordering::Relaxed)
-            && let Some(path) = crate::downloads::path(q.video_id)
-        {
+        if sources.iter().all(|l| l.sync == Sync::None) {
             let dur_ms = (q.duration.unwrap_or(0) as i32).saturating_mul(1000);
             let ref_lines = extract_reference_lines(&sources);
-            // Push instant plain lyrics to the UI first so the listener never waits 8-15s staring at a spinner.
-            if !sources.is_empty() {
+            // Push synthesized line-synced lyrics immediately so YouTube Music plain lyrics
+            // never sit stuck showing "chưa được đồng bộ hóa" while AI forced-alignment runs.
+            if !sources.is_empty() && dur_ms > 0 {
                 let mut preview = sources.clone();
                 sort_sources(&mut preview);
-                if dur_ms > 0 {
-                    for l in &mut preview {
-                        let plain = l.lines.iter().map(|line| line.text.as_str()).collect::<Vec<_>>().join("\n");
-                        let timed = synthesize_plain_lines(&plain, dur_ms);
-                        if !timed.is_empty() {
-                            l.lines = timed;
-                            l.sync = Sync::Line;
-                        }
+                for l in &mut preview {
+                    let plain = l.lines.iter().map(|line| line.text.as_str()).collect::<Vec<_>>().join("\n");
+                    let timed = synthesize_plain_lines(&plain, dur_ms);
+                    if !timed.is_empty() {
+                        l.lines = timed;
+                        l.sync = Sync::Line;
                     }
                 }
                 on_update(LyricsSet { sources: preview });
             }
-            let key = if q.video_id.len() == 11 { format!("yt:{}", q.video_id) } else { q.video_id.to_owned() };
-            if let Some(root) = transcribe_download_with_reference(
-                &self.http,
-                path,
-                Some((&key, q.song, q.artist)),
-                ref_lines.as_deref(),
-                dur_ms,
-            ).await
+            let key = if !q.video_id.starts_with("sp:") && q.video_id.len() == 11 {
+                format!("yt:{}", q.video_id)
+            } else {
+                q.video_id.to_owned()
+            };
+            let aligned_root = if AUDIO_TRANSCRIPTION.load(Ordering::Relaxed)
+                && let Some(path) = crate::downloads::path(q.video_id)
+            {
+                transcribe_download_with_reference(
+                    &self.http,
+                    path,
+                    Some((&key, q.song, q.artist)),
+                    ref_lines.as_deref(),
+                    dur_ms,
+                )
+                .await
+            } else if let Some(refs) = ref_lines.as_deref()
+                && q.duration.is_some_and(|d| (20..=600).contains(&d))
+            {
+                align_youtube_stream_with_reference(&self.http, q.video_id, q.song, q.artist, refs, dur_ms).await
+            } else {
+                None
+            };
+            if let Some(root) = aligned_root
                 && let Some(lines) = parse_worker_lines(&root, dur_ms)
                 && let Some(l) = Lyrics::new(Provider::CloudLyrics, lines, None, vec![])
             {

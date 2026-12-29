@@ -1781,12 +1781,20 @@ impl App {
             }
         }
         self.platform = to;
-        let restored = match to {
-            Platform::YouTube => self.yt_search_text.clone(),
-            Platform::Spotify => self.sp_search_text.clone(),
-        };
-        if !restored.is_empty() {
-            self.search_text = restored;
+        if self.search_text.trim().is_empty() {
+            let restored = match to {
+                Platform::YouTube => self.yt_search_text.clone(),
+                Platform::Spotify => self.sp_search_text.clone(),
+            };
+            if !restored.is_empty() {
+                self.search_text = restored;
+            }
+        } else {
+            // Keep the active search text across Spotify <-> YouTube switches so typed queries are never lost.
+            match to {
+                Platform::YouTube => self.yt_search_text = self.search_text.clone(),
+                Platform::Spotify => self.sp_search_text = self.search_text.clone(),
+            }
         }
         self.suggestions = Default::default();
         self.spotify_ui.suggest = Default::default();
@@ -1804,11 +1812,11 @@ impl App {
     /// was typing when navigating to any other page (never auto-resetting their input).
     fn reset_search(&mut self) {
         match (&self.platform, &self.page) {
-            (Platform::Spotify, Page::SpotifySearch(q)) => {
+            (Platform::Spotify, Page::SpotifySearch(q)) if self.search_text.trim().is_empty() => {
                 self.search_text = q.clone();
                 self.sp_search_text = q.clone();
             }
-            (Platform::YouTube, Page::Search(q)) => {
+            (Platform::YouTube, Page::Search(q)) if self.search_text.trim().is_empty() => {
                 self.search_text = q.clone();
                 self.yt_search_text = q.clone();
             }

@@ -1499,7 +1499,6 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
                 platform = to,
                 downloadsOpen = false,
                 loadingHome = false,
-                searchQuery = "",
                 loadingSearch = false,
                 loadingCollection = false,
                 suggest = SuggestResponse(),

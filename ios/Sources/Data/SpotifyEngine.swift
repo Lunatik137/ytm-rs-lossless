@@ -2743,6 +2743,10 @@ final class SpotifyEngine {
         var extraPodcasts: [SpotifyBrowseCategory] = []
 
         for cat in all {
+            let lower = cat.title.lowercased()
+            if lower.contains("sách nói") || lower.contains("audiobook") || cat.uri == "spotify:page:0JQ5DAixnpI6dkTTgG4G74" {
+                continue
+            }
             if genreSet.contains(cat.uri) || skipWrapperURIs.contains(cat.uri) { continue }
             if moodURIs.contains(cat.uri) {
                 moods.append(cat)

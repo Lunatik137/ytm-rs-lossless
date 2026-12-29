@@ -1213,34 +1213,45 @@ impl SpotifyService {
         }
 
         let url = format!("https://api.spotify.com/v1/albums/{id}");
-        let v = self.web_get_raw(&client, &url).await?;
-        let title = v["name"].as_str().unwrap_or("Album").to_owned();
-        let artist_line = v["artists"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|a| a["name"].as_str())
-            .collect::<Vec<_>>()
-            .join(", ");
-        let art = pick_web_image(&v["images"]);
-        let tracks: Vec<SpotifyTrack> = v["tracks"]["items"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|it| parse_web_album_track(it, &title, id, art.as_deref()))
-            .collect();
-        self.remember_tracks(&tracks);
-        self.refresh_contains(&tracks).await;
-        Ok(SpotifyCollection {
-            id: id.to_owned(),
-            title,
-            subtitle: artist_line,
-            description: v["release_date"].as_str().unwrap_or_default().to_owned(),
-            art,
-            tracks,
-            is_playlist: false,
-            can_reorder: false,
-        })
+        if let Ok(v) = self.web_get_raw(&client, &url).await {
+            let title = v["name"].as_str().unwrap_or("Album").to_owned();
+            let artist_line = v["artists"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|a| a["name"].as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let art = pick_web_image(&v["images"]);
+            let tracks: Vec<SpotifyTrack> = v["tracks"]["items"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|it| parse_web_album_track(it, &title, id, art.as_deref()))
+                .collect();
+            if !tracks.is_empty() {
+                self.remember_tracks(&tracks);
+                self.refresh_contains(&tracks).await;
+                return Ok(SpotifyCollection {
+                    id: id.to_owned(),
+                    title,
+                    subtitle: artist_line,
+                    description: v["release_date"].as_str().unwrap_or_default().to_owned(),
+                    art,
+                    tracks,
+                    is_playlist: false,
+                    can_reorder: false,
+                });
+            }
+        }
+
+        // Public embed fallback (works even without Spotify sign-in when Web API v1 rejects anonymous tokens).
+        if let Some(col) = fetch_embed_album(&self.http, id).await {
+            self.remember_tracks(&col.tracks);
+            self.refresh_contains(&col.tracks).await;
+            return Ok(col);
+        }
+        anyhow::bail!("Không tải được album Spotify ({id})")
     }
 
     pub async fn artist(&self, id: &str) -> Result<SpotifyArtistPage> {
@@ -2241,6 +2252,10 @@ fn group_browse_categories(all: Vec<BrowseCategory>, podcasts: Vec<BrowseCategor
     let mut discover = Vec::new();
     let mut extra_pods = Vec::new();
     for cat in &all {
+        let lower = cat.title.to_lowercase();
+        if lower.contains("sách nói") || lower.contains("audiobook") || cat.uri == "spotify:page:0JQ5DAixnpI6dkTTgG4G74" {
+            continue;
+        }
         if genre_set.contains(cat.uri.as_str()) || cat.uri == "spotify:page:0JQ5DAqbMKFSi39LMRT0Cy" {
             continue;
         }
@@ -2668,21 +2683,27 @@ fn parse_pathfinder_album(id: &str, v: &Value) -> Option<SpotifyCollection> {
         .and_then(|s| s.split('T').next())
         .unwrap_or_default()
         .to_owned();
-    let tracks: Vec<SpotifyTrack> = a["tracksV2"]["items"]
+    let track_items = a["tracksV2"]["items"]
         .as_array()
+        .or_else(|| a["tracks"]["items"].as_array());
+    let tracks: Vec<SpotifyTrack> = track_items
         .into_iter()
         .flatten()
         .filter_map(|it| {
-            let tr = &it["track"];
+            let tr = if it["track"].is_object() { &it["track"] } else { it };
             let tid = tr["uri"].as_str()?.strip_prefix("spotify:track:")?.to_owned();
             let tname = tr["name"].as_str()?.trim().to_owned();
             let mut tartists = Vec::new();
             let mut tartist_ids = Vec::new();
-            for x in tr["artists"]["items"].as_array()? {
+            for x in tr["artists"]["items"].as_array().into_iter().flatten() {
                 if let Some(name) = x["profile"]["name"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
                     tartists.push(name.to_owned());
                     tartist_ids.push(x["uri"].as_str().and_then(|u| u.strip_prefix("spotify:artist:")).unwrap_or_default().to_owned());
                 }
+            }
+            if tartists.is_empty() && !artists.is_empty() {
+                tartists.push(artists.clone());
+                tartist_ids.push(String::new());
             }
             if tname.is_empty() || tartists.is_empty() {
                 return None;
@@ -2703,11 +2724,86 @@ fn parse_pathfinder_album(id: &str, v: &Value) -> Option<SpotifyCollection> {
             })
         })
         .collect();
+    if tracks.is_empty() {
+        return None;
+    }
     Some(SpotifyCollection {
         id: id.to_owned(),
         title,
         subtitle: if artists.is_empty() { "Album".into() } else { artists },
         description: date,
+        art,
+        tracks,
+        is_playlist: false,
+        can_reorder: false,
+    })
+}
+
+async fn fetch_embed_album(http: &reqwest::Client, id: &str) -> Option<SpotifyCollection> {
+    let html = http
+        .get(format!("https://open.spotify.com/embed/album/{id}"))
+        .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
+        .timeout(std::time::Duration::from_secs(10))
+        .send()
+        .await
+        .ok()?
+        .text()
+        .await
+        .ok()?;
+    let marker = r#"<script id="__NEXT_DATA__" type="application/json">"#;
+    let start = html.find(marker)? + marker.len();
+    let end = html[start..].find("</script>")? + start;
+    let root: Value = serde_json::from_str(&html[start..end]).ok()?;
+    let entity = &root["props"]["pageProps"]["state"]["data"]["entity"];
+    if !entity.is_object() {
+        return None;
+    }
+    let title = entity["name"].as_str().or_else(|| entity["title"].as_str())?.trim().to_owned();
+    let subtitle = entity["subtitle"].as_str().unwrap_or("Album").trim().to_owned();
+    let art = pick_pf_sources(&entity["visualIdentity"]["image"])
+        .or_else(|| pick_pf_sources(&entity["coverArt"]["sources"]));
+    let tracks: Vec<SpotifyTrack> = entity["trackList"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|it| {
+            let tid = it["uri"].as_str()?.strip_prefix("spotify:track:")?.to_owned();
+            let tname = it["title"].as_str()?.trim().to_owned();
+            if tname.is_empty() {
+                return None;
+            }
+            let artist_str = it["subtitle"].as_str().map(str::trim).filter(|s| !s.is_empty()).unwrap_or(&subtitle);
+            let tartists: Vec<String> = artist_str
+                .split(',')
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .collect();
+            Some(SpotifyTrack {
+                id: tid,
+                title: tname,
+                artists: if tartists.is_empty() { vec![subtitle.clone()] } else { tartists },
+                artist_ids: Vec::new(),
+                album: Some(title.clone()),
+                album_id: Some(id.to_owned()),
+                art: art.clone(),
+                duration_sec: it["duration"].as_u64().map(|ms| ((ms + 500) / 1000) as u32),
+                isrc: None,
+                explicit: it["isExplicit"].as_bool().unwrap_or(false),
+            })
+        })
+        .collect();
+    if tracks.is_empty() {
+        return None;
+    }
+    Some(SpotifyCollection {
+        id: id.to_owned(),
+        title,
+        subtitle,
+        description: entity["releaseDate"]["isoString"]
+            .as_str()
+            .and_then(|s| s.split('T').next())
+            .unwrap_or_default()
+            .to_owned(),
         art,
         tracks,
         is_playlist: false,

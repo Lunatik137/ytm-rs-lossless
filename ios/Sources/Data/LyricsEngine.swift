@@ -75,7 +75,9 @@ final class LyricsEngine {
                     collected.append(resp)
                     let fullSynced = resp.lines.contains(where: { !$0.instrumental && $0.startMs > 0 })
                         && !self.isSeverelyTruncated(resp, songDurMs: songDurMs)
-                    if resp.source == "Cloud Lyrics" || (resp.isWordSynced && fullSynced) {
+                    let isRefAlignedCloud = resp.source == "Cloud Lyrics"
+                        && LyricsCloudClient.shared.readMemoryLyricsQuality(key: cloudCacheKey) == "ref-aligned"
+                    if isRefAlignedCloud || (resp.isWordSynced && fullSynced && resp.source != "Cloud Lyrics") {
                         group.cancelAll()
                         return collected
                     }
@@ -91,7 +93,20 @@ final class LyricsEngine {
             return collected
         }
 
-        if let cloud = candidates.first(where: { $0.source == "Cloud Lyrics" && !$0.lines.isEmpty && !isSeverelyTruncated($0, songDurMs: songDurMs) }) {
+        if var cloud = candidates.first(where: { $0.source == "Cloud Lyrics" && !$0.lines.isEmpty && !isSeverelyTruncated($0, songDurMs: songDurMs) }) {
+            let quality = LyricsCloudClient.shared.readMemoryLyricsQuality(key: cloudCacheKey)
+            if quality != "ref-aligned" {
+                // If an older legacy/ASR-only Cloud entry exists AND we also have accurate human-written plain lyrics
+                // (e.g. YouTube Music / LRCLIB), show the synced Cloud lines immediately while triggering a background
+                // upgrade to `ref-aligned` so misheard words are permanently fixed in KV.
+                if let humanPlain = candidates.first(where: {
+                    $0.source != "Cloud Lyrics" && $0.source != "YouTube Captions"
+                        && !($0.plain ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                })?.plain {
+                    cloud.plain = humanPlain
+                    cloud.isSynthesizedPlain = true
+                }
+            }
             return cloud
         }
 
@@ -166,8 +181,8 @@ final class LyricsEngine {
         plainLyrics: String,
         activeAudio: ResolvedAudio? = nil
     ) async -> LyricsResponse? {
-        let durSec = track.effectiveDurationSec
-        guard durSec >= 30, durSec <= 480 else { return nil }
+        let durSec = max(track.effectiveDurationSec, Int((activeAudio?.durationMs ?? 0) / 1000))
+        guard durSec >= 20, durSec <= 600 else { return nil }
         let refLines = plainLyrics
             .split(whereSeparator: \.isNewline)
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -215,7 +230,8 @@ final class LyricsEngine {
         referenceLyrics: [String]? = nil,
         activeAudio: ResolvedAudio? = nil
     ) async -> LyricsResponse? {
-        let cacheKey = track.youtubeVideoID.map { "yt:\($0)" } ?? track.id
+        let knownVideoID = track.youtubeVideoID ?? activeAudio?.resolvedVideoId
+        let cacheKey = knownVideoID.map { "yt:\($0)" } ?? track.id
         let hasRef = (referenceLyrics?.count ?? 0) >= 3
         // Check Cloudflare KV first (0 tokens if already cached at desired quality).
         if let cached = await LyricsCloudClient.shared.fetchCachedLyrics(key: cacheKey, songDurMs: songDurMs),
@@ -229,13 +245,14 @@ final class LyricsEngine {
         }
 
         // Only transcribe tracks up to 10 minutes long so audio stays within Worker upload limits.
-        guard track.effectiveDurationSec <= 600 else { return nil }
+        let effDurSec = max(track.effectiveDurationSec, Int((activeAudio?.durationMs ?? 0) / 1000))
+        guard effDurSec <= 600 else { return nil }
 
         var audioData: Data? = nil
         var filename = "track.m4a"
         var uploadMime = "audio/mp4"
 
-        // Path 1: Reuse the exact lightweight stream already resolved & playing in PlayerStore (covers Spotify Remix/Fallback tracks 100%).
+        // Path 1: Reuse the exact lightweight non-HLS stream already resolved & playing in PlayerStore.
         if let active = activeAudio, !active.url.isEmpty, !active.isHls, !active.lossless {
             if active.isLocal {
                 let fileURL = URL(fileURLWithPath: active.url)
@@ -262,9 +279,10 @@ final class LyricsEngine {
             }
         }
 
-        // Path 2: Resolve direct YouTube audio when activeAudio wasn't reusable (e.g. FLAC/HLS or not yet ready).
+        // Path 2: Use known YouTube videoId (from track OR LosslessResolver's `resolvedVideoId`, even when streaming HLS/FLAC)
+        // to fetch direct M4A/WebM audio for Groq Whisper.
         if audioData == nil {
-            var resolvedVideoID = track.youtubeVideoID
+            var resolvedVideoID = knownVideoID
             if resolvedVideoID == nil {
                 for query in LosslessMatching.buildQueries(track).prefix(3) {
                     guard let res = try? await ytm.search(query) else { continue }

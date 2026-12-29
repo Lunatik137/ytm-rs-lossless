@@ -321,6 +321,30 @@ pub(super) fn poll(app: &mut App, ctx: &egui::Context) {
         app.sync_tempo();
     }
     if !active { app.podcast_ui.clip_stop = None; }
+    // Sync active_episode & transcript whenever the shared music/podcast queue advances to a podcast episode.
+    if let Some(ep_id) = app.current_id().and_then(|id| id.strip_prefix("sp_ep:")).map(str::to_owned)
+        && app.podcast_ui.active_episode.as_ref().map(|e| e.id.as_str()) != Some(ep_id.as_str())
+        && let Some(ep) = app.backend.find_episode(&ep_id)
+            .or_else(|| app.podcast_ui.feed.episodes.iter().find(|e| e.id == ep_id).cloned())
+            .or_else(|| app.podcast_ui.history.iter().find(|h| h.episode.id == ep_id).map(|h| h.episode.clone()))
+    {
+        let state = &mut app.podcast_ui;
+        state.active_episode = Some(ep.clone());
+        state.transcript.clear();
+        state.transcript_source.clear();
+        state.alignment = cached(&alignment_name(&ep.id));
+        state.session += 1;
+        state.clip_stop = None;
+        state.last_note = 0;
+        state.clip = state.saved_clips.iter().find(|c| c.episode_id == ep.id).map(|c| c.range.clone());
+        let session = state.session;
+        request_transcript(app, &ep, false);
+        let (http, id) = (app.backend.http(), ep.id.clone());
+        run(app, async move {
+            let (off, pos) = crate::podcast::fetch_cloud_podcast_offset(&http, &id).await.unwrap_or_default();
+            Update::Offset(session, off, pos)
+        });
+    }
     if active && app.audio.status.playing.load(std::sync::atomic::Ordering::Relaxed)
         && let Some(ep) = app.podcast_ui.active_episode.as_ref()
         && app.current_id().and_then(|id| id.strip_prefix("sp_ep:")) == Some(ep.id.as_str())
@@ -372,14 +396,16 @@ fn snap(app: &mut App, id: &str, start: f64) {
 }
 
 fn enqueue(app: &mut App, ep: &SpotifyPodcastEpisode) {
-    if app.current_id().and_then(|s| s.strip_prefix("sp_ep:")) == Some(ep.id.as_str()) {
+    let target_id = format!("sp_ep:{}", ep.id);
+    if app.current_id() == Some(target_id.as_str()) {
         app.toast("Tập này đang phát");
-    } else if app.podcast_ui.queue.iter().any(|x| x.id == ep.id) {
-        app.toast("Tập đã có trong hàng đợi");
-    } else {
-        app.podcast_ui.queue.push(ep.clone());
-        app.toast(format!("Đã thêm vào hàng đợi · {}", ep.title));
+        return;
     }
+    let track = ep.to_track();
+    app.backend.remember_episode(ep);
+    app.backend.remember_track(&track);
+    // Share the main music queue and its exact insertion behavior (insert right after the playing item).
+    app.actions.push(Action::Enqueue(track));
 }
 
 pub(super) fn queue_rows(app: &mut App, ui: &mut Ui) {
@@ -412,32 +438,19 @@ pub(super) fn queue_rows(app: &mut App, ui: &mut Ui) {
     if let Some(ep) = play { play_episode(app, &ep); }
 }
 
-pub(super) fn queue_panel(app: &mut App, ui: &mut Ui, drawer: bool) -> bool {
-    if !app.podcast_ui.on_air && (app.podcast_ui.queue.is_empty() ||
-        !matches!(app.page, Page::SpotifyPodcasts | Page::SpotifyPodcastShow(_) | Page::SpotifyPodcastPlayer | Page::SpotifyPodcastShorts)) {
-        return false;
-    }
-    if drawer { ui.add_space(42.); }
-    ui.horizontal(|ui| {
-        if drawer && ui.button("×").on_hover_text("Đóng").clicked() { app.queue_open = false; }
-        ui.heading("Hàng đợi podcast");
-    });
-    if app.podcast_ui.on_air && let Some(ep) = &app.podcast_ui.active_episode {
-        ui.label(RichText::new(&ep.title).color(SPOTIFY_GREEN));
-    }
-    egui::ScrollArea::vertical().id_salt("podcast-queue").show(ui, |ui| queue_rows(app, ui));
-    true
+pub(super) fn queue_panel(_app: &mut App, _ui: &mut Ui, _drawer: bool) -> bool {
+    // Podcast items now share the unified music queue drawer/panel.
+    false
 }
 
 pub(super) fn advance(app: &mut App) -> bool {
     if !app.current_id().is_some_and(|id| id.starts_with("sp_ep:")) { return false; }
-    if app.podcast_ui.clip_stop.take().is_some() || app.podcast_ui.queue.is_empty() {
+    if app.podcast_ui.clip_stop.take().is_some() {
         app.ended = true;
-    } else {
-        let next = app.podcast_ui.queue.remove(0);
-        play_episode(app, &next);
+        return true;
     }
-    true
+    // Delegate normal track/episode advancement to the shared queue.
+    false
 }
 
 pub(super) fn play_episode(app: &mut App, ep: &SpotifyPodcastEpisode) {
@@ -589,8 +602,12 @@ fn load_feed(app: &mut App) {
                     "includeHomeChapterVideoCards": true, "includeEpisodeContentRatingsV2": false
                 })).await.ok().flatten().as_ref().map(crate::podcast::parse_home_feed).unwrap_or_default()
             };
-            let (mut feed, public) = tokio::join!(home, crate::podcast::fetch_public_discovery(&http));
-            if let Ok(public) = public {
+            let public_fut = tokio::time::timeout(
+                std::time::Duration::from_secs(12),
+                crate::podcast::fetch_public_discovery(&http),
+            );
+            let (mut feed, public_res) = tokio::join!(home, public_fut);
+            if let Ok(Ok(public)) = public_res {
                 for show in public.shows { if !feed.shows.iter().any(|s| s.id == show.id) { feed.shows.push(show); } }
                 for ep in public.episodes { if !feed.episodes.iter().any(|e| e.id == ep.id) { feed.episodes.push(ep); } }
             }
@@ -602,23 +619,7 @@ fn load_feed(app: &mut App) {
 
 pub fn render_hub(app: &mut App, ui: &mut Ui) {
     load_feed(app);
-    ui.horizontal_wrapped(|ui| {
-        page_title(ui, "Podcast");
-        if app.podcast_ui.loading { ui.spinner(); }
-
-        ui.add_space(14.0);
-        if !app.podcast_ui.queue.is_empty() && pill(ui, &format!("Hàng đợi · {}", app.podcast_ui.queue.len()), Some(icon::LIST_MUSIC), app.queue_open).clicked() {
-            app.queue_open = !app.queue_open;
-        }
-        if app.podcast_ui.active_episode.is_some()
-            && pill(ui, "Đang phát Podcast", Some(icon::PLAY), true).clicked()
-        {
-            app.actions.push(Action::Go(Page::SpotifyPodcastPlayer));
-        }
-    });
-    ui.add_space(8.0);
-
-    // Single clean filter row (no 4 stacked bars, no dev Audit button)
+    // Single clean filter row right at the top (no "Podcast" header, no "Đang phát Podcast" pill, no long loading spinner)
     let dl_count = app.podcast_ui.downloaded.len();
     let dl_label = if dl_count > 0 { format!("Đã tải ({dl_count})") } else { "Đã tải".to_owned() };
     ui.horizontal(|ui| {
@@ -1043,9 +1044,68 @@ fn video_episode_card(app: &mut App, ui: &mut Ui, ep: &SpotifyPodcastEpisode, cw
     text_at(ui, pos2(rect.left() + 12.0, art_r.bottom() + 10.0), &ep.title, theme::semibold(14.0), theme::text(), cw - 55.0);
     let sub = ep.show.as_ref().map(|s| s.title.as_str()).unwrap_or("Video Podcast");
     text_at(ui, pos2(rect.left() + 12.0, art_r.bottom() + 30.0), sub, theme::regular(12.0), SPOTIFY_GREEN, cw - 55.0);
+    episode_context_menu(app, &resp, ep);
     if resp.clicked() {
         play_episode(app, ep);
     }
+}
+
+/// Shared right-click context menu for podcast audio & video cards (styled identically to music `song_menu`).
+fn episode_context_menu(app: &mut App, resp: &egui::Response, ep: &SpotifyPodcastEpisode) {
+    let is_dl = app.podcast_ui.downloaded_ids.contains(&ep.id);
+    widgets::context_popup(resp)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .show(|ui| {
+            widgets::menu_body(ui, crate::preset::active().app.menu_look.min_px);
+            if widgets::menu_action(ui, Some(icon::PLAY), "Phát tập") {
+                play_episode(app, ep);
+                ui.close();
+            }
+            if widgets::menu_action(ui, Some(icon::LIST_PLUS), "Thêm vào hàng đợi") {
+                enqueue(app, ep);
+                ui.close();
+            }
+            if widgets::menu_action(
+                ui,
+                Some(if is_dl { icon::FOLDER_OPEN } else { icon::DOWNLOAD }),
+                if is_dl { "Xóa bản tải offline" } else { "Tải xuống" },
+            ) {
+                if is_dl {
+                    if crate::podcast::delete_podcast_download(&crate::data_dir(), &ep.id) {
+                        app.podcast_ui.refresh_downloads();
+                        app.toast("Đã xóa bản tải podcast");
+                    } else {
+                        app.toast("Không xóa được tệp");
+                    }
+                } else {
+                    download(app, ep);
+                }
+                ui.close();
+            }
+            widgets::menu_divider(ui);
+            if widgets::menu_action(ui, Some(icon::LINK), "Sao chép liên kết") {
+                ui.ctx().copy_text(ep.url());
+                app.toast("Đã sao chép liên kết tập podcast");
+                ui.close();
+            }
+            if let Some(show) = ep.show.as_ref().filter(|s| !s.id.is_empty())
+                && widgets::menu_action(ui, Some(icon::MIC_VOCAL), "Đi tới chương trình")
+            {
+                open_show(app, show);
+                ui.close();
+            }
+            if widgets::menu_action(ui, Some(icon::CHECK), "Đánh dấu đã nghe xong") {
+                app.podcast_ui.history = crate::podcast::SpotifyPodcastListeningEntry::record(
+                    &crate::data_dir(),
+                    ep,
+                    ep.duration_ms.max(1000),
+                    ep.duration_ms.max(1000),
+                    true,
+                );
+                app.toast("Đã đánh dấu hoàn thành");
+                ui.close();
+            }
+        });
 }
 
 /// Paint a Spotify/YouTube-style karaoke preview subtitle pill at the bottom of the preview frame:
@@ -1314,9 +1374,8 @@ fn recent_podcast_grid(
                     ui.painter().circle_filled(pos2(rect.right() - 14.0, rect.center().y), 4.2, Color32::from_rgb(46, 119, 208));
                 }
 
-                if resp.secondary_clicked() {
-                    enqueue(app, ep);
-                } else if resp.clicked() {
+                episode_context_menu(app, &resp, ep);
+                if resp.clicked() {
                     play_episode(app, ep);
                 }
             });
@@ -1405,7 +1464,8 @@ fn episode_glass_card(app: &mut App, ui: &mut Ui, ep: &SpotifyPodcastEpisode, si
         .on_hover_cursor(egui::CursorIcon::PointingHand);
     widgets::icon_at(ui, q_r.center(), icon::LIST_PLUS, 15.0, theme::text_dim());
 
-    if q_resp.clicked() || resp.secondary_clicked() {
+    episode_context_menu(app, &resp, ep);
+    if q_resp.clicked() {
         enqueue(app, ep);
     } else if dl_resp.clicked() {
         if is_dl {
@@ -1464,7 +1524,8 @@ pub fn render_show(app: &mut App, ui: &mut Ui, show_id: &str) {
                 app.podcast_ui.show_tab = idx;
             }
         }
-        if !app.podcast_ui.queue.is_empty() && pill(ui, &format!("Hàng đợi · {}", app.podcast_ui.queue.len()), Some(icon::LIST_MUSIC), app.queue_open).clicked() {
+        let q_len = app.queue.entries.len();
+        if q_len > 0 && pill(ui, &format!("Hàng đợi · {}", q_len), Some(icon::LIST_MUSIC), app.queue_open).clicked() {
             app.queue_open = !app.queue_open;
         }
     });

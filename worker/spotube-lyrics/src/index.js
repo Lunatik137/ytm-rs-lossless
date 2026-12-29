@@ -418,7 +418,7 @@ function buildAlignedLinesFromIndices(refLines, whisperWords, pairs, totalDurMs)
 
     const windowStart = prevAnchor ? prevAnchor.endMs : Math.max(0, nextAnchor ? Math.max(0, nextAnchor.startMs - (gapEnd - gapStart) * 2800) : 0);
     const windowEnd = nextAnchor
-      ? Math.max(windowStart + (gapEnd - gapStart) * 400, nextAnchor.startMs)
+      ? Math.max(windowStart, nextAnchor.startMs)
       : Math.max(windowStart + (gapEnd - gapStart) * 1500, songEndMs);
 
     const weights = [];
@@ -428,27 +428,29 @@ function buildAlignedLinesFromIndices(refLines, whisperWords, pairs, totalDurMs)
       weights.push(w);
       totalWeight += w;
     }
-    const span = Math.max(300 * (gapEnd - gapStart), windowEnd - windowStart);
+    const span = Math.max(0, windowEnd - windowStart);
     let cursor = windowStart;
     for (let k = gapStart; k < gapEnd; k++) {
       const isLast = k === gapEnd - 1;
-      const share = Math.max(300, Math.round((span * weights[k - gapStart]) / Math.max(1, totalWeight)));
-      const endMs = isLast ? Math.max(cursor + 300, windowEnd) : Math.min(windowEnd, cursor + share);
-      anchors[k] = { startMs: cursor, endMs: Math.max(cursor + 300, endMs), s: -1, e: -1 };
+      const share = span > 0 ? Math.round((span * weights[k - gapStart]) / Math.max(1, totalWeight)) : 0;
+      const endMs = isLast ? windowEnd : Math.min(windowEnd, cursor + share);
+      anchors[k] = { startMs: cursor, endMs: Math.max(cursor + 100, endMs), s: -1, e: -1 };
       cursor = endMs;
     }
   }
 
-  // Build final LyricLines preserving 100% of reference text + word-level timing.
+  // Build final LyricLines preserving 100% of reference text + strictly monotonic timestamps.
   const result = [];
+  let prevStartMs = 0;
   for (let i = 0; i < n; i++) {
     const text = refLines[i];
     const a = anchors[i];
-    const nextStart = i + 1 < n && anchors[i + 1] ? anchors[i + 1].startMs : songEndMs;
-    const startMs = Math.max(0, Math.round(a.startMs));
+    const startMs = Math.max(prevStartMs, Math.round(a.startMs));
+    prevStartMs = startMs;
+    const nextStart = i + 1 < n && anchors[i + 1] ? Math.max(startMs, Math.round(anchors[i + 1].startMs)) : songEndMs;
     const endMs = Math.max(
-      startMs + 300,
-      Math.min(Math.round(a.endMs), Math.max(startMs + 300, Math.round(nextStart)))
+      startMs + 200,
+      Math.min(Math.round(a.endMs), Math.max(startMs + 200, nextStart))
     );
 
     const origWords =
