@@ -2363,6 +2363,10 @@ fn plain_lyrics(app: &mut App, ui: &mut Ui, rect: Rect, lyrics: &Lyrics) {
         let style = app.lyric_prefs.style(app.look());
         let size = style.plain_size().min(rect.width() / 14.0).max(18.0);
         for l in &lyrics.lines {
+            if l.text.trim().is_empty() {
+                ui.add_space(size * 0.85);
+                continue;
+            }
             let font = theme::lyric_font_for(&style.font, app.lyric_prefs.weight.unwrap_or(style.weight), size, &l.text);
             let color = theme::with_alpha(Color32::WHITE, 0.85);
             if crate::bidi::has_rtl(&l.text) {
@@ -2375,7 +2379,7 @@ fn plain_lyrics(app: &mut App, ui: &mut Ui, rect: Rect, lyrics: &Lyrics) {
             } else {
                 ui.label(egui::RichText::new(&l.text).font(font).color(color));
             }
-            ui.add_space(size * 0.25);
+            ui.add_space(size * 0.62);
         }
         if let Some(c) = &lyrics.unison {
             ui.add_space(14.0);

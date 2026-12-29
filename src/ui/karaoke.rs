@@ -626,6 +626,42 @@ struct Tok {
     space: bool,
 }
 
+/// Restores missing inter-word spaces between timed `Part`s by aligning against the line's
+/// full `reference_text`. Preserves true intra-word syllables (`hel`+`lo`) and CJK characters
+/// while preventing adjacent words from sticking together when a provider strips trailing spaces.
+fn restore_part_spaces(parts: &[Part], reference_text: &str) -> Vec<Part> {
+    let mut out = parts.to_vec();
+    if out.len() < 2 || reference_text.is_empty() {
+        return out;
+    }
+    let mut cursor = 0usize;
+    let n = out.len();
+    for i in 0..n {
+        let token = out[i].text.trim();
+        if token.is_empty() {
+            continue;
+        }
+        let rest = &reference_text[cursor..];
+        let found = rest.find(token).map(|rel| cursor + rel);
+        let Some(pos) = found else {
+            continue;
+        };
+        let end = pos + token.len();
+        cursor = end;
+        if i + 1 < n && out[i].bg == out[i + 1].bg {
+            let ends_ws = out[i].text.chars().last().is_some_and(char::is_whitespace);
+            let next_starts_ws = out[i + 1].text.chars().next().is_some_and(char::is_whitespace);
+            if !ends_ws && !next_starts_ws {
+                let next_char_ws = reference_text[end..].chars().next().is_some_and(char::is_whitespace);
+                if next_char_ws {
+                    out[i].text.push(' ');
+                }
+            }
+        }
+    }
+    out
+}
+
 fn split_part(p: &Part) -> Vec<Tok> {
     let mut chunks: Vec<(String, bool)> = Vec::new();
     for c in p.text.chars() {
@@ -1007,7 +1043,11 @@ fn build_block(fonts: &mut FontsView<'_>, cfg: &Cfg, l: &Line, index: usize, wid
         block.height = cfg.padding * 2.0 + line_h;
         return block;
     }
-    let parts = if l.parts.is_empty() { line_synced_parts_with(l, cfg.line_stagger) } else { l.parts.clone() };
+    let parts = if l.parts.is_empty() {
+        line_synced_parts_with(l, cfg.line_stagger)
+    } else {
+        restore_part_spaces(&l.parts, &l.text)
+    };
     let toks: Vec<Tok> = parts.iter().flat_map(split_part).collect();
     let (main, bg): (Vec<Tok>, Vec<Tok>) = toks.into_iter().partition(|t| !t.bg);
     let joined = |toks: &[Tok]| toks.iter().map(|t| t.text.as_str()).collect::<String>();
@@ -1037,7 +1077,8 @@ fn build_block(fonts: &mut FontsView<'_>, cfg: &Cfg, l: &Line, index: usize, wid
         let inner_w = content_w - pad.x * 2.0 - 2.0;
         let (body, inner, id) = match r {
             Roman::Timed(parts, text) => {
-                let toks: Vec<Tok> = parts.iter().flat_map(split_part).collect();
+                let spaced = restore_part_spaces(parts, text);
+                let toks: Vec<Tok> = spaced.iter().flat_map(split_part).collect();
                 let font = cfg.roman_font(text);
                 let lh = fonts.row_height(&font);
                 let f = flow(fonts, toks, &font, inner_w, lh, Align::Left, false, 0.0, 0.0);

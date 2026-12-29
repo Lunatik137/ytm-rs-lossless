@@ -10,6 +10,7 @@ final class LyricsCloudClient {
     private let session: URLSession
     private let lock = NSLock()
     private var memoryLyrics: [String: [LyricLine]] = [:]
+    private var memoryLyricsQuality: [String: String] = [:]
     private var memoryPodcastOffsets: [String: (offsetSec: Double, positionSec: Double)] = [:]
 
     init(session: URLSession? = nil) {
@@ -35,12 +36,24 @@ final class LyricsCloudClient {
         return memoryLyrics[key]
     }
 
-    func saveMemoryLyrics(key: String, lines: [LyricLine]) {
+    func readMemoryLyricsQuality(key: String) -> String? {
+        lock.lock()
+        defer { lock.unlock() }
+        return memoryLyricsQuality[key]
+    }
+
+    func saveMemoryLyrics(key: String, lines: [LyricLine], quality: String? = nil) {
         guard lines.contains(where: { !$0.instrumental }) else { return }
         lock.lock()
         defer { lock.unlock() }
-        if memoryLyrics.count >= 64 { memoryLyrics.removeAll(keepingCapacity: true) }
+        if memoryLyrics.count >= 64 {
+            memoryLyrics.removeAll(keepingCapacity: true)
+            memoryLyricsQuality.removeAll(keepingCapacity: true)
+        }
         memoryLyrics[key] = lines
+        if let quality, !quality.isEmpty {
+            memoryLyricsQuality[key] = quality
+        }
     }
 
     func readMemoryPodcastOffset(episodeId: String) -> (offsetSec: Double, positionSec: Double)? {
@@ -93,7 +106,8 @@ final class LyricsCloudClient {
               let finalized = Self.parseWorkerLines(from: root, songDurMs: songDurMs) else {
             return nil
         }
-        saveMemoryLyrics(key: key, lines: finalized)
+        let quality = root["quality"] as? String
+        saveMemoryLyrics(key: key, lines: finalized, quality: quality)
         return finalized
     }
 
@@ -157,11 +171,18 @@ final class LyricsCloudClient {
         audioData: Data,
         filename: String = "track.m4a",
         mimeType: String = "audio/mp4",
-        songDurMs: Int64
+        songDurMs: Int64,
+        referenceLyrics: [String]? = nil
     ) async -> [LyricLine]? {
         guard !key.isEmpty, !audioData.isEmpty, audioData.count <= 15_500_000 else { return nil }
+        let cleanRefs = (referenceLyrics ?? [])
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        let hasRef = cleanRefs.count >= 3
         if let cached = readMemoryLyrics(key: key) {
-            return cached
+            if !hasRef || readMemoryLyricsQuality(key: key) == "ref-aligned" {
+                return cached
+            }
         }
         guard let url = URL(string: "\(workerBaseURL)/lyrics/transcribe") else { return nil }
 
@@ -175,13 +196,21 @@ final class LyricsCloudClient {
         appendField("key", key)
         appendField("title", title)
         appendField("artist", artist)
+        if songDurMs > 0 {
+            appendField("durationMs", String(songDurMs))
+        }
+        if hasRef,
+           let refData = try? JSONSerialization.data(withJSONObject: Array(cleanRefs.prefix(220))),
+           let refJson = String(data: refData, encoding: .utf8) {
+            appendField("referenceLyrics", refJson)
+        }
         body.append(Data("--\(boundary)\r\n".utf8))
         body.append(Data("Content-Disposition: form-data; name=\"file\"; filename=\"\(filename)\"\r\n".utf8))
         body.append(Data("Content-Type: \(mimeType)\r\n\r\n".utf8))
         body.append(audioData)
         body.append(Data("\r\n--\(boundary)--\r\n".utf8))
 
-        var req = URLRequest(url: url, timeoutInterval: 40)
+        var req = URLRequest(url: url, timeoutInterval: 45)
         req.httpMethod = "POST"
         req.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
         req.setValue("Spotube/iOS", forHTTPHeaderField: "User-Agent")
@@ -193,7 +222,8 @@ final class LyricsCloudClient {
               let finalized = Self.parseWorkerLines(from: root, songDurMs: songDurMs) else {
             return nil
         }
-        saveMemoryLyrics(key: key, lines: finalized)
+        let quality = root["quality"] as? String ?? (hasRef ? "ref-aligned" : "asr-polished")
+        saveMemoryLyrics(key: key, lines: finalized, quality: quality)
         return finalized
     }
 

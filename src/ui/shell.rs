@@ -544,7 +544,7 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
             logo_name(ui, &logo, app.accent_color())
         };
         let home_target = if is_sp { Page::SpotifyHome } else { Page::Home };
-        let home_label = if is_sp { crate::tr!("spotify-home-title") } else { crate::tr!("settings-home") };
+        let home_label = crate::tr!("settings-home");
         let resp = ui.interact(r.union(text_r), ui.scope_id().with("logo-home"), if collapsed { Sense::hover() } else { Sense::click() });
         let resp = named(resp, home_label);
         let resp = if collapsed { resp } else { resp.on_hover_cursor(egui::CursorIcon::PointingHand) };
@@ -679,10 +679,10 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
         }
     };
     if app.platform == super::Platform::Spotify {
-        nav(ui, icon::HOUSE, crate::tr!("spotify-home-title"), Page::SpotifyHome, p == Page::SpotifyHome, &mut go_to);
+        nav(ui, icon::HOUSE, crate::tr!("settings-home"), Page::SpotifyHome, p == Page::SpotifyHome, &mut go_to);
         nav(ui, icon::COMPASS, "Thể loại", Page::SpotifyGenres, matches!(p, Page::SpotifyGenres | Page::SpotifyGenrePage { .. }), &mut go_to);
         nav(ui, icon::MIC_VOCAL, "Podcast", Page::SpotifyPodcasts, matches!(p, Page::SpotifyPodcasts | Page::SpotifyPodcastShow(_) | Page::SpotifyPodcastPlayer | Page::SpotifyPodcastShorts), &mut go_to);
-        nav(ui, icon::LIBRARY, crate::tr!("spotify-library-title"), Page::SpotifyLibrary, p == Page::SpotifyLibrary, &mut go_to);
+        nav(ui, icon::LIBRARY, crate::tr!("nav-library"), Page::SpotifyLibrary, p == Page::SpotifyLibrary, &mut go_to);
     } else {
         nav(ui, icon::HOUSE, crate::tr!("settings-home"), Page::Home, p == Page::Home, &mut go_to);
         nav(ui, icon::COMPASS, crate::tr!("nav-explore"), Page::Explore, matches!(p, Page::Explore | Page::Mood(_)), &mut go_to);

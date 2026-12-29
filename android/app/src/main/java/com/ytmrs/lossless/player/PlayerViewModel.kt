@@ -487,6 +487,20 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private fun restorePreferencesAndCaches() {
+        val savedPlatform = prefs.getString("catalog_platform", null)?.let { raw ->
+            runCatching { PlatformMode.valueOf(raw) }.getOrNull()
+        }
+        val savedSpotifyFilter = prefs.getString("selected_spotify_filter", null)?.takeIf { it.isNotBlank() }
+        if (savedPlatform != null || savedSpotifyFilter != null) {
+            _ui.update { st ->
+                val plat = savedPlatform ?: st.platform
+                st.copy(
+                    platform = plat,
+                    selectedSpotifyFilter = savedSpotifyFilter ?: st.selectedSpotifyFilter,
+                    artworkPalette = basePaletteFor(plat, st.settings.themePreset)
+                )
+            }
+        }
         val ytmCookie = prefs.getString("ytm_cookie", null)?.takeIf { it.isNotBlank() }
         val spDc = prefs.getString("spotify_sp_dc", null)?.takeIf { it.isNotBlank() }
         ytm.cookie = ytmCookie
@@ -1473,6 +1487,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
 
     fun switchPlatform(to: PlatformMode) {
         if (_ui.value.platform == to) return
+        prefs.edit().putString("catalog_platform", to.name).apply()
         homeJob?.cancel()
         suggestJob?.cancel()
         searchJob?.cancel()
@@ -1605,6 +1620,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun selectSpotifyFilter(filter: String) {
+        prefs.edit().putString("selected_spotify_filter", filter).apply()
         _ui.update { it.copy(selectedSpotifyFilter = filter) }
     }
 

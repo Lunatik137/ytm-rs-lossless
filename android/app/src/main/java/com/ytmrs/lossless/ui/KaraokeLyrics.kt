@@ -418,7 +418,7 @@ fun KaraokeLyricsView(
                     LazyColumn(
                         modifier = Modifier.fillMaxSize(),
                         contentPadding = PaddingValues(top = 24.dp, bottom = 52.dp),
-                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                        verticalArrangement = Arrangement.spacedBy(18.dp)
                     ) {
                         itemsIndexed(plainLines) { idx, rawLine ->
                             val trLine = plainTrLines.getOrNull(idx)?.takeIf { it.isNotBlank() }
@@ -641,9 +641,29 @@ private fun buildInlineDisplayWords(line: LyricLine): List<Pair<LyricWord, Strin
 
     val out = ArrayList<Pair<LyricWord, String>>(mainWords.size + bgWords.size)
     val mainHasSpaces = mainWords.any { it.text.endsWith(" ") || it.text.startsWith(" ") }
+    val refText = line.text
+    var searchCursor = 0
     mainWords.forEachIndexed { idx, w ->
-        val needsSpace = (!mainHasSpaces && idx < mainWords.lastIndex) ||
-            (idx == mainWords.lastIndex && bgWords.isNotEmpty() && !w.text.endsWith(" "))
+        var needsSpace = false
+        if (idx < mainWords.lastIndex) {
+            val endsWs = w.text.lastOrNull()?.isWhitespace() == true
+            val nextStartsWs = mainWords[idx + 1].text.firstOrNull()?.isWhitespace() == true
+            if (!endsWs && !nextStartsWs) {
+                val tok = w.text.trim()
+                val found = if (tok.isNotEmpty()) refText.indexOf(tok, searchCursor) else -1
+                if (found >= 0) {
+                    val end = found + tok.length
+                    searchCursor = end
+                    if (end < refText.length && refText[end].isWhitespace()) {
+                        needsSpace = true
+                    }
+                } else if (!mainHasSpaces) {
+                    needsSpace = true
+                }
+            }
+        } else if (bgWords.isNotEmpty() && w.text.lastOrNull()?.isWhitespace() != true) {
+            needsSpace = true
+        }
         val shown = if (needsSpace) "${w.text} " else w.text
         out.add(w to shown)
     }

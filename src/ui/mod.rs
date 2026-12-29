@@ -1131,8 +1131,22 @@ impl App {
         if sp_signed_in {
             backend.request(Req::SpotifyLibrary);
         }
+        let saved_platform = match get("last_platform").as_deref() {
+            Some("spotify") => Platform::Spotify,
+            _ => Platform::YouTube,
+        };
+        let saved_home_page = get("last_home_page");
+        let sp_initial_page = if saved_home_page.as_deref() == Some("spotify_podcasts") {
+            Page::SpotifyPodcasts
+        } else {
+            Page::SpotifyHome
+        };
         let start_choice = start_choice(&get("start_page").unwrap_or_default());
-        let start = start_page(&start_choice, logged_in, show_podcasts);
+        let start = if saved_platform == Platform::Spotify {
+            sp_initial_page.clone()
+        } else {
+            start_page(&start_choice, logged_in, show_podcasts)
+        };
         // Opening on the Library asks for it below, as visiting the page does.
         let start_asks_library = matches!(start, Page::Library(LibTab::Playlists | LibTab::Albums | LibTab::Artists | LibTab::Podcasts));
         if logged_in {
@@ -1183,7 +1197,7 @@ impl App {
             link_start: None,
             link_preview: None,
             bg,
-            platform: Platform::YouTube,
+            platform: saved_platform,
             spotify_ui: spotify::SpotifyUiState {
                 home: sp_cached_home,
                 home_loading: true,
@@ -1195,7 +1209,7 @@ impl App {
             personal_playlists,
             podcast_ui: podcast::PodcastUiState::new(),
             yt_last_page: Page::Home,
-            sp_last_page: Page::SpotifyHome,
+            sp_last_page: sp_initial_page,
             yt_search_text: String::new(),
             sp_search_text: String::new(),
             page: Page::Home,
@@ -2818,6 +2832,21 @@ impl eframe::App for App {
         };
         storage.set_string("repeat", repeat.into());
         let b = |v: bool| if v { "1" } else { "0" }.to_owned();
+        // Persist last active platform and home view so next launch reopens where the listener was.
+        storage.set_string(
+            "last_platform",
+            match self.platform {
+                Platform::Spotify => "spotify",
+                Platform::YouTube => "youtube",
+            }
+            .to_owned(),
+        );
+        let last_home = match (&self.platform, &self.page) {
+            (Platform::Spotify, Page::SpotifyPodcasts | Page::SpotifyPodcastShow(_) | Page::SpotifyPodcastPlayer | Page::SpotifyPodcastShorts) => "spotify_podcasts",
+            (Platform::Spotify, _) => "spotify_home",
+            (Platform::YouTube, _) => "yt_home",
+        };
+        storage.set_string("last_home_page", last_home.to_owned());
         storage.set_string("autoplay", b(self.autoplay));
         storage.set_string("smart_shuffle", b(self.smart_shuffle));
         storage.set_string("jam_name", self.jam.name.clone());

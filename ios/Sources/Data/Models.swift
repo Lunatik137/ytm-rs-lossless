@@ -395,6 +395,8 @@ struct LyricsResponse: Codable, Hashable {
     var isWordSynced: Bool = false
     var badgeTag: String? = nil
     var reportedDurationMs: Int64? = nil
+    /// True when `lines` were evenly synthesized from plain text (eligible for background AI forced-alignment).
+    var isSynthesizedPlain: Bool = false
 
     enum CodingKeys: String, CodingKey {
         case lines, plain, source

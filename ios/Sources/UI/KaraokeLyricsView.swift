@@ -295,11 +295,24 @@ struct KaraokeLyricsView: View {
     }
 
     private func plainLyricText(_ text: String, settings: AppSettings) -> some View {
-        Text(text)
-            .font(.system(size: 18 * CGFloat(settings.lyricsTextScale), weight: settings.lyricsBold ? .semibold : .regular))
-            .foregroundColor(.white.opacity(0.88))
-            .multilineTextAlignment(settings.lyricsCentered ? .center : .leading)
-            .frame(maxWidth: .infinity, alignment: settings.lyricsCentered ? .center : .leading)
+        let rows = text.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
+        let align: HorizontalAlignment = settings.lyricsCentered ? .center : .leading
+        let frameAlign: Alignment = settings.lyricsCentered ? .center : .leading
+        return VStack(alignment: align, spacing: 14) {
+            ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
+                let trimmed = row.trimmingCharacters(in: .whitespaces)
+                if trimmed.isEmpty {
+                    Spacer().frame(height: 10)
+                } else {
+                    Text(trimmed)
+                        .font(.system(size: 18 * CGFloat(settings.lyricsTextScale), weight: settings.lyricsBold ? .semibold : .regular))
+                        .lineSpacing(4)
+                        .foregroundColor(.white.opacity(0.88))
+                        .multilineTextAlignment(settings.lyricsCentered ? .center : .leading)
+                        .frame(maxWidth: .infinity, alignment: frameAlign)
+                }
+            }
+        }
     }
 
     @ViewBuilder
@@ -568,9 +581,27 @@ private func buildInlineDisplayWords(_ line: LyricLine) -> [(word: LyricWord, sh
     out.reserveCapacity(mainWords.count + bgWords.count)
 
     let mainHasSpaces = mainWords.contains { $0.text.hasPrefix(" ") || $0.text.hasSuffix(" ") }
+    let refText = line.text
+    var searchStart = refText.startIndex
     for (idx, w) in mainWords.enumerated() {
-        let needsSpace = (!mainHasSpaces && idx < mainWords.count - 1) ||
-            (idx == mainWords.count - 1 && !bgWords.isEmpty && !w.text.hasSuffix(" "))
+        var needsSpace = false
+        if idx < mainWords.count - 1 {
+            let endsWs = w.text.last?.isWhitespace ?? false
+            let nextStartsWs = mainWords[idx + 1].text.first?.isWhitespace ?? false
+            if !endsWs && !nextStartsWs {
+                let tok = w.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !tok.isEmpty, let range = refText.range(of: tok, range: searchStart..<refText.endIndex) {
+                    searchStart = range.upperBound
+                    if range.upperBound < refText.endIndex, refText[range.upperBound].isWhitespace {
+                        needsSpace = true
+                    }
+                } else if !mainHasSpaces {
+                    needsSpace = true
+                }
+            }
+        } else if !bgWords.isEmpty && !(w.text.last?.isWhitespace ?? false) {
+            needsSpace = true
+        }
         let shown = needsSpace ? "\(w.text) " : w.text
         out.append((w, shown))
     }

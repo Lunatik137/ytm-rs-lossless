@@ -152,9 +152,25 @@ final class LyricsEngine {
             let synthesized = LyricsParser.synthesizePlainLines(plain, songDurMs: songDurMs)
             if !synthesized.isEmpty {
                 best.lines = synthesized
+                best.isSynthesizedPlain = true
             }
         }
         return best
+    }
+
+    /// Background forced-alignment: sends accurate human-written plain lyrics (`referenceLyrics`)
+    /// alongside lightweight track audio to the Cloudflare Worker so Whisper extracts word timings
+    /// and Gemini aligns the original text verbatim, caching `quality: "ref-aligned"` in KV.
+    func alignPlainLyricsInBackground(track: TrackItem, plainLyrics: String) async -> LyricsResponse? {
+        let durSec = track.effectiveDurationSec
+        guard durSec >= 30, durSec <= 480 else { return nil }
+        let refLines = plainLyrics
+            .split(whereSeparator: \.isNewline)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        guard refLines.count >= 3 else { return nil }
+        let songDurMs = Int64(durSec) * 1000
+        return await transcribeMissingTrackLyrics(track: track, songDurMs: songDurMs, referenceLyrics: refLines)
     }
 
     private func fetchSpotify(track: TrackItem) async -> LyricsResponse? {
@@ -184,9 +200,15 @@ final class LyricsEngine {
         return await transcribeMissingTrackLyrics(track: track, songDurMs: songDurMs)
     }
 
-    private func transcribeMissingTrackLyrics(track: TrackItem, songDurMs: Int64) async -> LyricsResponse? {
+    private func transcribeMissingTrackLyrics(
+        track: TrackItem,
+        songDurMs: Int64,
+        referenceLyrics: [String]? = nil
+    ) async -> LyricsResponse? {
         let cacheKey = track.youtubeVideoID.map { "yt:\($0)" } ?? track.id
-        if let cached = await LyricsCloudClient.shared.fetchCachedLyrics(key: cacheKey, songDurMs: songDurMs),
+        let hasRef = (referenceLyrics?.count ?? 0) >= 3
+        if !hasRef,
+           let cached = await LyricsCloudClient.shared.fetchCachedLyrics(key: cacheKey, songDurMs: songDurMs),
            !cached.isEmpty {
             let plain = cached.filter { !$0.instrumental }.map(\.text).joined(separator: "\n")
             let hasWords = cached.contains { !$0.words.isEmpty }
@@ -228,7 +250,8 @@ final class LyricsEngine {
             audioData: audioData,
             filename: filename,
             mimeType: uploadMime,
-            songDurMs: songDurMs
+            songDurMs: songDurMs,
+            referenceLyrics: referenceLyrics
         ), !lines.isEmpty else { return nil }
 
         let plain = lines.filter { !$0.instrumental }.map(\.text).joined(separator: "\n")

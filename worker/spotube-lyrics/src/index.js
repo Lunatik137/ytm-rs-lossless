@@ -121,11 +121,301 @@ function remapWordsToTiming(newText, origLine) {
 }
 
 function cleanPolishedLine(text) {
-  let s = String(text || "").replace(/\s+/g, " ").trim();
+  let s = String(text || "").normalize("NFC").replace(/\uFFFD/g, "").replace(/\s+/g, " ").trim();
   if (s.length > 1 && !s.endsWith("...") && /[.,;:]$/.test(s)) {
     s = s.slice(0, -1).trim();
   }
   return s;
+}
+
+const SECTION_HEADER_RE =
+  /^\s*(?:\[[^\]]{1,48}\]|\((?:intro|outro|verse|chorus|pre-chorus|post-chorus|bridge|hook|rap|interlude|instrumental|điệp khúc|lời\s*\d*|đoạn\s*\d*)[^)]*\)|(?:verse|chorus|pre-chorus|bridge|intro|outro|hook|điệp khúc)\s*\d*\s*:?)\s*$/i;
+
+function parseReferenceLines(raw) {
+  if (!raw) return [];
+  let items = [];
+  if (Array.isArray(raw)) {
+    items = raw;
+  } else if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (!trimmed) return [];
+    if (trimmed.startsWith("[")) {
+      try {
+        const parsed = JSON.parse(trimmed);
+        if (Array.isArray(parsed)) items = parsed;
+      } catch (_) {
+        items = trimmed.split(/\r?\n/);
+      }
+    } else {
+      items = trimmed.split(/\r?\n/);
+    }
+  }
+  const out = [];
+  for (const item of items) {
+    const line = String(item || "").replace(/\s+/g, " ").trim();
+    if (!line || line.length > 260) continue;
+    if (SECTION_HEADER_RE.test(line)) continue;
+    out.push(line);
+    if (out.length >= 220) break;
+  }
+  return out;
+}
+
+function flattenWhisperWords(transcribed) {
+  const flat = [];
+  const cues = Array.isArray(transcribed?.cues) ? transcribed.cues : [];
+  for (const cue of cues) {
+    const timed = Array.isArray(cue.timedWords) ? cue.timedWords : [];
+    if (timed.length > 0) {
+      for (const w of timed) {
+        const text = String(w.text || "").trim();
+        if (!text) continue;
+        const startMs = Math.max(0, Math.round(Number(w.startMs) || 0));
+        const durMs = Math.max(1, Math.round(Number(w.durMs) || 120));
+        flat.push({ startMs, endMs: startMs + durMs, text });
+      }
+    } else {
+      const tokens = String(cue.text || "").trim().split(/\s+/).filter(Boolean);
+      if (tokens.length === 0) continue;
+      const startMs = Math.max(0, Math.round((Number(cue.start) || 0) * 1000));
+      const endMs = Math.max(startMs + 200, Math.round((Number(cue.end) || 0) * 1000));
+      const span = Math.max(1, endMs - startMs);
+      const step = span / tokens.length;
+      for (let i = 0; i < tokens.length; i++) {
+        const ws = Math.round(startMs + i * step);
+        const we = i === tokens.length - 1 ? endMs : Math.max(ws + 1, Math.round(startMs + (i + 1) * step));
+        flat.push({ startMs: ws, endMs: we, text: tokens[i] });
+      }
+    }
+  }
+  return flat;
+}
+
+function parseIndexPairsResponse(rawText, expectedLen, maxWordIdx) {
+  const jsonStart = rawText.indexOf("[");
+  const jsonEnd = rawText.lastIndexOf("]");
+  if (jsonStart < 0 || jsonEnd <= jsonStart) return null;
+  const parsed = JSON.parse(rawText.slice(jsonStart, jsonEnd + 1));
+  if (!Array.isArray(parsed) || parsed.length !== expectedLen) return null;
+  let matched = 0;
+  const pairs = parsed.map((entry) => {
+    if (Array.isArray(entry) && entry.length >= 2) {
+      const s = Number(entry[0]);
+      const e = Number(entry[1]);
+      if (Number.isInteger(s) && Number.isInteger(e) && s >= 0 && e >= s && e <= maxWordIdx) {
+        matched++;
+        return [s, e];
+      }
+    }
+    return null;
+  });
+  return matched >= Math.max(2, Math.floor(expectedLen * 0.25)) ? pairs : null;
+}
+
+async function callLlmAlignIndices(env, title, artist, refLines, whisperWords) {
+  const maxWords = Math.min(whisperWords.length, 1800);
+  const compactWords = [];
+  for (let i = 0; i < maxWords; i++) {
+    compactWords.push(`${i}:${whisperWords[i].text}`);
+  }
+  const numberedRefs = refLines.map((line, i) => `${i}: ${line}`);
+
+  const systemInstruction = [
+    "Bạn là công cụ căn mốc thời gian lời bài hát (forced alignment).",
+    "Đầu vào gồm:",
+    "- W: danh sách các từ Whisper nghe được theo thứ tự thời gian, định dạng `index:word` (có thể sai chính tả/sai dấu/thiếu từ).",
+    "- R: danh sách đúng N dòng lời gốc chuẩn của bài hát (đánh số 0..N-1).",
+    "Nhiệm vụ: Với mỗi dòng i trong R, tìm cặp chỉ số `[startWordIdx, endWordIdx]` tương ứng trong W sao cho khớp âm tiết/ngữ nghĩa theo đúng thứ tự thời gian tăng dần.",
+    "Quy tắc BẮT BUỘC:",
+    "1. CHỈ trả về mảng JSON có ĐÚNG N phần tử, mỗi phần tử là `[startIdx, endIdx]` (hai số nguyên không âm, `0 <= startIdx <= endIdx < W.length`) hoặc `null` nếu dòng đó hoàn toàn không xuất hiện trong W.",
+    "2. Thứ tự thời gian phải tăng dần tự nhiên (điệp khúc lặp lại phải trỏ tới lần xuất hiện tương ứng tiếp theo trong W, KHÔNG quay ngược lại lần trước).",
+    "3. Tuyệt đối KHÔNG trả về chữ, KHÔNG markdown, KHÔNG giải thích — chỉ mảng JSON thuần.",
+  ].join("\n");
+
+  const userPayload = [
+    `Bài hát: "${title || ""}" — Nghệ sĩ: "${artist || ""}"`,
+    `Số dòng R bắt buộc (N): ${refLines.length}`,
+    `Số từ W: ${maxWords}`,
+    "W:",
+    compactWords.join(" "),
+    "R:",
+    numberedRefs.join("\n"),
+  ].join("\n");
+
+  if (env.GEMINI_API_KEY) {
+    const reqBody = JSON.stringify({
+      systemInstruction: { parts: [{ text: systemInstruction }] },
+      contents: [{ role: "user", parts: [{ text: userPayload }] }],
+      safetySettings: [
+        { category: "HARM_CATEGORY_HARASSMENT", threshold: "BLOCK_NONE" },
+        { category: "HARM_CATEGORY_HATE_SPEECH", threshold: "BLOCK_NONE" },
+        { category: "HARM_CATEGORY_SEXUALLY_EXPLICIT", threshold: "BLOCK_NONE" },
+        { category: "HARM_CATEGORY_DANGEROUS_CONTENT", threshold: "BLOCK_NONE" },
+      ],
+      generationConfig: {
+        temperature: 0.05,
+        responseMimeType: "application/json",
+      },
+    });
+    try {
+      let resp;
+      if (env.GEMINI_PROXY) {
+        const id = env.GEMINI_PROXY.idFromName("us-wnam-v1");
+        const stub = env.GEMINI_PROXY.get(id, { locationHint: "wnam" });
+        resp = await stub.fetch("https://gemini-proxy/generate", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: reqBody,
+        });
+      } else {
+        const url = `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODELS[0]}:generateContent?key=${encodeURIComponent(
+          env.GEMINI_API_KEY
+        )}`;
+        resp = await fetch(url, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: reqBody,
+        });
+      }
+      if (resp.ok) {
+        const data = await resp.json();
+        const parts = data?.candidates?.[0]?.content?.parts || [];
+        const rawText = parts.map((p) => p.text || "").join("").trim();
+        const pairs = parseIndexPairsResponse(rawText, refLines.length, maxWords - 1);
+        if (pairs) return { provider: "gemini", pairs };
+      }
+    } catch (_) {
+      // Fall through to Groq LLM
+    }
+  }
+
+  if (env.GROQ_API_KEY) {
+    const models = ["openai/gpt-oss-120b", "qwen/qwen3.8-27b"];
+    for (const model of models) {
+      try {
+        const resp = await fetch("https://api.groq.com/openai/v1/chat/completions", {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${env.GROQ_API_KEY}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            model,
+            temperature: 0.05,
+            messages: [
+              {
+                role: "system",
+                content: "Return ONLY a valid JSON array of [startIdx, endIdx] pairs or null with the exact length N. No markdown, no explanation.",
+              },
+              { role: "user", content: `${systemInstruction}\n\n${userPayload}` },
+            ],
+          }),
+        });
+        if (!resp.ok) continue;
+        const data = await resp.json();
+        const rawText = String(data?.choices?.[0]?.message?.content || "").trim();
+        const pairs = parseIndexPairsResponse(rawText, refLines.length, maxWords - 1);
+        if (pairs) return { provider: "groq-llm", pairs };
+      } catch (_) {
+        continue;
+      }
+    }
+  }
+
+  return null;
+}
+
+function buildAlignedLinesFromIndices(refLines, whisperWords, pairs, totalDurMs) {
+  const n = refLines.length;
+  const lastWhisperEnd =
+    whisperWords.length > 0 ? whisperWords[whisperWords.length - 1].endMs : 0;
+  const songEndMs = Math.max(
+    lastWhisperEnd + 500,
+    Number(totalDurMs) > 0 ? Number(totalDurMs) : 0,
+    n * 2500
+  );
+
+  // Extract raw anchors while enforcing monotonic word indices.
+  const anchors = new Array(n).fill(null);
+  let lastValidStartMs = -1;
+  for (let i = 0; i < n; i++) {
+    const pair = pairs[i];
+    if (!pair) continue;
+    const [s, e] = pair;
+    const ws = whisperWords[s];
+    const we = whisperWords[e];
+    if (!ws || !we) continue;
+    if (lastValidStartMs >= 0 && ws.startMs + 250 < lastValidStartMs) {
+      // Discard non-monotonic jump; interpolation will place it cleanly.
+      continue;
+    }
+    const startMs = Math.max(lastValidStartMs >= 0 ? lastValidStartMs : 0, ws.startMs);
+    const endMs = Math.max(startMs + 300, we.endMs);
+    anchors[i] = { startMs, endMs, s, e };
+    lastValidStartMs = startMs;
+  }
+
+  // Interpolate missing lines smoothly between surrounding anchors by character weight.
+  let idx = 0;
+  while (idx < n) {
+    if (anchors[idx]) {
+      idx++;
+      continue;
+    }
+    const gapStart = idx;
+    while (idx < n && !anchors[idx]) idx++;
+    const gapEnd = idx; // exclusive
+
+    const prevAnchor = gapStart > 0 ? anchors[gapStart - 1] : null;
+    const nextAnchor = gapEnd < n ? anchors[gapEnd] : null;
+
+    const windowStart = prevAnchor ? prevAnchor.endMs : Math.max(0, nextAnchor ? Math.max(0, nextAnchor.startMs - (gapEnd - gapStart) * 2800) : 0);
+    const windowEnd = nextAnchor
+      ? Math.max(windowStart + (gapEnd - gapStart) * 400, nextAnchor.startMs)
+      : Math.max(windowStart + (gapEnd - gapStart) * 1500, songEndMs);
+
+    const weights = [];
+    let totalWeight = 0;
+    for (let k = gapStart; k < gapEnd; k++) {
+      const w = Math.max(4, refLines[k].length);
+      weights.push(w);
+      totalWeight += w;
+    }
+    const span = Math.max(300 * (gapEnd - gapStart), windowEnd - windowStart);
+    let cursor = windowStart;
+    for (let k = gapStart; k < gapEnd; k++) {
+      const isLast = k === gapEnd - 1;
+      const share = Math.max(300, Math.round((span * weights[k - gapStart]) / Math.max(1, totalWeight)));
+      const endMs = isLast ? Math.max(cursor + 300, windowEnd) : Math.min(windowEnd, cursor + share);
+      anchors[k] = { startMs: cursor, endMs: Math.max(cursor + 300, endMs), s: -1, e: -1 };
+      cursor = endMs;
+    }
+  }
+
+  // Build final LyricLines preserving 100% of reference text + word-level timing.
+  const result = [];
+  for (let i = 0; i < n; i++) {
+    const text = refLines[i];
+    const a = anchors[i];
+    const nextStart = i + 1 < n && anchors[i + 1] ? anchors[i + 1].startMs : songEndMs;
+    const startMs = Math.max(0, Math.round(a.startMs));
+    const endMs = Math.max(
+      startMs + 300,
+      Math.min(Math.round(a.endMs), Math.max(startMs + 300, Math.round(nextStart)))
+    );
+
+    const origWords =
+      a.s >= 0 && a.e >= a.s
+        ? whisperWords.slice(a.s, a.e + 1).map((w) => ({
+            startMs: w.startMs,
+            durMs: Math.max(1, w.endMs - w.startMs),
+            text: w.text,
+          }))
+        : [];
+    const words = remapWordsToTiming(text, { startMs, endMs, words: origWords });
+    result.push({ startMs, endMs, text, words });
+  }
+  return result;
 }
 
 async function callGroqTextPolish(env, prompt, lines) {
@@ -403,6 +693,8 @@ export default {
           title: String(body.title || ""),
           artist: String(body.artist || ""),
           provider: polished.provider,
+          quality: "asr-polished",
+          schemaVersion: 2,
           lines: polished.lines,
           updatedAt: new Date().toISOString(),
         };
@@ -412,13 +704,18 @@ export default {
         return jsonResponse({ cached: false, dryRun, ...record });
       }
 
-      // 2b. POST /lyrics/transcribe — full track audio -> Groq Whisper word timestamps -> Gemini/LLM polish -> KV forever
+      // 2b. POST /lyrics/transcribe — full track audio -> Groq Whisper word timestamps ->
+      //     (1) If referenceLyrics provided: forced-alignment preserving 100% original text (`quality: "ref-aligned"`)
+      //     (2) Otherwise: Gemini/LLM polish (`quality: "asr-polished"`) -> KV forever
       if (request.method === "POST" && path === "/lyrics/transcribe") {
         const form = await request.formData();
         const key = sanitizeKey(form.get("key"));
         const title = String(form.get("title") || "");
         const artist = String(form.get("artist") || "");
         const language = typeof form.get("language") === "string" ? form.get("language") : "";
+        const durationMs = Number(form.get("durationMs") || 0) || 0;
+        const refLines = parseReferenceLines(form.get("referenceLyrics"));
+        const hasReference = refLines.length >= 3;
         const file = form.get("file");
         if (!key || !file || typeof file === "string") {
           return jsonResponse({ error: "Missing key or audio file" }, 400);
@@ -429,11 +726,50 @@ export default {
 
         const existing = await env.LYRICS_KV.get(`lyrics:${key}`, "json");
         if (existing && Array.isArray(existing.lines) && existing.lines.length > 0) {
-          return jsonResponse({ cached: true, ...existing });
+          // Always return cached if it is already reference-aligned, or if this request has no reference lyrics to upgrade it.
+          if (existing.quality === "ref-aligned" || !hasReference) {
+            return jsonResponse({ cached: true, ...existing });
+          }
         }
 
-        const whisperPrompt = [title, artist].filter(Boolean).join(" - ");
-        const transcribed = await callGroqWhisper(env, file, language, whisperPrompt, GROQ_MUSIC_MODEL);
+        const promptParts = [title, artist].filter(Boolean);
+        if (hasReference) {
+          promptParts.push(refLines.slice(0, 3).join(" "));
+        }
+        const whisperPrompt = promptParts.join(" - ").slice(0, 380);
+        // Use faster turbo model when referenceLyrics are provided (we only need word timestamps, not pristine spelling).
+        const whisperModel = hasReference ? GROQ_PODCAST_MODEL : GROQ_MUSIC_MODEL;
+        const transcribed = await callGroqWhisper(env, file, language, whisperPrompt, whisperModel);
+
+        // Path A: Reference-guided forced alignment (100% original text + Whisper word timestamps).
+        if (hasReference) {
+          const whisperWords = flattenWhisperWords(transcribed);
+          if (whisperWords.length >= 4) {
+            const aligned = await callLlmAlignIndices(env, title, artist, refLines, whisperWords);
+            if (aligned && aligned.pairs) {
+              const alignedLines = buildAlignedLinesFromIndices(refLines, whisperWords, aligned.pairs, durationMs);
+              if (alignedLines.length > 0) {
+                const record = {
+                  key,
+                  title,
+                  artist,
+                  provider: `ref-align+${aligned.provider}`,
+                  quality: "ref-aligned",
+                  schemaVersion: 2,
+                  lines: alignedLines,
+                  updatedAt: new Date().toISOString(),
+                };
+                await env.LYRICS_KV.put(`lyrics:${key}`, JSON.stringify(record));
+                return jsonResponse({ cached: false, ...record });
+              }
+            }
+          }
+          // If reference alignment failed and an older KV cache exists, preserve it rather than overwriting with raw ASR.
+          if (existing && Array.isArray(existing.lines) && existing.lines.length > 0) {
+            return jsonResponse({ cached: true, ...existing });
+          }
+        }
+
         const rawLines = (transcribed.cues || [])
           .map((cue) => {
             const startMs = Math.max(0, Math.round((Number(cue.start) || 0) * 1000));
@@ -450,12 +786,14 @@ export default {
 
         let finalLines = rawLines;
         let provider = "groq-whisper";
+        let quality = "asr-raw";
         if (rawLines.length <= 260) {
           try {
             const polished = await callGeminiPolish(env, title, artist, rawLines);
             if (polished?.lines?.length > 0) {
               finalLines = polished.lines;
               provider = `groq-whisper+${polished.provider}`;
+              quality = "asr-polished";
             }
           } catch (_) {
             // Keep accurate Whisper lines even if text polish fails
@@ -467,6 +805,8 @@ export default {
           title,
           artist,
           provider,
+          quality,
+          schemaVersion: 2,
           lines: finalLines,
           updatedAt: new Date().toISOString(),
         };

@@ -361,6 +361,10 @@ final class PlayerStore: ObservableObject {
     private func restorePreferencesAndCaches() {
         if let saved = defaults.string(forKey: "catalog_platform"), let mode = PlatformMode(rawValue: saved) {
             platform = mode
+            artworkPalette = ArtworkPalette.base(platform: mode, preset: settings.themePreset)
+        }
+        if let savedFilter = defaults.string(forKey: "selected_spotify_filter"), !savedFilter.isEmpty {
+            selectedSpotifyFilter = savedFilter
         }
         recentlyPlayedYouTubeArtists = defaults.stringArray(forKey: "ytm_recently_played_artists") ?? []
         if let history = defaults.data(forKey: "spotify_recent_tracks"),
@@ -482,6 +486,15 @@ final class PlayerStore: ObservableObject {
                     lyrics = fetched
                     lyricsLoading = false
                     applyTranslationIfNeeded(trackId: track.id, base: fetched, lang: settings.lyricsTranslateLang)
+                    if fetched.isSynthesizedPlain, let plain = fetched.plain, !plain.isEmpty {
+                        Task(priority: .utility) {
+                            if let aligned = await self.lyricsEngine.alignPlainLyricsInBackground(track: track, plainLyrics: plain),
+                               self.currentTrack?.id == track.id {
+                                self.lyrics = aligned
+                                self.applyTranslationIfNeeded(trackId: track.id, base: aligned, lang: self.settings.lyricsTranslateLang)
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -794,6 +807,15 @@ final class PlayerStore: ObservableObject {
                         self.lyrics = fetched
                         self.lyricsLoading = false
                         self.applyTranslationIfNeeded(trackId: nextTrack.id, base: fetched, lang: self.settings.lyricsTranslateLang)
+                        if fetched.isSynthesizedPlain, let plain = fetched.plain, !plain.isEmpty {
+                            Task(priority: .utility) {
+                                if let aligned = await self.lyricsEngine.alignPlainLyricsInBackground(track: nextTrack, plainLyrics: plain),
+                                   self.currentTrack?.id == nextTrack.id {
+                                    self.lyrics = aligned
+                                    self.applyTranslationIfNeeded(trackId: nextTrack.id, base: aligned, lang: self.settings.lyricsTranslateLang)
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -1190,6 +1212,7 @@ final class PlayerStore: ObservableObject {
 
     func selectSpotifyFilter(_ filter: String) {
         selectedSpotifyFilter = filter
+        defaults.set(filter, forKey: "selected_spotify_filter")
     }
 
     @discardableResult
@@ -2242,6 +2265,15 @@ final class PlayerStore: ObservableObject {
                             self.lyrics = fetched
                             self.lyricsLoading = false
                             self.applyTranslationIfNeeded(trackId: track.id, base: fetched, lang: self.settings.lyricsTranslateLang)
+                            if fetched.isSynthesizedPlain, let plain = fetched.plain, !plain.isEmpty {
+                                Task(priority: .utility) {
+                                    if let aligned = await self.lyricsEngine.alignPlainLyricsInBackground(track: track, plainLyrics: plain),
+                                       self.activePlaySeq == mySeq && self.currentTrack?.id == track.id {
+                                        self.lyrics = aligned
+                                        self.applyTranslationIfNeeded(trackId: track.id, base: aligned, lang: self.settings.lyricsTranslateLang)
+                                    }
+                                }
+                            }
                         }
                     }
                 }

@@ -30,6 +30,19 @@ pub static AUDIO_TRANSCRIPTION: AtomicBool = AtomicBool::new(false);
 
 /// Only files already downloaded by the user are eligible. No stream URLs or cookies leave the device.
 pub async fn transcribe_download(http: &reqwest::Client, path: PathBuf, track: Option<(&str, &str, &str)>) -> Option<Value> {
+    transcribe_download_with_reference(http, path, track, None, 0).await
+}
+
+/// Same as `transcribe_download`, optionally attaching `reference_lyrics` so the Worker
+/// runs forced-alignment (100% verbatim original text + Whisper word timestamps) and upgrades
+/// any older ASR-only cache entry in `LYRICS_KV` to `quality: "ref-aligned"`.
+pub async fn transcribe_download_with_reference(
+    http: &reqwest::Client,
+    path: PathBuf,
+    track: Option<(&str, &str, &str)>,
+    reference_lyrics: Option<&[String]>,
+    duration_ms: i32,
+) -> Option<Value> {
     if !AUDIO_TRANSCRIPTION.load(Ordering::Relaxed) { return None; }
     let (route, limit) = if track.is_some() { ("lyrics", 15_500_000) } else { ("podcast", 6 * 1024 * 1024) };
     let ext = path.extension()?.to_str()?.to_ascii_lowercase();
@@ -51,6 +64,15 @@ pub async fn transcribe_download(http: &reqwest::Client, path: PathBuf, track: O
         for (name, value) in [("key",key),("title",title),("artist",artist)] {
             body.extend(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n").bytes());
         }
+        if duration_ms > 0 {
+            body.extend(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"durationMs\"\r\n\r\n{duration_ms}\r\n").bytes());
+        }
+        if let Some(refs) = reference_lyrics
+            && refs.len() >= 3
+            && let Ok(ref_json) = serde_json::to_string(&refs[..refs.len().min(220)])
+        {
+            body.extend(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"referenceLyrics\"\r\n\r\n{ref_json}\r\n").bytes());
+        }
     }
     body.extend(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"sample.{ext}\"\r\nContent-Type: {mime}\r\n\r\n").bytes());
     body.extend(audio);
@@ -58,7 +80,27 @@ pub async fn transcribe_download(http: &reqwest::Client, path: PathBuf, track: O
     if !AUDIO_TRANSCRIPTION.load(Ordering::Relaxed) { return None; }
     http.post(format!("{SPOTUBE_LYRICS_WORKER}/{route}/transcribe"))
         .header("Content-Type", format!("multipart/form-data; boundary={boundary}"))
-        .timeout(Duration::from_secs(40)).body(body).send().await.ok()?.error_for_status().ok()?.json().await.ok()
+        .timeout(Duration::from_secs(45)).body(body).send().await.ok()?.error_for_status().ok()?.json().await.ok()
+}
+
+/// Extracts clean non-empty human lyric lines from the best available plain source
+/// to guide Worker forced-alignment without section labels like `[Chorus]`.
+fn extract_reference_lines(sources: &[Lyrics]) -> Option<Vec<String>> {
+    let best_plain = sources.iter().find(|l| {
+        matches!(
+            l.provider,
+            Provider::YoutubePlain | Provider::LrclibPlain | Provider::UnisonPlain | Provider::SpotifyPlain
+        )
+    })?;
+    let lines: Vec<String> = best_plain
+        .lines
+        .iter()
+        .map(|l| l.text.trim())
+        .filter(|t| !t.is_empty() && t.len() <= 260 && !(t.starts_with('[') && t.ends_with(']')))
+        .take(220)
+        .map(ToOwned::to_owned)
+        .collect();
+    (lines.len() >= 3).then_some(lines)
 }
 
 static NETEASE_ENABLED: AtomicBool = AtomicBool::new(false);
@@ -549,6 +591,13 @@ impl Client {
             return None;
         }
         let set: LyricsSet = serde_json::from_slice(&std::fs::read(&p).ok()?).ok()?;
+        // Invalidate stale cached lyrics corrupted with U+FFFD replacement chars from older chunked UTF-8 decoding.
+        let has_corrupted_utf8 = set.sources.iter().any(|s| {
+            s.lines.iter().any(|l| l.text.contains('\u{FFFD}'))
+        });
+        if has_corrupted_utf8 {
+            return None;
+        }
         (!set.sources.is_empty()).then_some(set)
     }
 
@@ -817,12 +866,38 @@ impl Client {
         if sources.iter().all(|l| l.sync == Sync::None) && AUDIO_TRANSCRIPTION.load(Ordering::Relaxed)
             && let Some(path) = crate::downloads::path(q.video_id)
         {
+            let dur_ms = (q.duration.unwrap_or(0) as i32).saturating_mul(1000);
+            let ref_lines = extract_reference_lines(&sources);
+            // Push instant plain lyrics to the UI first so the listener never waits 8-15s staring at a spinner.
+            if !sources.is_empty() {
+                let mut preview = sources.clone();
+                sort_sources(&mut preview);
+                if dur_ms > 0 {
+                    for l in &mut preview {
+                        let plain = l.lines.iter().map(|line| line.text.as_str()).collect::<Vec<_>>().join("\n");
+                        let timed = synthesize_plain_lines(&plain, dur_ms);
+                        if !timed.is_empty() {
+                            l.lines = timed;
+                            l.sync = Sync::Line;
+                        }
+                    }
+                }
+                on_update(LyricsSet { sources: preview });
+            }
             let key = if q.video_id.len() == 11 { format!("yt:{}", q.video_id) } else { q.video_id.to_owned() };
-            if let Some(root) = transcribe_download(&self.http, path, Some((&key, q.song, q.artist))).await
-                && let Some(lines) = parse_worker_lines(&root, (q.duration.unwrap_or(0) as i32).saturating_mul(1000))
+            if let Some(root) = transcribe_download_with_reference(
+                &self.http,
+                path,
+                Some((&key, q.song, q.artist)),
+                ref_lines.as_deref(),
+                dur_ms,
+            ).await
+                && let Some(lines) = parse_worker_lines(&root, dur_ms)
                 && let Some(l) = Lyrics::new(Provider::CloudLyrics, lines, None, vec![])
             {
                 sources.push(l);
+                sort_sources(&mut sources);
+                on_update(LyricsSet { sources: sources.clone() });
             }
         }
         if sources.is_empty() {
@@ -883,17 +958,18 @@ impl Client {
                 continue;
             }
             resp = resp.error_for_status()?;
-            let mut raw = String::new();
+            let mut raw_bytes: Vec<u8> = Vec::new();
             let mut dur_ms = q.duration.unwrap_or(0) as i32 * 1000;
             let (mut title, mut artist) = (q.song.to_owned(), q.artist.to_owned());
             let mut any_hit = false;
             while let Some(chunk) = resp.chunk().await? {
-                raw.push_str(&String::from_utf8_lossy(&chunk));
-                let normalized = raw.replace("\r\n\r\n", "\n\n");
-                if let Some(last_sep) = normalized.rfind("\n\n") {
-                    let complete = normalized[..last_sep].to_owned();
-                    let rest = normalized[last_sep + 2..].to_owned();
-                    raw = rest;
+                // Accumulate raw bytes before decoding UTF-8 so multi-byte characters (e.g. Vietnamese `ế` = 3 bytes)
+                // split across network chunks are never turned into `` (U+FFFD).
+                raw_bytes.extend_from_slice(&chunk);
+                if let Some((sep_pos, sep_len)) = find_last_sse_sep(&raw_bytes) {
+                    let complete_bytes: Vec<u8> = raw_bytes.drain(..sep_pos + sep_len).collect();
+                    let complete = String::from_utf8_lossy(&complete_bytes[..sep_pos])
+                        .replace("\r\n\r\n", "\n\n");
                     let mut parsed = Vec::new();
                     for block in complete.split("\n\n") {
                         parse_sse_block(block, q, &mut dur_ms, &mut title, &mut artist, &mut parsed);
@@ -904,14 +980,17 @@ impl Client {
                     }
                 }
             }
-            if !raw.trim().is_empty() {
-                let mut parsed = Vec::new();
-                for block in raw.split("\n\n").flat_map(|b| b.split("\r\n\r\n")) {
-                    parse_sse_block(block, q, &mut dur_ms, &mut title, &mut artist, &mut parsed);
-                }
-                if !parsed.is_empty() {
-                    any_hit = true;
-                    on_batch(parsed);
+            if !raw_bytes.is_empty() {
+                let tail = String::from_utf8_lossy(&raw_bytes);
+                if !tail.trim().is_empty() {
+                    let mut parsed = Vec::new();
+                    for block in tail.split("\n\n").flat_map(|b| b.split("\r\n\r\n")) {
+                        parse_sse_block(block, q, &mut dur_ms, &mut title, &mut artist, &mut parsed);
+                    }
+                    if !parsed.is_empty() {
+                        any_hit = true;
+                        on_batch(parsed);
+                    }
                 }
             }
             return Ok(any_hit);
@@ -1137,6 +1216,25 @@ pub fn from_stream(body: &str, q: &Query) -> Vec<Lyrics> {
         parse_sse_block(block, q, &mut dur_ms, &mut title, &mut artist, &mut out);
     }
     out
+}
+
+/// Finds the byte offset and length of the last SSE event boundary (`\r\n\r\n` or `\n\n`).
+/// Because `\r` and `\n` are ASCII bytes (`< 0x80`), splitting at this offset never cuts a multi-byte UTF-8 character.
+fn find_last_sse_sep(buf: &[u8]) -> Option<(usize, usize)> {
+    if buf.len() < 2 {
+        return None;
+    }
+    let mut i = buf.len();
+    while i >= 2 {
+        if i >= 4 && &buf[i - 4..i] == b"\r\n\r\n" {
+            return Some((i - 4, 4));
+        }
+        if &buf[i - 2..i] == b"\n\n" {
+            return Some((i - 2, 2));
+        }
+        i -= 1;
+    }
+    None
 }
 
 fn parse_sse_block(
