@@ -1772,11 +1772,24 @@ pub fn score_youtube_full_version_fallback(
     }
 
     let distinctive = words.len() >= 3 || t_target.len() >= 12;
-    if !distinctive {
-        return 0.0;
-    }
-    if t_cand_full == t_target || padded_cand.contains(&format!(" {t_target} ")) {
+    if distinctive && (t_cand_full == t_target || padded_cand.contains(&format!(" {t_target} "))) {
         return if artist_matches { 0.46 } else { 0.42 };
+    }
+
+    // Core-title rescue for specific remixes/editions absent on YTM (e.g. "Lái Máy Bay - DJ AM x Phạm Tài Remix"
+    // falling back to another "Lái Máy Bay Remix" single track within 45s..7m, never a nonstop mix).
+    let cleaned_target = strip_featuring(&clean_title(&target.title));
+    let core_base = cleaned_target.split_once(" - ").map_or(cleaned_target.as_str(), |(c, _)| c);
+    let t_core = norm(core_base.split_once(" (").map_or(core_base, |(c, _)| c));
+    let core_distinctive = t_core.split_whitespace().count() >= 3 || t_core.len() >= 10;
+    if core_distinctive && (t_cand_full == t_core || padded_cand.contains(&format!(" {t_core} "))) {
+        let target_dur = target.duration_ms.unwrap_or(0) / 1000;
+        let diff_penalty = if target_dur > 0 && cand_dur > 0 {
+            (target_dur.abs_diff(cand_dur) as f64 * 0.0005).min(0.08)
+        } else {
+            0.02
+        };
+        return (if artist_matches { 0.40 } else { 0.36 } - diff_penalty).max(0.30);
     }
     0.0
 }

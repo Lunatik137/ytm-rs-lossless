@@ -1330,10 +1330,26 @@ enum LosslessMatching {
 
         // Distinctive full title contained cleanly in candidate title
         let distinctive = words.count >= 3 || tTarget.count >= 12
-        guard distinctive else { return 0.0 }
         let exactOrContained = (tCandFull == tTarget) || paddedCand.contains(" \(tTarget) ")
-        guard exactOrContained else { return 0.0 }
-        return artistMatches ? 0.46 : 0.42
+        if distinctive && exactOrContained {
+            return artistMatches ? 0.46 : 0.42
+        }
+
+        // Core-title rescue for specific remixes/editions absent on YTM (e.g. "Lái Máy Bay - DJ AM x Phạm Tài Remix"
+        // falling back to another "Lái Máy Bay Remix" single track within 45s..7m, never a nonstop mix).
+        let cleanedTarget = stripFeaturing(cleanTitle(target.title))
+        var coreBase = cleanedTarget
+        if let dash = coreBase.range(of: " - ") { coreBase = String(coreBase[..<dash.lowerBound]) }
+        if let paren = coreBase.range(of: " (") { coreBase = String(coreBase[..<paren.lowerBound]) }
+        let tCore = norm(coreBase)
+        let coreWords = tCore.split(separator: " ")
+        let coreDistinctive = coreWords.count >= 3 || tCore.count >= 10
+        if coreDistinctive && (tCandFull == tCore || paddedCand.contains(" \(tCore) ")) {
+            let targetDur = target.effectiveDurationSec
+            let diffPenalty = (targetDur > 0 && normCandDur > 0) ? min(0.08, Double(abs(targetDur - normCandDur)) * 0.0005) : 0.02
+            return max(0.30, (artistMatches ? 0.40 : 0.36) - diffPenalty)
+        }
+        return 0.0
     }
 
     static func recordingTitle(_ raw: String, primaryArtist: String) -> String {
