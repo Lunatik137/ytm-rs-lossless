@@ -3567,6 +3567,7 @@ impl Backend {
         };
 
         let mut best_fallback: Option<(f64, Track)> = None;
+        let mut best_full_version: Option<(f64, Track)> = None;
         for query in &queries {
             let (songs_res, videos_res) = tokio::join!(
                 ytm::search_songs(&self.api, query, false),
@@ -3613,7 +3614,16 @@ impl Backend {
                     u64::from(cand.duration.unwrap_or(0)),
                 );
                 if s > 0.0 && best_fallback.as_ref().is_none_or(|(best, _)| s > *best) {
-                    best_fallback = Some((s, cand));
+                    best_fallback = Some((s, cand.clone()));
+                }
+                let s3 = crate::ext::native_lossless::score_youtube_full_version_fallback(
+                    &target,
+                    &cand.title,
+                    &cand.artist_line(),
+                    u64::from(cand.duration.unwrap_or(0)),
+                );
+                if s3 > 0.0 && best_full_version.as_ref().is_none_or(|(best, _)| s3 > *best) {
+                    best_full_version = Some((s3, cand));
                 }
             }
             if best_fallback.as_ref().is_some_and(|(s, _)| *s >= 0.65) {
@@ -3622,6 +3632,10 @@ impl Backend {
         }
         if let Some((score, matched)) = best_fallback {
             log::info!("spotify fallback (yt {score:.2}): \"{}\" -> yt:{}", track.title, matched.id);
+            return Ok(matched.id);
+        }
+        if let Some((score, matched)) = best_full_version {
+            log::info!("spotify fallback (yt full-version {score:.2}): \"{}\" -> yt:{}", track.title, matched.id);
             return Ok(matched.id);
         }
         anyhow::bail!("no matching YouTube Music recording for {} {}", track.artist_line(), track.title)

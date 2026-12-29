@@ -42,4 +42,3 @@ discord-view-artist = 아티스트 보기
 discord-view-album = 앨범 보기
 status-kept-downloaded = 다운로드 유지: 이 재생목록에 추가되는 곡도 다운로드됩니다
 status-not-kept-downloaded = 더 이상 다운로드를 유지하지 않습니다. 이미 받은 곡은 남습니다
-status-resumed-at = 멈춘 곳, { $time }부터 이어서

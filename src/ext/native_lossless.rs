@@ -1719,6 +1719,68 @@ pub fn score_youtube_fallback(
     0.0
 }
 
+/// Tier-3 rescue ONLY when Tier 1 & Tier 2 find nothing: handles shortened/edited Spotify cuts
+/// whose full original release on YouTube Music is longer (e.g. 2:25 cut vs 4:05 full song)
+/// or titled with an official acronym (e.g. "OBGTLH" for "Ông Bà Già Tao Lo Hết").
+pub fn score_youtube_full_version_fallback(
+    target: &ExtTrackInput,
+    cand_title: &str,
+    cand_artist: &str,
+    cand_dur_sec: u64,
+) -> f64 {
+    if has_youtube_version_conflict(&target.title, cand_title) {
+        return 0.0;
+    }
+    let cand_dur = normalize_duration_sec(cand_dur_sec);
+    if cand_dur > 0 && !(45..=420).contains(&cand_dur) {
+        return 0.0;
+    }
+    let mut target_artists: Vec<String> = Vec::new();
+    for a in &target.artists {
+        for sp in split_all_artists(a) {
+            if !target_artists.contains(&sp) {
+                target_artists.push(sp);
+            }
+        }
+    }
+    for sp in split_all_artists(&target.artist) {
+        if !target_artists.contains(&sp) {
+            target_artists.push(sp);
+        }
+    }
+    let t_target = norm(&strip_featuring(&clean_title(&target.title)));
+    if t_target.is_empty() {
+        return 0.0;
+    }
+    let t_cand_full = norm(&strip_featuring(&clean_title(cand_title)));
+    let padded_cand = format!(" {t_cand_full} ");
+    let cand_credits = split_all_artists(cand_artist);
+    let artist_matches = target_artists.iter().any(|ta| {
+        let compact: String = ta.chars().filter(|c| !c.is_whitespace()).collect();
+        cand_credits.iter().any(|cc| {
+            cc == ta || (compact.len() >= 4 && cc.chars().filter(|c| !c.is_whitespace()).collect::<String>() == compact)
+        }) || padded_cand.contains(&format!(" {ta} "))
+    });
+
+    let words: Vec<&str> = t_target.split_whitespace().collect();
+    if words.len() >= 4 && artist_matches {
+        let initials: String = words.iter().filter_map(|w| w.chars().next()).collect();
+        let cand_compact: String = t_cand_full.chars().filter(|c| !c.is_whitespace()).collect();
+        if initials.len() >= 4 && cand_compact == initials {
+            return 0.48;
+        }
+    }
+
+    let distinctive = words.len() >= 3 || t_target.len() >= 12;
+    if !distinctive {
+        return 0.0;
+    }
+    if t_cand_full == t_target || padded_cand.contains(&format!(" {t_target} ")) {
+        return if artist_matches { 0.46 } else { 0.42 };
+    }
+    0.0
+}
+
 fn recording_code(value: &str) -> Option<String> {
     let compact: String = value.chars().filter(|c| !c.is_whitespace() && *c != '-').collect();
     let bytes = compact.as_bytes();

@@ -42,4 +42,3 @@ discord-view-artist = Xem nghệ sĩ
 discord-view-album = Xem album
 status-kept-downloaded = Giữ đã tải: bài thêm vào danh sách phát này cũng được tải
 status-not-kept-downloaded = Không còn giữ đã tải. Bài đã tải vẫn còn
-status-resumed-at = Tiếp từ chỗ bạn dừng, tại { $time }

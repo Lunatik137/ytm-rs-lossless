@@ -54,4 +54,3 @@ discord-view-artist = Naar artiest
 discord-view-album = Naar album
 status-kept-downloaded = Gedownload houden: nummers die aan deze afspeellijst worden toegevoegd, worden ook gedownload
 status-not-kept-downloaded = Wordt niet meer gedownload gehouden. Nummers die al gedownload zijn, blijven
-status-resumed-at = Verder waar je was gebleven, bij { $time }

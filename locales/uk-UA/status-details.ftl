@@ -62,4 +62,3 @@ discord-view-artist = До виконавця
 discord-view-album = До альбому
 status-kept-downloaded = Залишати завантаженим: треки, додані до цього списку, теж завантажуються
 status-not-kept-downloaded = Більше не залишається завантаженим. Уже завантажені треки лишаються
-status-resumed-at = Продовжуємо з місця, де ви зупинились, з { $time }

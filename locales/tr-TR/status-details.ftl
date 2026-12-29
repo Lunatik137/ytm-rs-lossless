@@ -48,4 +48,3 @@ discord-view-artist = Sanatçıyı görüntüle
 discord-view-album = Albümü görüntüle
 status-kept-downloaded = İndirilmiş tut: bu çalma listesine eklenen şarkılar da indirilir
 status-not-kept-downloaded = Artık indirilmiş tutulmuyor. İndirilmiş şarkılar durur
-status-resumed-at = Kaldığınız yerden, { $time } konumundan

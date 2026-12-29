@@ -70,4 +70,3 @@ discord-view-artist = عرض الفنّان
 discord-view-album = عرض الألبوم
 status-kept-downloaded = يبقى منزَّلاً: الأغاني التي تُضاف إلى قائمة التشغيل هذه تُنزَّل أيضاً
 status-not-kept-downloaded = لم يعد يبقى منزَّلاً. الأغاني المنزَّلة من قبل تبقى
-status-resumed-at = المتابعة من حيث توقفت، عند { $time }

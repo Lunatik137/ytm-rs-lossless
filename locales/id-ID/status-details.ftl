@@ -48,4 +48,3 @@ discord-view-artist = Lihat artis
 discord-view-album = Lihat album
 status-kept-downloaded = Tetap terunduh: lagu yang ditambahkan ke playlist ini juga akan diunduh
 status-not-kept-downloaded = Tidak lagi tetap terunduh. Lagu yang telah diunduh akan tetap tersimpan
-status-resumed-at = Melanjutkan dari sebelumnya, pada { $time }

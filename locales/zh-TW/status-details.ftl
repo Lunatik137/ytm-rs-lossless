@@ -42,4 +42,3 @@ discord-view-artist = 看藝術家
 discord-view-album = 查看相簿
 status-kept-downloaded = 保持已下載：加入此播放清單的歌曲也會下載
 status-not-kept-downloaded = 不再保持已下載。已經下載的歌曲還在
-status-resumed-at = 從上次停下的地方繼續，在 { $time }

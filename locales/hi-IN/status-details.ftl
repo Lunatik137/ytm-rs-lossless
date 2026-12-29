@@ -51,4 +51,3 @@ discord-view-artist = कलाकार देखें
 discord-view-album = एल्बम देखें
 status-kept-downloaded = डाउनलोड रखा: इस प्लेलिस्ट में जोड़े गाने भी डाउनलोड होते हैं
 status-not-kept-downloaded = अब डाउनलोड नहीं रखा जाता। जो गाने डाउनलोड हो चुके हैं, वे रहते हैं
-status-resumed-at = जहाँ छोड़ा था, वहीं से, { $time } पर

@@ -54,4 +54,3 @@ discord-view-artist = Vai all’artista
 discord-view-album = Vai all’album
 status-kept-downloaded = Tenuta scaricata: i brani aggiunti a questa playlist vengono scaricati anche loro
 status-not-kept-downloaded = Non è più tenuta scaricata. I brani già scaricati restano
-status-resumed-at = Riprendi da dove avevi lasciato, a { $time }

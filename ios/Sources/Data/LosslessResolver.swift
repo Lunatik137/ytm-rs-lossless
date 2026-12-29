@@ -312,6 +312,7 @@ final class LosslessResolver {
 
         let expectedMs = Int64(track.effectiveDurationSec) * 1000
         var bestFallbackOverall: (cand: TrackItem, score: Double)? = nil
+        var bestFullVersionOverall: (cand: TrackItem, score: Double)? = nil
         for query in searchQueries.prefix(4) {
             guard let res = try? await ytm.search(query) else { continue }
             let pool = res.tracks + res.videos
@@ -354,9 +355,25 @@ final class LosslessResolver {
             if let best = bestFallbackOverall, best.score >= 0.65 {
                 return best.cand.id
             }
+            // Tier 3: full-version / acronym rescue when Spotify has a shortened/edited cut
+            // (e.g. 2:25 cut on Spotify vs 4:05 full official release or acronym title on YTM).
+            for cand in pool {
+                let s = LosslessMatching.scoreYouTubeFullVersionFallback(
+                    target: track,
+                    candTitle: cand.title,
+                    candArtist: cand.artist,
+                    candDurSec: cand.effectiveDurationSec
+                )
+                if s > 0, bestFullVersionOverall == nil || s > bestFullVersionOverall!.score {
+                    bestFullVersionOverall = (cand, s)
+                }
+            }
         }
         if let bestFallbackOverall {
             return bestFallbackOverall.cand.id
+        }
+        if let bestFullVersionOverall {
+            return bestFullVersionOverall.cand.id
         }
         throw NSError(domain: "LosslessResolver", code: -5, userInfo: [NSLocalizedDescriptionKey: "Không tìm thấy bản ghi khớp trên YouTube Music: '\(track.title)'"])
     }
@@ -1264,6 +1281,59 @@ enum LosslessMatching {
             return max(0.45, base - penalty)
         }
         return 0.0
+    }
+
+    /// Tier-3 rescue ONLY when Tier 1 & Tier 2 find nothing: handles shortened/edited Spotify cuts
+    /// whose full original release on YouTube Music is longer (e.g. 2:25 cut vs 4:05 full song)
+    /// or titled with an official acronym (e.g. "OBGTLH" for "Ông Bà Già Tao Lo Hết").
+    static func scoreYouTubeFullVersionFallback(
+        target: TrackItem,
+        candTitle: String,
+        candArtist: String,
+        candDurSec: Int
+    ) -> Double {
+        guard !hasVersionConflict(target.title, candTitle) else { return 0.0 }
+        let normCandDur = normalizeDurationSec(candDurSec)
+        // Must be a normal single-track duration (45s..7m), never a 10-min/1-hour mix.
+        if normCandDur > 0 && (normCandDur < 45 || normCandDur > 420) { return 0.0 }
+
+        var targetArtists = splitArtists(target.artist).map { norm(stripTopicSuffix($0)) }.filter { !$0.isEmpty }
+        let featArtist = norm(extractFeaturedArtist(target.title))
+        if !featArtist.isEmpty && !targetArtists.contains(featArtist) {
+            targetArtists.append(featArtist)
+        }
+        let primaryArtist = targetArtists.first ?? ""
+        let tTarget = recordingTitle(target.title, primaryArtist: primaryArtist)
+        guard !tTarget.isEmpty else { return 0.0 }
+
+        let cleanedCand = stripFeaturing(cleanTitle(candTitle))
+        let tCandFull = norm(cleanedCand)
+        let paddedCand = " \(tCandFull) "
+        let credits = splitArtists(candArtist).map { norm(stripTopicSuffix($0)) }
+        let artistMatches = targetArtists.contains { ta in
+            let compact = ta.replacingOccurrences(of: " ", with: "")
+            if credits.contains(where: { $0 == ta || (compact.count >= 4 && $0.replacingOccurrences(of: " ", with: "") == compact) }) {
+                return true
+            }
+            return paddedCand.contains(" \(ta) ")
+        }
+
+        // Acronym match + artist match (e.g. "OBGTLH" for "ong ba gia tao lo het" by Donald Gold)
+        let words = tTarget.split(separator: " ")
+        if words.count >= 4 && artistMatches {
+            let initials = words.compactMap { $0.first }.map(String.init).joined()
+            let candCompact = tCandFull.replacingOccurrences(of: " ", with: "")
+            if initials.count >= 4 && candCompact == initials {
+                return 0.48
+            }
+        }
+
+        // Distinctive full title contained cleanly in candidate title
+        let distinctive = words.count >= 3 || tTarget.count >= 12
+        guard distinctive else { return 0.0 }
+        let exactOrContained = (tCandFull == tTarget) || paddedCand.contains(" \(tTarget) ")
+        guard exactOrContained else { return 0.0 }
+        return artistMatches ? 0.46 : 0.42
     }
 
     static func recordingTitle(_ raw: String, primaryArtist: String) -> String {
