@@ -17,7 +17,8 @@ use crate::transfer::spotify as base;
 
 const VAULT_KEY: &str = "spotify sp_dc";
 const TOKEN_TTL: Duration = Duration::from_secs(35 * 60);
-pub(crate) const EXTRA_OPS: [&str; 10] = [
+pub(crate) const EXTRA_OPS: [&str; 11] = [
+    "getEpisodeOrChapter",
     "home",
     "searchDesktop",
     "getAlbum",
@@ -234,7 +235,27 @@ struct CachedSpotifyHome {
     home: SpotifyHome,
 }
 
+type SearchPage = (SpotifySearchResults, Vec<Card>);
+type SearchSlot = Arc<tokio::sync::Mutex<Option<(Instant, SearchPage)>>>;
+
+#[derive(Default)]
+struct SearchCache(std::collections::VecDeque<(String, SearchSlot)>);
+
+impl SearchCache {
+    // Reserve one slot per query so a submit can join an outstanding suggestion.
+    fn slot(&mut self, query: &str) -> SearchSlot {
+        let entry = self.0.iter().position(|(key, _)| key == query)
+            .and_then(|index| self.0.remove(index))
+            .unwrap_or_else(|| (query.to_owned(), SearchSlot::default()));
+        let slot = entry.1.clone();
+        self.0.push_front(entry);
+        self.0.truncate(24);
+        slot
+    }
+}
+
 pub struct SpotifyService {
+    searches: Mutex<SearchCache>,
     data_dir: PathBuf,
     session: tokio::sync::Mutex<Option<CachedSession>>,
     liked_ids: RwLock<HashSet<String>>,
@@ -245,6 +266,7 @@ pub struct SpotifyService {
 impl SpotifyService {
     pub fn new(data_dir: PathBuf) -> Arc<Self> {
         let svc = Arc::new(Self {
+            searches: Mutex::default(),
             data_dir,
             session: tokio::sync::Mutex::new(None),
             liked_ids: RwLock::new(HashSet::new()),
@@ -275,6 +297,7 @@ impl SpotifyService {
     }
 
     pub fn invalidate_session(&self) {
+        *self.searches.lock().unwrap() = SearchCache::default();
         if let Ok(mut g) = self.session.try_lock() {
             *g = None;
         }
@@ -524,7 +547,7 @@ impl SpotifyService {
         Ok(resp)
     }
 
-    async fn web_get(&self, url: &str) -> Result<Value> {
+    pub(crate) async fn web_get(&self, url: &str) -> Result<Value> {
         let (client, _) = self.connect(false).await?;
         match self.web_get_raw(&client, url).await {
             Ok(v) => Ok(v),
@@ -544,6 +567,8 @@ impl SpotifyService {
             .bearer_auth(&client.access_token)
             .header("Client-Token", &client.client_token)
             .header("Spotify-App-Version", &client.client_version)
+            .header("Accept", "application/json")
+            .header("app-platform", "WebPlayer")
             .timeout(Duration::from_secs(12))
             .send()
             .await?;
@@ -593,7 +618,17 @@ impl SpotifyService {
                 None
             }
         };
-        let (home_pf, (_uid, display_name, avatar_url)) = tokio::join!(home_fut, self.resolve_profile(&client, signed_in));
+        let recent = async {
+            if !signed_in { return Vec::new(); }
+            let Ok(Ok(page)) = tokio::time::timeout(Duration::from_secs(5),
+                self.web_get("https://api.spotify.com/v1/me/player/recently-played?limit=36")).await else { return Vec::new() };
+            let mut seen = std::collections::HashSet::new();
+            page["items"].as_array().into_iter().flatten()
+                .filter_map(|row| parse_web_track(&row["track"]))
+                .filter(|track| seen.insert(track.id.clone())).collect()
+        };
+        let (home_pf, (_uid, display_name, avatar_url), history) = tokio::join!(home_fut, self.resolve_profile(&client, signed_in), recent);
+        out.recently_played = history;
         out.display_name = display_name;
         out.avatar_url = avatar_url;
 
@@ -644,8 +679,6 @@ impl SpotifyService {
                 if let Ok(col2) = r2 {
                     if out.recommended_tracks.is_empty() {
                         out.recommended_tracks = col2.tracks.into_iter().take(12).collect();
-                    } else {
-                        out.recently_played = col2.tracks.into_iter().take(8).collect();
                     }
                 }
             } else if let Ok(col1) = f1.await {
@@ -849,14 +882,22 @@ impl SpotifyService {
 
     pub async fn search(&self, query: &str) -> Result<SpotifySearchResults> {
         let q = query.trim();
-        let mut out = SpotifySearchResults {
-            query: q.to_owned(),
-            ..Default::default()
-        };
-        if q.is_empty() {
-            return Ok(out);
-        }
+        if q.is_empty() { return Ok(SpotifySearchResults::default()); }
+        let (out, _) = self.search_page(q).await?;
+        self.refresh_contains(&out.tracks).await;
+        Ok(out)
+    }
 
+    async fn search_page(&self, q: &str) -> Result<SearchPage> {
+        let slot = self.searches.lock().unwrap().slot(q);
+        let mut page = slot.lock().await;
+        if let Some((at, result)) = page.as_ref()
+            && at.elapsed() < Duration::from_secs(300)
+        {
+            return Ok(result.clone());
+        }
+        let mut out = SpotifySearchResults { query: q.to_owned(), ..Default::default() };
+        let mut hits = Vec::new();
         let (client, hashes) = self.connect(false).await?;
 
         // Primary: Pathfinder v2 `searchDesktop` (returns tracks, albums, artists, playlists without 429).
@@ -874,6 +915,7 @@ impl SpotifyService {
             });
             if let Ok(v) = client.query_v2("searchDesktop", h, vars).await {
                 out = parse_pathfinder_search(q, &v);
+                hits = parse_pathfinder_top_hits(&v);
             }
         }
 
@@ -918,8 +960,11 @@ impl SpotifyService {
             }
         }
         self.remember_tracks(&out.tracks);
-        self.refresh_contains(&out.tracks).await;
-        Ok(out)
+        if !out.top.is_empty() || !out.shows.is_empty() || !out.episodes.is_empty() ||
+            !out.playlists.is_empty() || !out.artists.is_empty() || !out.albums.is_empty() || !hits.is_empty() {
+            *page = Some((Instant::now(), (out.clone(), hits.clone())));
+        }
+        Ok((out, hits))
     }
 
     /// Official Spotify lyrics (`color-lyrics/v2/track/<id>`).
@@ -1014,70 +1059,7 @@ impl SpotifyService {
             return Ok((Vec::new(), Vec::new()));
         }
 
-        let (client, hashes) = self.connect(false).await?;
-        let mut res = SpotifySearchResults {
-            query: q.to_owned(),
-            ..Default::default()
-        };
-        let mut top_hits: Vec<Card> = Vec::new();
-
-        // Primary: Pathfinder v2 `searchDesktop` with small limit for fast autocomplete.
-        if let Some(h) = hashes.get("searchDesktop") {
-            let vars = json!({
-                "searchTerm": q,
-                "offset": 0,
-                "limit": 5,
-                "numberOfTopResults": 4,
-                "includeAudiobooks": false,
-                "includeArtistHasConcertsField": false,
-                "includePreReleases": true,
-                "includeLocalConcertsField": false,
-                "includeAuthors": false
-            });
-            if let Ok(v) = client.query_v2("searchDesktop", h, vars).await {
-                res = parse_pathfinder_search(q, &v);
-                top_hits = parse_pathfinder_top_hits(&v);
-            }
-        }
-
-        // REST fallback only if Pathfinder returned nothing.
-        if top_hits.is_empty()
-            && res.tracks.is_empty()
-            && res.albums.is_empty()
-            && res.artists.is_empty()
-            && res.playlists.is_empty()
-        {
-            let encoded: String = url::form_urlencoded::byte_serialize(q.as_bytes()).collect();
-            let url = format!("https://api.spotify.com/v1/search?q={encoded}&type=track,artist,album,playlist&limit=5");
-            if let Ok(v) = self.web_get_raw(&client, &url).await {
-                res.tracks = v["tracks"]["items"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(parse_web_track)
-                    .collect();
-                res.artists = v["artists"]["items"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(parse_web_artist_card)
-                    .collect();
-                res.albums = v["albums"]["items"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(parse_web_album_card)
-                    .collect();
-                res.playlists = v["playlists"]["items"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(parse_web_playlist_card)
-                    .collect();
-            }
-        }
-
-        self.remember_tracks(&res.tracks);
+        let (res, top_hits) = self.search_page(q).await?;
         Ok(build_spotify_suggestions(q, &res, top_hits))
     }
 
@@ -3357,6 +3339,15 @@ mod tests {
         assert_eq!(page.top.len(), 2);
         assert!(matches!(&page.shows[0], SearchHit::Spoken { url, .. } if url == "https://open.spotify.com/show/abc123"));
         assert!(matches!(&page.episodes[0], SearchHit::Spoken { url, .. } if url == "https://open.spotify.com/episode/def456"));
+    }
+
+    #[test]
+    fn spotify_search_cache_shares_queries_and_evicts_old_entries() {
+        let mut cache = super::SearchCache::default();
+        let first = cache.slot("tìm em");
+        assert!(std::sync::Arc::ptr_eq(&first, &cache.slot("tìm em")));
+        for i in 0..24 { cache.slot(&i.to_string()); }
+        assert!(!std::sync::Arc::ptr_eq(&first, &cache.slot("tìm em")));
     }
 
     #[test]

@@ -157,6 +157,9 @@ class MixCaptureService : Service() {
     }
 
     private fun record(projection: MediaProjection, captureSeconds: Int) {
+        if (Build.VERSION.SDK_INT < 29 ||
+            checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED
+        ) return
         val sampleRate = 48000
         val layout = AudioFormat.CHANNEL_IN_STEREO
         val encoding = AudioFormat.ENCODING_PCM_16BIT

@@ -90,7 +90,7 @@ class MainActivity : ComponentActivity() {
             handleMediaTap(intent)
             handleSpotubePlaylistIntent(intent)
         }
-        enableEdgeToEdge()
+        enableEdgeToEdge(statusBarStyle = androidx.activity.SystemBarStyle.dark(android.graphics.Color.TRANSPARENT))
         setContent {
             val state by vm.ui.collectAsState()
             val screenState = rememberSaveableStateHolder()

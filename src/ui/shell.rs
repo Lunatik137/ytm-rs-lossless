@@ -2928,7 +2928,7 @@ pub(super) fn volume_slider(app: &mut App, ui: &mut Ui, slider: Rect, salt: &str
 // ------------------------------------------------------------------ queue drawer
 
 /// The side Up next's width: narrowest, as it starts, and widest.
-pub const QUEUE_W: (f32, f32, f32) = (300.0, 340.0, 720.0);
+pub const QUEUE_W: (f32, f32, f32) = (300.0, 384.0, 720.0);
 /// What the page keeps beside a widened Up next.
 pub const QUEUE_PAGE_MIN: f32 = 480.0;
 
@@ -2966,6 +2966,7 @@ pub fn queue_resize_handle(app: &mut App, ctx: &egui::Context, panel: Rect, room
 }
 
 pub fn queue_drawer(app: &mut App, ui: &mut Ui) {
+    if super::podcast::queue_panel(app, ui, true) { return; }
     let q = &app.look().app;
     // The card is dark in light mode too: what's on it stays white.
     let mut white_on_card = false;
@@ -3001,7 +3002,7 @@ pub fn queue_drawer(app: &mut App, ui: &mut Ui) {
             // The heading last, in what's left: a long translation is cut short, not drawn under the buttons.
             ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                 let label = crate::tr!("ui-up-next");
-                let (label, size) = if q.queue_upper { (label.to_uppercase(), 13.0) } else { (label.to_owned(), 20.0) };
+                let (label, size) = if q.queue_upper { (label.to_uppercase(), 13.0) } else { (label.to_owned(), if ui.available_width() < 170.0 { 15.0 } else { 18.0 }) };
                 let font = theme::bold(size);
                 // Cut at its end, which in Arabic is its left: egui's own truncation keeps the end.
                 let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), ui.fonts_mut(|f| f.row_height(&font))), Sense::hover());
@@ -3018,6 +3019,7 @@ pub fn queue_drawer(app: &mut App, ui: &mut Ui) {
 
 /// Up Next header + playback chips + queue list for the Now Playing side panel, matching the drawer.
 pub fn np_queue_panel(app: &mut App, ui: &mut Ui) {
+    if super::podcast::queue_panel(app, ui, false) { return; }
     let (queue_upper, pad) = {
         let q = &app.look().app;
         (q.queue_upper, q.queue_look.side_pad)
@@ -3033,7 +3035,7 @@ pub fn np_queue_panel(app: &mut App, ui: &mut Ui) {
                     ui.add_space(pad);
                 }
                 let label = crate::tr!("ui-up-next");
-                let (label, size) = if queue_upper { (label.to_uppercase(), 13.0) } else { (label.to_owned(), 20.0) };
+                let (label, size) = if queue_upper { (label.to_uppercase(), 13.0) } else { (label.to_owned(), if ui.available_width() < 170.0 { 15.0 } else { 18.0 }) };
                 let font = theme::bold(size);
                 let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), ui.fonts_mut(|f| f.row_height(&font))), Sense::hover());
                 resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &label));

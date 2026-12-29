@@ -65,11 +65,15 @@ class SpotifyEngine(
     )
 
     private var cachedSession: Session? = null
-    private val searchCache = java.util.Collections.synchronizedMap(
-        object : LinkedHashMap<Pair<Long, String>, SearchPage>(24, 0.75f, true) {
-            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Pair<Long, String>, SearchPage>?) = size > 24
-        }
-    )
+    // Suggestions and explicit searches for the same text share one request.
+    private class SearchSlot {
+        val mutex = Mutex()
+        var page: SearchPage? = null
+        var savedAt = 0L
+    }
+    private val searchCache = object : LinkedHashMap<Pair<Long, String>, SearchSlot>(24, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Pair<Long, String>, SearchSlot>?) = size > 24
+    }
     private val accountVersion = java.util.concurrent.atomic.AtomicLong()
     private var cachedTotpSecret: Pair<Int, ByteArray>? = null
 
@@ -191,7 +195,7 @@ class SpotifyEngine(
 
     fun invalidateSession() {
         accountVersion.incrementAndGet()
-        searchCache.clear()
+        synchronized(searchCache) { searchCache.clear() }
         cachedSession = null
     }
 
@@ -645,6 +649,15 @@ class SpotifyEngine(
     suspend fun home(): SpotifyHomeResponse = withContext(Dispatchers.IO) {
         val session = ensureSession()
         val tz = runCatching { TimeZone.getDefault().id }.getOrElse { "UTC" }
+        val recent = async {
+            if (!isSignedIn) return@async emptyList<TrackItem>()
+            runCatching {
+                val response = webApiGet("https://api.spotify.com/v1/me/player/recently-played?limit=36")
+                response["items"]?.arrOrNull.orEmpty().mapNotNull {
+                    parseRestTrack(it.objOrNull?.get("track")?.objOrNull)
+                }.distinctBy { it.id }
+            }.getOrDefault(emptyList())
+        }
         val homeJson = runCatching {
             pathfinder(
                 "home",
@@ -755,6 +768,7 @@ class SpotifyEngine(
 
         SpotifyHomeResponse(
             greeting = greeting.ifBlank { fallbackGreeting },
+            recentlyPlayed = recent.await(),
             recommendedTracks = recTracks.distinctBy { it.id }.take(12),
             shelves = shelves
         )
@@ -859,12 +873,20 @@ class SpotifyEngine(
 
     private suspend fun searchResults(q: String): SearchPage {
         val key = accountVersion.get() to q
-        searchCache.get(key)?.let { return it }
-        val result = searchDesktopRaw(q, limit = 15, topResults = 5)
-        val (page, hits) = result
-        if (page.tracks.isNotEmpty() || page.albums.isNotEmpty() || page.artists.isNotEmpty() ||
-            page.playlists.isNotEmpty() || page.shows.isNotEmpty() || page.episodes.isNotEmpty() || hits.isNotEmpty()) searchCache.put(key, result)
-        return result
+        val slot = synchronized(searchCache) { searchCache.getOrPut(key) { SearchSlot() } }
+        return slot.mutex.withLock {
+            slot.page?.let {
+                if (android.os.SystemClock.elapsedRealtime() - slot.savedAt < 300_000) return@withLock it
+            }
+            val result = searchDesktopRaw(q, limit = 15, topResults = 5)
+            val (page, hits) = result
+            if (page.tracks.isNotEmpty() || page.albums.isNotEmpty() || page.artists.isNotEmpty() ||
+                page.playlists.isNotEmpty() || page.shows.isNotEmpty() || page.episodes.isNotEmpty() || hits.isNotEmpty()) {
+                slot.page = result
+                slot.savedAt = android.os.SystemClock.elapsedRealtime()
+            }
+            result
+        }
     }
 
     private suspend fun searchDesktopRaw(q: String, limit: Int, topResults: Int): Pair<SearchResponse, List<CardItem>> {

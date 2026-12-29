@@ -265,7 +265,7 @@ fun SettingsScreen(state: AppUiState, vm: PlayerViewModel) {
                     color = Color.White.copy(alpha = 0.06f),
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clickable { vm.openSettingsSection(cat.id) }
+                        .clip(RoundedCornerShape(14.dp)).clickable { vm.openSettingsSection(cat.id) }
                 ) {
                     Row(
                         modifier = Modifier.padding(14.dp),
@@ -365,7 +365,7 @@ private fun SettingsDetailView(
                                             color = if (selected) accent else Color.White.copy(alpha = 0.09f),
                                             modifier = Modifier
                                                 .weight(1f)
-                                                .clickable { vm.setTransitionMode(mode) }
+                                                .clip(RoundedCornerShape(50)).clickable { vm.setTransitionMode(mode) }
                                         ) {
                                             Box(
                                                 modifier = Modifier.padding(vertical = 8.dp),
@@ -862,7 +862,7 @@ private fun SettingsDetailView(
                             color = Color.White.copy(alpha = 0.06f),
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clickable {
+                                .clip(RoundedCornerShape(14.dp)).clickable {
                                     vm.openSettingsSection(null)
                                     vm.selectTab(MainTab.LIBRARY)
                                 }
@@ -1028,7 +1028,7 @@ private fun ToggleTile(title: String, subtitle: String, checked: Boolean, accent
         color = Color.White.copy(alpha = 0.06f),
         modifier = Modifier
             .fillMaxWidth()
-            .clickable { onChecked(!checked) }
+            .clip(RoundedCornerShape(14.dp)).clickable { onChecked(!checked) }
     ) {
         Row(modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
@@ -1052,7 +1052,7 @@ private fun ChoiceTile(title: String, subtitle: String, selected: Boolean, accen
         color = if (selected) accent.copy(alpha = 0.16f) else Color.White.copy(alpha = 0.06f),
         modifier = Modifier
             .fillMaxWidth()
-            .clickable(onClick = onClick)
+            .clip(RoundedCornerShape(14.dp)).clickable(onClick = onClick)
     ) {
         Row(modifier = Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
             RadioButton(selected = selected, onClick = onClick, colors = RadioButtonDefaults.colors(selectedColor = accent))

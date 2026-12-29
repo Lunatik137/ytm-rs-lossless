@@ -195,10 +195,12 @@ pub fn parse_spotify_transcript_bytes(data: &[u8], duration_ms: i64, mark_estima
             for sec in sections {
                 let text_obj = sec.get("text");
                 let sentence = text_obj.and_then(|t| t.get("sentence")).or_else(|| sec.get("sentence"));
+                let section_start = sec.get("startMs").or_else(|| sec.get("startTimeMs")).or_else(|| sec.get("start_ms"))
+                    .and_then(|v| v.as_i64().or_else(|| v.as_str()?.parse().ok()));
                 let start_ms = sentence
                     .and_then(|s| s.get("startMs").or_else(|| s.get("startTimeMs")).or_else(|| s.get("start_ms")))
-                    .or_else(|| sec.get("startMs").or_else(|| sec.get("startTimeMs")).or_else(|| sec.get("start_ms")))
-                    .and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.parse().ok())));
+                    .and_then(|v| v.as_i64().or_else(|| v.as_str()?.parse().ok()))
+                    .filter(|ms| *ms != 0 || section_start.is_none()).or(section_start);
                 let end_ms = sentence
                     .and_then(|s| s.get("endMs").or_else(|| s.get("endTimeMs")).or_else(|| s.get("end_ms")))
                     .or_else(|| sec.get("endMs").or_else(|| sec.get("endTimeMs")).or_else(|| sec.get("end_ms")))
@@ -873,8 +875,16 @@ pub async fn fetch_best_transcript(
         return cached;
     }
 
-    let (sp, pub_cdn, whip, podscripts) = tokio::join!(
-        fetch_spotify_official_transcript(http, spotify, episode),
+    let official = fetch_spotify_official_transcript(http, spotify, episode);
+    let sp = tokio::time::timeout(Duration::from_secs(8), official).await.ok().flatten();
+    let sp = match sp {
+        Some(bundle) if !needs_recovery(&bundle.cues, episode.duration_ms) => {
+            disk.save(&episode.id, episode.duration_ms, &bundle);
+            return bundle;
+        }
+        other => other,
+    };
+    let (pub_cdn, whip, podscripts) = tokio::join!(
         fetch_publisher_or_cdn(http, episode),
         fetch_whipscribe(http, episode),
         fetch_podscripts(http, episode),
@@ -1012,6 +1022,14 @@ pub fn export_audit_csv(rows: &[AuditRow]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn spotify_section_prefers_outer_time_over_zero() {
+        let data = br#"{"section":[{"startMs":"1000","text":{"sentence":{"startMs":0,"text":"one"}}},{"startMs":4200,"text":{"sentence":{"text":"two"}}}]}"#;
+        let cues = parse_spotify_transcript_bytes(data, 8000, false);
+        assert_eq!(cues.len(), 2);
+        assert_eq!((cues[0].start, cues[0].end, cues[1].end), (1., 4.2, 8.));
+    }
 
     #[test]
     fn parses_spotify_json_vtt_and_srt_transcripts() {

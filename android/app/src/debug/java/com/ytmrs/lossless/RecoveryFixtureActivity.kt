@@ -15,6 +15,7 @@ import kotlinx.coroutines.withTimeout
  * Debug-only offline queue launcher for reproducible AutoMix playback recovery tests.
  * Never included in release builds.
  */
+@androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 class RecoveryFixtureActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)

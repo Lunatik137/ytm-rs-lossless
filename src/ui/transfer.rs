@@ -512,6 +512,7 @@ fn spotify_account_row(app: &mut App, ui: &mut Ui, account: &Account, compact: b
     }
     if sign_out {
         xfer.set_cookie(None, &app.backend);
+        app.podcast_ui.reset_account();
         app.spotify_ui.home = None;
         app.spotify_ui.home_fetched_at = None;
         app.spotify_ui.library = None;

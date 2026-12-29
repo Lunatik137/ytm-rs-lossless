@@ -83,7 +83,7 @@ import kotlin.math.sin
 
 private enum class NpTab { PLAYER, UP_NEXT, LYRICS }
 
-private val UpNextRowHeight = 54.dp
+private val UpNextRowHeight = 60.dp
 private val UpNextEndPadding = 8.dp
 
 private class QueueDrag(val from: Int, val startY: Float, val rowTop: Int, val rowHeight: Int) {
@@ -188,6 +188,7 @@ private fun Modifier.mixProgressSheen(
 }
 
 @Composable
+@OptIn(ExperimentalLayoutApi::class)
 fun NowPlayingSheet(
     state: AppUiState,
     vm: PlayerViewModel,
@@ -203,9 +204,9 @@ fun NowPlayingSheet(
         nextIndex != state.queueIndex && !state.shuffleEnabled && !state.repeatOne && state.settings.transitionMode != TransitionMode.OFF
     }
     val nextArt = YtmEngine.upscaleThumb(upcoming?.thumb, 720)
-    val incomingPalette by produceState<ArtworkPalette?>(null, nextArt, state.settings.dynamicColor) {
-        value = null
-        if (state.settings.dynamicColor && nextArt != null) value = extractArtworkPalette(context, nextArt)
+    var incomingPalette by remember(nextArt, state.settings.dynamicColor) { mutableStateOf<ArtworkPalette?>(null) }
+    LaunchedEffect(nextArt, state.settings.dynamicColor) {
+        if (state.settings.dynamicColor && nextArt != null) incomingPalette = extractArtworkPalette(context, nextArt)
     }
     val oldPalette = state.previousTrackPalette ?: targetPalette
     val nextPalette = incomingPalette ?: targetPalette
@@ -435,7 +436,7 @@ fun NowPlayingSheet(
                     Surface(
                         shape = RoundedCornerShape(50),
                         color = accent.copy(alpha = 0.25f),
-                        modifier = Modifier.clickable {
+                        modifier = Modifier.clip(RoundedCornerShape(50)).clickable {
                             vm.openSourceSwitcher(true)
                         }
                     ) {
@@ -498,7 +499,7 @@ fun NowPlayingSheet(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(horizontal = 20.dp, vertical = 4.dp)
-                        .clickable {
+                        .clip(RoundedCornerShape(10.dp)).clickable {
                             vm.dismissError()
                             vm.dismissStatusMessage()
                         }
@@ -655,25 +656,7 @@ fun NowPlayingSheet(
                                 IconButton(onClick = { vm.prevTrack() }, modifier = Modifier.size(48.dp)) {
                                     Icon(Icons.Rounded.SkipPrevious, contentDescription = "Trước", tint = Color.White, modifier = Modifier.size(34.dp))
                                 }
-                                Box(
-                                    modifier = Modifier
-                                        .size(66.dp)
-                                        .clip(CircleShape)
-                                        .background(Color.White)
-                                        .clickable { vm.togglePlayPause() },
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    if (state.isResolving || state.isBuffering) {
-                                        CircularProgressIndicator(color = Color.Black, strokeWidth = 3.dp, modifier = Modifier.size(28.dp))
-                                    } else {
-                                        Icon(
-                                            imageVector = if (state.isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
-                                            contentDescription = "Phát/Tạm dừng",
-                                            tint = Color.Black,
-                                            modifier = Modifier.size(36.dp)
-                                        )
-                                    }
-                                }
+                                PlayerPlayPause(state, Color.White, Color.Black) { vm.togglePlayPause() }
                                 IconButton(onClick = { vm.nextTrack() }, modifier = Modifier.size(48.dp)) {
                                     Icon(Icons.Rounded.SkipNext, contentDescription = "Tiếp", tint = Color.White, modifier = Modifier.size(34.dp))
                                 }
@@ -780,21 +763,21 @@ fun NowPlayingSheet(
 
                         Column(modifier = Modifier.fillMaxSize()) {
                             Spacer(Modifier.height(6.dp))
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(horizontal = 16.dp),
+                            FlowRow(
+                                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
                                 horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
                             ) {
                                 Row(
+                                    modifier = Modifier.heightIn(min = 40.dp),
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                                 ) {
                                     Text(
                                         text = "Tiếp theo",
                                         color = Color.White,
-                                        fontSize = 18.sp,
+                                        fontSize = 16.sp,
+                                        maxLines = 1,
                                         fontWeight = FontWeight.Bold
                                     )
                                     if (state.queue.isNotEmpty()) {
@@ -840,7 +823,7 @@ fun NowPlayingSheet(
                                             1.dp,
                                             if (amOn) accent.copy(alpha = 0.55f) else Color.White.copy(alpha = 0.14f)
                                         ),
-                                        modifier = Modifier.clickable { vm.toggleAutoMixFromUpNext() }
+                                        modifier = Modifier.clip(RoundedCornerShape(50)).clickable { vm.toggleAutoMixFromUpNext() }
                                     ) {
                                         Text(
                                             text = "AutoMix",
@@ -1268,12 +1251,12 @@ private fun QueueTrackRow(
             .clip(RoundedCornerShape(8.dp))
             .background(if (isCurrent) Color.White.copy(alpha = 0.11f) else Color.Transparent)
             .then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier)
-            .padding(start = 16.dp, end = UpNextEndPadding),
+            .padding(start = 16.dp, end = UpNextEndPadding, top = 4.dp, bottom = 4.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         Box(
             modifier = Modifier
-                .size(40.dp)
+                .size(44.dp)
                 .clip(RoundedCornerShape(6.dp))
                 .background(Color(0xFF20222A)),
             contentAlignment = Alignment.Center
@@ -1338,7 +1321,7 @@ private fun FeatureChip(text: String, active: Boolean, accent: Color, onClick: (
     Surface(
         shape = RoundedCornerShape(50),
         color = if (active) accent.copy(alpha = 0.30f) else Color.White.copy(alpha = 0.12f),
-        modifier = Modifier.clickable(onClick = onClick)
+        modifier = Modifier.clip(RoundedCornerShape(50)).clickable(onClick = onClick)
     ) {
         Text(
             text = text,
@@ -1355,4 +1338,26 @@ fun fmtMs(ms: Long): String {
     val m = totalSec / 60L
     val s = totalSec % 60L
     return "%d:%02d".format(m, s)
+}
+
+@Composable
+internal fun PlayerPlayPause(state: AppUiState, background: Color, foreground: Color, onClick: () -> Unit) {
+    Box(
+        modifier = Modifier.size(66.dp)
+            .clip(CircleShape)
+            .background(background)
+            .clickable(role = androidx.compose.ui.semantics.Role.Button, onClick = onClick),
+        contentAlignment = Alignment.Center
+    ) {
+        if (state.isResolving || state.isBuffering) {
+            CircularProgressIndicator(color = foreground, strokeWidth = 3.dp, modifier = Modifier.size(28.dp))
+        } else {
+            Icon(
+                imageVector = if (state.isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                contentDescription = if (state.isPlaying) "Tạm dừng" else "Phát",
+                tint = foreground,
+                modifier = Modifier.size(36.dp)
+            )
+        }
+    }
 }

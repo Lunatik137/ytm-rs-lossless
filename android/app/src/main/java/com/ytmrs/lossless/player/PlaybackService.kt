@@ -40,6 +40,7 @@ object AudioFxBridge {
     private var loudness: LoudnessEnhancer? = null
     private var lastSettings: AppSettings? = null
 
+    @OptIn(UnstableApi::class)
     @Synchronized
     fun attachSession(id: Int) {
         if (id == C.AUDIO_SESSION_ID_UNSET || id == 0 || id == sessionId) return

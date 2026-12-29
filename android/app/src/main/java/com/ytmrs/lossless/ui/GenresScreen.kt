@@ -398,7 +398,7 @@ private fun GenreHeaderBar(title: String, onBack: () -> Unit) {
             modifier = Modifier
                 .size(38.dp)
                 .align(Alignment.CenterStart)
-                .clickable(onClick = onBack)
+                .clip(CircleShape).clickable(onClick = onBack)
         ) {
             Box(contentAlignment = Alignment.Center) {
                 Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Quay lại", tint = Color.White, modifier = Modifier.size(20.dp))

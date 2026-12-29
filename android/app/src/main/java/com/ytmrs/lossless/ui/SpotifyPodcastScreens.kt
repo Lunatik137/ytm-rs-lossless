@@ -25,6 +25,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
@@ -38,12 +39,20 @@ import com.ytmrs.lossless.data.*
 import com.ytmrs.lossless.player.AppUiState
 import com.ytmrs.lossless.player.PlayerViewModel
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.ensureActive
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.itemsIndexed
+import androidx.compose.runtime.saveable.rememberSaveable
 import kotlin.math.roundToLong
 
 @Composable
-private fun VideoPreview(url: String, modifier: Modifier) {
+internal fun VideoPreview(url: String, modifier: Modifier) {
     val context = androidx.compose.ui.platform.LocalContext.current
     val owner = androidx.lifecycle.compose.LocalLifecycleOwner.current
+    var rendered by remember(url, owner) { mutableStateOf(false) }
     val player = remember(url, owner) {
         androidx.media3.exoplayer.ExoPlayer.Builder(context).build().apply {
             volume = 0f
@@ -56,19 +65,24 @@ private fun VideoPreview(url: String, modifier: Modifier) {
         val observer = androidx.lifecycle.LifecycleEventObserver { _, _ ->
             player.playWhenReady = owner.lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED)
         }
+        val frames = object : androidx.media3.common.Player.Listener {
+            override fun onRenderedFirstFrame() { rendered = true }
+            override fun onPlayerError(error: androidx.media3.common.PlaybackException) { rendered = false }
+        }
+        player.addListener(frames)
         owner.lifecycle.addObserver(observer)
-        onDispose { owner.lifecycle.removeObserver(observer); player.release() }
+        onDispose { owner.lifecycle.removeObserver(observer); player.removeListener(frames); player.release() }
     }
     key(url, owner) {
         androidx.compose.ui.viewinterop.AndroidView(
             factory = { ctx -> android.view.TextureView(ctx).also { player.setVideoTextureView(it) } },
-            modifier = modifier
+            modifier = modifier.then(Modifier.graphicsLayer { alpha = if (rendered) 1f else 0f })
         )
     }
 }
 
 private enum class PodcastFeedTab(val label: String) {
-    DISCOVERY("Khám phá"),
+    DISCOVERY("Podcasts"),
     FOLLOWING("Đang theo dõi"),
     DOWNLOADED("Đã tải")
 }
@@ -90,41 +104,73 @@ private enum class PodcastShowTab(val label: String) {
  * (or rendered standalone). Zero nested forEach loops, single compact filter bar,
  * artwork-tinted glass episode cards, 16:9 video cards, and Shorts teaser strip.
  */
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SpotifyPodcastFeedContent(
     state: AppUiState,
     vm: PlayerViewModel,
     bottomPadding: Dp = 156.dp
 ) {
-    var feedTab by remember { mutableStateOf(PodcastFeedTab.DISCOVERY) }
+    var feedTab by rememberSaveable { mutableStateOf(PodcastFeedTab.DISCOVERY) }
     val feed = state.podcastFeed
     val accent = AppColors.SpotifyGreen
 
-    LaunchedEffect(feedTab) {
-        if (feedTab == PodcastFeedTab.DISCOVERY && feed.episodes.isEmpty() && feed.shows.isEmpty()) {
-            vm.loadPodcastFeed()
-        } else if (feedTab == PodcastFeedTab.FOLLOWING && state.podcastFollowing.isEmpty()) {
-            vm.loadPodcastFollowing()
+    var queueOpen by rememberSaveable { mutableStateOf(false) }
+    if (queueOpen) {
+        ModalBottomSheet(onDismissRequest = { queueOpen = false }, containerColor = Color(0xFF151821)) {
+            val height = androidx.compose.ui.platform.LocalConfiguration.current.screenHeightDp.dp
+            PodcastQueueList(state, vm, Modifier.fillMaxWidth().heightIn(max = height * 0.74f))
         }
     }
-
+    var picking by rememberSaveable { mutableStateOf(false) }
+    var latest by remember { mutableStateOf(emptyList<SpotifyPodcastEpisode>()) }
+    var fetching by remember { mutableStateOf(false) }
+    LaunchedEffect(state.spotifySignedIn) { vm.loadPodcastFeed() }
+    LaunchedEffect(feedTab) {
+        if (feedTab == PodcastFeedTab.FOLLOWING) vm.loadPodcastFollowing()
+    }
+    LaunchedEffect(feedTab, state.podcastFollowing, picking) {
+        if (feedTab != PodcastFeedTab.FOLLOWING || picking) return@LaunchedEffect
+        val shows = state.podcastFollowing
+        val ids = shows.map { it.id }.toSet()
+        val rows = feed.episodes.filter { it.show?.id in ids }.toMutableList()
+        latest = rows.sortedByDescending { it.releaseDate }.take(12)
+        fetching = true
+        try {
+            for (batch in shows.chunked(4)) {
+                rows += batch.map { show -> async { runCatching { vm.latestEpisodes(show) }.getOrDefault(emptyList()) } }.awaitAll().flatten()
+                ensureActive()
+                latest = rows.distinctBy { it.id }.sortedWith(compareByDescending<SpotifyPodcastEpisode> { it.releaseDate }
+                    .thenBy { it.id }).take(12)
+            }
+        } finally { fetching = false }
+    }
+    if (picking) {
+        PodcastPicker(state, vm, bottomPadding) { picking = false }
+        return
+    }
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(top = 4.dp, bottom = bottomPadding),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        // Single clean filter row (no 4 stacked bars, no exposed dev Audit button)
+        // Keep navigation and podcast filters on one scrollable row.
         item {
             LazyRow(
                 contentPadding = PaddingValues(horizontal = 16.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
+                items(listOf("Tất cả", "Nhạc")) { filter ->
+                    Surface(onClick = { vm.selectSpotifyFilter(filter) }, shape = CircleShape, color = Color(0xFF282828)) {
+                        Text(filter, Modifier.padding(horizontal = 14.dp, vertical = 10.dp), color = Color.White, fontSize = 13.sp)
+                    }
+                }
                 items(PodcastFeedTab.entries) { tab ->
                     val active = feedTab == tab
                     Surface(
                         shape = RoundedCornerShape(50),
                         color = if (active) accent else Color.White.copy(alpha = 0.09f),
-                        modifier = Modifier.clickable { feedTab = tab }
+                        onClick = { feedTab = tab }
                     ) {
                         val text = if (tab == PodcastFeedTab.DOWNLOADED && state.podcastDownloadedEntries.isNotEmpty()) {
                             "${tab.label} (${state.podcastDownloadedEntries.size})"
@@ -134,13 +180,24 @@ fun SpotifyPodcastFeedContent(
                             color = if (active) Color(0xFF07140B) else Color.White,
                             fontSize = 13.sp,
                             fontWeight = FontWeight.SemiBold,
-                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp)
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)
                         )
+                    }
+                }
+                item {
+                    Surface(onClick = { vm.selectSpotifyFilter("Playlist") }, shape = CircleShape, color = Color(0xFF282828)) {
+                        Text("Playlist", Modifier.padding(horizontal = 14.dp, vertical = 10.dp), color = Color.White, fontSize = 13.sp)
                     }
                 }
             }
         }
 
+        if (state.podcastQueue.isNotEmpty()) item {
+            TextButton(onClick = { queueOpen = true }, modifier = Modifier.padding(horizontal = 10.dp)) {
+                Icon(Icons.Rounded.QueuePlayNext, null, tint = accent)
+                Text("Hàng đợi · " + state.podcastQueue.size, Modifier.padding(start = 8.dp), color = accent)
+            }
+        }
         if (state.podcastLoading && feed.episodes.isEmpty() && feedTab == PodcastFeedTab.DISCOVERY) {
             item {
                 Column(
@@ -156,12 +213,14 @@ fun SpotifyPodcastFeedContent(
 
         when (feedTab) {
             PodcastFeedTab.DISCOVERY -> {
-                if (state.podcastRecent.isNotEmpty()) {
-                    item { Text("Nghe gần đây", color = Color.White, fontSize = 19.sp, fontWeight = FontWeight.Bold,
+                val account = if (state.spotifySignedIn) feed.accountHistory else emptyList()
+                val recent = account.ifEmpty { state.podcastRecent.take(8) }
+                if (recent.isNotEmpty()) {
+                    item { Text(if (account.isEmpty()) "Đã nghe trên máy này" else "Nghe gần đây", color = Color.White, fontSize = 19.sp, fontWeight = FontWeight.Bold,
                         modifier = Modifier.padding(horizontal = 16.dp)) }
                     item {
                         LazyRow(contentPadding = PaddingValues(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                            items(state.podcastRecent, key = { it.id }) { ep ->
+                            items(recent, key = { it.id }) { ep ->
                                 Row(Modifier.width(226.dp).clip(RoundedCornerShape(12.dp)).background(Color.White.copy(alpha = 0.08f))
                                     .clickable { vm.playPodcastEpisode(ep) }.padding(8.dp), verticalAlignment = Alignment.CenterVertically) {
                                     AsyncImage(model = ep.artwork ?: ep.show?.artwork, contentDescription = null,
@@ -310,15 +369,54 @@ fun SpotifyPodcastFeedContent(
             }
 
             PodcastFeedTab.FOLLOWING -> {
+                item { Text("Các tập mới nhất", Modifier.padding(horizontal = 16.dp), color = Color.White,
+                    fontSize = 22.sp, fontWeight = FontWeight.Bold) }
+                if (state.podcastFollowingLoading || fetching) item {
+                    LinearProgressIndicator(Modifier.fillMaxWidth().padding(horizontal = 16.dp), color = accent)
+                }
+                if (state.podcastFollowingFailed) item {
+                    TextButton(onClick = { vm.loadPodcastFollowing(true) }) { Text("Không tải được danh sách. Thử lại") }
+                }
                 if (state.podcastFollowing.isEmpty()) {
-                    item {
-                        EmptyPodcastState(
-                            icon = Icons.Rounded.Podcasts,
-                            title = if (state.spotifySignedIn) "Chưa theo dõi chương trình nào" else "Đăng nhập Spotify để đồng bộ Podcast",
-                            subtitle = "Khám phá các podcast nổi bật và nhấn Theo dõi để cập nhật tập mới."
-                        )
+                    if (!state.podcastFollowingLoading && !state.podcastFollowingFailed) item {
+                        Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp).clip(RoundedCornerShape(18.dp))
+                            .background(Color(0xFF202020)).padding(22.dp), horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                            Box(Modifier.height(100.dp).fillMaxWidth(), contentAlignment = Alignment.Center) {
+                                for (i in listOf(0, 4, 1, 3, 2)) {
+                                    val show = feed.shows.getOrNull(i) ?: continue
+                                    PodcastCover(show,
+                                        modifier = Modifier.offset(x = ((i - 2) * 37).dp).size((90 - kotlin.math.abs(i - 2) * 15).dp)
+                                            .clip(RoundedCornerShape(6.dp)).background(Color.DarkGray))
+                                }
+                            }
+                            Text("Bạn chưa theo dõi podcast nào", color = Color.White, textAlign = TextAlign.Center,
+                                fontSize = 20.sp, fontWeight = FontWeight.Bold)
+                            Text(if (state.spotifySignedIn) "Hãy theo dõi podcast bạn yêu thích để cập nhật nội dung mới."
+                                else "Đăng nhập Spotify để đồng bộ chương trình đang theo dõi.",
+                                color = AppColors.TextSecondary, textAlign = TextAlign.Center)
+                            Button(onClick = { picking = true }, colors = ButtonDefaults.buttonColors(containerColor = Color.White)) {
+                                Text("Duyệt xem podcast", color = Color.Black, fontWeight = FontWeight.Bold)
+                            }
+                        }
                     }
                 } else {
+                    item { TextButton(onClick = { picking = true }) { Text("Chọn podcast", color = accent) } }
+                    items(latest, key = { "latest-" + it.id }) { ep ->
+                            GlassPodcastEpisodeCard(
+                                episode = ep,
+                                isActive = state.podcastActiveEpisode?.id == ep.id,
+                                isPlaying = state.podcastActiveEpisode?.id == ep.id && state.isPlaying,
+                                isDownloaded = ep.id in state.podcastDownloadedIds,
+                                downloadProgress = state.podcastDownloadProgress[ep.id],
+                                onPlay = { vm.playPodcastEpisode(ep) },
+                                onOpenShow = { ep.show?.let { vm.openPodcastShow(it) } },
+                                onDownload = { vm.downloadPodcastEpisode(ep) },
+                                onDeleteDownload = { vm.deletePodcastDownload(ep.id) },
+                                onEnqueue = { vm.enqueuePodcastEpisode(ep) }
+                            )
+                    }
+                    item { Text("Chương trình đang theo dõi", Modifier.padding(horizontal = 16.dp), color = Color.White, fontWeight = FontWeight.Bold) }
                     items(state.podcastFollowing, key = { "fol-${it.id}" }) { show ->
                         Row(
                             modifier = Modifier
@@ -379,16 +477,22 @@ fun SpotifyPodcastFeedContent(
 }
 
 @Composable
+private fun PodcastCover(show: SpotifyPodcastShow, modifier: Modifier) {
+    Box(modifier.background(Brush.linearGradient(listOf(Color(0xFF375751), Color(0xFF212236)))),
+        contentAlignment = Alignment.Center) {
+        Text(show.title.take(1).uppercase(), color = Color.White, fontSize = 24.sp, fontWeight = FontWeight.Bold)
+        AsyncImage(show.artwork, show.title, Modifier.matchParentSize(), contentScale = ContentScale.Crop)
+    }
+}
+
+@Composable
 private fun PodcastShowChipCard(show: SpotifyPodcastShow, onClick: () -> Unit) {
     Column(
         modifier = Modifier
             .width(136.dp)
             .clickable(onClick = onClick)
     ) {
-        AsyncImage(
-            model = YtmEngine.upscaleThumb(show.artwork, 420),
-            contentDescription = show.title,
-            contentScale = ContentScale.Crop,
+        PodcastCover(show,
             modifier = Modifier
                 .size(136.dp)
                 .shadow(8.dp, RoundedCornerShape(14.dp))
@@ -410,12 +514,11 @@ private fun GlassPodcastEpisodeCard(
     downloadProgress: Float?,
     sizeLabel: String? = null,
     onPlay: () -> Unit,
-    onOpenShow: () -> Unit,
+    onOpenShow: (() -> Unit)?,
     onDownload: () -> Unit,
     onDeleteDownload: () -> Unit,
     onEnqueue: () -> Unit
 ) {
-    var menuOpen by remember { mutableStateOf(false) }
     val accent = AppColors.SpotifyGreen
     Surface(
         shape = RoundedCornerShape(18.dp),
@@ -425,7 +528,7 @@ private fun GlassPodcastEpisodeCard(
             .fillMaxWidth()
             .padding(horizontal = 16.dp)
             .animateContentSize()
-            .clickable(onClick = onPlay)
+            .clip(RoundedCornerShape(18.dp)).clickable(onClick = onPlay)
     ) {
         Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Row(verticalAlignment = Alignment.Top, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -446,7 +549,7 @@ private fun GlassPodcastEpisodeCard(
                         fontWeight = FontWeight.SemiBold,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.clickable(onClick = onOpenShow)
+                        modifier = if (episode.show != null && onOpenShow != null) Modifier.clickable(onClick = onOpenShow) else Modifier
                     )
                     Text(
                         episode.title,
@@ -489,35 +592,18 @@ private fun GlassPodcastEpisodeCard(
                     ) {
                         if (isDownloaded) onDeleteDownload() else onDownload()
                     }
-                    Box {
-                        IconButton(onClick = { menuOpen = true }, modifier = Modifier.size(34.dp)) {
-                            Icon(Icons.Rounded.MoreVert, contentDescription = "Thêm", tint = AppColors.TextSecondary, modifier = Modifier.size(19.dp))
-                        }
-                        DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
-                            DropdownMenuItem(
-                                text = { Text("Thêm vào hàng đợi") },
-                                leadingIcon = { Icon(Icons.Rounded.QueuePlayNext, null) },
-                                onClick = { menuOpen = false; onEnqueue() }
-                            )
-                            if (episode.show != null) {
-                                DropdownMenuItem(
-                                    text = { Text("Xem chương trình") },
-                                    leadingIcon = { Icon(Icons.Rounded.Podcasts, null) },
-                                    onClick = { menuOpen = false; onOpenShow() }
-                                )
-                            }
-                            DropdownMenuItem(
-                                text = { Text(if (isDownloaded) "Xóa bản tải offline" else "Tải offline") },
-                                leadingIcon = { Icon(if (isDownloaded) Icons.Rounded.DeleteOutline else Icons.Rounded.Download, null) },
-                                onClick = { menuOpen = false; if (isDownloaded) onDeleteDownload() else onDownload() }
-                            )
-                        }
+                    IconButton(onClick = onEnqueue, enabled = !isActive, modifier = Modifier.size(42.dp)) {
+                        Icon(Icons.Rounded.QueuePlayNext, "Thêm vào hàng đợi", tint = if (isActive) AppColors.TextSecondary else Color.White)
+                    }
+                    if (episode.show != null && onOpenShow != null) IconButton(onClick = onOpenShow, modifier = Modifier.size(42.dp)) {
+                        Icon(Icons.Rounded.Podcasts, "Xem chương trình", tint = AppColors.TextSecondary)
                     }
                 }
                 Surface(
                     shape = CircleShape,
                     color = accent,
-                    modifier = Modifier.size(40.dp).clickable(onClick = onPlay)
+                    onClick = onPlay,
+                    modifier = Modifier.size(40.dp)
                 ) {
                     Box(contentAlignment = Alignment.Center) {
                         Icon(
@@ -554,7 +640,7 @@ private fun VideoPodcastEpisodeCard(
         modifier = Modifier
             .fillMaxWidth()
             .padding(horizontal = 16.dp)
-            .clickable(onClick = onPlay)
+            .clip(RoundedCornerShape(18.dp)).clickable(onClick = onPlay)
     ) {
         Column {
             Box(modifier = Modifier.fillMaxWidth().aspectRatio(16f / 9f).background(Color(0xFF14161E))) {
@@ -628,7 +714,7 @@ fun SpotifyPodcastShowScreen(
     vm: PlayerViewModel,
     onBack: () -> Unit
 ) {
-    var tab by remember { mutableStateOf(PodcastShowTab.EPISODES) }
+    var tab by rememberSaveable(show.id) { mutableStateOf(PodcastShowTab.EPISODES) }
     val accent = AppColors.SpotifyGreen
     val bgBase = MaterialTheme.colorScheme.background
 
@@ -652,6 +738,7 @@ fun SpotifyPodcastShowScreen(
                 Spacer(Modifier.weight(1f))
                 Button(
                     onClick = { vm.toggleFollowPodcastShow(show) },
+                    enabled = !state.podcastFollowingLoading,
                     colors = ButtonDefaults.buttonColors(
                         containerColor = if (state.podcastShowFollowing) Color.White.copy(alpha = 0.15f) else accent
                     ),
@@ -715,6 +802,13 @@ fun SpotifyPodcastShowScreen(
                                     CircularProgressIndicator(color = accent)
                                 }
                             }
+                        } else if (state.podcastShowEpisodes.isEmpty()) {
+                            item {
+                                Column(Modifier.fillMaxWidth().padding(24.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                                    Text("Chưa có tập nào để hiển thị.", color = AppColors.TextSecondary)
+                                    TextButton(onClick = { vm.openPodcastShow(show) }) { Text("Thử lại", color = accent) }
+                                }
+                            }
                         } else {
                             items(state.podcastShowEpisodes, key = { it.id }) { ep ->
                                 GlassPodcastEpisodeCard(
@@ -724,7 +818,7 @@ fun SpotifyPodcastShowScreen(
                                     isDownloaded = ep.id in state.podcastDownloadedIds,
                                     downloadProgress = state.podcastDownloadProgress[ep.id],
                                     onPlay = { vm.playPodcastEpisode(ep) },
-                                    onOpenShow = {},
+                                    onOpenShow = null,
                                     onDownload = { vm.downloadPodcastEpisode(ep) },
                                     onDeleteDownload = { vm.deletePodcastDownload(ep.id) },
                                     onEnqueue = { vm.enqueuePodcastEpisode(ep) }
@@ -745,6 +839,9 @@ fun SpotifyPodcastShowScreen(
                     }
                     PodcastShowTab.SIMILAR -> {
                         val similar = state.podcastFeed.shows.filter { it.id != show.id }.take(10)
+                        if (similar.isEmpty()) item {
+                            Text("Chưa có chương trình tương tự.", Modifier.padding(20.dp), color = AppColors.TextSecondary)
+                        }
                         items(similar, key = { "sim-${it.id}" }) { s ->
                             Row(
                                 modifier = Modifier
@@ -924,7 +1021,7 @@ fun SpotifyPodcastPlayerSheet(
                 }
                 Column(Modifier.weight(1f), horizontalAlignment = Alignment.CenterHorizontally) {
                     Text(episode.show?.title ?: "Spotify Podcast", color = AppColors.TextSecondary, fontSize = 11.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    Text(tabs[pagerState.currentPage].label, color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                    Text(episode.title, color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
                 CircularDownloadButton(
                     progress = state.podcastDownloadProgress[episode.id],
@@ -946,7 +1043,8 @@ fun SpotifyPodcastPlayerSheet(
                     Surface(
                         shape = RoundedCornerShape(50),
                         color = if (active) Color.White.copy(alpha = 0.16f) else Color.Transparent,
-                        modifier = Modifier.weight(1f).clickable { scope.launch { pagerState.animateScrollToPage(idx) } }
+                        modifier = Modifier.weight(1f),
+                        onClick = { scope.launch { pagerState.animateScrollToPage(idx) } }
                     ) {
                         Text(
                             t.label,
@@ -970,19 +1068,25 @@ fun SpotifyPodcastPlayerSheet(
                         ) {
                             Spacer(Modifier.height(4.dp))
                             val preview = episode.shortVideoURL?.takeIf { it.startsWith("https://") }
-                            if (preview != null && pagerState.settledPage == 0 && state.isPlaying) {
-                                VideoPreview(preview, Modifier.fillMaxWidth(0.84f).aspectRatio(16f / 9f).clip(RoundedCornerShape(22.dp)))
-                            } else AsyncImage(
-                                model = YtmEngine.upscaleThumb(episode.videoArtwork ?: episode.artwork ?: episode.show?.artwork, 1080),
-                                contentDescription = episode.title,
-                                contentScale = ContentScale.Crop,
-                                modifier = Modifier
-                                    .fillMaxWidth(0.84f)
-                                    .aspectRatio(if (episode.hasVideo) 16f / 9f else 1f)
+                            Box(
+                                Modifier.fillMaxWidth(0.84f)
+                                    .aspectRatio(if (episode.hasVideo || preview != null) 16f / 9f else 1f)
                                     .shadow(24.dp, RoundedCornerShape(22.dp))
                                     .clip(RoundedCornerShape(22.dp))
-                                    .background(Color(0xFF1A1D26))
-                            )
+                                    .background(Color(0xFF1A1D26)),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(Icons.Rounded.Podcasts, null, tint = Color.White, modifier = Modifier.size(48.dp))
+                                AsyncImage(
+                                    model = episode.videoArtwork ?: episode.artwork ?: episode.show?.artwork,
+                                    contentDescription = episode.title,
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier.matchParentSize()
+                                )
+                                if (preview != null && pagerState.settledPage == 0 && state.isPlaying) {
+                                    VideoPreview(preview, Modifier.matchParentSize())
+                                }
+                            }
                             Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                                 Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
                                     Text(episode.title, color = Color.White, fontSize = 20.sp, fontWeight = FontWeight.Bold, maxLines = 2, overflow = TextOverflow.Ellipsis)
@@ -1008,38 +1112,14 @@ fun SpotifyPodcastPlayerSheet(
                                         Text(fmtPodcastDur((state.durationMs.takeIf { it > 0L } ?: episode.durationMs)), color = AppColors.TextSecondary, fontSize = 12.sp)
                                     }
                                 }
-                                // True -15s / Play / +15s controls with matching 15s labels
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
                                     horizontalArrangement = Arrangement.SpaceEvenly,
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
-                                    Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.clickable { vm.seekPodcastByDelta(-15_000L) }) {
-                                        Icon(Icons.Rounded.Replay10, contentDescription = "Lùi 15 giây", tint = Color.White, modifier = Modifier.size(30.dp))
-                                        Text("-15s", color = AppColors.TextSecondary, fontSize = 10.sp)
-                                    }
-                                    Surface(
-                                        shape = CircleShape,
-                                        color = accent,
-                                        modifier = Modifier.size(66.dp).clickable { vm.togglePlayPause() }
-                                    ) {
-                                        Box(contentAlignment = Alignment.Center) {
-                                            if (state.isResolving || state.isBuffering) {
-                                                CircularProgressIndicator(color = Color(0xFF07140B), strokeWidth = 3.dp, modifier = Modifier.size(28.dp))
-                                            } else {
-                                                Icon(
-                                                    if (state.isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
-                                                    contentDescription = "Phát/Tạm dừng",
-                                                    tint = Color(0xFF07140B),
-                                                    modifier = Modifier.size(38.dp)
-                                                )
-                                            }
-                                        }
-                                    }
-                                    Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.clickable { vm.seekPodcastByDelta(15_000L) }) {
-                                        Icon(Icons.Rounded.Forward10, contentDescription = "Tua tới 15 giây", tint = Color.White, modifier = Modifier.size(30.dp))
-                                        Text("+15s", color = AppColors.TextSecondary, fontSize = 10.sp)
-                                    }
+                                    PodcastSeekButton(forward = false) { vm.seekPodcastByDelta(-15_000L) }
+                                    PlayerPlayPause(state, accent, Color(0xFF07140B)) { vm.togglePlayPause() }
+                                    PodcastSeekButton(forward = true) { vm.seekPodcastByDelta(15_000L) }
                                 }
                                 // Speed + Clip + Show actions
                                 Row(
@@ -1112,7 +1192,11 @@ fun SpotifyPodcastPlayerSheet(
                                     Text("Khớp lời tại đây", fontSize = 12.sp)
                                 }
                             }
-                            if (cues.isEmpty()) {
+                            if (state.podcastTranscriptSource.isNotBlank() && cues.isNotEmpty())
+                                Text("Bản chép lời · " + state.podcastTranscriptSource, color = AppColors.TextSecondary, fontSize = 12.sp)
+                            if (state.podcastTranscriptLoading) {
+                                LinearProgressIndicator(modifier = Modifier.fillMaxWidth(), color = AppColors.SpotifyGreen)
+                            } else if (cues.isEmpty()) {
                                 EmptyPodcastState(
                                     icon = Icons.Rounded.SubtitlesOff,
                                     title = "Chưa có lời thoại",
@@ -1131,7 +1215,7 @@ fun SpotifyPodcastPlayerSheet(
                                             color = if (isCur) accent.copy(alpha = 0.16f) else Color.Transparent,
                                             modifier = Modifier
                                                 .fillMaxWidth()
-                                                .clickable { vm.seekPodcastCue(cue.start) }
+                                                .clip(RoundedCornerShape(12.dp)).clickable { vm.seekPodcastCue(cue.start) }
                                         ) {
                                             Column(Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
                                                 if (!isCur) TextButton(onClick = { vm.snapPodcastTranscriptHere(cue.start) }) {
@@ -1159,56 +1243,7 @@ fun SpotifyPodcastPlayerSheet(
                     }
 
                     PodcastPlayerTab.QUEUE -> {
-                        val queue = state.podcastQueue
-                        if (queue.isEmpty()) {
-                            EmptyPodcastState(
-                                icon = Icons.Rounded.QueueMusic,
-                                title = "Hàng đợi podcast trống",
-                                subtitle = "Thêm tập từ menu ⋮ của bất kỳ tập nào."
-                            )
-                        } else {
-                            LazyColumn(
-                                contentPadding = PaddingValues(16.dp),
-                                verticalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                itemsIndexed(queue, key = { idx, e -> "pq-${e.id}-$idx" }) { idx, ep ->
-                                    Row(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .clip(RoundedCornerShape(12.dp))
-                                            .background(Color.White.copy(alpha = 0.06f))
-                                            .clickable { vm.playPodcastEpisode(ep) }
-                                            .padding(10.dp),
-                                        verticalAlignment = Alignment.CenterVertically
-                                    ) {
-                                        AsyncImage(
-                                            model = YtmEngine.upscaleThumb(ep.artwork ?: ep.show?.artwork, 256),
-                                            contentDescription = ep.title,
-                                            contentScale = ContentScale.Crop,
-                                            modifier = Modifier.size(46.dp).clip(RoundedCornerShape(8.dp))
-                                        )
-                                        Spacer(Modifier.width(10.dp))
-                                        Column(Modifier.weight(1f)) {
-                                            Text(ep.title, color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 13.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                            Text(ep.show?.title ?: "Podcast", color = AppColors.TextSecondary, fontSize = 11.5.sp, maxLines = 1)
-                                        }
-                                        if (idx > 0) {
-                                            IconButton(onClick = { vm.movePodcastQueue(idx, idx - 1) }, modifier = Modifier.size(28.dp)) {
-                                                Icon(Icons.Rounded.KeyboardArrowUp, null, tint = AppColors.TextSecondary)
-                                            }
-                                        }
-                                        if (idx + 1 < queue.size) {
-                                            IconButton(onClick = { vm.movePodcastQueue(idx, idx + 1) }, modifier = Modifier.size(28.dp)) {
-                                                Icon(Icons.Rounded.KeyboardArrowDown, null, tint = AppColors.TextSecondary)
-                                            }
-                                        }
-                                        IconButton(onClick = { vm.removePodcastQueueAt(idx) }, modifier = Modifier.size(28.dp)) {
-                                            Icon(Icons.Rounded.Close, null, tint = Color(0xFFFF7A7A), modifier = Modifier.size(17.dp))
-                                        }
-                                    }
-                                }
-                            }
-                        }
+                        PodcastQueueList(state, vm, Modifier.fillMaxSize())
                     }
                 }
             }
@@ -1294,4 +1329,161 @@ private fun formatBytesCompact(bytes: Long): String = when {
     bytes >= 1_048_576L -> "%.1f MB".format(bytes / 1_048_576.0)
     bytes >= 1024L -> "%d KB".format(bytes / 1024L)
     else -> "$bytes B"
+}
+
+@Composable
+private fun PodcastPicker(state: AppUiState, vm: PlayerViewModel, bottom: Dp, done: () -> Unit) {
+    androidx.activity.compose.BackHandler(
+        enabled = state.podcastShow == null && !state.podcastPlayerOpen && state.podcastShorts == null &&
+            state.activeLogin == null && !state.downloadsOpen && !state.nowPlayingOpen,
+        onBack = done
+    )
+    var query by rememberSaveable { mutableStateOf("") }
+    var matches by remember { mutableStateOf(emptyList<SpotifyPodcastShow>()) }
+    var loading by remember { mutableStateOf(false) }
+    val q = query.trim()
+    LaunchedEffect(q) {
+        loading = q.isNotEmpty()
+        if (!loading) return@LaunchedEffect
+        kotlinx.coroutines.delay(300)
+        val result = runCatching { vm.podcastSuggestions(q) }.getOrDefault(emptyList())
+        ensureActive()
+        matches = result.ifEmpty {
+            state.podcastFeed.shows.filter { show ->
+                listOf(show.title, show.publisher, show.description).any { it.contains(q, ignoreCase = true) }
+            }
+        }
+        loading = false
+    }
+    val shows = if (q.isEmpty()) state.podcastFeed.shows else matches
+    val categories = listOf("Tự lực", "Sách", "Nhạc", "Giáo dục")
+    val colors = listOf(0xFFB40052, 0xFF852235, 0xFF005937, 0xFF39615A)
+    val typing = WindowInsets.ime.getBottom(androidx.compose.ui.platform.LocalDensity.current) > 0
+    Column(Modifier.fillMaxSize().navigationBarsPadding().imePadding()
+        .padding(bottom = if (typing) 0.dp else bottom + 12.dp).padding(horizontal = 16.dp)) {
+        Text("Chọn podcast", Modifier.padding(vertical = 12.dp), fontSize = 28.sp, fontWeight = FontWeight.Bold, color = Color.White)
+        val focus = androidx.compose.ui.platform.LocalFocusManager.current
+        CompactSearchBar(query, { query = it }, "Tìm kiếm podcast", AppColors.SpotifyGreen, inset = 0.dp) {
+            focus.clearFocus()
+        }
+        if (loading || state.podcastFollowingLoading) LinearProgressIndicator(Modifier.fillMaxWidth(), color = AppColors.SpotifyGreen)
+        if (shows.isEmpty() && !loading && !state.podcastLoading) Text("Chưa có kết quả", color = Color.White)
+        Box(Modifier.fillMaxWidth().weight(1f)) {
+            LazyVerticalGrid(columns = GridCells.Fixed(3), modifier = Modifier.fillMaxSize(), contentPadding = PaddingValues(top = 18.dp, bottom = 92.dp),
+                horizontalArrangement = Arrangement.spacedBy(14.dp), verticalArrangement = Arrangement.spacedBy(18.dp)) {
+                val tiles = mutableListOf<SpotifyPodcastShow?>().apply { addAll(shows) }
+                if (q.isEmpty()) for (i in categories.indices) {
+                    val index = 3 * i + 2
+                    if (index <= tiles.size) tiles.add(index, null)
+                }
+                itemsIndexed(tiles) { index, show ->
+                    if (show == null) {
+                        val category = categories[index / 3]
+                        Box(Modifier.fillMaxWidth().aspectRatio(1f).clip(RoundedCornerShape(10.dp))
+                            .background(Color(colors[index / 3])).clickable { query = category }.padding(5.dp), contentAlignment = Alignment.Center) {
+                            Text("Thêm trong " + category, color = Color.White, fontWeight = FontWeight.Bold, textAlign = TextAlign.Center, fontSize = 13.sp)
+                        }
+                    } else {
+                        val selected = state.podcastFollowing.any { it.id == show.id }
+                        Column(Modifier.clickable(enabled = !state.podcastFollowingLoading && !loading) {
+                            if (state.spotifySignedIn) vm.toggleFollowPodcastShow(show) else vm.openPodcastShow(show)
+                        }, horizontalAlignment = Alignment.CenterHorizontally) {
+                            Box {
+                                PodcastCover(show, Modifier.fillMaxWidth().aspectRatio(1f).clip(RoundedCornerShape(10.dp)))
+                                if (selected) Icon(Icons.Rounded.CheckCircle, "Đang theo dõi", tint = AppColors.SpotifyGreen,
+                                    modifier = Modifier.align(Alignment.BottomEnd).background(Color.Black, CircleShape))
+                            }
+                            Text(show.title, Modifier.padding(top = 7.dp), color = Color.White, fontWeight = FontWeight.Bold,
+                                fontSize = 14.sp, textAlign = TextAlign.Center, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                        }
+                    }
+                }
+            }
+            Button(onClick = { focus.clearFocus(); done() }, modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 8.dp).heightIn(min = 48.dp).widthIn(min = 112.dp),
+                colors = ButtonDefaults.buttonColors(containerColor = Color.White)) {
+                Text("Xong", color = Color.Black, fontWeight = FontWeight.Bold, fontSize = 18.sp)
+            }
+        }
+    }
+}
+
+@Composable
+private fun PodcastQueueList(state: AppUiState, vm: PlayerViewModel, modifier: Modifier) {
+    val queue = state.podcastQueue
+    LazyColumn(
+        modifier = modifier,
+        contentPadding = PaddingValues(16.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        item {
+            state.podcastActiveEpisode?.let { episode ->
+                Text("Đang phát", color = AppColors.SpotifyGreen, fontWeight = FontWeight.Bold)
+                Row(Modifier.fillMaxWidth().padding(vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+                    AsyncImage(episode.artwork ?: episode.videoArtwork ?: episode.show?.artwork, null,
+                        Modifier.size(54.dp).clip(RoundedCornerShape(8.dp)), contentScale = ContentScale.Crop)
+                    Text(episode.title, Modifier.weight(1f).padding(horizontal = 12.dp), color = Color.White,
+                        maxLines = 2, overflow = TextOverflow.Ellipsis, fontWeight = FontWeight.Bold)
+                    IconButton(onClick = { vm.togglePlayPause() }) {
+                        Icon(if (state.isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow, "Phát hoặc dừng", tint = Color.White)
+                    }
+                }
+            }
+            Text("Phát tiếp theo · " + queue.size, color = Color.White, fontWeight = FontWeight.Bold, fontSize = 16.sp)
+        }
+        if (queue.isEmpty()) item {
+            Text("Nhấn Thêm vào hàng đợi ở tập bạn muốn nghe tiếp.", color = AppColors.TextSecondary)
+        }
+        itemsIndexed(queue, key = { _, e -> e.id }) { idx, ep ->
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(Color.White.copy(alpha = 0.06f))
+                    .clickable { vm.playPodcastEpisode(ep) }
+                    .padding(start = 10.dp, end = 4.dp, top = 8.dp, bottom = 8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                AsyncImage(
+                    model = ep.artwork ?: ep.videoArtwork ?: ep.show?.artwork,
+                    contentDescription = ep.title,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.size(44.dp).clip(RoundedCornerShape(8.dp))
+                )
+                Spacer(Modifier.width(10.dp))
+                Column(Modifier.weight(1f)) {
+                    Text(ep.title, color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 14.sp, lineHeight = 18.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    Text(ep.show?.title ?: "Podcast", color = AppColors.TextSecondary, fontSize = 12.sp, lineHeight = 16.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+                if (idx > 0) {
+                    IconButton(onClick = { vm.movePodcastQueue(idx, idx - 1) }, modifier = Modifier.size(40.dp)) {
+                        Icon(Icons.Rounded.KeyboardArrowUp, "Đưa lên", tint = AppColors.TextSecondary)
+                    }
+                }
+                if (idx + 1 < queue.size) {
+                    IconButton(onClick = { vm.movePodcastQueue(idx, idx + 1) }, modifier = Modifier.size(40.dp)) {
+                        Icon(Icons.Rounded.KeyboardArrowDown, "Đưa xuống", tint = AppColors.TextSecondary)
+                    }
+                }
+                IconButton(onClick = { vm.removePodcastQueueAt(idx) }, modifier = Modifier.size(40.dp)) {
+                    Icon(Icons.Rounded.Close, "Xóa khỏi hàng đợi", tint = Color(0xFFFF7A7A), modifier = Modifier.size(17.dp))
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PodcastSeekButton(forward: Boolean, onClick: () -> Unit) {
+    IconButton(onClick = onClick, modifier = Modifier.size(56.dp)) {
+        Box(contentAlignment = Alignment.Center) {
+            Icon(
+                Icons.Rounded.Replay,
+                contentDescription = if (forward) "Tua tới 15 giây" else "Lùi 15 giây",
+                tint = Color.White,
+                modifier = Modifier.size(36.dp).graphicsLayer { scaleX = if (forward) -1f else 1f }
+            )
+            Text("15", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 10.sp,
+                lineHeight = 12.sp, modifier = Modifier.offset(y = 2.dp))
+        }
+    }
 }

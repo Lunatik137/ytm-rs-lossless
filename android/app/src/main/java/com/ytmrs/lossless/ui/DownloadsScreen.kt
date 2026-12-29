@@ -219,7 +219,7 @@ fun DownloadsScreen(
                         color = MaterialTheme.colorScheme.surface,
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clickable { vm.playQueue(state.downloadedTracks, state.downloadedTracks.indexOf(track)) }
+                            .clip(RoundedCornerShape(12.dp)).clickable { vm.playQueue(state.downloadedTracks, state.downloadedTracks.indexOf(track)) }
                     ) {
                         Row(
                             modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
