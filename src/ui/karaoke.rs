@@ -1214,6 +1214,9 @@ pub struct View {
     /// The frame (`cumulative_pass_nr`) the view was last drawn in; 0 once its textures
     /// are freed.
     shown_pass: u64,
+    /// Optimistic target lyric time after clicking a line or seeking, held until the
+    /// async audio engine catches up (prevents bouncing back to the old playback position).
+    pending_seek: Option<(f64, f64)>,
 }
 
 /// Everything `Cfg::new` reads besides the listener's font, which is kept beside it.
@@ -1321,6 +1324,13 @@ impl View {
         self.user_until = 0.0;
     }
 
+    pub fn resume_at(&mut self, approx_t: f64) {
+        self.user_until = 0.0;
+        if self.pending_seek.is_none() {
+            self.pending_seek = Some((approx_t, self.last_wall));
+        }
+    }
+
     /// CSS `text-shadow: 0 0 <blur>` for a laid-out text at `at`: the same Gaussian the
     /// lyric glow uses (σ = blur / 2), as a white mask to tint when painting.
     pub fn text_glow(&mut self, ctx: &egui::Context, g: Arc<Galley>, at: Pos2, blur: f32) -> Option<(TextureId, Rect, Rect)> {
@@ -1386,7 +1396,15 @@ impl View {
         let lines_n = layout.blocks.iter().filter(|b| b.line.is_some()).count();
 
         // Clock: the extension shows lyrics this far ahead of the media time.
-        let t = f.t + if richsync { RICHSYNC_OFFSET } else { LINE_OFFSET };
+        let mut raw_t = f.t;
+        if let Some((target_s, started_at)) = self.pending_seek {
+            if (f.t - target_s).abs() <= 1.2 || f.now - started_at > 4.0 {
+                self.pending_seek = None;
+            } else {
+                raw_t = target_s;
+            }
+        }
+        let t = raw_t + if richsync { RICHSYNC_OFFSET } else { LINE_OFFSET };
         // Paused (or just resumed) the wall clock runs on alone: only the song's time says it jumped.
         let drift = if f.playing && self.last_playing { t - self.last_t - (f.now - self.last_wall) } else { t - self.last_t };
         let jumped = drift.abs() > TIME_JUMP || self.last_wall == 0.0;
@@ -1594,6 +1612,7 @@ impl View {
         if wheel != 0.0 && !super::autoscroll::probing(ui.ctx()) {
             self.scroll_top = (self.scroll_top - wheel).clamp(0.0, max_scroll);
             self.user_until = f.now + USER_SCROLL_RESUME;
+            self.pending_seek = None;
             self.scrolls.clear();
         }
         let user = f.now < self.user_until;
@@ -2036,7 +2055,12 @@ impl View {
             if hit.is_positive() {
                 let resp = ui.interact(hit, ui.scope_id().with(("lyr-line", f.key, i)), egui::Sense::click());
                 if resp.clicked() && f.lyrics.sync != Sync::None {
-                    seek = Some(f.lyrics.lines[li].start as f64 / 1000.0);
+                    let target_s = f.lyrics.lines[li].start as f64 / 1000.0;
+                    seek = Some(target_s);
+                    self.pending_seek = Some((target_s, f.now));
+                    self.user_until = 0.0;
+                    self.was_user = false;
+                    animating = true;
                 }
                 if resp.hovered() {
                     ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);

@@ -589,6 +589,16 @@ final class CoreLogicTests: XCTestCase {
                 XCTAssertLessThanOrEqual(line.words[idx].startMs + line.words[idx].durMs, line.words[idx + 1].startMs)
             }
         }
+
+        // 3. Spotify-style lyric line breaks: capitalized line starts split cleanly without chopping phrases in half.
+        let lyricStream = "Lời hứa trôi theo gió bay Chỉ còn những đêm dài Mình anh cứ ngóng trông em hoài Chẳng thể nào níu giữ bước chân em lại"
+        let lyricLines = YtmEngine.reflowCaptionTokens(makeTokens(lyricStream), songDurMs: 60_000).filter { !$0.instrumental }
+        XCTAssertEqual(lyricLines.map(\.text), [
+            "Lời hứa trôi theo gió bay",
+            "Chỉ còn những đêm dài",
+            "Mình anh cứ ngóng trông em hoài",
+            "Chẳng thể nào níu giữ bước chân em lại"
+        ])
     }
 
     func testLyricsCloudClientMemoryCache() {

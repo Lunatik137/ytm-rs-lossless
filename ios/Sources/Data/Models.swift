@@ -394,6 +394,7 @@ struct LyricsResponse: Codable, Hashable {
     var source: String? = nil
     var isWordSynced: Bool = false
     var badgeTag: String? = nil
+    var reportedDurationMs: Int64? = nil
 
     enum CodingKeys: String, CodingKey {
         case lines, plain, source

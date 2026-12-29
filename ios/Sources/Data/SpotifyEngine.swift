@@ -2614,8 +2614,8 @@ final class SpotifyEngine {
             for sec in rawSections {
                 let items = JsonSafe.dictArray(JsonSafe.dict(sec["sectionItems"])?["items"])
                 for item in items {
-                    if let cat = parseBrowseCategory(item), seen.insert(cat.uri).inserted {
-                        flatCats.append(cat)
+                    if let letCat = parseBrowseCategory(item), seen.insert(letCat.uri).inserted {
+                        flatCats.append(letCat)
                     }
                 }
             }
@@ -2628,25 +2628,23 @@ final class SpotifyEngine {
             let browse = JsonSafe.dict(data["browse"]) ?? [:]
             let rawSections = JsonSafe.dictArray(JsonSafe.dict(browse["sections"])?["items"])
             var seenPodcast = Set<String>()
-            var withArt: [SpotifyBrowseCategory] = []
-            var withoutArt: [SpotifyBrowseCategory] = []
             for sec in rawSections {
                 let items = JsonSafe.dictArray(JsonSafe.dict(sec["sectionItems"])?["items"])
                 for item in items {
                     if let cat = parseBrowseCategory(item), seenPodcast.insert(cat.uri).inserted {
-                        if !cat.artworkURL.isEmpty {
-                            withArt.append(cat)
-                        } else {
-                            withoutArt.append(cat)
-                        }
+                        podcastCats.append(cat)
                     }
                 }
             }
-            podcastCats = withArt + withoutArt
         }
 
-        if !flatCats.isEmpty {
-            return Self.groupBrowseCategories(flatCats, podcastCategories: podcastCats)
+        async let hydratedFlat = hydrateMissingCategoryArtwork(flatCats)
+        async let hydratedPod = hydrateMissingCategoryArtwork(podcastCats)
+        let finalFlat = await hydratedFlat
+        let finalPod = await hydratedPod
+
+        if !finalFlat.isEmpty {
+            return Self.groupBrowseCategories(finalFlat, podcastCategories: finalPod)
         }
 
         // Fallback: Spotify REST v1 browse categories (localized vi_VN)
@@ -2821,7 +2819,70 @@ final class SpotifyEngine {
             }
         }
 
-        return SpotifyBrowsePage(uri: uri, title: pageTitle, subcategories: subcategories, shelves: shelves)
+        let hydratedSubs = await hydrateMissingCategoryArtwork(subcategories)
+        return SpotifyBrowsePage(uri: uri, title: pageTitle, subcategories: hydratedSubs, shelves: shelves)
+    }
+
+    /// Probes live `browsePage` for categories lacking tile artwork:
+    /// - Keeps non-empty categories and fills `artworkURL` from their first live item.
+    /// - Drops empty categories that have no cards or subcategories.
+    private func hydrateMissingCategoryArtwork(_ cats: [SpotifyBrowseCategory]) async -> [SpotifyBrowseCategory] {
+        guard cats.contains(where: { $0.artworkURL.isEmpty }) else { return cats }
+        var slots: [SpotifyBrowseCategory?] = cats.map { $0 }
+        let missingIndices = slots.indices.filter { slots[$0]?.artworkURL.isEmpty == true }
+
+        var batchStart = 0
+        while batchStart < missingIndices.count {
+            let slice = Array(missingIndices[batchStart..<min(batchStart + 8, missingIndices.count)])
+            batchStart += 8
+            await withTaskGroup(of: (Int, Bool, String).self) { group in
+                for idx in slice {
+                    guard let cat = slots[idx] else { continue }
+                    let uri = cat.uri
+                    group.addTask {
+                        guard let root = try? await self.pathfinder("browsePage", variables: [
+                            "pagePagination": ["offset": 0, "limit": 3],
+                            "sectionPagination": ["offset": 0, "limit": 4],
+                            "uri": uri,
+                            "browseEndUserIntegration": "INTEGRATION_WEB_PLAYER",
+                            "includeEpisodeContentRatingsV2": false
+                        ]) else {
+                            return (idx, false, "")
+                        }
+                        let data = JsonSafe.dict(root["data"]) ?? [:]
+                        let browse = JsonSafe.dict(data["browse"]) ?? [:]
+                        let rawSections = JsonSafe.dictArray(JsonSafe.dict(browse["sections"])?["items"])
+                        var hasContent = false
+                        var foundArt = ""
+                        for sec in rawSections {
+                            let items = JsonSafe.dictArray(JsonSafe.dict(sec["sectionItems"])?["items"])
+                            for item in items {
+                                if let sub = self.parseBrowseCategory(item) {
+                                    hasContent = true
+                                    if foundArt.isEmpty && !sub.artworkURL.isEmpty {
+                                        foundArt = sub.artworkURL
+                                    }
+                                } else if let card = self.parseBrowseContentCard(item) {
+                                    hasContent = true
+                                    if foundArt.isEmpty, let thumb = card.thumb, !thumb.isEmpty {
+                                        foundArt = thumb
+                                    }
+                                }
+                            }
+                        }
+                        return (idx, hasContent, foundArt)
+                    }
+                }
+                for await (idx, hasContent, foundArt) in group {
+                    if hasContent, !foundArt.isEmpty, let cat = slots[idx] {
+                        slots[idx] = SpotifyBrowseCategory(uri: cat.uri, title: cat.title, colorHex: cat.colorHex, artworkURL: foundArt)
+                    } else {
+                        slots[idx] = nil
+                    }
+                }
+            }
+        }
+        return slots.compactMap { $0 }.filter { !$0.artworkURL.isEmpty }
     }
 
     private func parseBrowseCategory(_ item: [String: Any]) -> SpotifyBrowseCategory? {

@@ -858,6 +858,122 @@ pub async fn fetch_spotify_official_transcript(
     None
 }
 
+pub async fn search_youtube_episode_ids(
+    http: &reqwest::Client,
+    episode: &SpotifyPodcastEpisode,
+) -> Vec<String> {
+    let show_title = episode.show.as_ref().map(|s| s.title.as_str()).unwrap_or("");
+    let query = format!("{} {}", episode.title.trim(), show_title.trim()).trim().to_owned();
+    if query.is_empty() {
+        return Vec::new();
+    }
+    let body = serde_json::json!({
+        "context": {
+            "client": {
+                "clientName": "WEB",
+                "clientVersion": "2.20250301.00.00",
+                "hl": "vi",
+                "gl": "VN"
+            }
+        },
+        "query": query
+    });
+    let Ok(resp) = http
+        .post("https://www.youtube.com/youtubei/v1/search?prettyPrint=false")
+        .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
+        .timeout(Duration::from_secs(8))
+        .json(&body)
+        .send()
+        .await
+    else {
+        return Vec::new();
+    };
+    if !resp.status().is_success() {
+        return Vec::new();
+    }
+    let Ok(root) = resp.json::<Value>().await else {
+        return Vec::new();
+    };
+    let mut video_ids: Vec<String> = Vec::new();
+    fn collect_vids(v: &Value, out: &mut Vec<String>) {
+        if out.len() >= 4 {
+            return;
+        }
+        if let Some(obj) = v.as_object() {
+            if let Some(vr) = obj.get("videoRenderer")
+                && let Some(id) = vr.get("videoId").and_then(Value::as_str)
+                && id.len() == 11
+                && !out.iter().any(|x| x == id)
+            {
+                out.push(id.to_owned());
+            }
+            for val in obj.values() {
+                collect_vids(val, out);
+            }
+        } else if let Some(arr) = v.as_array() {
+            for val in arr {
+                collect_vids(val, out);
+            }
+        }
+    }
+    collect_vids(&root, &mut video_ids);
+    video_ids
+}
+
+pub async fn fetch_youtube_podcast_captions(
+    http: &reqwest::Client,
+    episode: &SpotifyPodcastEpisode,
+) -> Option<TranscriptBundle> {
+    let video_ids = search_youtube_episode_ids(http, episode).await;
+
+    let dur_ms = episode.duration_ms.max(0) as u64;
+    for vid in video_ids {
+        if let Some((lines, is_manual)) = crate::ytm::video_captions(http, &vid, dur_ms).await {
+            let cues: Vec<PodcastPreviewCue> = lines
+                .into_iter()
+                .filter(|l| !l.instrumental && !l.text.trim().is_empty())
+                .map(|l| {
+                    let start = (l.start as f64) / 1000.0;
+                    let end = ((l.start + l.dur.max(250)) as f64) / 1000.0;
+                    let timed_words: Vec<TranscriptWord> = l
+                        .parts
+                        .into_iter()
+                        .filter_map(|p| {
+                            let t = p.text.trim().to_owned();
+                            if t.is_empty() {
+                                return None;
+                            }
+                            Some(TranscriptWord {
+                                start_ms: p.start.max(0) as i64,
+                                dur_ms: p.dur.max(1) as i64,
+                                text: t,
+                            })
+                        })
+                        .collect();
+                    PodcastPreviewCue {
+                        start,
+                        end,
+                        text: l.text,
+                        timed_words,
+                        start_is_estimated: None,
+                        end_is_estimated: None,
+                    }
+                })
+                .collect();
+            if !cues.is_empty() {
+                return Some(TranscriptBundle {
+                    source: if is_manual { "YouTube Captions".to_owned() } else { "YouTube ASR".to_owned() },
+                    cues,
+                    paragraphs: Vec::new(),
+                    audio_url: None,
+                    has_unverified_sources: false,
+                });
+            }
+        }
+    }
+    None
+}
+
 pub async fn fetch_best_transcript(
     http: &reqwest::Client,
     spotify: &crate::spotify::SpotifyService,
@@ -893,6 +1009,12 @@ pub async fn fetch_best_transcript(
                 best.source = cand.source;
             }
         }
+    }
+    if best.cues.is_empty()
+        && let Some(yt_cap) = fetch_youtube_podcast_captions(http, episode).await
+        && !yt_cap.cues.is_empty()
+    {
+        best = yt_cap;
     }
     if best.cues.is_empty() && crate::lyrics::AUDIO_TRANSCRIPTION.load(std::sync::atomic::Ordering::Relaxed)
         && let Some(path) = crate::podcast::local_podcast_file(data_dir, &episode.id)

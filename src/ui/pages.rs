@@ -20,8 +20,8 @@ const CARD: f32 = 180.0;
 
 pub fn page(app: &mut App, ui: &mut Ui, now: f64) {
     arrive::page(ui.ctx(), app.page_changed);
-    let t = if theme::anim_off() { 1.0 } else { theme::ease_out(((now - app.page_changed) / theme::secs(0.32)) as f32) };
-    let rise = app.look().app.page_rise_px * (1.0 - t);
+    let t = if theme::anim_off() { 1.0 } else { theme::ease_out(((now - app.page_changed) / theme::secs(0.28)) as f32) };
+    let rise = (app.look().app.page_rise_px + 6.0) * (1.0 - t);
     if rise > 0.0 {
         ui.add_space(rise);
     }
@@ -29,7 +29,7 @@ pub fn page(app: &mut App, ui: &mut Ui, now: f64) {
         // The fade-in finishes even when nothing else is drawing frames.
         ui.ctx().request_repaint();
     }
-    ui.set_opacity(0.15 + 0.85 * t);
+    ui.set_opacity(t);
     let page = app.page.clone();
     let insets = app.page_insets;
     if page == Page::Home && app.look().app.scrollbar_home_hidden {

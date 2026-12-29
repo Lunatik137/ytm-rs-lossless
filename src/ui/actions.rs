@@ -210,12 +210,14 @@ impl App {
                 }
             }
             Action::Enqueue(t) => {
-                let entry = super::jam::host_entry(self, t, false);
-                let start = self.queue.enqueue(entry);
+                let entry = super::jam::host_entry(self, t, true);
+                let start = self.queue.play_next(entry);
                 super::jam::reorder(self);
                 self.toast(crate::tr!("status-added-queue"));
                 if start {
                     self.play_current();
+                } else {
+                    self.prefetch_next();
                 }
             }
             Action::Go(p) => self.go(p),
@@ -279,8 +281,9 @@ impl App {
                 }
             }
             Action::Seek(secs) => {
-                self.seek_to(Duration::from_secs_f32(secs.max(0.0)));
-                self.lyric_view.resume();
+                let target = secs.max(0.0);
+                self.seek_to(Duration::from_secs_f32(target));
+                self.lyric_view.resume_at(f64::from(target));
             }
             Action::LoopStart(_) | Action::LoopEnd(_) | Action::LoopClear => {
                 match a {

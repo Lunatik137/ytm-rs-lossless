@@ -2295,7 +2295,22 @@ impl Backend {
                     }
                 },
                 Req::VideoStream { video_id, max_height } => {
-                    let found = async { innertube::video_stream(&self.http(), &video_id, &api.visitor_data(false).await?, max_height.into()).await }.await;
+                    let found = async {
+                        let visitor = api.visitor_data(false).await?;
+                        if let Some(ep_id) = video_id.strip_prefix("sp_ep:") {
+                            let ep = self.podcast_sources.lock().unwrap().iter().find(|x| x.id == ep_id).cloned();
+                            if let Some(ep) = ep {
+                                let yt_ids = crate::podcast_transcript::search_youtube_episode_ids(&self.http(), &ep).await;
+                                for yt_id in yt_ids {
+                                    if let Ok(stream) = innertube::video_stream(&self.http(), &yt_id, &visitor, max_height.into()).await {
+                                        return Ok(stream);
+                                    }
+                                }
+                            }
+                            anyhow::bail!("No matching YouTube video found for podcast episode {ep_id}");
+                        }
+                        innertube::video_stream(&self.http(), &video_id, &visitor, max_height.into()).await
+                    }.await;
                     if let Err(e) = &found {
                         log::warn!("video of {video_id}: {e:#}");
                     }

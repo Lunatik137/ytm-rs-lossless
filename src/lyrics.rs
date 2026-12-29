@@ -127,8 +127,8 @@ impl Provider {
         Provider::LegatoSynced,
         Provider::NeteaseSynced,
         Provider::YoutubeCaptionsManual,
-        Provider::YoutubeCaptions,
         Provider::CloudLyrics,
+        Provider::YoutubeCaptions,
         Provider::OriginalRetimed,
         Provider::UnisonPlain,
         Provider::LrclibPlain,
@@ -1776,7 +1776,7 @@ fn parse_worker_lines(root: &Value, song_dur_ms: i32) -> Option<Vec<Line>> {
         }
         let start = item["startMs"].as_i64().unwrap_or(0).max(0) as i32;
         let end = item["endMs"].as_i64().unwrap_or((start + 1000) as i64).max((start + 300) as i64) as i32;
-        let parts: Vec<Part> = item["words"]
+        let mut parts: Vec<Part> = item["words"]
             .as_array()
             .map(|ws| {
                 ws.iter()
@@ -1792,6 +1792,12 @@ fn parse_worker_lines(root: &Value, song_dur_ms: i32) -> Option<Vec<Line>> {
                     .collect()
             })
             .unwrap_or_default();
+        let n_parts = parts.len();
+        for (i, p) in parts.iter_mut().enumerate() {
+            if i + 1 < n_parts && !p.text.ends_with(' ') {
+                p.text.push(' ');
+            }
+        }
         raw.push(Line { start, dur: (end - start).max(0), text: text.to_owned(), parts, ..Default::default() });
     }
     if raw.is_empty() {
@@ -1869,6 +1875,18 @@ async fn cloud_polish_asr_lyrics(
     parse_worker_lines(&root, song_dur_ms)
 }
 
+fn is_severely_truncated_synced(lines: &[Line], dur_ms: i32) -> bool {
+    if dur_ms < 75_000 {
+        return false;
+    }
+    let vocals: Vec<&Line> = lines.iter().filter(|l| !l.instrumental).collect();
+    let Some(last) = vocals.last() else {
+        return false;
+    };
+    let coverage = f64::from(last.start) / f64::from(dur_ms);
+    (vocals.len() < 16 && coverage < 0.55) || coverage < 0.48
+}
+
 /// The best of LRCLib's search hits for a song `dur_ms` long.
 /// Prefers hits within 3 s; if none exist, accepts the closest match within 12 s.
 fn from_lrclib(hits: &[Value], dur_ms: i32) -> Vec<Lyrics> {
@@ -1882,11 +1900,22 @@ fn from_lrclib(hits: &[Value], dur_ms: i32) -> Vec<Lyrics> {
     let Some(best) = pick(3000).or_else(|| pick(12_000)) else {
         return vec![];
     };
+    let eff_dur = if dur_ms > 0 {
+        dur_ms
+    } else {
+        best["duration"].as_f64().map_or(0, |d| (d * 1000.0).round() as i32)
+    };
     let mut out = Vec::new();
+    let mut truncated = false;
     if let Some(t) = text(best, "syncedLyrics") {
-        out.extend(Lyrics::new(Provider::LrclibSynced, parse_lrc(&t, dur_ms), None, lrc_songwriters(&t)));
+        let parsed = parse_lrc(&t, eff_dur);
+        if is_severely_truncated_synced(&parsed, eff_dur) {
+            truncated = true;
+        } else {
+            out.extend(Lyrics::new(Provider::LrclibSynced, parsed, None, lrc_songwriters(&t)));
+        }
     }
-    if let Some(t) = text(best, "plainLyrics") {
+    if !truncated && let Some(t) = text(best, "plainLyrics") {
         out.extend(Lyrics::new(Provider::LrclibPlain, parse_plain(&t), None, vec![]));
     }
     out

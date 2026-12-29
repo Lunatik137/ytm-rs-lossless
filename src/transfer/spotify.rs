@@ -218,7 +218,7 @@ impl Client {
                 .bearer_auth(&self.access_token)
                 .header("Client-Token", &self.client_token)
                 .header("Spotify-App-Version", &self.client_version)
-                .header("Accept-Language", "en")
+                .header("Accept-Language", "vi-VN,vi;q=0.9,en;q=0.8")
                 .send()
                 .await;
             tries += 1;

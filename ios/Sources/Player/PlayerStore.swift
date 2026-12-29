@@ -407,7 +407,8 @@ final class PlayerStore: ObservableObject {
             ytmHome = home
         }
         defaults.removeObject(forKey: "cache_sp_home")
-        if let data = defaults.data(forKey: "cache_sp_genres"),
+        defaults.removeObject(forKey: "cache_sp_genres")
+        if let data = defaults.data(forKey: "cache_sp_genres_v2"),
            let sections = try? JSONDecoder().decode([SpotifyBrowseSection].self, from: data),
            !sections.isEmpty {
             spotifyBrowseSections = sections
@@ -1995,7 +1996,8 @@ final class PlayerStore: ObservableObject {
         guard currentTrack != nil else { return }
         cancelQueueMix()
         cancelMixState()
-        queue.append(track)
+        let insertIdx = min(max(queueIndex + 1, 0), queue.count)
+        queue.insert(track, at: insertIdx)
         queueVersion &+= 1
         savePlaybackSession()
     }
@@ -2428,6 +2430,7 @@ final class PlayerStore: ObservableObject {
         Task { [weak self] in
             guard let self else { return }
             var found: [String: String] = [:]
+            var emptyURIs: Set<String> = []
             var batchStart = 0
             while batchStart < missing.count {
                 let slice = Array(missing[batchStart..<min(batchStart + 4, missing.count)])
@@ -2442,34 +2445,38 @@ final class PlayerStore: ObservableObject {
                     for await (uri, page) in group {
                         if let page {
                             self.ytmBrowsePageCache[uri] = page
-                            if let art = page.shelves.flatMap(\.cards).first(where: { !($0.thumb ?? "").isEmpty })?.thumb {
+                            if page.shelves.isEmpty && page.subcategories.isEmpty {
+                                emptyURIs.insert(uri)
+                            } else if let art = page.shelves.flatMap(\.cards).first(where: { !($0.thumb ?? "").isEmpty })?.thumb {
                                 found[uri] = art
                             }
                         }
                         self.ytmArtHydrating.remove(uri)
                     }
                 }
-                if !found.isEmpty {
-                    self.applyYtmGenreArtwork(found)
+                if !found.isEmpty || !emptyURIs.isEmpty {
+                    self.applyYtmGenreArtwork(found, dropEmpty: emptyURIs)
                     found.removeAll()
+                    emptyURIs.removeAll()
                 }
             }
         }
     }
 
-    private func applyYtmGenreArtwork(_ artByURI: [String: String]) {
-        guard !artByURI.isEmpty, !ytmBrowseSections.isEmpty else { return }
+    private func applyYtmGenreArtwork(_ artByURI: [String: String], dropEmpty: Set<String> = []) {
+        guard (!artByURI.isEmpty || !dropEmpty.isEmpty), !ytmBrowseSections.isEmpty else { return }
         var changed = false
-        let updated = ytmBrowseSections.map { sec in
-            SpotifyBrowseSection(
-                id: sec.id,
-                title: sec.title,
-                categories: sec.categories.map { cat in
-                    guard cat.artworkURL.isEmpty, let art = artByURI[cat.uri], !art.isEmpty else { return cat }
+        let updated = ytmBrowseSections.compactMap { sec -> SpotifyBrowseSection? in
+            let cats = sec.categories.compactMap { cat -> SpotifyBrowseCategory? in
+                if dropEmpty.contains(cat.uri) {
                     changed = true
-                    return SpotifyBrowseCategory(uri: cat.uri, title: cat.title, colorHex: cat.colorHex, artworkURL: art)
+                    return nil
                 }
-            )
+                guard cat.artworkURL.isEmpty, let art = artByURI[cat.uri], !art.isEmpty else { return cat }
+                changed = true
+                return SpotifyBrowseCategory(uri: cat.uri, title: cat.title, colorHex: cat.colorHex, artworkURL: art)
+            }
+            return cats.isEmpty ? nil : SpotifyBrowseSection(id: sec.id, title: sec.title, categories: cats)
         }
         if changed {
             ytmBrowseSections = updated
@@ -2506,7 +2513,7 @@ final class PlayerStore: ObservableObject {
                !Task.isCancelled, !sections.isEmpty {
                 self.spotifyBrowseSections = sections
                 self.spotifyBrowseUpdatedAt = Date()
-                self.persistAsync(sections, forKey: "cache_sp_genres")
+                self.persistAsync(sections, forKey: "cache_sp_genres_v2")
             }
         }
         spotifyBrowseTask = task

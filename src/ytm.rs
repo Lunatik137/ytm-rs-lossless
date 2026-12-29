@@ -111,12 +111,17 @@ fn parse_moods(v: &Value) -> Vec<MoodGroup> {
         .filter_map(|s| {
             let g = &s["gridRenderer"];
             let title = text(&g["header"]["gridHeaderRenderer"]["title"])?;
+            let mut seen_params = HashSet::new();
             let mut moods: Vec<Mood> = arr(&g["items"])
                 .iter()
                 .filter_map(|i| {
                     let b = &i["musicNavigationButtonRenderer"];
-                    let params = b["clickCommand"]["browseEndpoint"]["params"].as_str()?.to_owned();
-                    Some(Mood { title: text(&b["buttonText"])?, params, color: b["solid"]["leftStripeColor"].as_u64().unwrap_or(0) as u32 })
+                    let params = b["clickCommand"]["browseEndpoint"]["params"].as_str()?.trim().to_owned();
+                    let label = text(&b["buttonText"])?.trim().to_owned();
+                    if params.is_empty() || label.is_empty() || !seen_params.insert(params.clone()) {
+                        return None;
+                    }
+                    Some(Mood { title: label, params, color: b["solid"]["leftStripeColor"].as_u64().unwrap_or(0) as u32 })
                 })
                 .collect();
             let low = title.to_lowercase();
@@ -3301,7 +3306,8 @@ pub fn reflow_caption_tokens(mut tokens: Vec<CaptionToken>, song_dur_ms: i32) ->
                 let ws = tok.start_ms.max(start_ms).min(end_ms - 1);
                 let ns = chunk.get(idx + 1).map(|n| n.start_ms.max(ws + 1)).unwrap_or(end_ms);
                 let we = ns.min(end_ms);
-                parts.push(crate::lyrics::Part { start: ws as i32, dur: (we - ws).max(1) as i32, text: d.clone(), bg: false });
+                let part_text = if idx + 1 < chunk.len() { format!("{d} ") } else { d.clone() };
+                parts.push(crate::lyrics::Part { start: ws as i32, dur: (we - ws).max(1) as i32, text: part_text, bg: false });
                 texts.push(d);
             }
             raw_lines.push(crate::lyrics::Line {

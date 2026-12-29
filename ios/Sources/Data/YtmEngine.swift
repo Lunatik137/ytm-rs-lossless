@@ -1936,13 +1936,34 @@ extension YtmEngine {
             return !abbrevs.contains(lower)
         }
 
-        // Pass 1: Segment into natural sentences so sentence A's tail never bleeds into sentence B's start.
+        func isLyricLineStart(at index: Int, currentCount: Int) -> Bool {
+            guard currentCount >= 4, index > 0, index + 1 < tokens.count else { return false }
+            let tok = tokens[index]
+            let prev = tokens[index - 1]
+            let next = tokens[index + 1]
+            guard let firstCh = tok.text.first, firstCh.isUppercase else { return false }
+            // Skip multi-word proper names ("Trịnh Ngọc Quang") and titled names ("anh Quang", "chị Mai").
+            if let prevFirst = prev.text.first, prevFirst.isUppercase { return false }
+            if let nextFirst = next.text.first, nextFirst.isUppercase { return false }
+            let prevLower = prev.text.lowercased().trimmingCharacters(in: .punctuationCharacters)
+            let titlePrefixes: Set<String> = [
+                "anh", "chị", "em", "cô", "chú", "ông", "bà", "thằng", "con", "cậu", "bác",
+                "mr", "ms", "mrs", "dr", "dj", "mc"
+            ]
+            return !titlePrefixes.contains(prevLower)
+        }
+
+        // Pass 1: Segment into natural Spotify-style lyric lines (musical pauses, punctuation, or capitalized line starts).
         var sentences: [[CaptionToken]] = []
         var current: [CaptionToken] = []
-        for tok in tokens {
-            if let prev = current.last, tok.startMs - prev.endMs >= 1_400 {
-                sentences.append(current)
-                current.removeAll(keepingCapacity: true)
+        for (idx, tok) in tokens.enumerated() {
+            if let prev = current.last {
+                let gap = tok.startMs - prev.endMs
+                let pauseBreak = gap >= 1_400 || (current.count >= 4 && gap >= 900)
+                if pauseBreak || isLyricLineStart(at: idx, currentCount: current.count) {
+                    sentences.append(current)
+                    current.removeAll(keepingCapacity: true)
+                }
             }
             current.append(tok)
             if isSentenceEnd(tok.text) {
@@ -1977,7 +1998,8 @@ extension YtmEngine {
         ]
         let danglingEnders: Set<String> = [
             "của", "và", "với", "cho", "từ", "đến", "ở", "tại", "trong", "trên", "dưới",
-            "là", "đã", "đang", "sẽ", "không", "chưa", "cũng", "rất", "hơn", "cả", "những", "các", "một",
+            "là", "đã", "đang", "sẽ", "không", "chẳng", "chưa", "cũng", "rất", "quá", "hơn",
+            "cả", "mọi", "những", "các", "một", "từng", "vẫn", "đừng", "hãy",
             "the", "a", "an", "to", "of", "in", "on", "for", "with", "at", "by"
         ]
 

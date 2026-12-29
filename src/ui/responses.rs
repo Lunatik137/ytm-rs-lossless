@@ -912,6 +912,7 @@ impl App {
                     Ok(secs) => {
                         self.spotify_ui.browse_error = None;
                         self.spotify_ui.browse_sections = secs;
+                        self.spotify_ui.browse_updated_at = Some(std::time::Instant::now());
                     }
                     Err(e) => {
                         self.spotify_ui.browse_error = Some(e);

@@ -58,6 +58,7 @@ pub struct SpotifyUiState {
     pub browse_sections: Vec<crate::spotify::BrowseSection>,
     pub browse_loading: bool,
     pub browse_error: Option<String>,
+    pub browse_updated_at: Option<std::time::Instant>,
     pub browse_pages: std::collections::HashMap<String, crate::spotify::BrowsePage>,
     pub browse_page_loading: std::collections::HashSet<String>,
 
@@ -1121,21 +1122,26 @@ fn render_spotify_rows(app: &mut App, ui: &mut Ui, tracks: &[SpotifyTrack], sing
 }
 
 fn render_card_shelf(app: &mut App, ui: &mut Ui, cards: &[SpotifyCard]) {
+    let shelf_key = ("sp-shelf", cards.len(), cards.first().map(|c| c.title.as_str()).unwrap_or(""));
+    let g = super::arrive::group(ui, shelf_key);
     egui::ScrollArea::horizontal()
-        .id_salt(("sp-shelf", cards.len(), cards.first().map(|c| c.title.as_str()).unwrap_or("")))
+        .id_salt(shelf_key)
         .show(ui, |ui| {
             ui.horizontal(|ui| {
                 for (i, c) in cards.iter().enumerate() {
-                    let (rect, resp) = ui.allocate_exact_size(vec2(154.0, 206.0), Sense::click());
-                    let resp = named(resp, &c.title).on_hover_cursor(egui::CursorIcon::PointingHand);
-                    let h = theme::anim_bool(ui.ctx(), resp.id.with(("sh", i)), resp.hovered(), 0.14);
-                    ui.painter().rect_filled(rect, 12.0, theme::glass(0.04 + 0.06 * h));
-                    let art_r = Rect::from_min_size(pos2(rect.left() + 10.0, rect.top() + 10.0), vec2(134.0, 134.0));
-                    let radius = if matches!(c.kind, SpotifyCardKind::Artist(_)) { 67.0 } else { 8.0 };
-                    paint_cover(ui, art_r, &thumbs_for(&c.art), radius, 1.0);
-                    text_at(ui, pos2(rect.left() + 10.0, art_r.bottom() + 8.0), &c.title, theme::semibold(13.5), theme::text(), 134.0);
-                    text_at(ui, pos2(rect.left() + 10.0, art_r.bottom() + 26.0), &c.subtitle, theme::regular(11.5), theme::text_dim(), 134.0);
-                    if resp.clicked() {
+                    let clicked = super::arrive::item(ui, g, i, 14.0, |ui| {
+                        let (rect, resp) = ui.allocate_exact_size(vec2(154.0, 206.0), Sense::click());
+                        let resp = named(resp, &c.title).on_hover_cursor(egui::CursorIcon::PointingHand);
+                        let h = theme::anim_bool(ui.ctx(), resp.id.with(("sh", i)), resp.hovered(), 0.14);
+                        ui.painter().rect_filled(rect, 12.0, theme::glass(0.04 + 0.06 * h));
+                        let art_r = Rect::from_min_size(pos2(rect.left() + 10.0, rect.top() + 10.0), vec2(134.0, 134.0));
+                        let radius = if matches!(c.kind, SpotifyCardKind::Artist(_)) { 67.0 } else { 8.0 };
+                        paint_cover(ui, art_r, &thumbs_for(&c.art), radius, 1.0);
+                        text_at(ui, pos2(rect.left() + 10.0, art_r.bottom() + 8.0), &c.title, theme::semibold(13.5), theme::text(), 134.0);
+                        text_at(ui, pos2(rect.left() + 10.0, art_r.bottom() + 26.0), &c.subtitle, theme::regular(11.5), theme::text_dim(), 134.0);
+                        resp.clicked()
+                    });
+                    if clicked {
                         let page = match &c.kind {
                             SpotifyCardKind::Playlist(id) => Page::SpotifyPlaylist(id.clone()),
                             SpotifyCardKind::Album(id) => Page::SpotifyAlbum(id.clone()),
@@ -1219,7 +1225,8 @@ fn genre_tile(ui: &mut Ui, cat: &crate::spotify::BrowseCategory, w: f32) -> egui
 }
 
 pub fn render_genres(app: &mut App, ui: &mut Ui) {
-    if app.spotify_ui.browse_sections.is_empty() && !app.spotify_ui.browse_loading && app.spotify_ui.browse_error.is_none() {
+    let stale = app.spotify_ui.browse_updated_at.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(600));
+    if (app.spotify_ui.browse_sections.is_empty() || stale) && !app.spotify_ui.browse_loading && app.spotify_ui.browse_error.is_none() {
         app.spotify_ui.browse_loading = true;
         app.backend.request(Req::SpotifyBrowseAll);
     }
@@ -1249,7 +1256,11 @@ pub fn render_genres(app: &mut App, ui: &mut Ui) {
     }
     let sections = app.spotify_ui.browse_sections.clone();
     for sec in sections {
-        section_label(ui, &sec.title, None);
+        if sec.categories.is_empty() {
+            continue;
+        }
+        let g = super::arrive::group(ui, ("sp-genres", &sec.id));
+        super::arrive::item(ui, g, 0, 10.0, |ui| section_label(ui, &sec.title, None));
         ui.add_space(6.0);
         let gap = 14.0;
         let w = ui.available_width();
@@ -1257,8 +1268,8 @@ pub fn render_genres(app: &mut App, ui: &mut Ui) {
         let bw = ((w - gap * (cols - 1.0)) / cols - 0.5).max(120.0);
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = vec2(gap, gap);
-            for cat in &sec.categories {
-                if genre_tile(ui, cat, bw).clicked() {
+            for (i, cat) in sec.categories.iter().enumerate() {
+                if super::arrive::item(ui, g, 1 + i / 2, 12.0, |ui| genre_tile(ui, cat, bw)).clicked() {
                     app.actions.push(Action::Go(Page::SpotifyGenrePage {
                         uri: cat.uri.clone(),
                         title: cat.title.clone(),
@@ -1278,14 +1289,15 @@ pub fn render_genre_page(app: &mut App, ui: &mut Ui, uri: &str, title: &str) {
         page_title(ui, if page.title.is_empty() { title } else { &page.title });
         ui.add_space(8.0);
         if !page.subcategories.is_empty() {
+            let g = super::arrive::group(ui, ("sp-genre-sub", uri));
             let gap = 14.0;
             let w = ui.available_width();
             let cols = ((w + gap) / (210.0 + gap)).floor().max(2.0);
             let bw = ((w - gap * (cols - 1.0)) / cols - 0.5).max(120.0);
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = vec2(gap, gap);
-                for cat in &page.subcategories {
-                    if genre_tile(ui, cat, bw).clicked() {
+                for (i, cat) in page.subcategories.iter().enumerate() {
+                    if super::arrive::item(ui, g, i / 2, 12.0, |ui| genre_tile(ui, cat, bw)).clicked() {
                         app.actions.push(Action::Go(Page::SpotifyGenrePage {
                             uri: cat.uri.clone(),
                             title: cat.title.clone(),

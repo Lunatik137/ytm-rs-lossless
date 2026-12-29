@@ -1980,29 +1980,36 @@ impl SpotifyService {
             let mut seen = HashSet::new();
             for sec in container["sections"]["items"].as_array().into_iter().flatten() {
                 for item in sec["sectionItems"]["items"].as_array().into_iter().flatten() {
-                    if let Some(cat) = parse_browse_category(item) && seen.insert(cat.uri.clone()) {
+                    if let Some(cat) = parse_browse_category(item)
+                        && seen.insert(cat.uri.clone())
+                    {
                         flat.push(cat);
                     }
                 }
             }
         }
 
-        let mut pod_with_art = Vec::new();
-        let mut pod_no_art = Vec::new();
+        let mut pod_cats = Vec::new();
         if let Some(root) = pod_root {
             let mut seen = HashSet::new();
             for sec in root["data"]["browse"]["sections"]["items"].as_array().into_iter().flatten() {
                 for item in sec["sectionItems"]["items"].as_array().into_iter().flatten() {
-                    if let Some(cat) = parse_browse_category(item) && seen.insert(cat.uri.clone()) {
-                        if cat.artwork_url.is_empty() { pod_no_art.push(cat); } else { pod_with_art.push(cat); }
+                    if let Some(cat) = parse_browse_category(item)
+                        && seen.insert(cat.uri.clone())
+                    {
+                        pod_cats.push(cat);
                     }
                 }
             }
         }
-        pod_with_art.extend(pod_no_art);
+
+        let (flat, pod_cats) = tokio::join!(
+            hydrate_missing_category_artwork(&client, page_hash, flat),
+            hydrate_missing_category_artwork(&client, page_hash, pod_cats),
+        );
 
         if !flat.is_empty() {
-            return Ok(group_browse_categories(flat, pod_with_art));
+            return Ok(group_browse_categories(flat, pod_cats));
         }
 
         // REST fallback
@@ -2016,7 +2023,7 @@ impl SpotifyService {
                 .filter_map(|(i, item)| {
                     let id = item["id"].as_str().filter(|s| !s.is_empty())?;
                     let title = item["name"].as_str().filter(|s| !s.is_empty())?;
-                    let art = pick_pf_sources(&item["icons"]).unwrap_or_default();
+                    let art = pick_pf_sources(&item["icons"]).filter(|s| !s.is_empty())?;
                     Some(BrowseCategory {
                         uri: format!("spotify:page:{id}"),
                         title: title.to_owned(),
@@ -2065,7 +2072,10 @@ impl SpotifyService {
                 .or_else(|| sec["data"]["title"].as_str())
                 .unwrap_or_default();
             let items = sec["sectionItems"]["items"].as_array().map(Vec::as_slice).unwrap_or(&[]);
-            let cats: Vec<BrowseCategory> = items.iter().filter_map(parse_browse_category).collect();
+            let cats: Vec<BrowseCategory> = items
+                .iter()
+                .filter_map(parse_browse_category)
+                .collect();
             if !cats.is_empty() {
                 subcategories.extend(cats);
                 continue;
@@ -2088,8 +2098,96 @@ impl SpotifyService {
                 });
             }
         }
+        let subcategories = hydrate_missing_category_artwork(&client, Some(page_hash), subcategories).await;
         Ok(BrowsePage { uri: uri.to_owned(), title: page_title, subcategories, shelves })
     }
+}
+
+/// For categories that Spotify returned without a tile artwork, probe their live `browsePage`:
+/// - If the category has real content (cards or subcategories), fill `artwork_url` from its first item.
+/// - If the category is empty (no content), drop it completely.
+async fn hydrate_missing_category_artwork(
+    client: &Arc<base::Client>,
+    page_hash: Option<&str>,
+    cats: Vec<BrowseCategory>,
+) -> Vec<BrowseCategory> {
+    let needs_probe = cats.iter().any(|c| c.artwork_url.is_empty());
+    if !needs_probe {
+        return cats;
+    }
+    let Some(hash) = page_hash else {
+        return cats.into_iter().filter(|c| !c.artwork_url.is_empty()).collect();
+    };
+    let sem = Arc::new(tokio::sync::Semaphore::new(8));
+    let mut set = tokio::task::JoinSet::new();
+    let mut slots: Vec<Option<BrowseCategory>> = cats.into_iter().map(Some).collect();
+
+    for (idx, slot) in slots.iter().enumerate() {
+        let Some(cat) = slot.as_ref() else { continue };
+        if !cat.artwork_url.is_empty() {
+            continue;
+        }
+        let client = Arc::clone(client);
+        let hash = hash.to_owned();
+        let uri = cat.uri.clone();
+        let sem = Arc::clone(&sem);
+        set.spawn(async move {
+            let _permit = sem.acquire_owned().await.ok()?;
+            let root = client
+                .query_v2(
+                    "browsePage",
+                    &hash,
+                    json!({
+                        "pagePagination": { "offset": 0, "limit": 3 },
+                        "sectionPagination": { "offset": 0, "limit": 4 },
+                        "uri": uri,
+                        "browseEndUserIntegration": "INTEGRATION_WEB_PLAYER",
+                        "includeEpisodeContentRatingsV2": false
+                    }),
+                )
+                .await
+                .ok()?;
+            let mut has_content = false;
+            let mut found_art = String::new();
+            for sec in root["data"]["browse"]["sections"]["items"].as_array().into_iter().flatten() {
+                for item in sec["sectionItems"]["items"].as_array().into_iter().flatten() {
+                    if let Some(sub) = parse_browse_category(item) {
+                        has_content = true;
+                        if found_art.is_empty() && !sub.artwork_url.is_empty() {
+                            found_art = sub.artwork_url;
+                        }
+                    } else if let Some(card) = parse_pf_card_wrapper(item) {
+                        has_content = true;
+                        if found_art.is_empty()
+                            && let Some(a) = card.art.filter(|s| !s.is_empty())
+                        {
+                            found_art = a;
+                        }
+                    }
+                }
+            }
+            Some((idx, has_content, found_art))
+        });
+    }
+
+    while let Some(res) = set.join_next().await {
+        if let Ok(Some((idx, has_content, found_art))) = res {
+            if has_content && !found_art.is_empty() {
+                if let Some(cat) = slots[idx].as_mut() {
+                    cat.artwork_url = found_art;
+                }
+            } else {
+                // Truly empty category (or no live content artwork available) -> drop it.
+                slots[idx] = None;
+            }
+        }
+    }
+
+    slots
+        .into_iter()
+        .flatten()
+        .filter(|c| !c.artwork_url.is_empty())
+        .collect()
 }
 
 fn parse_browse_category(item: &Value) -> Option<BrowseCategory> {
