@@ -2298,7 +2298,17 @@ impl Backend {
                     let found = async {
                         let visitor = api.visitor_data(false).await?;
                         if let Some(ep_id) = video_id.strip_prefix("sp_ep:") {
-                            let ep = self.podcast_sources.lock().unwrap().iter().find(|x| x.id == ep_id).cloned();
+                            let ep = self.podcast_sources.lock().unwrap().iter().find(|x| x.id == ep_id).cloned().or_else(|| {
+                                self.track_meta(&video_id).map(|t| crate::podcast::SpotifyPodcastEpisode {
+                                    id: ep_id.to_owned(),
+                                    title: t.title.clone(),
+                                    show: (!t.artist_line().is_empty()).then(|| crate::podcast::SpotifyPodcastShow {
+                                        title: t.artist_line(),
+                                        ..Default::default()
+                                    }),
+                                    ..Default::default()
+                                })
+                            });
                             if let Some(ep) = ep {
                                 let yt_ids = crate::podcast_transcript::search_youtube_episode_ids(&self.http(), &ep).await;
                                 for yt_id in yt_ids {
@@ -2848,6 +2858,55 @@ impl Backend {
     }
 
     async fn fetch_lyrics_with(&self, t: &Track, on_update: impl FnMut(LyricsSet)) -> LyricsSet {
+        if let Some(ep_id) = t.id.strip_prefix("sp_ep:") {
+            let ep = self.podcast_sources.lock().unwrap().iter().find(|x| x.id == ep_id).cloned().unwrap_or_else(|| {
+                crate::podcast::SpotifyPodcastEpisode {
+                    id: ep_id.to_owned(),
+                    title: t.title.clone(),
+                    duration_ms: i64::from(t.duration.unwrap_or(0)) * 1000,
+                    show: (!t.artist_line().is_empty()).then(|| crate::podcast::SpotifyPodcastShow {
+                        title: t.artist_line(),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }
+            });
+            let bundle = crate::podcast_transcript::fetch_best_transcript(
+                &self.http(),
+                &self.spotify,
+                &self.data_dir,
+                &ep,
+                false,
+            )
+            .await;
+            if !bundle.cues.is_empty() {
+                let lines: Vec<lyrics::Line> = bundle
+                    .cues
+                    .iter()
+                    .map(|c| {
+                        let start = (c.start.max(0.0) * 1000.0).round() as i32;
+                        let end = (c.end.max(c.start + 0.5) * 1000.0).round() as i32;
+                        lyrics::Line {
+                            start,
+                            dur: (end - start).max(400),
+                            text: c.text.clone(),
+                            ..Default::default()
+                        }
+                    })
+                    .collect();
+                let provider = if bundle.source.contains("Spotify") {
+                    lyrics::Provider::SpotifySynced
+                } else if bundle.source.contains("YouTube") {
+                    lyrics::Provider::YoutubeCaptions
+                } else {
+                    lyrics::Provider::CloudLyrics
+                };
+                if let Some(lyr) = lyrics::Lyrics::new(provider, lines, None, Vec::new()) {
+                    return LyricsSet { sources: vec![lyr] };
+                }
+            }
+            return LyricsSet::default();
+        }
         let artist = t.artist_line();
         let (bare_song, main_artist) = ytm::lyrics_names(t);
         let query = lyrics::Query {

@@ -585,6 +585,18 @@ impl App {
         }
     }
 
+    pub(super) fn prime_video_stream(&mut self) {
+        if let Some(vid) = self.shown_video().map(|t| t.id.clone())
+            && self.video.as_ref().is_none_or(|(id, _)| *id != vid)
+        {
+            self.video = Some((vid.clone(), None));
+            self.video_frame = None;
+            self.video_content = None;
+            self.glow = None;
+            self.backend.request(Req::VideoStream { video_id: vid, max_height: self.video_quality });
+        }
+    }
+
     /// From a song to its music video, at the same place in the song: the video stands
     /// in for it as a song version does for a video, so it's the same play.
     pub(super) fn play_music_video(&mut self) {
@@ -595,6 +607,7 @@ impl App {
         let Some(listed) = self.current_id().map(str::to_owned) else { return };
         let at = shifted(self.current_at(), found.offset_ms);
         self.playing_as = Some(PlayingAs { generation: self.generation, listed, song: found.video });
+        self.prime_video_stream();
         if self.playing() || self.buffering {
             self.start_current(at, false, Start::Swap);
         } else {
@@ -668,10 +681,11 @@ impl App {
         // Background art follows the track; lyrics and segments, what plays.
         self.request_art();
         self.refresh_lyrics(shown);
-        self.top_up();
-        if let Some(at) = resumed {
-            self.toast(crate::tr!("status-resumed-at", time = super::fmt_time(at.as_secs() as u32)));
+        if self.np_open {
+            self.prime_video_stream();
         }
+        self.top_up();
+        let _ = resumed;
     }
 
     /// Where the track playing was left, for a long one to pick up from there next time.

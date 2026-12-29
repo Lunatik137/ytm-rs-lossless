@@ -2683,22 +2683,140 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64) {
         resp.clicked()
     };
     let (outer, inner) = if tight { (108.0, 56.0) } else { (124.0, 64.0) };
-    if ctl(ui, -outer, icon::SHUFFLE, crate::tr!("ui-shuffle"), app.queue.shuffled(), 18.0) {
+    let gap = chrome.transport_gap.clamp(0.7, 1.5);
+    let far = outer + if tight { 44.0 } else { 52.0 };
+
+    // Unified 7-control transport bar for BOTH Music and Podcast:
+    // Far-left: [1x Speed]  |  Far-right: [Sleep Timer]
+    let cur_spd = if app.podcast_ui.on_air {
+        app.podcast_ui.speed
+    } else if app.tempo_on {
+        app.speed
+    } else {
+        1.0
+    };
+    let spd_active = (cur_spd - 1.0).abs() >= 0.01;
+    let spd_lbl = if (cur_spd - cur_spd.round()).abs() < 0.01 {
+        format!("{}×", cur_spd.round() as i32)
+    } else {
+        format!("{cur_spd:.2}").trim_end_matches('0').trim_end_matches('.').to_owned() + "×"
+    };
+
+    // 1x Speed button (far left — synced for both Podcast and Music)
+    let spd_r = Rect::from_center_size(center + vec2(-far * gap, 0.0), vec2(38.0, 32.0));
+    let spd_resp = named(ui.interact(spd_r, ui.scope_id().with("bar-spd"), Sense::click()), "Tốc độ phát")
+        .on_hover_text("Tốc độ phát")
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    let spd_col = if spd_active { accent } else if spd_resp.hovered() { Color32::WHITE } else { theme::text_dim() };
+    ui.painter().text(spd_r.center(), Align2::CENTER_CENTER, &spd_lbl, theme::bold(13.5), spd_col);
+    if spd_active {
+        ui.painter().circle_filled(pos2(spd_r.center().x, (spd_r.bottom() + 1.0).min(dot_floor)), 2.0, accent);
+    }
+    widgets::menu_popup(&spd_resp)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .align(egui::RectAlign::TOP_START)
+        .show(|ui| {
+            for &s in &[0.75f32, 1.0, 1.25, 1.5, 1.75, 2.0] {
+                let lbl = format!("{s:.2}").trim_end_matches('0').trim_end_matches('.').to_owned() + "×";
+                if widgets::menu_choice(ui, &lbl, (cur_spd - s).abs() < 0.01) {
+                    if app.podcast_ui.on_air {
+                        app.podcast_ui.speed = s;
+                    } else {
+                        app.speed = s;
+                        app.tempo_on = (s - 1.0).abs() >= 0.01 || app.tempo_changed();
+                    }
+                    app.sync_tempo();
+                    ui.close();
+                }
+            }
+        });
+
+    if app.podcast_ui.on_air {
+        // -15s rewind button
+        let rew_r = Rect::from_center_size(center + vec2(-outer * gap, 0.0), vec2(34.0, 32.0));
+        let rew_resp = named(ui.interact(rew_r, ui.scope_id().with("pod-bar-rew15"), Sense::click()), "Tua lùi 15 giây")
+            .on_hover_text("Tua lùi 15 giây")
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        let rew_col = if rew_resp.hovered() { Color32::WHITE } else { theme::text_dim() };
+        ui.painter().circle_stroke(rew_r.center(), 11.5, egui::Stroke::new(1.5, rew_col));
+        ui.painter().text(rew_r.center(), Align2::CENTER_CENTER, "-15", theme::bold(9.5), rew_col);
+        if rew_resp.clicked() {
+            let cur = app.audio.status.position();
+            app.seek_to(cur.saturating_sub(std::time::Duration::from_secs(15)));
+        }
+    } else if ctl(ui, -outer, icon::SHUFFLE, crate::tr!("ui-shuffle"), app.queue.shuffled(), 18.0) {
         app.toggle_shuffle();
     }
+
+    // Previous & Next
     if ctl(ui, -inner, icon::SKIP_BACK, crate::tr!("ui-previous"), false, 22.0) {
         app.prev();
     }
-    let (rep_icon, rep_on) = match app.queue.repeat {
-        Repeat::Off => (icon::REPEAT, false),
-        Repeat::All => (icon::REPEAT, true),
-        Repeat::One => (icon::REPEAT_1, true),
-    };
     if ctl(ui, inner, icon::SKIP_FORWARD, crate::tr!("ui-next"), false, 22.0) {
         app.next();
     }
-    if ctl(ui, outer, rep_icon, crate::tr!("ui-repeat"), rep_on, 18.0) {
-        app.queue.repeat = app.queue.repeat.next();
+
+    if app.podcast_ui.on_air {
+        // +15s forward button
+        let fwd_r = Rect::from_center_size(center + vec2(outer * gap, 0.0), vec2(34.0, 32.0));
+        let fwd_resp = named(ui.interact(fwd_r, ui.scope_id().with("pod-bar-fwd15"), Sense::click()), "Tua tới 15 giây")
+            .on_hover_text("Tua tới 15 giây")
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        let fwd_col = if fwd_resp.hovered() { Color32::WHITE } else { theme::text_dim() };
+        ui.painter().circle_stroke(fwd_r.center(), 11.5, egui::Stroke::new(1.5, fwd_col));
+        ui.painter().text(fwd_r.center(), Align2::CENTER_CENTER, "+15", theme::bold(9.5), fwd_col);
+        if fwd_resp.clicked() {
+            let cur = app.audio.status.position();
+            app.seek_to(cur + std::time::Duration::from_secs(15));
+        }
+    } else {
+        let (rep_icon, rep_on) = match app.queue.repeat {
+            Repeat::Off => (icon::REPEAT, false),
+            Repeat::All => (icon::REPEAT, true),
+            Repeat::One => (icon::REPEAT_1, true),
+        };
+        if ctl(ui, outer, rep_icon, crate::tr!("ui-repeat"), rep_on, 18.0) {
+            app.queue.repeat = app.queue.repeat.next();
+        }
+    }
+
+    // Sleep timer button (far right — synced for both Podcast and Music)
+    let slp_r = Rect::from_center_size(center + vec2(far * gap, 0.0), vec2(34.0, 32.0));
+    let slp_on = app.sleep.is_some();
+    let slp_resp = named(ui.interact(slp_r, ui.scope_id().with("bar-sleep"), Sense::click()), "Hẹn giờ tắt")
+        .on_hover_text("Hẹn giờ tắt")
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    let slp_col = if slp_on { accent } else if slp_resp.hovered() { Color32::WHITE } else { theme::text_dim() };
+    let sc = slp_r.center();
+    ui.painter().circle_stroke(sc + vec2(0.0, 1.0), 8.5, egui::Stroke::new(1.6, slp_col));
+    ui.painter().line_segment([sc + vec2(-3.0, -9.5), sc + vec2(3.0, -9.5)], egui::Stroke::new(1.6, slp_col));
+    ui.painter().line_segment([sc + vec2(0.0, 1.0), sc + vec2(0.0, -4.0)], egui::Stroke::new(1.6, slp_col));
+    ui.painter().line_segment([sc + vec2(0.0, 1.0), sc + vec2(3.5, 2.5)], egui::Stroke::new(1.6, slp_col));
+    if slp_on {
+        ui.painter().circle_filled(pos2(slp_r.center().x, (slp_r.bottom() + 1.0).min(dot_floor)), 2.0, accent);
+    }
+    let mut pick_sleep: Option<Option<super::Sleep>> = None;
+    widgets::menu_popup(&slp_resp)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .align(egui::RectAlign::TOP_START)
+        .show(|ui| {
+            if widgets::menu_choice(ui, crate::tr!("player-sleep-off"), app.sleep.is_none()) {
+                pick_sleep = Some(None);
+                ui.close();
+            }
+            for m in [15u64, 30, 45, 60] {
+                if widgets::menu_choice(ui, &format!("{m} phút"), false) {
+                    pick_sleep = Some(Some(super::Sleep::At(std::time::Instant::now() + std::time::Duration::from_secs(m * 60))));
+                    ui.close();
+                }
+            }
+            if widgets::menu_choice(ui, crate::tr!("player-sleep-song-end"), app.sleep == Some(super::Sleep::SongEnd)) {
+                pick_sleep = Some(Some(super::Sleep::SongEnd));
+                ui.close();
+            }
+        });
+    if let Some(s) = pick_sleep {
+        app.set_sleep(s);
     }
     let play_size = chrome.play_scale.clamp(0.8, 1.5);
     let pr = Rect::from_center_size(center, Vec2::splat(46.0 * play_size));

@@ -269,6 +269,9 @@ impl App {
                 } else if !self.show_video && self.current().is_some_and(|t| t.music_video) && self.play_songs && !self.jam.active() {
                     self.play_song_version();
                 }
+                if self.show_video {
+                    self.prime_video_stream();
+                }
             }
             // Picked on a song's switch, Video or Song sticks for videos too, as their own
             // switch does.
@@ -276,6 +279,7 @@ impl App {
                 self.show_video = video;
                 if video {
                     self.play_music_video();
+                    self.prime_video_stream();
                 } else {
                     self.play_listed_upload();
                 }

@@ -2125,8 +2125,11 @@ pub(super) fn video_frame(app: &mut App, ctx: &egui::Context, track: &crate::mod
         app.glow = None;
         app.backend.request(crate::backend::Req::VideoStream { video_id: track.id.clone(), max_height: app.video_quality });
     }
-    // On its way at another quality: the last picture stays up meanwhile.
-    let Some(player) = app.video.as_ref()?.1.as_ref() else { return app.video_frame.clone() };
+    // On its way at another quality or loading: keep repainting promptly until the first frame arrives.
+    let Some(player) = app.video.as_ref()?.1.as_ref() else {
+        super::pace::repaint_after(ctx, std::time::Duration::from_millis(33));
+        return app.video_frame.clone();
+    };
     if player.failed() {
         return None;
     }
@@ -2173,8 +2176,8 @@ pub(super) fn video_frame(app: &mut App, ctx: &egui::Context, track: &crate::mod
     if app.playing() {
         super::pace::repaint_after(ctx, std::time::Duration::from_millis(16));
     } else if app.video_frame.is_none() {
-        // Paused or still loading: the first frame shows when it's here, or after a seek.
-        ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        // Paused or still loading: the first frame shows immediately once decoded.
+        ctx.request_repaint_after(std::time::Duration::from_millis(33));
     }
     app.video_frame.clone()
 }

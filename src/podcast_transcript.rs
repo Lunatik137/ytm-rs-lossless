@@ -864,8 +864,13 @@ pub async fn search_youtube_episode_ids(
     http: &reqwest::Client,
     episode: &SpotifyPodcastEpisode,
 ) -> Vec<String> {
-    let show_title = episode.show.as_ref().map(|s| s.title.as_str()).unwrap_or("");
-    let query = format!("{} {}", episode.title.trim(), show_title.trim()).trim().to_owned();
+    let title = episode.title.trim();
+    let show_title = episode.show.as_ref().map(|s| s.title.trim()).unwrap_or("");
+    let query = if show_title.is_empty() || title.to_lowercase().contains(&show_title.to_lowercase()) {
+        title.to_owned()
+    } else {
+        format!("{title} {show_title}")
+    };
     if query.is_empty() {
         return Vec::new();
     }

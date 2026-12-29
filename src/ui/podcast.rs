@@ -22,6 +22,17 @@ use crate::theme::{self, icon};
 
 const SPOTIFY_GREEN: Color32 = super::transfer::SPOTIFY;
 
+struct AudioPreview {
+    id: String,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Drop for AudioPreview {
+    fn drop(&mut self) {
+        self.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 #[derive(Default)]
 pub struct PodcastUiState {
     pub feed: SpotifyPodcastFeed,
@@ -60,6 +71,9 @@ pub struct PodcastUiState {
     clip: Option<crate::podcast::PodcastClipRange>,
     clip_stop: Option<(f64, f64, bool)>,
     preview: Option<(String, crate::video::Loop, Option<egui::TextureHandle>)>,
+    audio_preview: Option<AudioPreview>,
+    hover_candidate: Option<(String, f64)>,
+    hover_seen: bool,
     pub speed: f32,
     pub queue: Vec<SpotifyPodcastEpisode>,
     pub shorts_index: usize,
@@ -251,7 +265,18 @@ pub(super) fn poll(app: &mut App, ctx: &egui::Context) {
             _ => {}
         }
     }
-    if !matches!(app.page, Page::SpotifyPodcasts | Page::SpotifyPodcastShorts) { app.podcast_ui.preview = None; }
+    if !matches!(app.page, Page::SpotifyPodcasts | Page::SpotifyPodcastShow(_) | Page::SpotifyPodcastShorts) {
+        app.podcast_ui.preview = None;
+        app.podcast_ui.audio_preview = None;
+        app.podcast_ui.hover_candidate = None;
+    } else if !app.podcast_ui.hover_seen {
+        app.podcast_ui.hover_candidate = None;
+        app.podcast_ui.audio_preview = None;
+        if !matches!(app.page, Page::SpotifyPodcastShorts) {
+            app.podcast_ui.preview = None;
+        }
+    }
+    app.podcast_ui.hover_seen = false;
     let active = app.current_id().is_some_and(|id| id.starts_with("sp_ep:"));
     if active != app.podcast_ui.on_air {
         app.podcast_ui.on_air = active;
@@ -378,6 +403,9 @@ pub(super) fn advance(app: &mut App) -> bool {
 }
 
 pub(super) fn play_episode(app: &mut App, ep: &SpotifyPodcastEpisode) {
+    app.podcast_ui.audio_preview = None;
+    app.podcast_ui.preview = None;
+    app.podcast_ui.hover_candidate = None;
     let target_id = format!("sp_ep:{}", ep.id);
     if app.current_id() == Some(target_id.as_str()) {
         app.podcast_ui.active_episode = Some(ep.clone());
@@ -584,79 +612,69 @@ pub fn render_hub(app: &mut App, ui: &mut Ui) {
             following_page(app, ui);
         }
         _ => {
+            let account = app.podcast_ui.feed.account_history();
+            if app.podcast_ui.signed_in && !account.is_empty() {
+                let g = super::arrive::group(ui, "pod-account");
+                super::arrive::item(ui, g, 0, 10.0, |ui| section_label(ui, "Nghe gần đây", None));
+                ui.add_space(6.0);
+                ui.push_id("account-podcasts", |ui| {
+                    for (i, ep) in account.iter().enumerate() {
+                        super::arrive::item(ui, g, 1 + i, 10.0, |ui| episode_glass_card(app, ui, ep, None));
+                        ui.add_space(8.0);
+                    }
+                });
+                ui.add_space(10.0);
+            } else if !app.podcast_ui.history.is_empty() {
+                let g = super::arrive::group(ui, "pod-recent");
+                super::arrive::item(ui, g, 0, 10.0, |ui| section_label(ui, "Đã nghe trên máy này", None));
+                ui.add_space(6.0);
+                let recent = app.podcast_ui.history.iter().take(8).cloned().collect::<Vec<_>>();
+                ui.push_id("recent-podcasts", |ui| {
+                    for (i, entry) in recent.iter().enumerate() {
+                        super::arrive::item(ui, g, 1 + i, 10.0, |ui| episode_glass_card(app, ui, &entry.episode, None));
+                        ui.add_space(8.0);
+                    }
+                });
+                ui.add_space(10.0);
+            }
             let shows = app.podcast_ui.feed.shows.clone();
             let episodes = app.podcast_ui.feed.episodes.clone();
-            let account = app.podcast_ui.feed.account_history();
-            let recent: Vec<SpotifyPodcastEpisode> = if app.podcast_ui.signed_in && !account.is_empty() {
-                account.into_iter().take(10).collect()
-            } else {
-                app.podcast_ui.history.iter().take(10).map(|h| h.episode.clone()).collect()
-            };
-            if recent.is_empty() && shows.is_empty() && episodes.is_empty() {
+            if shows.is_empty() && episodes.is_empty() {
                 settings_card(ui, |ui| {
                     ui.label(RichText::new("Podcast sẵn sàng — mở tập từ tìm kiếm Spotify hoặc dữ liệu cache cục bộ.").color(theme::text_dim()));
                 });
                 return;
             }
-            // 1. Horizontal "Tập mới" / Recent strip matching iOS Podcast homepage top shelf
-            if !recent.is_empty() {
-                let g = super::arrive::group(ui, "pod-recent");
-                super::arrive::item(ui, g, 0, 10.0, |ui| section_label(ui, "Tập mới", None));
-                ui.add_space(6.0);
-                egui::ScrollArea::horizontal().id_salt("pod-recent-scroll").show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 12.0;
-                        for (i, ep) in recent.iter().enumerate() {
-                            if super::arrive::item(ui, g, 1 + i, 12.0, |ui| recent_episode_tile(ui, ep)).clicked() {
-                                play_episode(app, ep);
-                            }
-                        }
-                    });
-                });
-                ui.add_space(18.0);
-            }
-
-            // 2. Interleaved Audio + Video podcast cards (matching iOS discoveryRows), with Shows shelf woven in between
-            let audio_eps: Vec<&SpotifyPodcastEpisode> = episodes.iter().filter(|e| !e.has_video()).collect();
-            let video_eps: Vec<&SpotifyPodcastEpisode> = episodes.iter().filter(|e| e.has_video()).collect();
-            let mut interleaved: Vec<&SpotifyPodcastEpisode> = Vec::with_capacity(episodes.len());
-            let (mut ai, mut vi) = (0usize, 0usize);
-            while ai < audio_eps.len() || vi < video_eps.len() {
-                // Alternate 2 audio cards then 1 video card for a balanced Spotify iOS feed cadence
-                for _ in 0..2 {
-                    if ai < audio_eps.len() {
-                        interleaved.push(audio_eps[ai]);
-                        ai += 1;
-                    }
-                }
-                if vi < video_eps.len() {
-                    interleaved.push(video_eps[vi]);
-                    vi += 1;
-                }
-            }
-
-            let split_at = interleaved.len().min(6);
-            if !interleaved.is_empty() {
-                let g = super::arrive::group(ui, "pod-feed-top");
-                super::arrive::item(ui, g, 0, 10.0, |ui| section_label(ui, "Tập nổi bật & đề xuất", None));
-                ui.add_space(8.0);
-                render_interleaved_episodes(app, ui, &interleaved[..split_at], g, 1);
-                ui.add_space(18.0);
-            }
-
             if !shows.is_empty() {
                 let g = super::arrive::group(ui, "pod-shows");
-                super::arrive::item(ui, g, 0, 10.0, |ui| section_label(ui, "Khám phá chương trình", None));
+                super::arrive::item(ui, g, 0, 10.0, |ui| section_label(ui, "Chương trình nổi bật", None));
                 ui.add_space(6.0);
                 shows_grid(app, ui, &shows[..shows.len().min(8)]);
                 ui.add_space(18.0);
             }
-
-            if split_at < interleaved.len() {
-                let g = super::arrive::group(ui, "pod-feed-more");
-                super::arrive::item(ui, g, 0, 10.0, |ui| section_label(ui, "Khám phá thêm tập", None));
-                ui.add_space(8.0);
-                render_interleaved_episodes(app, ui, &interleaved[split_at..], g, 1);
+            let videos: Vec<&SpotifyPodcastEpisode> = episodes.iter().filter(|e| e.has_video()).take(4).collect();
+            if !videos.is_empty() {
+                let g = super::arrive::group(ui, "pod-videos");
+                super::arrive::item(ui, g, 0, 10.0, |ui| section_label(ui, "Video Podcast", None));
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(14.0, 14.0);
+                    let w = ui.available_width();
+                    let cw = ((w - 14.0) / 2.0 - 0.5).clamp(240.0, 420.0);
+                    for (i, ep) in videos.into_iter().enumerate() {
+                        super::arrive::item(ui, g, 1 + i / 2, 12.0, |ui| video_episode_card(app, ui, ep, cw));
+                    }
+                });
+                ui.add_space(18.0);
+            }
+            if !episodes.is_empty() {
+                let g = super::arrive::group(ui, "pod-episodes");
+                super::arrive::item(ui, g, 0, 10.0, |ui| section_label(ui, "Tập mới nhất & đề xuất", None));
+                ui.add_space(6.0);
+                for (i, ep) in episodes.iter().enumerate() {
+                    super::arrive::item(ui, g, 1 + i, 10.0, |ui| episode_glass_card(app, ui, ep, None));
+                    ui.add_space(8.0);
+                }
             }
         }
     }
@@ -876,8 +894,11 @@ fn video_episode_card(app: &mut App, ui: &mut Ui, ep: &SpotifyPodcastEpisode, cw
     ui.painter().rect_filled(rect, 14, theme::glass(0.06 + 0.06 * h));
     widgets::icon_at(ui, add.center(), icon::LIST_PLUS, 17., theme::text());
     let art_r = Rect::from_min_size(rect.min, vec2(cw, ch));
-    // Inline iOS-style video preview on hover when a short preview clip URL is available
+    // Inline iOS-style video + audio preview on hover
     let mut painted_preview = false;
+    if hovered {
+        note_card_hover(app, ui, ep);
+    }
     if hovered && let Some(url) = ep.short_video_url().filter(|u| u.starts_with("https://")) {
         let preview = &mut app.podcast_ui.preview;
         if preview.as_ref().is_none_or(|p| p.0 != url) {
@@ -918,174 +939,192 @@ fn video_episode_card(app: &mut App, ui: &mut Ui, ep: &SpotifyPodcastEpisode, cw
     }
 }
 
-fn recent_episode_tile(ui: &mut Ui, ep: &SpotifyPodcastEpisode) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(vec2(136.0, 182.0), Sense::click());
-    let resp = named(resp, &ep.title).on_hover_cursor(egui::CursorIcon::PointingHand);
-    let h = theme::anim_bool(ui.ctx(), resp.id.with("rec"), resp.hovered(), 0.14);
-    ui.painter().rect_filled(rect, 12, theme::glass(0.04 + 0.06 * h));
-    let art_r = Rect::from_min_size(rect.min + vec2(4.0, 4.0), vec2(128.0, 128.0));
-    paint_cover(ui, art_r, &pod_thumbs(&ep.artwork), 11.0, 1.0);
-    text_at(ui, pos2(rect.left() + 6.0, art_r.bottom() + 8.0), &ep.title, theme::semibold(12.5), theme::text(), 124.0);
-    let sub = ep.show.as_ref().map(|s| s.title.as_str()).unwrap_or("Podcast");
-    text_at(ui, pos2(rect.left() + 6.0, art_r.bottom() + 26.0), sub, theme::regular(11.0), theme::text_dim(), 124.0);
-    resp
+/// Start/maintain hover audio preview after a short 350ms dwell so accidental mouse sweeps
+/// don't trigger playback; stops immediately when the pointer leaves or the user clicks play.
+fn note_card_hover(app: &mut App, ui: &Ui, ep: &SpotifyPodcastEpisode) {
+    app.podcast_ui.hover_seen = true;
+    let now = ui.input(|i| i.time);
+    let since = match &app.podcast_ui.hover_candidate {
+        Some((id, t)) if id == &ep.id => *t,
+        _ => {
+            app.podcast_ui.hover_candidate = Some((ep.id.clone(), now));
+            app.podcast_ui.audio_preview = None;
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(360));
+            return;
+        }
+    };
+    if now - since < 0.35 {
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(80));
+        return;
+    }
+    if app.podcast_ui.audio_preview.as_ref().is_some_and(|p| p.id == ep.id) {
+        return;
+    }
+    start_audio_preview(app, ep);
 }
 
-fn render_interleaved_episodes(
-    app: &mut App,
-    ui: &mut Ui,
-    episodes: &[&SpotifyPodcastEpisode],
-    group: Option<f64>,
-    offset: usize,
-) {
-    let gap = 14.0;
-    let w = ui.available_width();
-    let cols = if w >= 720.0 { 2 } else { 1 };
-    let cw = if cols == 2 { ((w - gap) / 2.0 - 0.5).max(300.0) } else { w };
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = vec2(gap, gap);
-        for (idx, ep) in episodes.iter().enumerate() {
-            super::arrive::item(ui, group, offset + idx / 2, 12.0, |ui| {
-                if ep.has_video() {
-                    video_episode_card(app, ui, ep, cw);
-                } else {
-                    audio_episode_card_ios(app, ui, ep, cw, None);
-                }
-            });
+fn start_audio_preview(app: &mut App, ep: &SpotifyPodcastEpisode) {
+    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    app.podcast_ui.audio_preview = Some(AudioPreview {
+        id: ep.id.clone(),
+        cancel: cancel.clone(),
+    });
+    let http = app.backend.http();
+    let episode = ep.clone();
+    let vol = app.audio.volume().clamp(0.15, 0.85);
+    app.backend.spawn(async move {
+        let Ok(url) = crate::podcast::audio_url(&http, &episode).await else { return };
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            return;
         }
+        let Ok(resp) = http
+            .get(&url)
+            .header("Range", "bytes=0-460799")
+            .timeout(std::time::Duration::from_secs(8))
+            .send()
+            .await
+        else {
+            return;
+        };
+        if !resp.status().is_success() || cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
+        let Ok(bytes) = resp.bytes().await else { return };
+        if bytes.is_empty() || cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
+        let data = bytes.to_vec();
+        let _ = tokio::task::spawn_blocking(move || {
+            use rodio::cpal::traits::HostTrait;
+            let Some(device) = rodio::cpal::default_host().default_output_device() else { return };
+            let Ok(mut sink) = rodio::DeviceSinkBuilder::from_device(device)
+                .and_then(|b| b.open_sink_or_fallback())
+            else {
+                return;
+            };
+            sink.log_on_drop(false);
+            let len = data.len() as u64;
+            let Ok(dec) = rodio::Decoder::builder()
+                .with_data(std::io::Cursor::new(data))
+                .with_byte_len(len)
+                .with_seekable(true)
+                .build()
+            else {
+                return;
+            };
+            let player = rodio::Player::connect_new(sink.mixer());
+            player.set_volume(vol);
+            player.append(dec);
+            player.play();
+            let started = std::time::Instant::now();
+            while !player.empty()
+                && started.elapsed() < std::time::Duration::from_secs(30)
+                && !cancel.load(std::sync::atomic::Ordering::Relaxed)
+            {
+                std::thread::sleep(std::time::Duration::from_millis(40));
+            }
+            player.stop();
+        })
+        .await;
     });
 }
 
-fn fmt_dur_vi(ms: i64) -> String {
-    let mins = ms / 60_000;
-    if mins >= 60 {
-        format!("{} giờ {} phút", mins / 60, mins % 60)
-    } else {
-        format!("{} phút", mins.max(1))
+/// Extract and cache the cover artwork's dominant accent color directly from egui's
+/// already-loaded image cache (zero extra HTTP requests, O(1) per frame).
+fn cover_tint_color(ui: &Ui, url: &str) -> Option<Color32> {
+    let key = egui::Id::unique(("pod-art-tint", url));
+    if let Some(cached) = ui.ctx().data(|d| d.get_temp::<Color32>(key)) {
+        return Some(cached);
     }
+    if let Ok(egui::load::ImagePoll::Ready { image }) = ui.ctx().try_load_image(url, egui::SizeHint::default())
+        && let Some(art) = crate::art::from_cover_frame(&image)
+    {
+        ui.ctx().data_mut(|d| d.insert_temp(key, art.accent));
+        return Some(art.accent);
+    }
+    None
 }
 
-/// iOS `SpotifyPodcastEpisodeCard` faithful Desktop port:
-/// tinted rounded 18px glass card, 78x78 artwork + title/metadata top, 2-line description middle,
-/// bottom action strip with download circle, queue + button, and Spotify green rounded-square Play button.
-fn audio_episode_card_ios(app: &mut App, ui: &mut Ui, ep: &SpotifyPodcastEpisode, cw: f32, size_bytes: Option<u64>) {
+/// Clean glass episode card: fixed height so zero layout-jump on hover, tinted by cover art!
+fn episode_glass_card(app: &mut App, ui: &mut Ui, ep: &SpotifyPodcastEpisode, size_bytes: Option<u64>) {
     let is_active = app.current_id().and_then(|id| id.strip_prefix("sp_ep:")) == Some(ep.id.as_str());
     let is_dl = app.podcast_ui.downloaded_ids.contains(&ep.id);
-    let card_h = 206.0;
-    let (rect, _) = ui.allocate_exact_size(vec2(cw, card_h), Sense::hover());
-    let resp = ui.interact(rect, ui.auto_id_with(("episode", &ep.id)), Sense::click());
+    let w = ui.available_width();
+    let (rect, _) = ui.allocate_exact_size(vec2(w, 96.0), Sense::hover());
+    let body = Rect::from_min_max(rect.min, pos2(rect.right() - 130., rect.bottom()));
+    let resp = ui.interact(body, ui.auto_id_with(("episode", &ep.id)), Sense::click());
     let resp = named(resp, &ep.title).on_hover_cursor(egui::CursorIcon::PointingHand);
-    let h = theme::anim_bool(ui.ctx(), resp.id.with("ep-ios"), resp.hovered(), 0.14);
-
-    // Subtle per-show tinted glass surface (matching iOS palette?.secondary / 0x202832)
-    let seed = ep.show.as_ref().map(|s| s.id.as_str()).unwrap_or(ep.id.as_str());
-    let hash = seed.bytes().fold(0u32, |acc, b| acc.wrapping_mul(31).wrapping_add(b as u32));
-    const TINTS: [(u8, u8, u8); 6] = [
-        (32, 42, 54), (48, 36, 44), (30, 46, 42), (46, 42, 32), (38, 34, 52), (44, 34, 34),
-    ];
-    let (tr, tg, tb) = TINTS[(hash as usize) % TINTS.len()];
-    let bg = if is_active {
-        Color32::from_rgba_unmultiplied(29, 185, 84, 42)
+    let hovered = resp.hovered() || ui.rect_contains_pointer(rect);
+    if hovered {
+        note_card_hover(app, ui, ep);
+    }
+    let is_previewing = app.podcast_ui.audio_preview.as_ref().is_some_and(|p| p.id == ep.id);
+    let h = theme::anim_bool(ui.ctx(), resp.id.with("ep"), hovered, 0.14);
+    let cover_tint = ep.artwork.as_deref().filter(|u| !u.is_empty()).and_then(|u| cover_tint_color(ui, u));
+    if is_active {
+        ui.painter().rect_filled(rect, 14, theme::with_alpha(SPOTIFY_GREEN, 0.18));
+    } else if let Some(c) = cover_tint {
+        ui.painter().rect_filled(rect, 14, theme::glass(0.05));
+        ui.painter().rect_filled(rect, 14, theme::with_alpha(c, 0.16 + 0.08 * h));
     } else {
-        let lift = (10.0 * h) as u8;
-        Color32::from_rgba_unmultiplied(tr.saturating_add(lift), tg.saturating_add(lift), tb.saturating_add(lift), 215)
+        ui.painter().rect_filled(rect, 14, theme::glass(0.06 + 0.05 * h));
+    }
+    let stroke_col = if is_active {
+        theme::with_alpha(SPOTIFY_GREEN, 0.42)
+    } else if let Some(c) = cover_tint {
+        theme::with_alpha(c, 0.30 + 0.12 * h)
+    } else {
+        theme::glass(0.10)
     };
-    ui.painter().rect_filled(rect, 18, bg);
     ui.painter().rect_stroke(
         rect,
-        18,
-        egui::Stroke::new(1.0, if is_active { theme::with_alpha(SPOTIFY_GREEN, 0.48) } else { theme::glass(0.12) }),
+        14,
+        egui::Stroke::new(1.0, stroke_col),
         egui::StrokeKind::Inside,
     );
 
-    // Top row: 78x78 rounded artwork + title + metadata
-    let pad = 14.0;
-    let art_r = Rect::from_min_size(pos2(rect.left() + pad, rect.top() + pad), vec2(78.0, 78.0));
-    paint_cover(ui, art_r, &pod_thumbs(&ep.artwork), 13.0, 1.0);
+    let art_r = Rect::from_min_size(pos2(rect.left() + 12.0, rect.center().y - 36.0), vec2(72.0, 72.0));
+    paint_cover(ui, art_r, &pod_thumbs(&ep.artwork), 10.0, 1.0);
 
-    let tx = art_r.right() + 12.0;
-    let tw = (rect.right() - tx - pad).max(80.0);
-    let display_title = if ep.explicit { format!("E · {}", ep.title) } else { ep.title.clone() };
-    let title_galley = ui.painter().layout(display_title, theme::bold(15.0), theme::text(), tw);
-    let title_clip = Rect::from_min_size(pos2(tx, rect.top() + pad), vec2(tw, 42.0));
-    ui.painter().with_clip_rect(title_clip.intersect(ui.clip_rect())).galley(title_clip.min, title_galley, theme::text());
-
-    let mut meta_parts: Vec<String> = Vec::new();
-    if let Some(show) = &ep.show && !show.title.is_empty() {
-        meta_parts.push(show.title.clone());
-    }
-    if !ep.release_date.is_empty() {
-        meta_parts.push(ep.release_date.clone());
-    }
+    let tx = art_r.right() + 14.0;
+    let tw = (rect.right() - tx - 140.0).max(80.0);
+    let show_name = ep.show.as_ref().map(|s| s.title.as_str()).unwrap_or("Podcast");
+    text_at(ui, pos2(tx, rect.top() + 12.0), show_name, theme::semibold(11.5), SPOTIFY_GREEN, tw);
+    text_at(ui, pos2(tx, rect.top() + 30.0), &ep.title, theme::bold(14.5), theme::text(), tw);
+    let mut meta = String::new();
+    if !ep.release_date.is_empty() { meta.push_str(&ep.release_date); }
     if ep.duration_ms > 0 {
-        meta_parts.push(fmt_dur_vi(ep.duration_ms));
+        if !meta.is_empty() { meta.push_str(" · "); }
+        meta.push_str(&fmt_dur(ep.duration_ms));
     }
-    let meta = meta_parts.join(" · ");
-    text_at(ui, pos2(tx, rect.top() + pad + 48.0), &meta, theme::regular(12.0), theme::text_dim(), tw);
+    if app.podcast_ui.download_busy.contains(&ep.id) { meta.push_str(" · Đang tải…"); }
+    if is_previewing { meta.push_str(" · ♪ Đang xem trước"); }
+    if let Some(bytes) = size_bytes {
+        meta.push_str(&format!(" · {:.1} MB", bytes as f64 / 1_048_576.0));
+    }
+    text_at(ui, pos2(tx, rect.top() + 52.0), &meta, theme::regular(11.5), theme::text_dim(), tw);
+    if !ep.description.is_empty() {
+        text_at(ui, pos2(tx, rect.top() + 70.0), &ep.description, theme::regular(11.5), theme::text_faint(), tw);
+    }
 
-    // Middle row: 2-line description spanning full card width
-    let desc_y = art_r.bottom() + 12.0;
-    let desc_w = (cw - pad * 2.0).max(80.0);
-    let desc_text = if ep.description.is_empty() {
-        ep.show.as_ref().map(|s| s.publisher.as_str()).unwrap_or("Podcast âm thanh")
-    } else {
-        ep.description.as_str()
-    };
-    let desc_galley = ui.painter().layout(desc_text.to_owned(), theme::regular(12.5), theme::text_dim(), desc_w);
-    let desc_clip = Rect::from_min_size(pos2(rect.left() + pad, desc_y), vec2(desc_w, 36.0));
-    ui.painter().with_clip_rect(desc_clip.intersect(ui.clip_rect())).galley(desc_clip.min, desc_galley, theme::text_dim());
-
-    // Bottom action strip matching iOS: interactive Preview pill on left; Download circle, Queue +, Green rounded-square Play on right
-    let bar_cy = rect.bottom() - 28.0;
-    let preview_label = if app.podcast_ui.download_busy.contains(&ep.id) {
-        "Đang tải…".to_owned()
-    } else if let Some(bytes) = size_bytes {
-        format!("Offline · {:.1} MB", bytes as f64 / 1_048_576.0)
-    } else if is_active {
-        "Đang phát".to_owned()
-    } else {
-        "▶ Nghe thử".to_owned()
-    };
-    let preview_r = Rect::from_min_size(pos2(rect.left() + pad, bar_cy - 14.0), vec2(118.0, 28.0));
-    let preview_resp = ui.interact(preview_r, ui.auto_id_with(("pod-prev", &ep.id)), Sense::click())
-        .on_hover_text("Nghe thử tập podcast này")
-        .on_hover_cursor(egui::CursorIcon::PointingHand);
-    ui.painter().rect_filled(
-        preview_r,
-        14,
-        if is_active { theme::with_alpha(SPOTIFY_GREEN, 0.24) } else { theme::glass(if preview_resp.hovered() { 0.16 } else { 0.10 }) },
-    );
-    text_at(
-        ui,
-        pos2(preview_r.left() + 12.0, preview_r.top() + 6.0),
-        &preview_label,
-        theme::semibold(11.5),
-        if is_active || is_dl { SPOTIFY_GREEN } else { theme::text() },
-        100.0,
-    );
-
-    // Right: Spotify Green rounded-square Play button (42x42, r=14 matching iOS)
-    let play_r = Rect::from_center_size(pos2(rect.right() - pad - 21.0, bar_cy), vec2(42.0, 42.0));
+    // Inline right controls: Play circle, Download/Delete, Queue +
+    let play_r = Rect::from_center_size(pos2(rect.right() - 30.0, rect.center().y), vec2(38.0, 38.0));
     let play_resp = ui.interact(play_r, ui.auto_id_with(("pod-play", &ep.id)), Sense::click())
         .on_hover_cursor(egui::CursorIcon::PointingHand);
-    ui.painter().rect_filled(play_r, 14, SPOTIFY_GREEN);
+    ui.painter().circle_filled(play_r.center(), 19.0, SPOTIFY_GREEN);
     widgets::icon_at(ui, play_r.center(), icon::PLAY, 17.0, Color32::from_rgb(7, 20, 11));
 
-    // Queue (+) button
-    let q_r = Rect::from_center_size(pos2(play_r.left() - 26.0, bar_cy), vec2(36.0, 36.0));
-    let q_resp = ui.interact(q_r, ui.auto_id_with(("pod-q", &ep.id)), Sense::click())
-        .on_hover_text("Thêm vào hàng đợi podcast")
-        .on_hover_cursor(egui::CursorIcon::PointingHand);
-    ui.painter().circle_filled(q_r.center(), 17.0, theme::glass(0.08));
-    widgets::icon_at(ui, q_r.center(), icon::LIST_PLUS, 15.0, theme::text());
-
-    // Download circular button
-    let dl_r = Rect::from_center_size(pos2(q_r.left() - 26.0, bar_cy), vec2(36.0, 36.0));
+    let dl_r = Rect::from_center_size(pos2(rect.right() - 74.0, rect.center().y), vec2(30.0, 30.0));
     let dl_resp = ui.interact(dl_r, ui.auto_id_with(("pod-dl", &ep.id)), Sense::click())
         .on_hover_text(if is_dl { "Xóa bản tải offline" } else { "Tải offline" })
         .on_hover_cursor(egui::CursorIcon::PointingHand);
-    ui.painter().circle_filled(dl_r.center(), 17.0, if is_dl { theme::with_alpha(SPOTIFY_GREEN, 0.20) } else { theme::glass(0.08) });
-    widgets::icon_at(ui, dl_r.center(), if is_dl { icon::FOLDER_OPEN } else { icon::DOWNLOAD }, 15.0, if is_dl { SPOTIFY_GREEN } else { theme::text() });
+    widgets::icon_at(ui, dl_r.center(), if is_dl { icon::FOLDER_OPEN } else { icon::DOWNLOAD }, 15.0, if is_dl { SPOTIFY_GREEN } else { theme::text_dim() });
+
+    let q_r = Rect::from_center_size(pos2(rect.right() - 108.0, rect.center().y), vec2(30.0, 30.0));
+    let q_resp = ui.interact(q_r, ui.auto_id_with(("pod-q", &ep.id)), Sense::click())
+        .on_hover_text("Thêm vào hàng đợi podcast")
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    widgets::icon_at(ui, q_r.center(), icon::LIST_PLUS, 15.0, theme::text_dim());
 
     if q_resp.clicked() || resp.secondary_clicked() {
         enqueue(app, ep);
@@ -1097,15 +1136,9 @@ fn audio_episode_card_ios(app: &mut App, ui: &mut Ui, ep: &SpotifyPodcastEpisode
         } else {
             download(app, ep);
         }
-    } else if preview_resp.clicked() || play_resp.clicked() || resp.clicked() {
+    } else if play_resp.clicked() || resp.clicked() {
         play_episode(app, ep);
     }
-}
-
-/// Full-width wrapper used in Downloads / Show episode lists, preserving iOS card styling.
-fn episode_glass_card(app: &mut App, ui: &mut Ui, ep: &SpotifyPodcastEpisode, size_bytes: Option<u64>) {
-    let w = ui.available_width();
-    audio_episode_card_ios(app, ui, ep, w, size_bytes);
 }
 
 pub fn render_show(app: &mut App, ui: &mut Ui, show_id: &str) {
@@ -1184,7 +1217,25 @@ pub fn render_show(app: &mut App, ui: &mut Ui, show_id: &str) {
     }
 }
 
-/// Integrated full-view 3-tab Podcast Player (NO disconnected floating `egui::Window`).
+fn fmt_dur_spotify(ms: i64) -> String {
+    let total_sec = (ms / 1000).max(0);
+    let hrs = total_sec / 3600;
+    let mins = (total_sec % 3600) / 60;
+    let secs = total_sec % 60;
+    if hrs > 0 {
+        format!("{hrs} giờ {mins} phút")
+    } else if mins > 0 && secs > 0 {
+        format!("{mins} phút {secs} giây")
+    } else if mins > 0 {
+        format!("{mins} phút")
+    } else {
+        format!("{secs} giây")
+    }
+}
+
+/// Spotify-authentic Podcast Episode Detail & Player page:
+/// Full-bleed cover-tinted hero header -> metadata + circular green Play / Download / Queue / More bar
+/// -> green-underlined `Mô tả` / `Lời thoại` tabs.
 pub fn render_player(app: &mut App, ui: &mut Ui) {
     let Some(ep) = app.podcast_ui.active_episode.clone() else {
         settings_card(ui, |ui| {
@@ -1192,205 +1243,393 @@ pub fn render_player(app: &mut App, ui: &mut Ui) {
         });
         return;
     };
-    ui.add_space(8.0);
+
+    let target_id = format!("sp_ep:{}", ep.id);
+    let is_this_ep = app.current_id() == Some(target_id.as_str());
+    let is_playing = is_this_ep && app.audio.status.playing.load(std::sync::atomic::Ordering::Relaxed);
+    let is_dl = app.podcast_ui.downloaded_ids.contains(&ep.id);
+    let tint = ep.artwork.as_deref().filter(|u| !u.is_empty()).and_then(|u| cover_tint_color(ui, u))
+        .unwrap_or(Color32::from_rgb(76, 68, 44));
+
+    let full_w = ui.available_width().max(320.0);
+
+    // 1. Hero Header Banner (cover backdrop + dark scrim + giant title + show pill)
+    let hero_h = 224.0;
+    let (hero_r, _) = ui.allocate_exact_size(vec2(full_w, hero_h), Sense::hover());
+    let hero_cr = egui::CornerRadius { nw: 14, ne: 14, sw: 0, se: 0 };
+    ui.painter().rect_filled(hero_r, hero_cr, theme::with_alpha(tint, 0.36));
+    let bg_thumbs = pod_thumbs(&ep.video_artwork.clone().or_else(|| ep.artwork.clone()));
+    if !bg_thumbs.is_empty() {
+        let mut child_ui = ui.new_child(egui::UiBuilder::new().max_rect(hero_r));
+        child_ui.set_clip_rect(hero_r.intersect(ui.clip_rect()));
+        widgets::paint_cover_fill(&child_ui, hero_r, &bg_thumbs, Color32::from_rgba_unmultiplied(255, 255, 255, 42));
+    }
+    // Layered dark gradient scrim so giant white title always has crisp Spotify contrast
+    ui.painter().rect_filled(hero_r, hero_cr, Color32::from_rgba_unmultiplied(12, 12, 12, 135));
+    let bottom_fade = Rect::from_min_max(pos2(hero_r.left(), hero_r.bottom() - 96.0), hero_r.max);
+    ui.painter().rect_filled(bottom_fade, 0, Color32::from_rgba_unmultiplied(12, 12, 12, 95));
+
+    // Content inside hero
+    let pad_x = 24.0;
+    let mut hero_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(hero_r.shrink2(vec2(pad_x, 18.0)))
+            .layout(egui::Layout::top_down(egui::Align::LEFT)),
+    );
+    hero_ui.add_space(26.0);
+    hero_ui.label(RichText::new("Tập podcast").font(theme::semibold(13.0)).color(Color32::from_rgba_unmultiplied(255, 255, 255, 210)));
+    hero_ui.add_space(6.0);
+    let title_size = if ep.title.chars().count() > 48 { 32.0 } else if ep.title.chars().count() > 28 { 38.0 } else { 46.0 };
+    hero_ui.add(egui::Label::new(RichText::new(&ep.title).font(theme::bold(title_size)).color(Color32::WHITE)).wrap());
+    hero_ui.add_space(12.0);
+    hero_ui.horizontal(|ui| {
+        let show_art = ep.show.as_ref().and_then(|s| s.artwork.clone()).or_else(|| ep.artwork.clone());
+        let (thumb_r, _) = ui.allocate_exact_size(vec2(26.0, 26.0), Sense::hover());
+        paint_cover(ui, thumb_r, &pod_thumbs(&show_art), 5.0, 1.0);
+        ui.add_space(8.0);
+        let show_title = ep.show.as_ref().map(|s| s.title.as_str()).unwrap_or("Podcast");
+        let show_resp = ui.add(
+            egui::Label::new(RichText::new(show_title).font(theme::bold(16.5)).color(Color32::WHITE))
+                .sense(Sense::click()),
+        ).on_hover_cursor(egui::CursorIcon::PointingHand);
+        if show_resp.clicked() && let Some(show) = ep.show.as_ref() {
+            open_show(app, show);
+        }
+    });
+
+    // 2. Subtle tinted metadata + action bar strip directly under hero
+    let strip_h = 108.0;
+    let (strip_r, _) = ui.allocate_exact_size(vec2(full_w, strip_h), Sense::hover());
+    ui.painter().rect_filled(strip_r, 0, theme::with_alpha(tint, 0.14));
+    ui.painter().rect_filled(strip_r, 0, Color32::from_rgba_unmultiplied(12, 12, 12, 125));
+
+    let mut strip_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(strip_r.shrink2(vec2(pad_x, 12.0)))
+            .layout(egui::Layout::top_down(egui::Align::LEFT)),
+    );
+    // Metadata row: [▶ Video · ] Release date · Duration
+    let mut meta_parts: Vec<String> = Vec::new();
+    if ep.has_video() {
+        meta_parts.push("Video".to_owned());
+    }
+    if !ep.release_date.is_empty() {
+        meta_parts.push(ep.release_date.clone());
+    }
+    let detected_ms = if is_this_ep { app.audio.status.duration_ms.load(std::sync::atomic::Ordering::Relaxed) as i64 } else { 0 };
+    let dur_ms = if detected_ms > 0 { detected_ms } else { ep.duration_ms };
+    if dur_ms > 0 {
+        meta_parts.push(fmt_dur_spotify(dur_ms));
+    }
+    let meta_text = meta_parts.join(" · ");
+    strip_ui.horizontal(|ui| {
+        if ep.has_video() {
+            let (ic_r, _) = ui.allocate_exact_size(vec2(16.0, 14.0), Sense::hover());
+            ui.painter().rect_stroke(ic_r, 3.0, egui::Stroke::new(1.2, theme::text_dim()), egui::StrokeKind::Inside);
+            widgets::play_triangle(ui, ic_r.center(), 3.2, theme::text_dim());
+            ui.add_space(4.0);
+        }
+        ui.label(RichText::new(&meta_text).font(theme::regular(13.0)).color(theme::text_dim()));
+    });
+    strip_ui.add_space(12.0);
+
+    // Action row: Big Spotify green Play circle + Download circle + Add (+) circle + More (⋯)
+    strip_ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 18.0;
+
+        // Big green Play / Pause circle (54x54)
+        let (play_r, play_resp) = ui.allocate_exact_size(vec2(54.0, 54.0), Sense::click());
+        let play_resp = play_resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+        let ph = theme::anim_bool(ui.ctx(), play_resp.id.with("pplay"), play_resp.hovered(), 0.12);
+        ui.painter().circle_filled(play_r.center(), 27.0 + ph * 1.2, SPOTIFY_GREEN);
+        if is_playing {
+            widgets::pause_bars(ui, play_r.center(), 8.0, Color32::from_rgb(7, 20, 11));
+        } else {
+            widgets::play_triangle(ui, play_r.center() + vec2(1.0, 0.0), 9.0, Color32::from_rgb(7, 20, 11));
+        }
+        if play_resp.clicked() {
+            if is_this_ep {
+                app.toggle();
+            } else {
+                play_episode(app, &ep);
+            }
+        }
+
+        // Circular outlined Download button (34x34)
+        let (dl_r, dl_resp) = ui.allocate_exact_size(vec2(34.0, 34.0), Sense::click());
+        let dl_resp = dl_resp
+            .on_hover_text(if is_dl { "Xóa bản tải offline" } else { "Tải offline" })
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        let dl_col = if is_dl { SPOTIFY_GREEN } else if dl_resp.hovered() { Color32::WHITE } else { theme::text_dim() };
+        ui.painter().circle_stroke(dl_r.center(), 15.0, egui::Stroke::new(1.6, dl_col));
+        widgets::icon_at(ui, dl_r.center(), if is_dl { icon::FOLDER_OPEN } else { icon::DOWNLOAD }, 15.0, dl_col);
+        if dl_resp.clicked() {
+            if is_dl {
+                if !crate::podcast::delete_podcast_download(&crate::data_dir(), &ep.id) {
+                    app.toast("Không xóa được tệp");
+                } else {
+                    app.podcast_ui.refresh_downloads();
+                    app.toast("Đã xóa bản tải podcast");
+                }
+            } else {
+                download(app, &ep);
+            }
+        }
+
+        // Circular outlined Add-to-Queue (+) button (34x34)
+        let (q_r, q_resp) = ui.allocate_exact_size(vec2(34.0, 34.0), Sense::click());
+        let q_resp = q_resp
+            .on_hover_text("Thêm vào hàng đợi podcast")
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        let q_col = if q_resp.hovered() { Color32::WHITE } else { theme::text_dim() };
+        ui.painter().circle_stroke(q_r.center(), 15.0, egui::Stroke::new(1.6, q_col));
+        let qc = q_r.center();
+        ui.painter().line_segment([pos2(qc.x - 5.5, qc.y), pos2(qc.x + 5.5, qc.y)], egui::Stroke::new(1.8, q_col));
+        ui.painter().line_segment([pos2(qc.x, qc.y - 5.5), pos2(qc.x, qc.y + 5.5)], egui::Stroke::new(1.8, q_col));
+        if q_resp.clicked() {
+            enqueue(app, &ep);
+        }
+
+        // More (⋯) button with speed / skip / queue popup menu
+        let (more_r, more_resp) = ui.allocate_exact_size(vec2(34.0, 34.0), Sense::click());
+        let more_resp = more_resp
+            .on_hover_text("Tùy chọn phát & tốc độ")
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        let m_col = if more_resp.hovered() { Color32::WHITE } else { theme::text_dim() };
+        for dx in [-6.5f32, 0.0, 6.5] {
+            ui.painter().circle_filled(more_r.center() + vec2(dx, 0.0), 2.1, m_col);
+        }
+        egui::Popup::menu(&more_resp)
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .show(|ui| {
+                ui.set_min_width(210.0);
+                if ui.button("Thêm vào hàng đợi").clicked() {
+                    enqueue(app, &ep);
+                    ui.close();
+                }
+                if ui.button(if is_dl { "Xóa bản tải offline" } else { "Tải xuống" }).clicked() {
+                    if is_dl {
+                        if crate::podcast::delete_podcast_download(&crate::data_dir(), &ep.id) {
+                            app.podcast_ui.refresh_downloads();
+                            app.toast("Đã xóa bản tải podcast");
+                        } else {
+                            app.toast("Không xóa được tệp");
+                        }
+                    } else {
+                        download(app, &ep);
+                    }
+                    ui.close();
+                }
+                if let Some(show) = ep.show.as_ref() {
+                    let followed = follows(&app.podcast_ui, &show.id);
+                    if ui.add_enabled(!app.podcast_ui.following_busy, egui::Button::new(if followed { "Bỏ theo dõi chương trình" } else { "Theo dõi chương trình" })).clicked() {
+                        toggle_follow(app, show);
+                        ui.close();
+                    }
+                }
+                if ui.button("Đánh dấu đã nghe xong").clicked() {
+                    let dur = dur_ms.max(1);
+                    app.podcast_ui.history = crate::podcast::SpotifyPodcastListeningEntry::record(&crate::data_dir(), &ep, dur, dur, true);
+                    app.toast("Đã đánh dấu nghe xong");
+                    ui.close();
+                }
+                ui.separator();
+                if ui.button("Chia sẻ liên kết").clicked() {
+                    ui.ctx().copy_text(ep.url());
+                    app.toast("Đã sao chép liên kết tập podcast");
+                    ui.close();
+                }
+                if ep.has_video() {
+                    ui.hyperlink_to("Mở Video trên Spotify", ep.video_embed_url());
+                }
+            });
+    });
+
+    ui.add_space(14.0);
+
+    // 3. Spotify Underline Tab Bar: Mô tả | Lời thoại (clean 2-tab layout matching Spotify)
     ui.horizontal(|ui| {
-        for (idx, label) in [(0u8, "Phát"), (1, "Lời thoại"), (2, "Hàng đợi")] {
-            if pill(ui, label, None, app.podcast_ui.player_tab == idx).clicked() {
+        ui.add_space(pad_x);
+        ui.spacing_mut().item_spacing.x = 26.0;
+        let tabs: &[(u8, &str)] = &[(0, "Mô tả"), (1, "Lời thoại")];
+        for &(idx, label) in tabs {
+            let active = app.podcast_ui.player_tab == idx;
+            let col = if active { Color32::WHITE } else { theme::text_dim() };
+            let galley = ui.painter().layout_no_wrap(label.to_owned(), theme::bold(14.5), col);
+            let sz = vec2(galley.size().x, galley.size().y + 12.0);
+            let (r, resp) = ui.allocate_exact_size(sz, Sense::click());
+            let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+            let draw_col = if active || resp.hovered() { Color32::WHITE } else { theme::text_dim() };
+            ui.painter().galley(r.min, galley, draw_col);
+            if active {
+                let line_y = r.bottom() - 2.0;
+                ui.painter().line_segment(
+                    [pos2(r.left(), line_y), pos2(r.right(), line_y)],
+                    egui::Stroke::new(2.5, SPOTIFY_GREEN),
+                );
+            }
+            if resp.clicked() {
                 app.podcast_ui.player_tab = idx;
             }
         }
     });
-    ui.add_space(16.0);
+    ui.add_space(18.0);
 
-    if app.current_id() != Some(format!("sp_ep:{}", ep.id).as_str()) && app.podcast_ui.player_tab != 2 {
-        if ui.button("Phát tập này").clicked() { play_episode(app, &ep); }
-        return;
-    }
-    match app.podcast_ui.player_tab {
-        1 => {
-            let now = app.audio.status.position().as_secs_f64();
-            let raw_pos_sec = app.podcast_ui.alignment.corrected_time(now);
-            let pending_id = ui.scope_id().with(("pod-lyr-pending-seek", &ep.id));
-            let wall_now = ui.input(|i| i.time);
-            let pos_sec = if let Some((target_s, started_at)) = ui.ctx().data(|d| d.get_temp::<(f64, f64)>(pending_id)) {
-                if (raw_pos_sec - target_s).abs() <= 1.5 || wall_now - started_at > 4.0 {
-                    ui.ctx().data_mut(|d| d.remove_temp::<(f64, f64)>(pending_id));
-                    raw_pos_sec
-                } else {
-                    target_s
-                }
-            } else {
-                raw_pos_sec
-            };
-            if app.podcast_ui.transcript_loading { ui.spinner(); }
-            if !app.podcast_ui.transcript_source.is_empty() {
-                ui.label(RichText::new(format!("Bản chép lời · {}", app.podcast_ui.transcript_source)).color(theme::text_dim()));
-            }
-            let cues = app.podcast_ui.transcript.clone();
-            let active_idx = cues.iter().rposition(|c| pos_sec >= c.start);
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Lời podcast").font(theme::semibold(14.0)).color(theme::text()));
-                ui.add_space(12.0);
-                let delta = pos_sec - now;
-                ui.label(RichText::new(format!("Độ lệch: {delta:+.1}s")).font(theme::regular(12.5)).color(theme::text_dim()));
-                if pill(ui, "-0.5s", None, false).clicked() {
-                    if let Some(cur) = active_idx.and_then(|i| cues.get(i)) {
-                        snap(app, &ep.id, (cur.start - 0.5).max(0.0));
-                    }
-                }
-                if pill(ui, "+0.5s", None, false).clicked() {
-                    if let Some(cur) = active_idx.and_then(|i| cues.get(i)) {
-                        snap(app, &ep.id, cur.start + 0.5);
-                    }
-                }
-                if let Some(cur) = active_idx.and_then(|i| cues.get(i))
-                    && pill(ui, "Khớp lời tại đây", Some(icon::REPEAT), false).clicked()
-                {
-                    snap(app, &ep.id, cur.start);
-                }
-            });
-            ui.add_space(12.0);
-            if cues.is_empty() && !app.podcast_ui.transcript_loading {
-                settings_card(ui, |ui| {
-                    ui.label(RichText::new("Đang tìm hoặc chưa có lời thoại cho tập này.").color(theme::text_dim()));
-                });
-            } else {
-                // Keep repainting smoothly while playing so the active line tracks speech in real time.
-                if app.audio.status.playing.load(std::sync::atomic::Ordering::Relaxed) {
-                    ui.ctx().request_repaint_after(std::time::Duration::from_millis(80));
-                }
-                let focus_idx = active_idx.unwrap_or(0);
-                let last_scroll_id = ui.scope_id().with(("pod-lyr-scroll", &ep.id));
-                let prev_focus: Option<usize> = ui.ctx().data(|d| d.get_temp(last_scroll_id));
-                let should_scroll = active_idx.is_some() && prev_focus != active_idx;
-                if should_scroll {
-                    ui.ctx().data_mut(|d| d.insert_temp(last_scroll_id, active_idx));
-                }
+    // 4. Tab Body (padded to match header & tabs)
+    ui.horizontal(|ui| {
+        ui.add_space(pad_x);
+        ui.vertical(|ui| {
+            let body_w = (full_w - pad_x * 2.0).max(300.0);
+            ui.set_max_width(body_w);
 
-                // Music-lyrics-style typography: large bold white active line, dimmed distant lines, click to seek.
-                let max_w = (ui.available_width() - 40.0).clamp(320.0, 760.0);
-                ui.vertical(|ui| {
-                    ui.set_max_width(max_w);
-                    ui.add_space(16.0);
-                    for (idx, cue) in cues.iter().enumerate() {
-                        let is_cur = active_idx == Some(idx);
-                        let dist = idx.abs_diff(focus_idx);
-                        let alpha: f32 = if is_cur {
-                            1.0
+            match app.podcast_ui.player_tab {
+                1 => {
+                    let now = app.audio.status.position().as_secs_f64();
+                    let raw_pos_sec = app.podcast_ui.alignment.corrected_time(now);
+                    let pending_id = ui.scope_id().with(("pod-lyr-pending-seek", &ep.id));
+                    let wall_now = ui.input(|i| i.time);
+                    let pos_sec = if let Some((target_s, started_at)) = ui.ctx().data(|d| d.get_temp::<(f64, f64)>(pending_id)) {
+                        if (raw_pos_sec - target_s).abs() <= 1.5 || wall_now - started_at > 4.0 {
+                            ui.ctx().data_mut(|d| d.remove_temp::<(f64, f64)>(pending_id));
+                            raw_pos_sec
                         } else {
-                            match dist {
-                                1 => 0.56,
-                                2 => 0.38,
-                                3 => 0.28,
-                                _ => 0.20,
-                            }
-                        };
-                        let col = if is_cur {
-                            Color32::WHITE
-                        } else {
-                            theme::with_alpha(theme::text(), alpha)
-                        };
-                        let font = if is_cur { theme::bold(24.0) } else { theme::semibold(20.0) };
-                        let resp = ui.add(
-                            egui::Label::new(RichText::new(&cue.text).font(font).color(col))
-                                .wrap()
-                                .sense(Sense::click()),
-                        );
-                        if is_cur && should_scroll {
-                            resp.scroll_to_me(Some(egui::Align::Center));
+                            target_s
                         }
-                        if resp.secondary_clicked() {
-                            snap(app, &ep.id, cue.start);
-                        }
-                        let tip = format!("{} · Bấm để tua · Chuột phải để khớp lời", fmt_dur((cue.start * 1000.0) as i64));
-                        if resp.on_hover_text(tip).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                            let target = (app.podcast_ui.alignment.seek_time(cue.start, now) * 1000.0) as u64;
-                            ui.ctx().data_mut(|d| d.insert_temp(pending_id, (cue.start, wall_now)));
-                            app.audio.send(crate::audio::AudioCmd::Seek(std::time::Duration::from_millis(target)));
-                            ui.ctx().request_repaint();
-                        }
-                        ui.add_space(if is_cur { 18.0 } else { 14.0 });
-                    }
-                    ui.add_space(120.0);
-                });
-            }
-        }
-        2 => {
-            queue_rows(app, ui);
-        }
-        _ => {
-            let playing = app.audio.status.playing.load(std::sync::atomic::Ordering::Relaxed);
-            ui.horizontal(|ui| {
-                let (art_r, _) = ui.allocate_exact_size(vec2(240.0, 240.0), Sense::hover());
-                paint_cover(ui, art_r, &pod_thumbs(&ep.artwork), 18.0, 1.0);
-                ui.add_space(24.0);
-                ui.vertical(|ui| {
-                    ui.label(RichText::new(ep.show.as_ref().map(|s| s.title.as_str()).unwrap_or("Podcast")).font(theme::semibold(14.0)).color(SPOTIFY_GREEN));
-                    ui.label(RichText::new(&ep.title).font(theme::bold(26.0)).color(theme::text()));
-                    let detected = app.audio.status.duration_ms.load(std::sync::atomic::Ordering::Relaxed);
-                    let duration = ((if detected > 0 { detected as i64 } else { ep.duration_ms }) / 1000).max(1) as i32;
-                    let mut at = app.audio.status.position().as_secs() as i32;
-                    if ui.add(egui::Slider::new(&mut at, 0..=duration).suffix(" s")).changed() {
-                        app.podcast_ui.clip_stop = None;
-                        app.audio.send(crate::audio::AudioCmd::Seek(std::time::Duration::from_secs(at as u64)));
-                    }
+                    } else {
+                        raw_pos_sec
+                    };
+                    let cues = app.podcast_ui.transcript.clone();
+                    let active_idx = cues.iter().rposition(|c| pos_sec >= c.start);
                     ui.horizontal(|ui| {
-                        if !app.podcast_ui.downloaded_ids.contains(&ep.id) && ui.button("Tải offline").clicked() { download(app, &ep); }
-                        if ui.button("Cắt clip").clicked() {
-                            app.podcast_ui.clip = Some(crate::podcast::PodcastClipRange::new(at, duration));
+                        if app.podcast_ui.transcript_loading {
+                            ui.spinner();
+                            ui.add_space(6.0);
                         }
-                        if ep.has_video() { ui.hyperlink_to("Video Spotify", ep.video_embed_url()); }
+                        if !app.podcast_ui.transcript_source.is_empty() {
+                            ui.label(RichText::new(format!("Nguồn: {}", app.podcast_ui.transcript_source)).font(theme::regular(12.5)).color(theme::text_dim()));
+                            ui.add_space(12.0);
+                        }
+                        let delta = pos_sec - now;
+                        ui.label(RichText::new(format!("Độ lệch: {delta:+.1}s")).font(theme::regular(12.5)).color(theme::text_dim()));
+                        if pill(ui, "-0.5s", None, false).clicked()
+                            && let Some(cur) = active_idx.and_then(|i| cues.get(i))
+                        {
+                            snap(app, &ep.id, (cur.start - 0.5).max(0.0));
+                        }
+                        if pill(ui, "+0.5s", None, false).clicked()
+                            && let Some(cur) = active_idx.and_then(|i| cues.get(i))
+                        {
+                            snap(app, &ep.id, cur.start + 0.5);
+                        }
+                        if let Some(cur) = active_idx.and_then(|i| cues.get(i))
+                            && pill(ui, "Khớp lời tại đây", Some(icon::REPEAT), false).clicked()
+                        {
+                            snap(app, &ep.id, cur.start);
+                        }
                     });
-                    if let Some(range) = &mut app.podcast_ui.clip {
-                        ui.horizontal(|ui| {
-                            ui.add(egui::DragValue::new(&mut range.start).range(0..=range.end-1).suffix(" s"));
-                            ui.add(egui::DragValue::new(&mut range.end).range(range.start+1..=duration).suffix(" s"));
-                            if ui.button("Lưu đoạn").clicked() {
-                                let clips = &mut app.podcast_ui.saved_clips;
-                                clips.retain(|c| c.episode_id != ep.id);
-                                clips.push(crate::podcast::SavedPodcastClip { id: format!("clip-{}", ep.id), episode_id: ep.id.clone(), is_preview: false, range: range.clone() });
-                                crate::podcast::SavedPodcastClip::save_all(&crate::data_dir(), clips);
+                    ui.add_space(12.0);
+                    if cues.is_empty() && !app.podcast_ui.transcript_loading {
+                        ui.label(RichText::new("Chưa có lời thoại cho tập này.").font(theme::regular(14.5)).color(theme::text_dim()));
+                    } else {
+                        if is_playing {
+                            ui.ctx().request_repaint_after(std::time::Duration::from_millis(80));
+                        }
+                        let focus_idx = active_idx.unwrap_or(0);
+                        let last_scroll_id = ui.scope_id().with(("pod-lyr-scroll", &ep.id));
+                        let prev_focus: Option<usize> = ui.ctx().data(|d| d.get_temp(last_scroll_id));
+                        let should_scroll = active_idx.is_some() && prev_focus != active_idx;
+                        if should_scroll {
+                            ui.ctx().data_mut(|d| d.insert_temp(last_scroll_id, active_idx));
+                        }
+                        ui.vertical(|ui| {
+                            ui.set_max_width(body_w.min(760.0));
+                            ui.add_space(8.0);
+                            for (idx, cue) in cues.iter().enumerate() {
+                                let is_cur = active_idx == Some(idx);
+                                let dist = idx.abs_diff(focus_idx);
+                                let alpha: f32 = if is_cur {
+                                    1.0
+                                } else {
+                                    match dist {
+                                        1 => 0.56,
+                                        2 => 0.38,
+                                        3 => 0.28,
+                                        _ => 0.20,
+                                    }
+                                };
+                                let col = if is_cur { Color32::WHITE } else { theme::with_alpha(theme::text(), alpha) };
+                                let font = if is_cur { theme::bold(24.0) } else { theme::semibold(20.0) };
+                                let resp = ui.add(
+                                    egui::Label::new(RichText::new(&cue.text).font(font).color(col))
+                                        .wrap()
+                                        .sense(Sense::click()),
+                                );
+                                if is_cur && should_scroll {
+                                    resp.scroll_to_me(Some(egui::Align::Center));
+                                }
+                                if resp.secondary_clicked() {
+                                    snap(app, &ep.id, cue.start);
+                                }
+                                let tip = format!("{} · Bấm để tua · Chuột phải để khớp lời", fmt_dur((cue.start * 1000.0) as i64));
+                                if resp.on_hover_text(tip).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                                    let target = (app.podcast_ui.alignment.seek_time(cue.start, now) * 1000.0) as u64;
+                                    ui.ctx().data_mut(|d| d.insert_temp(pending_id, (cue.start, wall_now)));
+                                    app.audio.send(crate::audio::AudioCmd::Seek(std::time::Duration::from_millis(target)));
+                                    ui.ctx().request_repaint();
+                                }
+                                ui.add_space(if is_cur { 18.0 } else { 14.0 });
                             }
-                            if ui.button("Nghe đoạn").clicked() {
-                                app.podcast_ui.clip_stop = Some((range.start as f64, range.end as f64, false));
-                                app.audio.send(crate::audio::AudioCmd::Seek(std::time::Duration::from_secs(range.start as u64)));
-                                app.audio.send(crate::audio::AudioCmd::Resume);
-                            }
+                            ui.add_space(120.0);
                         });
                     }
-                    ui.add_space(14.0);
-                    ui.horizontal(|ui| {
-                        if pill(ui, "-15s", None, false).clicked() {
-                            let cur = app.audio.status.position();
-                            app.audio.send(crate::audio::AudioCmd::Seek(cur.saturating_sub(std::time::Duration::from_secs(15))));
-                        }
-                        if pill(ui, if playing { "Tạm dừng" } else { "Phát" }, Some(if playing { icon::PAUSE } else { icon::PLAY }), true).clicked() {
-                            if playing {
-                                app.audio.send(crate::audio::AudioCmd::Pause);
-                            } else {
-                                app.audio.send(crate::audio::AudioCmd::Resume);
+                }
+                2 => {
+                    queue_rows(app, ui);
+                }
+                _ => {
+                    // Tab 0: Mô tả (Spotify Description with expandable "... Xem thêm" / "Thu gọn")
+                    let raw_desc = if !ep.description.trim().is_empty() {
+                        ep.description.trim()
+                    } else if let Some(s) = ep.show.as_ref().filter(|s| !s.description.trim().is_empty()) {
+                        s.description.trim()
+                    } else {
+                        "Chưa có mô tả chi tiết cho tập podcast này."
+                    };
+                    let expand_id = ui.scope_id().with(("pod-desc-exp", &ep.id));
+                    let expanded = ui.ctx().data(|d| d.get_temp::<bool>(expand_id)).unwrap_or(false);
+                    let chars: Vec<char> = raw_desc.chars().collect();
+                    let long = chars.len() > 280;
+                    let shown = if long && !expanded {
+                        chars[..280].iter().collect::<String>()
+                    } else {
+                        raw_desc.to_owned()
+                    };
+                    ui.vertical(|ui| {
+                        ui.set_max_width(body_w.min(720.0));
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(&shown)
+                                    .font(theme::regular(14.5))
+                                    .color(theme::text_dim()),
+                            )
+                            .wrap(),
+                        );
+                        if long {
+                            ui.add_space(8.0);
+                            let toggle_lbl = if expanded { "Thu gọn" } else { "... Xem thêm" };
+                            let resp = ui.add(
+                                egui::Label::new(RichText::new(toggle_lbl).font(theme::bold(14.0)).color(Color32::WHITE))
+                                    .sense(Sense::click()),
+                            ).on_hover_cursor(egui::CursorIcon::PointingHand);
+                            if resp.clicked() {
+                                ui.ctx().data_mut(|d| d.insert_temp(expand_id, !expanded));
                             }
                         }
-                        if pill(ui, "+15s", None, false).clicked() {
-                            let cur = app.audio.status.position();
-                            app.audio.send(crate::audio::AudioCmd::Seek(cur + std::time::Duration::from_secs(15)));
-                        }
                     });
-                    ui.add_space(10.0);
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("Tốc độ:").color(theme::text_dim()));
-                        for spd in [0.75f32, 1.0, 1.25, 1.5, 2.0] {
-                            let lbl = format!("{spd:.2}x").trim_end_matches('0').trim_end_matches('.').to_owned();
-                            if pill(ui, &lbl, None, (app.podcast_ui.speed - spd).abs() < 0.01).clicked() {
-                                app.podcast_ui.speed = spd;
-                                app.sync_tempo();
-                            }
-                        }
-                    });
-                });
-            });
-        }
-    }
+                }
+            }
+        });
+    });
 }
 
 /// Interactive Podcast Shorts view with keyboard Up/Down arrow navigation.
