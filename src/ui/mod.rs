@@ -1767,6 +1767,13 @@ impl App {
             }
         }
         self.platform = to;
+        let restored = match to {
+            Platform::YouTube => self.yt_search_text.clone(),
+            Platform::Spotify => self.sp_search_text.clone(),
+        };
+        if !restored.is_empty() {
+            self.search_text = restored;
+        }
         self.suggestions = Default::default();
         self.spotify_ui.suggest = Default::default();
         self.suggest_due = None;
@@ -1779,21 +1786,22 @@ impl App {
         self.actions.push(Action::Go(dest));
     }
 
-    /// The search box holds the query of the search page you're on, and is empty elsewhere.
+    /// Sync the search box when entering a search page, while keeping whatever the user
+    /// was typing when navigating to any other page (never auto-resetting their input).
     fn reset_search(&mut self) {
-        match self.platform {
-            Platform::Spotify => {
-                self.search_text = match &self.page {
-                    Page::SpotifySearch(q) => q.clone(),
-                    _ => String::new(),
-                };
+        match (&self.platform, &self.page) {
+            (Platform::Spotify, Page::SpotifySearch(q)) => {
+                self.search_text = q.clone();
+                self.sp_search_text = q.clone();
+            }
+            (Platform::YouTube, Page::Search(q)) => {
+                self.search_text = q.clone();
+                self.yt_search_text = q.clone();
+            }
+            (Platform::Spotify, _) => {
                 self.sp_search_text = self.search_text.clone();
             }
-            Platform::YouTube => {
-                self.search_text = match &self.page {
-                    Page::Search(q) => q.clone(),
-                    _ => String::new(),
-                };
+            (Platform::YouTube, _) => {
                 self.yt_search_text = self.search_text.clone();
             }
         }
@@ -2218,6 +2226,10 @@ impl eframe::App for App {
         // A sorted playlist that loads again in a while, for its new order.
         if let Some(t) = self.sorting.values().filter_map(lists::SortWait::due).reduce(f64::min) {
             ctx.request_repaint_after(Duration::from_secs_f64((t - now).max(0.0)));
+        }
+        // Wake egui on time to fire debounced search suggestions even when the app is idle.
+        if let Some(t) = self.suggest_due {
+            ctx.request_repaint_after(Duration::from_secs_f64((t - now).max(0.01)));
         }
         self.skip_segments(ctx, now);
         self.keep_looping(ctx);

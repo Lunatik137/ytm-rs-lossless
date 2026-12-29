@@ -378,6 +378,17 @@ pub(super) fn advance(app: &mut App) -> bool {
 }
 
 pub(super) fn play_episode(app: &mut App, ep: &SpotifyPodcastEpisode) {
+    let target_id = format!("sp_ep:{}", ep.id);
+    if app.current_id() == Some(target_id.as_str()) {
+        app.podcast_ui.active_episode = Some(ep.clone());
+        if !app.audio.status.playing.load(std::sync::atomic::Ordering::Relaxed) {
+            app.actions.push(Action::Toggle);
+        }
+        if !matches!(app.page, Page::SpotifyPodcastPlayer) {
+            app.actions.push(Action::Go(Page::SpotifyPodcastPlayer));
+        }
+        return;
+    }
     let track = ep.to_track();
     app.backend.remember_episode(ep);
     app.backend.remember_track(&track);

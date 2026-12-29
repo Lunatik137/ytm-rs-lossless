@@ -3499,31 +3499,73 @@ impl Backend {
         let track = self
             .track_meta(sp_video_id)
             .ok_or_else(|| anyhow::anyhow!("missing Spotify track metadata for playback fallback"))?;
-        let query = if track.artists.is_empty() {
-            track.title.clone()
-        } else {
-            format!("{} {}", track.artist_line(), track.title)
-        };
-        let tracks = ytm::search_songs(&self.api, &query, false).await?;
         let target = ext_input_from_track(&track, false);
-        let matched = tracks
-            .into_iter()
-            .filter(|cand| !cand.id.is_empty() && !cand.id.starts_with("sp:"))
-            .filter_map(|cand| {
-                let confidence = crate::ext::native_lossless::score_match(
+        let queries = crate::ext::native_lossless::build_youtube_fallback_queries(&target);
+        let queries = if queries.is_empty() {
+            vec![track.title.clone()]
+        } else {
+            queries
+        };
+
+        let mut best_fallback: Option<(f64, Track)> = None;
+        for query in &queries {
+            let (songs_res, videos_res) = tokio::join!(
+                ytm::search_songs(&self.api, query, false),
+                ytm::search_videos(&self.api, query, false),
+            );
+            let mut pool = Vec::new();
+            if let Ok(s) = songs_res {
+                pool.extend(s);
+            }
+            if let Ok(v) = videos_res {
+                pool.extend(v);
+            }
+            if pool.is_empty() {
+                continue;
+            }
+            // Tier 1: strict match (exact title + exact artist + duration <= 10s)
+            let strict = pool
+                .iter()
+                .filter(|cand| !cand.id.is_empty() && !cand.id.starts_with("sp:"))
+                .filter_map(|cand| {
+                    let s = crate::ext::native_lossless::score_match(
+                        &target,
+                        &cand.title,
+                        &cand.artist_line(),
+                        u64::from(cand.duration.unwrap_or(0)),
+                        None,
+                    );
+                    (s >= 0.75).then_some((s, cand))
+                })
+                .max_by(|(a, _), (b, _)| a.total_cmp(b));
+            if let Some((score, matched)) = strict {
+                log::info!("spotify fallback (strict {score:.2}): \"{}\" -> yt:{}", query, matched.id);
+                return Ok(matched.id.clone());
+            }
+            // Tier 2: safe YouTube Music / Video fallback (MVs, remixes, co-artists, label/alias channels)
+            for cand in pool {
+                if cand.id.is_empty() || cand.id.starts_with("sp:") {
+                    continue;
+                }
+                let s = crate::ext::native_lossless::score_youtube_fallback(
                     &target,
                     &cand.title,
                     &cand.artist_line(),
                     u64::from(cand.duration.unwrap_or(0)),
-                    None,
                 );
-                (confidence > 0.0).then_some((confidence, cand))
-            })
-            .max_by(|(a, _), (b, _)| a.total_cmp(b))
-            .map(|(_, track)| track)
-            .ok_or_else(|| anyhow::anyhow!("no matching YouTube Music recording for {query}"))?;
-        log::info!("spotify fallback: matched \"{}\" -> yt:{}", query, matched.id);
-        Ok(matched.id)
+                if s > 0.0 && best_fallback.as_ref().is_none_or(|(best, _)| s > *best) {
+                    best_fallback = Some((s, cand));
+                }
+            }
+            if best_fallback.as_ref().is_some_and(|(s, _)| *s >= 0.65) {
+                break;
+            }
+        }
+        if let Some((score, matched)) = best_fallback {
+            log::info!("spotify fallback (yt {score:.2}): \"{}\" -> yt:{}", track.title, matched.id);
+            return Ok(matched.id);
+        }
+        anyhow::bail!("no matching YouTube Music recording for {} {}", track.artist_line(), track.title)
     }
 
     async fn resolve_ext_stream(&self, video_id: &str, ahead: bool) -> (Option<Found>, Vec<crate::ext::ResolveTraceStep>) {

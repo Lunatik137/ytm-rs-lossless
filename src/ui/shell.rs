@@ -477,6 +477,23 @@ fn logo_name(ui: &mut Ui, logo: &crate::preset::TopBarLook, accent: Color32) -> 
     }
 }
 
+/// Official YouTube Music circular badge: crimson disc (`#FF0033`), concentric white ring,
+/// and an equilateral play triangle inscribed symmetrically at the circle's center.
+fn ytm_badge(ui: &Ui, center: Pos2, r: f32, alpha: f32) {
+    let red = theme::with_alpha(Color32::from_rgb(255, 0, 51), alpha);
+    let white = theme::with_alpha(Color32::WHITE, alpha);
+    let p = ui.painter();
+    p.circle_filled(center, r, red);
+    p.circle_stroke(center, r * 0.625, egui::Stroke::new((r * 0.095).max(1.05), white));
+    let tri_r = r * 0.36;
+    let pts = vec![
+        center + vec2(-0.5 * tri_r, -0.866_025_4 * tri_r),
+        center + vec2(tri_r, 0.0),
+        center + vec2(-0.5 * tri_r, 0.866_025_4 * tri_r),
+    ];
+    p.add(egui::Shape::convex_polygon(pts, white, egui::Stroke::NONE));
+}
+
 /// One layout for both states, so collapsing animates: the panel narrows while icons
 /// and covers keep their column (24 pt from the left) and the labels fade and clip.
 pub fn sidebar(app: &mut App, ui: &mut Ui) {
@@ -515,9 +532,7 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
         if is_sp {
             super::transfer::badge(ui, r);
         } else {
-            ui.painter().circle_filled(r.center(), 16.0, theme::RED);
-            ui.painter().circle_stroke(r.center(), 9.5, egui::Stroke::new(1.6, Color32::WHITE));
-            widgets::play_triangle(ui, r.center() + vec2(0.5, 0.0), 4.6, Color32::WHITE);
+            ytm_badge(ui, r.center(), 16.0, a);
         }
         ui.add_space(8.0);
         let logo = app.look().app.top_bar.clone();
@@ -562,8 +577,7 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
 
         // Mini brand badges inside the platform toggle tabs.
         let yt_dot = pos2(yt_rect.left() + 18.0, yt_rect.center().y);
-        ui.painter().circle_filled(yt_dot, 6.5, theme::with_alpha(theme::RED, a.max(0.25)));
-        widgets::play_triangle(ui, yt_dot + vec2(0.5, 0.0), 2.5, theme::with_alpha(Color32::WHITE, a.max(0.25)));
+        ytm_badge(ui, yt_dot, 7.0, a.max(0.25));
         ui.painter().text(
             pos2(yt_rect.center().x + 7.0, yt_rect.center().y),
             Align2::CENTER_CENTER,
@@ -597,8 +611,7 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
         if is_sp {
             super::transfer::badge(ui, badge_r);
         } else {
-            ui.painter().circle_filled(badge_r.center(), 11.0, theme::RED);
-            widgets::play_triangle(ui, badge_r.center() + vec2(0.5, 0.0), 3.6, Color32::WHITE);
+            ytm_badge(ui, badge_r.center(), 11.0, 1.0);
         }
         if resp.clicked() {
             app.switch_platform(if is_sp { super::Platform::YouTube } else { super::Platform::Spotify });
@@ -1339,12 +1352,15 @@ pub fn top_bar(app: &mut App, ui: &mut Ui) {
         app.search_focused = edit.has_focus();
         if edit.gained_focus() {
             let trimmed = app.search_text.trim();
+            let now = ui.input(|i| i.time);
             if is_sp {
                 if !trimmed.is_empty() && app.spotify_ui.suggest.0 != trimmed {
-                    app.suggest_due = Some(ui.input(|i| i.time));
+                    app.suggest_due = Some(now);
+                    ui.ctx().request_repaint();
                 }
-            } else if trimmed.is_empty() && app.logged_in {
-                app.suggest_due = Some(ui.input(|i| i.time));
+            } else if (!trimmed.is_empty() && app.suggestions.0 != trimmed) || (trimmed.is_empty() && app.logged_in) {
+                app.suggest_due = Some(now);
+                ui.ctx().request_repaint();
             }
         }
         // Recognize song, at the box's end: in the accent while it listens, and a click stops it.
@@ -1392,9 +1408,11 @@ pub fn top_bar(app: &mut App, ui: &mut Ui) {
                     app.suggest_due = None;
                 } else {
                     app.suggest_due = Some(now + 0.14);
+                    ui.ctx().request_repaint_after(std::time::Duration::from_millis(145));
                 }
             } else {
                 app.suggest_due = Some(now + 0.14);
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(145));
                 if app.search_text.trim().is_empty() {
                     app.suggestions = Default::default();
                 }

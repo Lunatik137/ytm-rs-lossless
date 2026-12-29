@@ -1,0 +1,68 @@
+name: Build Desktop (Windows x64)
+run-name: ${{ inputs.title || github.event.head_commit.message }}
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'src/**'
+      - 'installer_win/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'scripts/package-win.ps1'
+      - '.github/workflows/desktop.yml'
+  workflow_dispatch:
+    inputs:
+      title:
+        description: 'Workflow run title'
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: desktop-win-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-windows-x64:
+    name: Build Windows x64 Setup & Portable
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          install: >-
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-pkg-config
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable-x86_64-pc-windows-gnu
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Run unit tests
+        shell: pwsh
+        run: cargo test --locked
+
+      - name: Fetch Windows installer dependencies
+        shell: pwsh
+        run: cargo fetch --manifest-path installer_win/Cargo.toml --locked
+
+      - name: Package Windows setup, portable, and source
+        shell: pwsh
+        run: |
+          $msysBin = Split-Path (Get-Command gcc.exe).Source -Parent
+          .\scripts\package-win.ps1 -MsysBin $msysBin
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-windows-x64
+          path: |
+            dist/*.exe
+            dist/*-portable-*.zip
+            dist/*-source.zip

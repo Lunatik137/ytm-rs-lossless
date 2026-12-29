@@ -145,6 +145,7 @@ impl Client {
             .user_agent(UA)
             .connect_timeout(std::time::Duration::from_secs(12))
             .timeout(std::time::Duration::from_secs(25))
+            .pool_idle_timeout(std::time::Duration::from_secs(30))
             .tcp_nodelay(true)
             .build()?)
     }

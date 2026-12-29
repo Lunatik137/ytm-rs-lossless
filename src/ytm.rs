@@ -430,8 +430,50 @@ pub struct Suggestion {
 /// means. Signed in, the account's matching past searches come first, and an empty
 /// `input` gives just those (its recent searches).
 pub async fn suggestions(api: &Api, input: &str, auth: bool) -> anyhow::Result<(Vec<Suggestion>, Vec<Card>)> {
-    let v = api.call("music/get_search_suggestions", json!({ "input": input }), auth).await?;
-    Ok((parse_suggestions(&v), parse_suggested_hits(&v)))
+    let primary = api.call("music/get_search_suggestions", json!({ "input": input }), auth).await;
+    let (mut terms, mut hits) = match primary {
+        Ok(v) => (parse_suggestions(&v), parse_suggested_hits(&v)),
+        Err(e) => {
+            log::warn!("ytm suggestions (auth={auth}): {e:#}");
+            (Vec::new(), Vec::new())
+        }
+    };
+    let trimmed = input.trim();
+    if terms.is_empty() && hits.is_empty() && !trimmed.is_empty() {
+        // Retry anonymously once if signed-in session/cookies went stale after long idle.
+        if auth
+            && let Ok(v) = api.call("music/get_search_suggestions", json!({ "input": input }), false).await
+        {
+            terms = parse_suggestions(&v);
+            hits = parse_suggested_hits(&v);
+        }
+        // Final fast public YouTube autocomplete fallback so suggestions never stay dead.
+        if terms.is_empty() && hits.is_empty() {
+            terms = public_youtube_suggest(trimmed).await;
+        }
+    }
+    Ok((terms, hits))
+}
+
+async fn public_youtube_suggest(query: &str) -> Vec<Suggestion> {
+    let Ok(resp) = crate::proxy::http()
+        .get("https://suggestqueries-clients6.youtube.com/complete/search")
+        .query(&[("client", "firefox"), ("ds", "yt"), ("hl", "vi"), ("q", query)])
+        .timeout(std::time::Duration::from_secs(6))
+        .send()
+        .await
+    else {
+        return Vec::new();
+    };
+    let Ok(v) = resp.json::<Value>().await else {
+        return Vec::new();
+    };
+    arr(&v[1])
+        .iter()
+        .filter_map(|s| s.as_str().map(str::trim).filter(|t| !t.is_empty()))
+        .take(8)
+        .map(|text| Suggestion { text: text.to_owned(), forget: None })
+        .collect()
 }
 
 /// The answer's second section: what the typed words most likely mean, as rows.

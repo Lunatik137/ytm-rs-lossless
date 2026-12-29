@@ -1518,6 +1518,207 @@ pub fn score_match(
     }
 }
 
+fn split_all_artists(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for part in raw.split([',', ';', '、', '&', '×', '/']) {
+        for sub in part.split(" feat. ").flat_map(|s| s.split(" ft. ")).flat_map(|s| s.split(" x ")).flat_map(|s| s.split(" X ")).flat_map(|s| s.split(" và ")) {
+            let clean = norm(&without_topic_suffix(sub));
+            if !clean.is_empty() && !out.contains(&clean) {
+                out.push(clean);
+            }
+        }
+    }
+    out
+}
+
+fn has_youtube_version_conflict(target_title: &str, cand_title: &str) -> bool {
+    let t = format!(" {} ", norm(target_title));
+    let c = format!(" {} ", norm(cand_title));
+    const TAGS: &[&str] = &[
+        " remix ", " slowed ", " slow ", " sped up ", " speed up ", " nightcore ", " 8d ",
+        " karaoke ", " instrumental ", " beat ", " cover ", " acoustic ", " live ",
+        " mashup ", " nonstop ", " 1 hour ", " 1 gio ", " 10 hours ",
+    ];
+    for tag in TAGS {
+        let in_t = t.contains(tag);
+        let in_c = c.contains(tag);
+        if in_c && !in_t {
+            return true;
+        }
+    }
+    false
+}
+
+/// Build prioritized, clean YouTube Music search queries for a Spotify track
+/// (avoids bloated multi-artist comma queries that break YTM search).
+pub fn build_youtube_fallback_queries(target: &ExtTrackInput) -> Vec<String> {
+    let bare = strip_featuring(&clean_title(&target.title));
+    if bare.is_empty() {
+        return Vec::new();
+    }
+    let artists: Vec<String> = if !target.artists.is_empty() {
+        target.artists.iter().map(|a| a.trim().to_owned()).filter(|a| !a.is_empty()).collect()
+    } else {
+        target.artist.split([',', ';', '、']).map(|a| a.trim().to_owned()).filter(|a| !a.is_empty()).collect()
+    };
+    let mut out = Vec::new();
+    let mut push_unique = |q: String| {
+        let q = q.trim().to_owned();
+        if !q.is_empty() && !out.iter().any(|x: &String| x.eq_ignore_ascii_case(&q)) {
+            out.push(q);
+        }
+    };
+    if let Some(first) = artists.first() {
+        push_unique(format!("{bare} {first}"));
+    }
+    // If title itself has a "Song - Remix/Version" or "Song (OST ...)" suffix, also try the core title + first/second artist
+    let core_opt = bare
+        .split_once(" - ")
+        .map(|(c, _)| c)
+        .or_else(|| bare.split_once(" (").map(|(c, _)| c))
+        .map(str::trim)
+        .filter(|c| !c.is_empty());
+    if let Some(core) = core_opt {
+        if let Some(first) = artists.first() {
+            push_unique(format!("{core} {first}"));
+        }
+        if let Some(second) = artists.get(1) {
+            push_unique(format!("{core} {second}"));
+        }
+    } else if let Some(second) = artists.get(1) {
+        push_unique(format!("{bare} {second}"));
+    }
+    let distinctive = bare.split_whitespace().count() >= 3 || norm(&bare).len() >= 10;
+    if distinctive || out.is_empty() {
+        push_unique(bare);
+    }
+    out.truncate(4);
+    out
+}
+
+/// Safe YouTube Music / YouTube Video fallback matcher for Spotify tracks when Hi-Res
+/// sources don't have the track (handles MVs with intros/outros, Vietnamese indie/remix
+/// uploads, label/DJ channels, and "Artist1 x Artist2 - Song Title | Official MV" formats).
+pub fn score_youtube_fallback(
+    target: &ExtTrackInput,
+    cand_title: &str,
+    cand_artist: &str,
+    cand_dur_sec: u64,
+) -> f64 {
+    if has_youtube_version_conflict(&target.title, cand_title) {
+        return 0.0;
+    }
+    let target_dur = target.duration_ms.unwrap_or(0) / 1000;
+    let cand_dur = normalize_duration_sec(cand_dur_sec);
+    let dur_diff = (target_dur > 0 && cand_dur > 0).then(|| target_dur.abs_diff(cand_dur));
+    // Reject inflated mixes / loops / wildly different durations.
+    if target_dur >= 45 && cand_dur > 0 && (cand_dur > target_dur * 2 + 30 || cand_dur.saturating_sub(target_dur) > 90) {
+        return 0.0;
+    }
+    if dur_diff.is_some_and(|d| d > 45) {
+        return 0.0;
+    }
+
+    let mut target_artists: Vec<String> = Vec::new();
+    for a in &target.artists {
+        for sp in split_all_artists(a) {
+            if !target_artists.contains(&sp) {
+                target_artists.push(sp);
+            }
+        }
+    }
+    for sp in split_all_artists(&target.artist) {
+        if !target_artists.contains(&sp) {
+            target_artists.push(sp);
+        }
+    }
+    let feat = extract_featured_artist(&target.title);
+    for sp in split_all_artists(&feat) {
+        if !target_artists.contains(&sp) {
+            target_artists.push(sp);
+        }
+    }
+
+    let cleaned_target = strip_featuring(&clean_title(&target.title));
+    let t_target = norm(&cleaned_target);
+    if t_target.is_empty() {
+        return 0.0;
+    }
+    let t_core = cleaned_target
+        .split_once(" - ")
+        .map(|(core, _)| core)
+        .unwrap_or(&cleaned_target)
+        .split_once(" (")
+        .map(|(core, _)| core)
+        .map(norm)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| t_target.clone());
+
+    let cleaned_cand = strip_featuring(&clean_title(cand_title));
+    let t_cand_full = norm(&cleaned_cand);
+    let padded_cand = format!(" {t_cand_full} ");
+    let cand_segments: Vec<String> = cleaned_cand
+        .split(" - ")
+        .flat_map(|s| s.split(" | "))
+        .flat_map(|s| s.split(" — "))
+        .flat_map(|s| s.split(" – "))
+        .map(norm)
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    let exact_title = t_cand_full == t_target || cand_segments.iter().any(|seg| seg == &t_target);
+    let contained_full = !exact_title
+        && (t_target.len() >= 6 || t_target.split_whitespace().count() >= 2)
+        && padded_cand.contains(&format!(" {t_target} "));
+    let contained_core = !exact_title
+        && !contained_full
+        && (t_core.len() >= 5 || t_core.split_whitespace().count() >= 2)
+        && (cand_segments.iter().any(|seg| seg == &t_core) || padded_cand.contains(&format!(" {t_core} ")));
+
+    let target_tokens: Vec<&str> = t_target.split_whitespace().filter(|w| w.len() >= 2 || t_target.split_whitespace().count() <= 3).collect();
+    let cand_haystack = format!(" {} {} ", t_cand_full, norm(cand_artist));
+    let token_cov = if target_tokens.is_empty() {
+        0.0
+    } else {
+        let hit = target_tokens.iter().filter(|w| cand_haystack.contains(&format!(" {w} "))).count();
+        hit as f64 / target_tokens.len() as f64
+    };
+    let core_tokens_ok = t_core.split_whitespace().all(|w| padded_cand.contains(&format!(" {w} ")));
+
+    let title_ok = exact_title
+        || contained_full
+        || (contained_core && (token_cov >= 0.65 || t_target.contains("remix") || t_cand_full == t_core || cand_segments.iter().any(|seg| seg == &t_core)))
+        || (target_tokens.len() >= 3 && token_cov >= 0.75 && core_tokens_ok);
+    if !title_ok {
+        return 0.0;
+    }
+
+    let cand_credits = split_all_artists(cand_artist);
+    let artist_matches = target_artists.iter().any(|ta| {
+        let compact: String = ta.chars().filter(|c| !c.is_whitespace()).collect();
+        cand_credits.iter().any(|cc| {
+            cc == ta || (compact.len() >= 4 && cc.chars().filter(|c| !c.is_whitespace()).collect::<String>() == compact)
+        }) || padded_cand.contains(&format!(" {ta} "))
+    });
+
+    let penalty = dur_diff.unwrap_or(10) as f64 * 0.003;
+    if artist_matches {
+        let base = if exact_title { 0.74 } else if contained_full { 0.70 } else { 0.64 };
+        return (base - penalty).max(0.50);
+    }
+
+    // Channel/alias upload without matching artist credit: require distinctive title + tighter duration.
+    let distinctive = t_target.split_whitespace().count() >= 3 || t_target.len() >= 12;
+    if !distinctive || dur_diff.is_some_and(|d| d > 30) {
+        return 0.0;
+    }
+    if exact_title || contained_full || (token_cov >= 0.85 && core_tokens_ok) {
+        let base = if exact_title { 0.62 } else if contained_full { 0.58 } else { 0.54 };
+        return (base - penalty).max(0.45);
+    }
+    0.0
+}
+
 fn recording_code(value: &str) -> Option<String> {
     let compact: String = value.chars().filter(|c| !c.is_whitespace() && *c != '-').collect();
     let bytes = compact.as_bytes();
