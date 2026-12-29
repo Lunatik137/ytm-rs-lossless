@@ -1880,6 +1880,9 @@ fn is_severely_truncated_synced(lines: &[Line], dur_ms: i32) -> bool {
         return false;
     }
     let vocals: Vec<&Line> = lines.iter().filter(|l| !l.instrumental).collect();
+    if vocals.len() < 3 {
+        return false;
+    }
     let Some(last) = vocals.last() else {
         return false;
     };
