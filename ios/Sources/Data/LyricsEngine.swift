@@ -41,23 +41,23 @@ final class LyricsEngine {
             case graceDone
         }
 
-        // Race all providers concurrently with smart early-exit so a slow provider (e.g. NCT/NetEase)
-        // never stalls lyrics display once a fast, complete synced source has already responded.
+        // Race all providers concurrently with fast timeouts & smart early-exit so a slow provider
+        // never stalls lyrics display once a complete synced source has already responded.
         var candidates: [LyricsResponse] = await withTaskGroup(of: LyricsRaceEvent.self) { group in
             group.addTask {
-                .response(await self.withTimeout(2.0) {
+                .response(await self.withTimeout(1.5) {
                     guard let cached = await LyricsCloudClient.shared.fetchCachedLyrics(key: cloudCacheKey, songDurMs: songDurMs),
                           !cached.isEmpty else { return nil }
                     let plain = cached.filter { !$0.instrumental }.map(\.text).joined(separator: "\n")
                     return LyricsResponse(lines: cached, plain: plain, source: "Cloud Lyrics", isWordSynced: cached.contains { !$0.words.isEmpty })
                 })
             }
-            group.addTask { .response(await self.withTimeout(4.0) { await self.fetchUnison(track: track, cleanTitle: cleanTitle, cleanArtist: cleanArtist) }) }
-            group.addTask { .response(await self.withTimeout(4.0) { await self.fetchSpotify(track: track) }) }
-            group.addTask { .response(await self.withTimeout(3.5) { await self.fetchNct(track: track, cleanTitle: cleanTitle, cleanArtist: cleanArtist) }) }
-            group.addTask { .response(await self.withTimeout(4.0) { await self.fetchNetease(track: track, cleanTitle: cleanTitle, cleanArtist: cleanArtist) }) }
-            group.addTask { .response(await self.withTimeout(4.0) { await self.fetchLrclib(track: track, cleanTitle: cleanTitle, cleanArtist: cleanArtist) }) }
-            group.addTask { .response(await self.withTimeout(4.5) { await self.fetchYouTubeMusic(track) }) }
+            group.addTask { .response(await self.withTimeout(2.6) { await self.fetchUnison(track: track, cleanTitle: cleanTitle, cleanArtist: cleanArtist) }) }
+            group.addTask { .response(await self.withTimeout(2.6) { await self.fetchSpotify(track: track) }) }
+            group.addTask { .response(await self.withTimeout(2.4) { await self.fetchNct(track: track, cleanTitle: cleanTitle, cleanArtist: cleanArtist) }) }
+            group.addTask { .response(await self.withTimeout(2.6) { await self.fetchNetease(track: track, cleanTitle: cleanTitle, cleanArtist: cleanArtist) }) }
+            group.addTask { .response(await self.withTimeout(2.6) { await self.fetchLrclib(track: track, cleanTitle: cleanTitle, cleanArtist: cleanArtist) }) }
+            group.addTask { .response(await self.withTimeout(2.8) { await self.fetchYouTubeMusic(track) }) }
 
             var collected: [LyricsResponse] = []
             var graceStarted = false
@@ -82,7 +82,7 @@ final class LyricsEngine {
                     if fullSynced && resp.source != "YouTube Captions" && !graceStarted {
                         graceStarted = true
                         group.addTask {
-                            try? await Task.sleep(nanoseconds: 750_000_000)
+                            try? await Task.sleep(nanoseconds: 450_000_000)
                             return .graceDone
                         }
                     }
@@ -91,21 +91,23 @@ final class LyricsEngine {
             return collected
         }
 
-        if let cloud = candidates.first(where: { $0.source == "Cloud Lyrics" && !$0.lines.isEmpty }) {
+        if let cloud = candidates.first(where: { $0.source == "Cloud Lyrics" && !$0.lines.isEmpty && !isSeverelyTruncated($0, songDurMs: songDurMs) }) {
             return cloud
         }
 
         let hasSynced = candidates.contains { $0.lines.contains(where: { !$0.instrumental && $0.startMs > 0 }) && !isSeverelyTruncated($0, songDurMs: songDurMs) }
         if !hasSynced {
-            if let retimed = await withTimeout(4.5, op: {
+            if let retimed = await withTimeout(3.0, op: {
                 await self.fetchOriginalRetimed(track: track, cleanTitle: cleanTitle, cleanArtist: cleanArtist)
             }), !retimed.lines.isEmpty {
                 candidates.append(retimed)
             }
         }
         let hasSyncedAfterRetimed = candidates.contains { $0.lines.contains(where: { !$0.instrumental && $0.startMs > 0 }) && !isSeverelyTruncated($0, songDurMs: songDurMs) }
-        if !hasSyncedAfterRetimed {
-            if let fallbackYtm = await withTimeout(4.5, op: {
+        // Only search YouTube for captions if this track doesn't already have a YouTube video ID
+        // (when track.youtubeVideoID != nil, fetchYouTubeMusic already ran in the parallel race above).
+        if !hasSyncedAfterRetimed && track.youtubeVideoID == nil {
+            if let fallbackYtm = await withTimeout(3.0, op: {
                 await self.fetchYouTubeMusicBySearch(track: track, cleanTitle: cleanTitle, cleanArtist: cleanArtist)
             }), !fallbackYtm.lines.isEmpty || !(fallbackYtm.plain ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 candidates.append(fallbackYtm)
@@ -119,7 +121,14 @@ final class LyricsEngine {
             return LyricsResponse()
         }
         let effectiveDurMs = songDurMs > 0 ? songDurMs : (best.reportedDurationMs ?? 0)
-        let needsAudioSync = best.lines.isEmpty || isSeverelyTruncated(best, songDurMs: effectiveDurMs)
+        let hasHumanPlain = !(best.plain ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && best.source != "YouTube Captions"
+            && best.source != "Cloud Lyrics"
+        // Do NOT stall 10-15s running Groq Whisper ASR when accurate human-written lyrics already exist
+        // (Whisper mishears Vietnamese rap/slang and adds massive latency). Only transcribe when no human
+        // lyrics exist or when a synced source is severely truncated with no full plain fallback.
+        let needsAudioSync = (best.lines.isEmpty && !hasHumanPlain)
+            || (isSeverelyTruncated(best, songDurMs: effectiveDurMs) && !hasHumanPlain)
         if needsAudioSync,
            let transcribed = await transcribeMissingTrackLyrics(track: track, songDurMs: effectiveDurMs) {
             let bestCount = best.lines.filter { !$0.instrumental }.count
@@ -130,7 +139,7 @@ final class LyricsEngine {
         }
         if best.source == "YouTube Captions", !best.lines.isEmpty {
             let cacheKey = track.youtubeVideoID.map { "yt:\($0)" } ?? track.id
-            if let cached = await withTimeout(4.0, op: {
+            if let cached = await withTimeout(2.0, op: {
                 await LyricsCloudClient.shared.fetchCachedLyrics(key: cacheKey, songDurMs: songDurMs)
             }), !cached.isEmpty {
                 best.lines = cached

@@ -751,6 +751,15 @@ impl Client {
         let mut emitted_once = false;
         let mut last_count = 0usize;
 
+        let dur_ms = (q.duration.unwrap_or(0) as i32).saturating_mul(1000);
+        let sort_sources = |sources: &mut Vec<Lyrics>| {
+            sources.sort_by_key(|l| {
+                let truncated = l.sync != Sync::None && is_severely_truncated_synced(&l.lines, dur_ms);
+                let rank = Provider::ALL.iter().position(|p| *p == l.provider).unwrap_or(usize::MAX);
+                (truncated, rank)
+            });
+        };
+
         let consumer = async {
             while let Some(batch) = rx.recv().await {
                 let mut changed = false;
@@ -762,7 +771,7 @@ impl Client {
                 if !changed {
                     continue;
                 }
-                sources.sort_by_key(|l| Provider::ALL.iter().position(|p| *p == l.provider));
+                sort_sources(&mut sources);
                 let has_rich = sources.iter().any(|l| matches!(l.provider.sync(), SyncKind::Syllable | SyncKind::Word));
                 if has_rich || started.elapsed() >= early_window || !emitted_once && sources.iter().any(|l| l.provider.sync() == SyncKind::Line) {
                     if !emitted_once || sources.len() != last_count || has_rich {
@@ -819,7 +828,7 @@ impl Client {
         if sources.is_empty() {
             return Ok(LyricsSet::default());
         }
-        sources.sort_by_key(|l| Provider::ALL.iter().position(|p| *p == l.provider));
+        sort_sources(&mut sources);
         if sources.iter().all(|l| l.sync == Sync::None)
             && let Some(seconds) = q.duration.filter(|d| *d > 0)
         {
@@ -1034,7 +1043,7 @@ impl Client {
             }
         }
         let hits = self.search_lrclib_title(q.bare_song).await?;
-        Ok(from_lrclib_relaxed(&hits, q.bare_song, dur_ms))
+        Ok(from_lrclib_relaxed_for_artist(&hits, q.bare_song, q.main_artist, dur_ms))
     }
 
     async fn search_lrclib(&self, title: &str, artist: &str) -> anyhow::Result<Vec<Value>> {
@@ -1925,14 +1934,35 @@ fn from_lrclib(hits: &[Value], dur_ms: i32) -> Vec<Lyrics> {
 }
 
 /// Title-only LRCLib fallback: requires exact normalized title match and duration within 12 s.
+#[cfg_attr(not(test), allow(dead_code))]
 fn from_lrclib_relaxed(hits: &[Value], bare_title: &str, dur_ms: i32) -> Vec<Lyrics> {
+    from_lrclib_relaxed_for_artist(hits, bare_title, "", dur_ms)
+}
+
+/// Title-only LRCLib fallback with artist guard: for short/common titles (< 4 words, like "Last Night"),
+/// require the hit's artistName to match `main_artist` so we never grab another artist's song.
+fn from_lrclib_relaxed_for_artist(hits: &[Value], bare_title: &str, main_artist: &str, dur_ms: i32) -> Vec<Lyrics> {
     let want = lrclib_name(bare_title);
     if want.is_empty() {
         return vec![];
     }
+    let want_artist = lrclib_name(main_artist);
+    let distinctive = want.split_whitespace().count() >= 4;
     let filtered: Vec<Value> = hits
         .iter()
-        .filter(|h| h["trackName"].as_str().is_some_and(|t| lrclib_name(t) == want))
+        .filter(|h| {
+            let title_ok = h["trackName"].as_str().is_some_and(|t| lrclib_name(t) == want);
+            if !title_ok {
+                return false;
+            }
+            if want_artist.is_empty() || distinctive {
+                return true;
+            }
+            h["artistName"].as_str().is_some_and(|a| {
+                let na = lrclib_name(a);
+                !na.is_empty() && (na.contains(&want_artist) || want_artist.contains(&na))
+            })
+        })
         .cloned()
         .collect();
     from_lrclib(&filtered, dur_ms)
