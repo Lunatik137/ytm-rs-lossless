@@ -16,11 +16,11 @@ on:
       runner:
         description: macOS runner for the iOS build
         type: choice
-        default: macos-15
+        default: macos-26-intel
         options:
-          - macos-15
-          - macos-26
           - macos-26-intel
+          - macos-26
+          - macos-15
 
 permissions:
   contents: read
@@ -31,7 +31,7 @@ concurrency:
 
 jobs:
   prepare-myspoti:
-    runs-on: ${{ inputs.runner || 'macos-15' }}
+    runs-on: ${{ inputs.runner || 'macos-26-intel' }}
     steps:
       - uses: actions/checkout@v4
 
@@ -48,7 +48,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ios/Frameworks/SpotubeMySpoti.xcframework
-          key: myspoti-xcframework-${{ inputs.runner || 'macos-15' }}-${{ hashFiles('ios/MySpotiCore/**', 'scripts/sync-version.py') }}
+          key: myspoti-xcframework-${{ inputs.runner || 'macos-26-intel' }}-${{ hashFiles('ios/MySpotiCore/**', 'scripts/sync-version.py') }}
 
       - name: Build MySpoti for device and simulator
         if: steps.myspoti-cache.outputs.cache-hit != 'true'
@@ -56,7 +56,7 @@ jobs:
 
   unit-tests:
     needs: prepare-myspoti
-    runs-on: ${{ inputs.runner || 'macos-15' }}
+    runs-on: ${{ inputs.runner || 'macos-26-intel' }}
     steps:
       - uses: actions/checkout@v4
 
@@ -73,7 +73,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ios/Frameworks/SpotubeMySpoti.xcframework
-          key: myspoti-xcframework-${{ inputs.runner || 'macos-15' }}-${{ hashFiles('ios/MySpotiCore/**', 'scripts/sync-version.py') }}
+          key: myspoti-xcframework-${{ inputs.runner || 'macos-26-intel' }}-${{ hashFiles('ios/MySpotiCore/**', 'scripts/sync-version.py') }}
 
       - name: Build MySpoti fallback
         if: steps.myspoti-cache.outputs.cache-hit != 'true'
@@ -140,7 +140,7 @@ jobs:
 
   build-ios-ipa:
     needs: prepare-myspoti
-    runs-on: ${{ inputs.runner || 'macos-15' }}
+    runs-on: ${{ inputs.runner || 'macos-26-intel' }}
     steps:
       - uses: actions/checkout@v4
 
@@ -157,7 +157,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ios/Frameworks/SpotubeMySpoti.xcframework
-          key: myspoti-xcframework-${{ inputs.runner || 'macos-15' }}-${{ hashFiles('ios/MySpotiCore/**', 'scripts/sync-version.py') }}
+          key: myspoti-xcframework-${{ inputs.runner || 'macos-26-intel' }}-${{ hashFiles('ios/MySpotiCore/**', 'scripts/sync-version.py') }}
 
       - name: Build MySpoti fallback
         if: steps.myspoti-cache.outputs.cache-hit != 'true'
