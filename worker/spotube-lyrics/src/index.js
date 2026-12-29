@@ -192,24 +192,70 @@ function flattenWhisperWords(transcribed) {
 }
 
 function parseIndexPairsResponse(rawText, expectedLen, maxWordIdx) {
-  const jsonStart = rawText.indexOf("[");
-  const jsonEnd = rawText.lastIndexOf("]");
-  if (jsonStart < 0 || jsonEnd <= jsonStart) return null;
-  const parsed = JSON.parse(rawText.slice(jsonStart, jsonEnd + 1));
-  if (!Array.isArray(parsed) || parsed.length !== expectedLen) return null;
+  let parsed = null;
+  try {
+    parsed = JSON.parse(rawText);
+  } catch (_) {
+    const jsonStart = rawText.indexOf("[");
+    const jsonEnd = rawText.lastIndexOf("]");
+    if (jsonStart < 0 || jsonEnd <= jsonStart) return null;
+    parsed = JSON.parse(rawText.slice(jsonStart, jsonEnd + 1));
+  }
+  // Unwrap object wrapper if LLM returned { alignments: [...] } or { lines: [...] }
+  if (parsed && !Array.isArray(parsed) && typeof parsed === "object") {
+    const firstArr = Object.values(parsed).find((v) => Array.isArray(v));
+    if (firstArr) parsed = firstArr;
+  }
+  if (!Array.isArray(parsed) || parsed.length === 0) return null;
+
+  const pairs = new Array(expectedLen).fill(null);
   let matched = 0;
-  const pairs = parsed.map((entry) => {
-    if (Array.isArray(entry) && entry.length >= 2) {
-      const s = Number(entry[0]);
-      const e = Number(entry[1]);
-      if (Number.isInteger(s) && Number.isInteger(e) && s >= 0 && e >= s && e <= maxWordIdx) {
-        matched++;
-        return [s, e];
+
+  const isTripletFormat = parsed.some(
+    (entry) =>
+      (Array.isArray(entry) && entry.length >= 3) ||
+      (entry && typeof entry === "object" && !Array.isArray(entry))
+  );
+  if (isTripletFormat) {
+    for (const entry of parsed) {
+      let li, s, e;
+      if (Array.isArray(entry) && entry.length >= 3) {
+        [li, s, e] = [Number(entry[0]), Number(entry[1]), Number(entry[2])];
+      } else if (entry && typeof entry === "object") {
+        li = Number(entry.i ?? entry.lineIdx ?? entry.line ?? entry.lineIndex ?? entry.index);
+        s = Number(entry.s ?? entry.startWordIdx ?? entry.startIdx ?? entry.start);
+        e = Number(entry.e ?? entry.endWordIdx ?? entry.endIdx ?? entry.end);
+      } else {
+        continue;
+      }
+      if (
+        Number.isInteger(li) && li >= 0 && li < expectedLen &&
+        Number.isInteger(s) && Number.isInteger(e) && s >= 0 && e >= s
+      ) {
+        const clampedS = Math.min(s, maxWordIdx);
+        const clampedE = Math.min(Math.max(clampedS, e), maxWordIdx);
+        if (pairs[li] === null) matched++;
+        pairs[li] = [clampedS, clampedE];
       }
     }
-    return null;
-  });
-  return matched >= Math.max(2, Math.floor(expectedLen * 0.25)) ? pairs : null;
+  } else if (parsed.length === expectedLen) {
+    for (let li = 0; li < expectedLen; li++) {
+      const entry = parsed[li];
+      if (Array.isArray(entry) && entry.length >= 2) {
+        const s = Number(entry[0]);
+        const e = Number(entry[1]);
+        if (Number.isInteger(s) && Number.isInteger(e) && s >= 0 && e >= s) {
+          const clampedS = Math.min(s, maxWordIdx);
+          const clampedE = Math.min(Math.max(clampedS, e), maxWordIdx);
+          pairs[li] = [clampedS, clampedE];
+          matched++;
+        }
+      }
+    }
+  }
+
+  const minRequired = Math.max(2, Math.min(4, Math.floor(expectedLen * 0.1)));
+  return matched >= minRequired ? pairs : null;
 }
 
 async function callLlmAlignIndices(env, title, artist, refLines, whisperWords) {
@@ -224,17 +270,18 @@ async function callLlmAlignIndices(env, title, artist, refLines, whisperWords) {
     "Bạn là công cụ căn mốc thời gian lời bài hát (forced alignment).",
     "Đầu vào gồm:",
     "- W: danh sách các từ Whisper nghe được theo thứ tự thời gian, định dạng `index:word` (có thể sai chính tả/sai dấu/thiếu từ).",
-    "- R: danh sách đúng N dòng lời gốc chuẩn của bài hát (đánh số 0..N-1).",
-    "Nhiệm vụ: Với mỗi dòng i trong R, tìm cặp chỉ số `[startWordIdx, endWordIdx]` tương ứng trong W sao cho khớp âm tiết/ngữ nghĩa theo đúng thứ tự thời gian tăng dần.",
+    "- R: danh sách N dòng lời gốc chuẩn của bài hát (đánh số 0..N-1).",
+    "Nhiệm vụ: Tìm các dòng trong R thực sự xuất hiện trong W (khớp âm tiết/ngữ nghĩa dù Whisper nghe sai dấu hoặc sai phụ âm), rồi trả về mảng JSON các bộ ba `[lineIdx, startWordIdx, endWordIdx]`.",
     "Quy tắc BẮT BUỘC:",
-    "1. CHỈ trả về mảng JSON có ĐÚNG N phần tử, mỗi phần tử là `[startIdx, endIdx]` (hai số nguyên không âm, `0 <= startIdx <= endIdx < W.length`) hoặc `null` nếu dòng đó hoàn toàn không xuất hiện trong W.",
-    "2. Thứ tự thời gian phải tăng dần tự nhiên (điệp khúc lặp lại phải trỏ tới lần xuất hiện tương ứng tiếp theo trong W, KHÔNG quay ngược lại lần trước).",
-    "3. Tuyệt đối KHÔNG trả về chữ, KHÔNG markdown, KHÔNG giải thích — chỉ mảng JSON thuần.",
+    "1. CHỈ trả về mảng JSON các bộ ba số nguyên `[[lineIdx, startWordIdx, endWordIdx], ...]` với `0 <= lineIdx < N` và `0 <= startWordIdx <= endWordIdx < W.length`.",
+    "2. Bỏ qua các dòng không xuất hiện trong W (không cần điền null).",
+    "3. Thứ tự `startWordIdx` phải tăng dần theo thời gian (điệp khúc lặp lại trỏ tới lần xuất hiện tiếp theo trong W).",
+    "4. Tuyệt đối KHÔNG trả về chữ, KHÔNG markdown, KHÔNG giải thích — chỉ mảng JSON thuần.",
   ].join("\n");
 
   const userPayload = [
     `Bài hát: "${title || ""}" — Nghệ sĩ: "${artist || ""}"`,
-    `Số dòng R bắt buộc (N): ${refLines.length}`,
+    `Số dòng R (N): ${refLines.length}`,
     `Số từ W: ${maxWords}`,
     "W:",
     compactWords.join(" "),
@@ -305,7 +352,7 @@ async function callLlmAlignIndices(env, title, artist, refLines, whisperWords) {
             messages: [
               {
                 role: "system",
-                content: "Return ONLY a valid JSON array of [startIdx, endIdx] pairs or null with the exact length N. No markdown, no explanation.",
+                content: "Return ONLY a valid JSON array of integer triplets [[lineIdx, startWordIdx, endWordIdx], ...]. No markdown, no explanation.",
               },
               { role: "user", content: `${systemInstruction}\n\n${userPayload}` },
             ],

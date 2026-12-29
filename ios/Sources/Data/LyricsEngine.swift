@@ -161,7 +161,11 @@ final class LyricsEngine {
     /// Background forced-alignment: sends accurate human-written plain lyrics (`referenceLyrics`)
     /// alongside lightweight track audio to the Cloudflare Worker so Whisper extracts word timings
     /// and Gemini aligns the original text verbatim, caching `quality: "ref-aligned"` in KV.
-    func alignPlainLyricsInBackground(track: TrackItem, plainLyrics: String) async -> LyricsResponse? {
+    func alignPlainLyricsInBackground(
+        track: TrackItem,
+        plainLyrics: String,
+        activeAudio: ResolvedAudio? = nil
+    ) async -> LyricsResponse? {
         let durSec = track.effectiveDurationSec
         guard durSec >= 30, durSec <= 480 else { return nil }
         let refLines = plainLyrics
@@ -170,7 +174,12 @@ final class LyricsEngine {
             .filter { !$0.isEmpty }
         guard refLines.count >= 3 else { return nil }
         let songDurMs = Int64(durSec) * 1000
-        return await transcribeMissingTrackLyrics(track: track, songDurMs: songDurMs, referenceLyrics: refLines)
+        return await transcribeMissingTrackLyrics(
+            track: track,
+            songDurMs: songDurMs,
+            referenceLyrics: refLines,
+            activeAudio: activeAudio
+        )
     }
 
     private func fetchSpotify(track: TrackItem) async -> LyricsResponse? {
@@ -203,51 +212,96 @@ final class LyricsEngine {
     private func transcribeMissingTrackLyrics(
         track: TrackItem,
         songDurMs: Int64,
-        referenceLyrics: [String]? = nil
+        referenceLyrics: [String]? = nil,
+        activeAudio: ResolvedAudio? = nil
     ) async -> LyricsResponse? {
         let cacheKey = track.youtubeVideoID.map { "yt:\($0)" } ?? track.id
         let hasRef = (referenceLyrics?.count ?? 0) >= 3
-        if !hasRef,
-           let cached = await LyricsCloudClient.shared.fetchCachedLyrics(key: cacheKey, songDurMs: songDurMs),
+        // Check Cloudflare KV first (0 tokens if already cached at desired quality).
+        if let cached = await LyricsCloudClient.shared.fetchCachedLyrics(key: cacheKey, songDurMs: songDurMs),
            !cached.isEmpty {
-            let plain = cached.filter { !$0.instrumental }.map(\.text).joined(separator: "\n")
-            let hasWords = cached.contains { !$0.words.isEmpty }
-            return LyricsResponse(lines: cached, plain: plain, source: "Cloud Lyrics", isWordSynced: hasWords)
+            let quality = LyricsCloudClient.shared.readMemoryLyricsQuality(key: cacheKey)
+            if !hasRef || quality == "ref-aligned" {
+                let plain = cached.filter { !$0.instrumental }.map(\.text).joined(separator: "\n")
+                let hasWords = cached.contains { !$0.words.isEmpty }
+                return LyricsResponse(lines: cached, plain: plain, source: "Cloud Lyrics", isWordSynced: hasWords)
+            }
         }
 
         // Only transcribe tracks up to 10 minutes long so audio stays within Worker upload limits.
         guard track.effectiveDurationSec <= 600 else { return nil }
-        var resolvedVideoID = track.youtubeVideoID
-        if resolvedVideoID == nil,
-           let query = LosslessMatching.buildQueries(track).first,
-           let res = try? await ytm.search(query) {
-            let pool = res.tracks + res.videos
-            resolvedVideoID = pool.first { cand in
-                LosslessMatching.scoreMatch(target: track, candTitle: cand.title, candArtist: cand.artist, candDurSec: cand.effectiveDurationSec) >= 0.75
-                    || LosslessMatching.scoreYouTubeFallback(target: track, candTitle: cand.title, candArtist: cand.artist, candDurSec: cand.effectiveDurationSec) > 0
-            }?.youtubeVideoID
+
+        var audioData: Data? = nil
+        var filename = "track.m4a"
+        var uploadMime = "audio/mp4"
+
+        // Path 1: Reuse the exact lightweight stream already resolved & playing in PlayerStore (covers Spotify Remix/Fallback tracks 100%).
+        if let active = activeAudio, !active.url.isEmpty, !active.isHls, !active.lossless {
+            if active.isLocal {
+                let fileURL = URL(fileURLWithPath: active.url)
+                if let local = try? Data(contentsOf: fileURL), !local.isEmpty, local.count <= 15_500_000 {
+                    audioData = local
+                    let ext = fileURL.pathExtension.lowercased()
+                    if ext == "mp3" { filename = "track.mp3"; uploadMime = "audio/mpeg" }
+                    else if ext == "webm" { filename = "track.webm"; uploadMime = "audio/webm" }
+                    else if ext == "ogg" || ext == "opus" { filename = "track.ogg"; uploadMime = "audio/ogg" }
+                }
+            } else if let streamURL = URL(string: active.url) {
+                var req = URLRequest(url: streamURL, timeoutInterval: 35)
+                for (k, v) in active.httpHeaders {
+                    req.setValue(v, forHTTPHeaderField: k)
+                }
+                if let (data, resp) = try? await http.data(for: req),
+                   let httpResp = resp as? HTTPURLResponse, (200...299).contains(httpResp.statusCode),
+                   !data.isEmpty, data.count <= 15_500_000 {
+                    audioData = data
+                    let mime = (httpResp.mimeType ?? active.codec).lowercased()
+                    if mime.contains("webm") { filename = "track.webm"; uploadMime = "audio/webm" }
+                    else if mime.contains("mpeg") || mime.contains("mp3") { filename = "track.mp3"; uploadMime = "audio/mpeg" }
+                }
+            }
         }
-        guard let videoID = resolvedVideoID else { return nil }
-        guard let direct = await ytm.resolveDirectAudioForTranscription(videoId: videoID) else { return nil }
 
-        var req = URLRequest(url: direct.url, timeoutInterval: 35)
-        for (k, v) in direct.headers {
-            req.setValue(v, forHTTPHeaderField: k)
+        // Path 2: Resolve direct YouTube audio when activeAudio wasn't reusable (e.g. FLAC/HLS or not yet ready).
+        if audioData == nil {
+            var resolvedVideoID = track.youtubeVideoID
+            if resolvedVideoID == nil {
+                for query in LosslessMatching.buildQueries(track).prefix(3) {
+                    guard let res = try? await ytm.search(query) else { continue }
+                    let pool = res.tracks + res.videos
+                    if let hit = pool.first(where: { cand in
+                        LosslessMatching.scoreMatch(target: track, candTitle: cand.title, candArtist: cand.artist, candDurSec: cand.effectiveDurationSec) >= 0.75
+                            || LosslessMatching.scoreYouTubeFallback(target: track, candTitle: cand.title, candArtist: cand.artist, candDurSec: cand.effectiveDurationSec) > 0
+                    })?.youtubeVideoID {
+                        resolvedVideoID = hit
+                        break
+                    }
+                }
+            }
+            guard let videoID = resolvedVideoID,
+                  let direct = await ytm.resolveDirectAudioForTranscription(videoId: videoID) else { return nil }
+
+            var req = URLRequest(url: direct.url, timeoutInterval: 35)
+            for (k, v) in direct.headers {
+                req.setValue(v, forHTTPHeaderField: k)
+            }
+            guard let (data, resp) = try? await http.data(for: req),
+                  let httpResp = resp as? HTTPURLResponse, (200...299).contains(httpResp.statusCode),
+                  !data.isEmpty, data.count <= 15_500_000 else { return nil }
+            audioData = data
+            let mime = (httpResp.mimeType ?? direct.mimeType).lowercased()
+            if mime.contains("webm") {
+                filename = "track.webm"
+                uploadMime = "audio/webm"
+            }
         }
-        guard let (audioData, resp) = try? await http.data(for: req),
-              let httpResp = resp as? HTTPURLResponse, (200...299).contains(httpResp.statusCode),
-              !audioData.isEmpty, audioData.count <= 15_500_000 else { return nil }
 
-        let mime = (httpResp.mimeType ?? direct.mimeType).lowercased()
-        let isWebm = mime.contains("webm")
-        let filename = isWebm ? "track.webm" : "track.m4a"
-        let uploadMime = isWebm ? "audio/webm" : "audio/mp4"
-
+        guard let finalAudio = audioData, !finalAudio.isEmpty else { return nil }
         guard let lines = await LyricsCloudClient.shared.transcribeTrackAudio(
             key: cacheKey,
             title: track.title,
             artist: track.artist,
-            audioData: audioData,
+            audioData: finalAudio,
             filename: filename,
             mimeType: uploadMime,
             songDurMs: songDurMs,

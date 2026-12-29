@@ -25,11 +25,14 @@ const SPOTIFY_GREEN: Color32 = super::transfer::SPOTIFY;
 struct AudioPreview {
     id: String,
     cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    status: std::sync::Arc<crate::audio::AudioStatus>,
+    started_at: std::time::Instant,
 }
 
 impl Drop for AudioPreview {
     fn drop(&mut self) {
         self.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        self.status.playing.store(false, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
@@ -71,6 +74,10 @@ pub struct PodcastUiState {
     clip: Option<crate::podcast::PodcastClipRange>,
     clip_stop: Option<(f64, f64, bool)>,
     preview: Option<(String, crate::video::Loop, Option<egui::TextureHandle>)>,
+    video_preview_player: Option<(String, crate::video::Player, Option<egui::TextureHandle>)>,
+    video_preview_requested: Option<String>,
+    preview_cues: std::collections::HashMap<String, Vec<PodcastPreviewCue>>,
+    preview_cues_loading: HashSet<String>,
     audio_preview: Option<AudioPreview>,
     hover_candidate: Option<(String, f64)>,
     hover_seen: bool,
@@ -160,6 +167,8 @@ enum Update {
     Offset(u64, f64, f64),
     Anchor(u64, String, f64, f64),
     Notice(String),
+    PreviewVideo(String, crate::innertube::VideoStream),
+    PreviewCues(String, Vec<PodcastPreviewCue>),
 }
 
 fn run(app: &App, task: impl std::future::Future<Output=Update> + Send + 'static) {
@@ -262,16 +271,45 @@ pub(super) fn poll(app: &mut App, ctx: &egui::Context) {
                 app.toast(if ok { "Đã tải podcast" } else { "Không tải được tập. Kiểm tra nguồn audio và kết nối." });
             }
             Update::Notice(msg) => app.toast(msg),
+            Update::PreviewVideo(ep_id, stream) => {
+                if state.hover_candidate.as_ref().is_some_and(|(id, _)| id == &ep_id) {
+                    let status = state
+                        .audio_preview
+                        .as_ref()
+                        .filter(|p| p.id == ep_id)
+                        .map(|p| p.status.clone())
+                        .unwrap_or_else(|| {
+                            let s = std::sync::Arc::new(crate::audio::AudioStatus::default());
+                            s.playing.store(true, std::sync::atomic::Ordering::Relaxed);
+                            s
+                        });
+                    let player = crate::video::Player::start(stream, app.backend.http(), status);
+                    state.video_preview_player = Some((ep_id, player, None));
+                }
+            }
+            Update::PreviewCues(ep_id, cues) => {
+                state.preview_cues_loading.remove(&ep_id);
+                if !cues.is_empty() {
+                    if state.preview_cues.len() >= 24 {
+                        state.preview_cues.clear();
+                    }
+                    state.preview_cues.insert(ep_id, cues);
+                }
+            }
             _ => {}
         }
     }
     if !matches!(app.page, Page::SpotifyPodcasts | Page::SpotifyPodcastShow(_) | Page::SpotifyPodcastShorts) {
         app.podcast_ui.preview = None;
+        app.podcast_ui.video_preview_player = None;
+        app.podcast_ui.video_preview_requested = None;
         app.podcast_ui.audio_preview = None;
         app.podcast_ui.hover_candidate = None;
     } else if !app.podcast_ui.hover_seen {
         app.podcast_ui.hover_candidate = None;
         app.podcast_ui.audio_preview = None;
+        app.podcast_ui.video_preview_player = None;
+        app.podcast_ui.video_preview_requested = None;
         if !matches!(app.page, Page::SpotifyPodcastShorts) {
             app.podcast_ui.preview = None;
         }
@@ -405,6 +443,8 @@ pub(super) fn advance(app: &mut App) -> bool {
 pub(super) fn play_episode(app: &mut App, ep: &SpotifyPodcastEpisode) {
     app.podcast_ui.audio_preview = None;
     app.podcast_ui.preview = None;
+    app.podcast_ui.video_preview_player = None;
+    app.podcast_ui.video_preview_requested = None;
     app.podcast_ui.hover_candidate = None;
     let target_id = format!("sp_ep:{}", ep.id);
     if app.current_id() == Some(target_id.as_str()) {
@@ -617,25 +657,30 @@ pub fn render_hub(app: &mut App, ui: &mut Ui) {
                 let g = super::arrive::group(ui, "pod-account");
                 super::arrive::item(ui, g, 0, 10.0, |ui| section_label(ui, "Nghe gần đây", None));
                 ui.add_space(6.0);
+                let items: Vec<(SpotifyPodcastEpisode, bool)> = account
+                    .iter()
+                    .take(9)
+                    .map(|ep| (ep.clone(), true))
+                    .collect();
                 ui.push_id("account-podcasts", |ui| {
-                    for (i, ep) in account.iter().enumerate() {
-                        super::arrive::item(ui, g, 1 + i, 10.0, |ui| episode_glass_card(app, ui, ep, None));
-                        ui.add_space(8.0);
-                    }
+                    recent_podcast_grid(app, ui, g, &items);
                 });
-                ui.add_space(10.0);
+                ui.add_space(14.0);
             } else if !app.podcast_ui.history.is_empty() {
                 let g = super::arrive::group(ui, "pod-recent");
                 super::arrive::item(ui, g, 0, 10.0, |ui| section_label(ui, "Đã nghe trên máy này", None));
                 ui.add_space(6.0);
-                let recent = app.podcast_ui.history.iter().take(8).cloned().collect::<Vec<_>>();
+                let items: Vec<(SpotifyPodcastEpisode, bool)> = app
+                    .podcast_ui
+                    .history
+                    .iter()
+                    .take(9)
+                    .map(|entry| (entry.episode.clone(), !entry.finished))
+                    .collect();
                 ui.push_id("recent-podcasts", |ui| {
-                    for (i, entry) in recent.iter().enumerate() {
-                        super::arrive::item(ui, g, 1 + i, 10.0, |ui| episode_glass_card(app, ui, &entry.episode, None));
-                        ui.add_space(8.0);
-                    }
+                    recent_podcast_grid(app, ui, g, &items);
                 });
-                ui.add_space(10.0);
+                ui.add_space(14.0);
             }
             let shows = app.podcast_ui.feed.shows.clone();
             let episodes = app.podcast_ui.feed.episodes.clone();
@@ -652,7 +697,7 @@ pub fn render_hub(app: &mut App, ui: &mut Ui) {
                 shows_grid(app, ui, &shows[..shows.len().min(8)]);
                 ui.add_space(18.0);
             }
-            let videos: Vec<&SpotifyPodcastEpisode> = episodes.iter().filter(|e| e.has_video()).take(4).collect();
+            let videos: Vec<&SpotifyPodcastEpisode> = episodes.iter().filter(|e| e.has_video()).take(6).collect();
             if !videos.is_empty() {
                 let g = super::arrive::group(ui, "pod-videos");
                 super::arrive::item(ui, g, 0, 10.0, |ui| section_label(ui, "Video Podcast", None));
@@ -660,9 +705,10 @@ pub fn render_hub(app: &mut App, ui: &mut Ui) {
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = vec2(14.0, 14.0);
                     let w = ui.available_width();
-                    let cw = ((w - 14.0) / 2.0 - 0.5).clamp(240.0, 420.0);
+                    let cols = if w >= 660.0 { 3.0 } else { 2.0 };
+                    let cw = ((w - 14.0 * (cols - 1.0)) / cols - 0.5).max(200.0);
                     for (i, ep) in videos.into_iter().enumerate() {
-                        super::arrive::item(ui, g, 1 + i / 2, 12.0, |ui| video_episode_card(app, ui, ep, cw));
+                        super::arrive::item(ui, g, 1 + i / 3, 12.0, |ui| video_episode_card(app, ui, ep, cw));
                     }
                 });
                 ui.add_space(18.0);
@@ -894,36 +940,99 @@ fn video_episode_card(app: &mut App, ui: &mut Ui, ep: &SpotifyPodcastEpisode, cw
     ui.painter().rect_filled(rect, 14, theme::glass(0.06 + 0.06 * h));
     widgets::icon_at(ui, add.center(), icon::LIST_PLUS, 17., theme::text());
     let art_r = Rect::from_min_size(rect.min, vec2(cw, ch));
-    // Inline iOS-style video + audio preview on hover
+    // Inline iOS-style video + audio + live karaoke subtitle preview on hover
     let mut painted_preview = false;
     if hovered {
         note_card_hover(app, ui, ep);
     }
-    if hovered && let Some(url) = ep.short_video_url().filter(|u| u.starts_with("https://")) {
-        let preview = &mut app.podcast_ui.preview;
-        if preview.as_ref().is_none_or(|p| p.0 != url) {
-            *preview = Some((url.to_owned(), crate::video::Loop::start(url.into(), app.backend.http(), 360), None));
-        }
-        if let Some((_, player, texture)) = preview {
-            if let Some(frame) = player.take_due(app.ui_time, true) {
-                *texture = Some(ui.ctx().load_texture("pod-card-preview", frame.image, egui::TextureOptions::LINEAR));
+    if hovered {
+        if let Some(url) = ep.short_video_url().filter(|u| u.starts_with("https://")) {
+            let preview = &mut app.podcast_ui.preview;
+            if preview.as_ref().is_none_or(|p| p.0 != url) {
+                *preview = Some((url.to_owned(), crate::video::Loop::start(url.into(), app.backend.http(), 360), None));
             }
-            if let Some(tex) = texture {
-                ui.painter().image(
-                    tex.id(),
-                    art_r,
-                    Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
-                    Color32::WHITE,
-                );
-                painted_preview = true;
+            if let Some((_, player, texture)) = preview {
+                if let Some(frame) = player.take_due(app.ui_time, true) {
+                    *texture = Some(ui.ctx().load_texture("pod-card-preview", frame.image, egui::TextureOptions::LINEAR));
+                }
+                if let Some(tex) = texture {
+                    ui.painter().image(
+                        tex.id(),
+                        art_r,
+                        Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                        Color32::WHITE,
+                    );
+                    painted_preview = true;
+                }
+                ui.ctx().request_repaint();
             }
-            ui.ctx().request_repaint();
+        } else if app.podcast_ui.audio_preview.as_ref().is_some_and(|p| p.id == ep.id) {
+            // Video podcast without a direct MP4 short preview: resolve YouTube H.264 stream (360p) and play in-card.
+            if app.podcast_ui.video_preview_requested.as_deref() != Some(ep.id.as_str()) {
+                app.podcast_ui.video_preview_requested = Some(ep.id.clone());
+                let http = app.backend.http();
+                let episode = ep.clone();
+                let ep_id = ep.id.clone();
+                let inbox = app.podcast_ui.inbox.clone();
+                let backend = app.backend.clone();
+                app.backend.spawn(async move {
+                    let yt_ids = crate::podcast_transcript::search_youtube_episode_ids(&http, &episode).await;
+                    for yt_id in yt_ids.into_iter().take(3) {
+                        if let Ok(stream) = crate::innertube::video_stream(&http, &yt_id, "", 360).await {
+                            inbox.lock().unwrap().push(Update::PreviewVideo(ep_id, stream));
+                            backend.wake();
+                            break;
+                        }
+                    }
+                });
+            }
+            if let Some((pid, player, texture)) = &mut app.podcast_ui.video_preview_player
+                && pid == &ep.id
+            {
+                if let Some(ap) = app.podcast_ui.audio_preview.as_ref().filter(|p| p.id == ep.id)
+                    && ap.status.position_ms.load(std::sync::atomic::Ordering::Relaxed) == 0
+                {
+                    ap.status.position_ms.store(ap.started_at.elapsed().as_millis() as u64, std::sync::atomic::Ordering::Relaxed);
+                }
+                if let Some(frame) = player.take_due() {
+                    *texture = Some(ui.ctx().load_texture("pod-yt-preview", frame.image, egui::TextureOptions::LINEAR));
+                }
+                if let Some(tex) = texture {
+                    ui.painter().image(
+                        tex.id(),
+                        art_r,
+                        Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                        Color32::WHITE,
+                    );
+                    painted_preview = true;
+                }
+                ui.ctx().request_repaint();
+            }
         }
     }
     if !painted_preview {
         paint_cover(ui, art_r, &pod_thumbs(&ep.video_artwork.clone().or_else(|| ep.artwork.clone())), 12.0, 1.0);
     }
-    if painted_preview {
+    let preview_pos_sec = app
+        .podcast_ui
+        .audio_preview
+        .as_ref()
+        .filter(|p| p.id == ep.id)
+        .map(|p| {
+            let ms = p.status.position_ms.load(std::sync::atomic::Ordering::Relaxed);
+            if ms > 0 {
+                ms as f64 / 1000.0
+            } else {
+                p.started_at.elapsed().as_secs_f64()
+            }
+        });
+    if hovered && let Some(pos_sec) = preview_pos_sec {
+        if let Some(cues) = app.podcast_ui.preview_cues.get(&ep.id) {
+            paint_preview_subtitle(ui, art_r, cues, pos_sec);
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(60));
+        }
+    }
+    if painted_preview || (hovered && preview_pos_sec.is_some()) {
         let badge_r = Rect::from_min_size(art_r.min + vec2(10.0, 10.0), vec2(84.0, 22.0));
         ui.painter().rect_filled(badge_r, 11, Color32::from_rgba_unmultiplied(0, 0, 0, 165));
         text_at(ui, badge_r.min + vec2(10.0, 3.0), "Xem trước", theme::semibold(11.0), SPOTIFY_GREEN, 70.0);
@@ -939,6 +1048,76 @@ fn video_episode_card(app: &mut App, ui: &mut Ui, ep: &SpotifyPodcastEpisode, cw
     }
 }
 
+/// Paint a Spotify/YouTube-style karaoke preview subtitle pill at the bottom of the preview frame:
+/// words already spoken highlight in crisp bold white, upcoming words stay muted gray.
+fn paint_preview_subtitle(ui: &Ui, art_r: Rect, cues: &[PodcastPreviewCue], pos_sec: f64) {
+    if cues.is_empty() {
+        return;
+    }
+    let cue = cues
+        .iter()
+        .find(|c| pos_sec >= c.start - 0.15 && pos_sec <= c.end + 0.35)
+        .or_else(|| cues.iter().rev().find(|c| c.start <= pos_sec))
+        .or_else(|| cues.first());
+    let Some(cue) = cue else { return };
+    let text = cue.text.trim();
+    if text.is_empty() {
+        return;
+    }
+
+    let pos_ms = (pos_sec * 1000.0) as i64;
+    let max_w = (art_r.width() - 28.0).max(120.0);
+    let active_fmt = egui::TextFormat {
+        font_id: theme::bold(13.0),
+        color: Color32::WHITE,
+        ..Default::default()
+    };
+    let dim_fmt = egui::TextFormat {
+        font_id: theme::semibold(13.0),
+        color: Color32::from_rgba_unmultiplied(205, 205, 205, 165),
+        ..Default::default()
+    };
+
+    let mut job = egui::text::LayoutJob::default();
+    job.wrap = egui::text::TextWrapping {
+        max_width: max_w,
+        max_rows: 2,
+        break_anywhere: false,
+        overflow_character: Some('…'),
+    };
+    if !cue.timed_words.is_empty() {
+        for (i, w) in cue.timed_words.iter().enumerate() {
+            if i > 0 {
+                job.append(" ", 0.0, dim_fmt.clone());
+            }
+            let fmt = if w.start_ms <= pos_ms { active_fmt.clone() } else { dim_fmt.clone() };
+            job.append(w.text.trim(), 0.0, fmt);
+        }
+    } else {
+        let words: Vec<&str> = text.split_whitespace().collect();
+        let dur = (cue.end - cue.start).max(0.5);
+        let frac = ((pos_sec - cue.start) / dur).clamp(0.0, 1.0);
+        let lit_count = ((words.len() as f64) * frac).ceil() as usize;
+        for (i, w) in words.iter().enumerate() {
+            if i > 0 {
+                job.append(" ", 0.0, dim_fmt.clone());
+            }
+            let fmt = if i < lit_count.max(1) { active_fmt.clone() } else { dim_fmt.clone() };
+            job.append(w, 0.0, fmt);
+        }
+    }
+
+    let gal = ui.fonts_mut(|f| f.layout_job(job));
+    let pad = vec2(12.0, 6.0);
+    let box_sz = gal.size() + pad * 2.0;
+    let pill = Rect::from_center_size(
+        pos2(art_r.center().x, art_r.bottom() - box_sz.y / 2.0 - 10.0),
+        box_sz,
+    );
+    ui.painter().rect_filled(pill, 8, Color32::from_rgba_unmultiplied(12, 12, 14, 190));
+    ui.painter().galley(pill.min + pad, gal, Color32::WHITE);
+}
+
 /// Start/maintain hover audio preview after a short 350ms dwell so accidental mouse sweeps
 /// don't trigger playback; stops immediately when the pointer leaves or the user clicks play.
 fn note_card_hover(app: &mut App, ui: &Ui, ep: &SpotifyPodcastEpisode) {
@@ -949,6 +1128,8 @@ fn note_card_hover(app: &mut App, ui: &Ui, ep: &SpotifyPodcastEpisode) {
         _ => {
             app.podcast_ui.hover_candidate = Some((ep.id.clone(), now));
             app.podcast_ui.audio_preview = None;
+            app.podcast_ui.video_preview_player = None;
+            app.podcast_ui.video_preview_requested = None;
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(360));
             return;
         }
@@ -956,6 +1137,18 @@ fn note_card_hover(app: &mut App, ui: &Ui, ep: &SpotifyPodcastEpisode) {
     if now - since < 0.35 {
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(80));
         return;
+    }
+    // Prefetch transcript cues for live preview subtitles if not yet cached.
+    if !app.podcast_ui.preview_cues.contains_key(&ep.id) && !app.podcast_ui.preview_cues_loading.contains(&ep.id) {
+        app.podcast_ui.preview_cues_loading.insert(ep.id.clone());
+        let http = app.backend.http();
+        let sp = app.backend.spotify().clone();
+        let episode = ep.clone();
+        let ep_id = ep.id.clone();
+        run(app, async move {
+            let bundle = crate::podcast_transcript::fetch_best_transcript(&http, &sp, &crate::data_dir(), &episode, false).await;
+            Update::PreviewCues(ep_id, bundle.cues)
+        });
     }
     if app.podcast_ui.audio_preview.as_ref().is_some_and(|p| p.id == ep.id) {
         return;
@@ -965,9 +1158,13 @@ fn note_card_hover(app: &mut App, ui: &Ui, ep: &SpotifyPodcastEpisode) {
 
 fn start_audio_preview(app: &mut App, ep: &SpotifyPodcastEpisode) {
     let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let status = std::sync::Arc::new(crate::audio::AudioStatus::default());
+    status.playing.store(true, std::sync::atomic::Ordering::Relaxed);
     app.podcast_ui.audio_preview = Some(AudioPreview {
         id: ep.id.clone(),
         cancel: cancel.clone(),
+        status: status.clone(),
+        started_at: std::time::Instant::now(),
     });
     let http = app.backend.http();
     let episode = ep.clone();
@@ -1021,8 +1218,10 @@ fn start_audio_preview(app: &mut App, ep: &SpotifyPodcastEpisode) {
                 && started.elapsed() < std::time::Duration::from_secs(30)
                 && !cancel.load(std::sync::atomic::Ordering::Relaxed)
             {
+                status.position_ms.store(started.elapsed().as_millis() as u64, std::sync::atomic::Ordering::Relaxed);
                 std::thread::sleep(std::time::Duration::from_millis(40));
             }
+            status.playing.store(false, std::sync::atomic::Ordering::Relaxed);
             player.stop();
         })
         .await;
@@ -1043,6 +1242,86 @@ fn cover_tint_color(ui: &Ui, url: &str) -> Option<Color32> {
         return Some(art.accent);
     }
     None
+}
+
+/// Compact 3-column × 3-row Spotify-style shortcut grid for recently listened podcasts (max 9 items).
+fn recent_podcast_grid(
+    app: &mut App,
+    ui: &mut Ui,
+    g: super::arrive::Group,
+    items: &[(SpotifyPodcastEpisode, bool)],
+) {
+    if items.is_empty() {
+        return;
+    }
+    let gap = 10.0;
+    let w = ui.available_width();
+    let cols = if w >= 540.0 { 3.0 } else { 2.0 };
+    let tw = ((w - gap * (cols - 1.0)) / cols - 0.5).max(150.0);
+    let card_h = 56.0;
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(gap, gap);
+        for (i, (ep, has_dot)) in items.iter().take(9).enumerate() {
+            let is_active = app.current_id().and_then(|id| id.strip_prefix("sp_ep:")) == Some(ep.id.as_str());
+            super::arrive::item(ui, g, 1 + i / 3, 10.0, |ui| {
+                let (rect, resp) = ui.allocate_exact_size(vec2(tw, card_h), Sense::click());
+                let resp = named(resp, &ep.title).on_hover_cursor(egui::CursorIcon::PointingHand);
+                let hovered = resp.hovered();
+                if hovered {
+                    note_card_hover(app, ui, ep);
+                }
+                let h = theme::anim_bool(ui.ctx(), resp.id.with("rp"), hovered, 0.14);
+                let bg = if is_active {
+                    theme::with_alpha(SPOTIFY_GREEN, 0.18 + 0.06 * h)
+                } else {
+                    theme::glass(0.08 + 0.07 * h)
+                };
+                ui.painter().rect_filled(rect, 6, bg);
+                if is_active {
+                    ui.painter().rect_stroke(
+                        rect,
+                        6,
+                        egui::Stroke::new(1.0, theme::with_alpha(SPOTIFY_GREEN, 0.45)),
+                        egui::StrokeKind::Inside,
+                    );
+                }
+                let art_r = Rect::from_min_size(rect.min, vec2(card_h, card_h));
+                paint_cover(ui, art_r, &pod_thumbs(&ep.artwork), 6.0, 1.0);
+
+                let tx = art_r.right() + 12.0;
+                let right_pad = if h > 0.05 { 46.0 } else if *has_dot || is_active { 26.0 } else { 12.0 };
+                let text_w = (rect.right() - tx - right_pad).max(40.0);
+                let label_color = if is_active { SPOTIFY_GREEN } else { Color32::WHITE };
+                let gal = ui.fonts_mut(|f| {
+                    let mut job = egui::text::LayoutJob::simple_singleline(ep.title.clone(), theme::bold(13.5), label_color);
+                    job.wrap = egui::text::TextWrapping {
+                        max_width: text_w,
+                        max_rows: 1,
+                        break_anywhere: false,
+                        overflow_character: Some('…'),
+                    };
+                    f.layout_job(job)
+                });
+                ui.painter().galley(pos2(tx, rect.center().y - gal.size().y / 2.0), gal, label_color);
+
+                if h > 0.05 {
+                    let play_center = pos2(rect.right() - 22.0, rect.center().y);
+                    ui.painter().circle_filled(play_center, 15.0, theme::with_alpha(SPOTIFY_GREEN, h));
+                    widgets::icon_at(ui, play_center, icon::PLAY, 13.0, theme::with_alpha(Color32::from_rgb(7, 20, 11), h));
+                } else if is_active {
+                    ui.painter().circle_filled(pos2(rect.right() - 14.0, rect.center().y), 4.2, SPOTIFY_GREEN);
+                } else if *has_dot {
+                    ui.painter().circle_filled(pos2(rect.right() - 14.0, rect.center().y), 4.2, Color32::from_rgb(46, 119, 208));
+                }
+
+                if resp.secondary_clicked() {
+                    enqueue(app, ep);
+                } else if resp.clicked() {
+                    play_episode(app, ep);
+                }
+            });
+        }
+    });
 }
 
 /// Clean glass episode card: fixed height so zero layout-jump on hover, tinted by cover art!

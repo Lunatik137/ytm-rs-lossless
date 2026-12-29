@@ -2661,14 +2661,12 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         if (_ui.value.podcastActiveEpisode != null) { seekToMs(0); return }
         cancelMixState()
         val st = _ui.value
-        if (st.positionMs > 3_000L) {
-            controller?.seekTo(0L)
-            _ui.update { it.copy(positionMs = 0L) }
-            return
-        }
         if (st.queueIndex > 0) {
             _ui.update { it.copy(queueIndex = st.queueIndex - 1, queueVersion = it.queueVersion + 1L) }
             playCurrent()
+        } else {
+            controller?.seekTo(0L)
+            _ui.update { it.copy(positionMs = 0L) }
         }
     }
 

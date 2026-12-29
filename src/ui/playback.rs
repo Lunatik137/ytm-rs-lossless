@@ -1190,6 +1190,7 @@ impl App {
             .then(|| self.playing_track().or(self.current()).map(|t| t.thumbs.clone()))
             .flatten();
         if !self.queue.advance() {
+            self.top_up();
             return;
         }
         self.handoff = will_handoff;
@@ -1236,12 +1237,10 @@ impl App {
         if self.jam.guest() {
             return jam::request(self, crate::jam::Cmd::Prev);
         }
-        if self.audio.status.position() > Duration::from_secs(3) {
-            self.seek_to(Duration::ZERO);
-            return;
-        }
         if self.queue.back() {
             self.play_current();
+        } else {
+            self.seek_to(Duration::ZERO);
         }
     }
 

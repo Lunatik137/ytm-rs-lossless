@@ -487,13 +487,7 @@ final class PlayerStore: ObservableObject {
                     lyricsLoading = false
                     applyTranslationIfNeeded(trackId: track.id, base: fetched, lang: settings.lyricsTranslateLang)
                     if fetched.isSynthesizedPlain, let plain = fetched.plain, !plain.isEmpty {
-                        Task(priority: .utility) {
-                            if let aligned = await self.lyricsEngine.alignPlainLyricsInBackground(track: track, plainLyrics: plain),
-                               self.currentTrack?.id == track.id {
-                                self.lyrics = aligned
-                                self.applyTranslationIfNeeded(trackId: track.id, base: aligned, lang: self.settings.lyricsTranslateLang)
-                            }
-                        }
+                        triggerBackgroundPlainAlignment(track: track, plain: plain)
                     }
                 }
             }
@@ -808,13 +802,7 @@ final class PlayerStore: ObservableObject {
                         self.lyricsLoading = false
                         self.applyTranslationIfNeeded(trackId: nextTrack.id, base: fetched, lang: self.settings.lyricsTranslateLang)
                         if fetched.isSynthesizedPlain, let plain = fetched.plain, !plain.isEmpty {
-                            Task(priority: .utility) {
-                                if let aligned = await self.lyricsEngine.alignPlainLyricsInBackground(track: nextTrack, plainLyrics: plain),
-                                   self.currentTrack?.id == nextTrack.id {
-                                    self.lyrics = aligned
-                                    self.applyTranslationIfNeeded(trackId: nextTrack.id, base: aligned, lang: self.settings.lyricsTranslateLang)
-                                }
-                            }
+                            self.triggerBackgroundPlainAlignment(track: nextTrack, plain: plain)
                         }
                     }
                 }
@@ -2266,13 +2254,7 @@ final class PlayerStore: ObservableObject {
                             self.lyricsLoading = false
                             self.applyTranslationIfNeeded(trackId: track.id, base: fetched, lang: self.settings.lyricsTranslateLang)
                             if fetched.isSynthesizedPlain, let plain = fetched.plain, !plain.isEmpty {
-                                Task(priority: .utility) {
-                                    if let aligned = await self.lyricsEngine.alignPlainLyricsInBackground(track: track, plainLyrics: plain),
-                                       self.activePlaySeq == mySeq && self.currentTrack?.id == track.id {
-                                        self.lyrics = aligned
-                                        self.applyTranslationIfNeeded(trackId: track.id, base: aligned, lang: self.settings.lyricsTranslateLang)
-                                    }
-                                }
+                                self.triggerBackgroundPlainAlignment(track: track, plain: plain, seq: mySeq)
                             }
                         }
                     }
@@ -2339,6 +2321,29 @@ final class PlayerStore: ObservableObject {
                     qualityBadge = ""
                     recoverPlayback(after: retry?.preferredSource, message: error.localizedDescription)
                 }
+            }
+        }
+    }
+
+    private func triggerBackgroundPlainAlignment(track: TrackItem, plain: String, seq: UInt64? = nil) {
+        Task(priority: .utility) {
+            // Wait briefly for LosslessResolver to populate `activeAudio` so Spotify/Remix tracks reuse the exact playing stream.
+            if self.activeAudio == nil && self.currentTrack?.id == track.id {
+                for _ in 0..<6 {
+                    try? await Task.sleep(nanoseconds: 250_000_000)
+                    if self.activeAudio != nil || self.currentTrack?.id != track.id { break }
+                }
+            }
+            guard self.currentTrack?.id == track.id,
+                  seq == nil || self.activePlaySeq == seq else { return }
+            let audioSnap = self.activeAudio
+            if let aligned = await self.lyricsEngine.alignPlainLyricsInBackground(
+                track: track,
+                plainLyrics: plain,
+                activeAudio: audioSnap
+            ), self.currentTrack?.id == track.id, seq == nil || self.activePlaySeq == seq {
+                self.lyrics = aligned
+                self.applyTranslationIfNeeded(trackId: track.id, base: aligned, lang: self.settings.lyricsTranslateLang)
             }
         }
     }
