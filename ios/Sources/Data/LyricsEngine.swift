@@ -383,20 +383,29 @@ final class LyricsEngine {
             return titleOk && durOk && !hasLyricsVersionConflict(track.title, item.title)
         }
         let songDurMs = Int64(track.effectiveDurationSec) * 1000
+        var asrFallback: LyricsResponse? = nil
         for item in matches.prefix(2) {
             guard let videoID = item.youtubeVideoID else { continue }
             let cap = await ytm.videoCaptions(for: videoID, songDurMs: songDurMs)
-            if cap.lines.contains(where: { !$0.instrumental }) {
+            if cap.isManual && cap.lines.contains(where: { !$0.instrumental }) {
                 let plain = cap.lines.filter { !$0.instrumental }.map(\.text).joined(separator: "\n")
-                let src = cap.isManual ? "YouTube Captions Manual" : "YouTube Captions"
-                return LyricsResponse(lines: cap.lines, plain: plain, source: src, isWordSynced: false)
+                return LyricsResponse(lines: cap.lines, plain: plain, source: "YouTube Captions Manual", isWordSynced: false)
+            }
+            if asrFallback == nil && cap.lines.contains(where: { !$0.instrumental }) {
+                let plain = cap.lines.filter { !$0.instrumental }.map(\.text).joined(separator: "\n")
+                asrFallback = LyricsResponse(lines: cap.lines, plain: plain, source: "YouTube Captions", isWordSynced: false)
             }
         }
-        if let videoID = matches.first?.youtubeVideoID,
-           let text = try? await ytm.lyrics(for: videoID) {
-            return LyricsResponse(plain: text, source: "YouTube Music")
+        // Prefer official YouTube Music plain lyrics over auto-generated ASR captions so `ref-aligned` AI
+        // produces 100% verbatim text + accurate timing instead of polishing misheard ASR captions.
+        for item in matches.prefix(2) {
+            if let videoID = item.youtubeVideoID,
+               let text = try? await ytm.lyrics(for: videoID),
+               !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return LyricsResponse(plain: text, source: "YouTube Music")
+            }
         }
-        return nil
+        return asrFallback
     }
 
     private func scoreResponse(_ resp: LyricsResponse, songDurMs: Int64 = 0) -> Int {

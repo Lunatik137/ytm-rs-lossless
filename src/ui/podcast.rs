@@ -676,7 +676,7 @@ pub fn render_hub(app: &mut App, ui: &mut Ui) {
                     .history
                     .iter()
                     .take(9)
-                    .map(|entry| (entry.episode.clone(), !entry.finished))
+                    .map(|entry| (entry.episode.clone(), entry.duration_ms <= 0 || entry.position_ms < entry.duration_ms - 1_500))
                     .collect();
                 ui.push_id("recent-podcasts", |ui| {
                     recent_podcast_grid(app, ui, g, &items);
@@ -1308,7 +1308,7 @@ fn cover_tint_color(ui: &Ui, url: &str) -> Option<Color32> {
 fn recent_podcast_grid(
     app: &mut App,
     ui: &mut Ui,
-    g: super::arrive::Group,
+    g: Option<f64>,
     items: &[(SpotifyPodcastEpisode, bool)],
 ) {
     if items.is_empty() {

@@ -1246,7 +1246,9 @@ impl SpotifyService {
         }
 
         // Public embed fallback (works even without Spotify sign-in when Web API v1 rejects anonymous tokens).
-        if let Some(col) = fetch_embed_album(&self.http, id).await {
+        if let Ok(public_http) = reqwest::Client::builder().timeout(std::time::Duration::from_secs(10)).build()
+            && let Some(col) = fetch_embed_album(&public_http, id).await
+        {
             self.remember_tracks(&col.tracks);
             self.refresh_contains(&col.tracks).await;
             return Ok(col);

@@ -376,6 +376,7 @@ struct SearchScreen: View {
 
     private func editQuery() {
         store.beginSearch()
+        store.resumeSuggestionsIfNeeded()
         editingQuery = true
         searchFieldFocused = true
     }
@@ -400,7 +401,7 @@ struct SearchScreen: View {
                     .transition(.opacity)
             }
             searchBar
-            if store.searchActive && !isYouTube {
+            if store.searchActive && !isYouTube && store.searchSubmitted {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
                         ForEach(SpotifySearchScope.allCases, id: \.self) { choice in
@@ -534,8 +535,8 @@ struct SearchScreen: View {
             ScrollView {
                 Color.clear.frame(height: 0).id("searchTop")
                 LazyVStack(alignment: .leading, spacing: 6) {
-                    let allSpotify = !isYouTube && scope == .all && !store.searchQuery.isEmpty
-                    let podcastsOnly = !isYouTube && (scope == .shows || scope == .episodes)
+                    let allSpotify = !isYouTube && store.searchSubmitted && scope == .all && !store.searchQuery.isEmpty
+                    let podcastsOnly = !isYouTube && store.searchSubmitted && (scope == .shows || scope == .episodes)
                     if podcastsOnly { podcastResults }
                     if !podcastsOnly {
                         if let error = store.searchError {
@@ -546,25 +547,30 @@ struct SearchScreen: View {
                             .padding(.horizontal, 16)
                             .padding(.top, 4)
                         }
-                        if !store.usingLocalSearch && (store.loadingSearch || store.loadingSuggestions) {
+                        let showSpinner = !store.usingLocalSearch && (
+                            store.loadingSearch || (store.loadingSuggestions && !store.suggest.hasAnyContent)
+                        )
+                        if showSpinner {
                             ProgressView()
                                 .tint(store.accentColor)
                                 .frame(maxWidth: .infinity)
                                 .padding(20)
                         }
-                        if !isYouTube && scope != .all {
-                            if let results = store.searchResults ?? store.suggest.catalog {
-                                if scope == .music {
-                                    submittedResults(results.musicOnly)
-                                } else {
-                                    filteredMusic(results)
+                        if store.searchSubmitted {
+                            if !isYouTube && scope != .all {
+                                if let results = store.searchResults {
+                                    if scope == .music {
+                                        submittedResults(results.musicOnly)
+                                    } else {
+                                        filteredMusic(results)
+                                    }
+                                } else if store.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                    searchHint("Nhập từ khóa để tìm kiếm")
                                 }
-                            } else if store.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                                searchHint("Nhập từ khóa để tìm kiếm")
+                            } else if let results = store.searchResults {
+                                submittedResults(results)
                             }
-                        } else if let results = store.searchResults ?? (isYouTube ? nil : store.suggest.catalog) {
-                            submittedResults(results)
-                        } else if !store.searchSubmitted {
+                        } else {
                             liveResults
                         }
                     }
@@ -708,7 +714,7 @@ struct SearchScreen: View {
         if !hasQuery && store.recentSearchEntries.isEmpty && artists.isEmpty {
             searchHint(isYouTube ? "Nhập tên bài hát, nghệ sĩ, album hoặc danh sách phát." : "Nhập tên bài hát, nghệ sĩ, chương trình hoặc tập podcast.")
         } else if hasQuery && !store.loadingSearch && !store.loadingSuggestions
-                    && store.searchError == nil && !store.usingLocalSearch && store.suggest.suggestions.isEmpty && store.suggest.hits.isEmpty {
+                    && store.searchError == nil && !store.usingLocalSearch && !store.suggest.hasAnyContent {
             searchHint("Chưa có gợi ý. Bấm Tìm trên bàn phím để xem kết quả.")
         }
         if !hasQuery && !store.recentSearchEntries.isEmpty {
@@ -762,6 +768,11 @@ struct SearchScreen: View {
             }
         }
         completionTerms
+        if !store.suggest.spotifyHits.isEmpty {
+            ForEach(Array(store.suggest.spotifyHits.enumerated()), id: \.offset) { _, hit in
+                topResult(hit)
+            }
+        }
         if !store.suggest.hits.isEmpty {
             SectionHeaderView(title: "Kết quả hàng đầu")
             ForEach(store.suggest.hits, id: \.uniqueKey) { hit in
@@ -802,7 +813,12 @@ struct SearchScreen: View {
             suggestionRow(
                 text: term.text,
                 isHistory: term.forget != nil,
-                isCompletion: true
+                isCompletion: true,
+                onFill: {
+                    editingQuery = true
+                    searchFieldFocused = true
+                    store.fillSearchQuery(term.text)
+                }
             ) {
                 submitQuery(term.text)
             }
@@ -823,6 +839,7 @@ struct SearchScreen: View {
         isHistory: Bool,
         onDelete: (() -> Void)? = nil,
         isCompletion: Bool = false,
+        onFill: (() -> Void)? = nil,
         action: @escaping () -> Void
     ) -> some View {
         HStack(spacing: 8) {
@@ -836,16 +853,29 @@ struct SearchScreen: View {
                         .font(.body)
                         .lineLimit(1)
                     Spacer()
-                    if isCompletion {
-                        Image(systemName: "arrow.turn.down.left")
-                            .foregroundStyle(AppColors.textSecondary)
-                            .accessibilityHidden(true)
-                    }
                 }
                 .frame(minHeight: 44)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+
+            if let onFill {
+                Button(action: onFill) {
+                    Image(systemName: "arrow.up.left")
+                        .font(.system(size: 15, weight: .medium))
+                        .foregroundStyle(AppColors.textSecondary)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Điền từ khóa \(text)")
+            } else if isCompletion {
+                Image(systemName: "arrow.up.left")
+                    .font(.system(size: 15, weight: .medium))
+                    .foregroundStyle(AppColors.textSecondary)
+                    .frame(width: 32, height: 44)
+                    .accessibilityHidden(true)
+            }
 
             if let onDelete {
                 Button(action: onDelete) {

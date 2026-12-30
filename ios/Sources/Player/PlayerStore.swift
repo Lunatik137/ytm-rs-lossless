@@ -962,7 +962,7 @@ final class PlayerStore: ObservableObject {
         if searchError != nil { searchError = nil }
         usingLocalSearch = false
         if loadingCollection { loadingCollection = false }
-        if suggest.catalog != nil || !suggest.suggestions.isEmpty || !suggest.hits.isEmpty { suggest = SuggestResponse() }
+        if suggest.catalog != nil || suggest.hasAnyContent { suggest = SuggestResponse() }
         if searchResults != nil { searchResults = nil }
         if collectionDetail != nil { collectionDetail = nil }
         if personalPlaylistID != nil { personalPlaylistID = nil }
@@ -1767,6 +1767,64 @@ final class PlayerStore: ObservableObject {
         onSearchQueryChanged("")
     }
 
+    private func matchesWordPrefix(_ candidate: String, query: String) -> Bool {
+        let options: String.CompareOptions = [.caseInsensitive, .diacriticInsensitive]
+        if candidate.range(of: query, options: options.union(.anchored)) != nil {
+            return true
+        }
+        return candidate
+            .components(separatedBy: CharacterSet.alphanumerics.inverted)
+            .contains { !$0.isEmpty && $0.range(of: query, options: options.union(.anchored)) != nil }
+    }
+
+    private func matchingSpotifyHistoryTerms(for trimmed: String) -> [SuggestTerm] {
+        guard !trimmed.isEmpty else { return [] }
+        var seen = Set<String>()
+        let terms = recentSearchEntriesSp.compactMap { entry -> SuggestTerm? in
+            let text = (entry.track?.title ?? entry.query).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !text.isEmpty,
+                  matchesWordPrefix(text, query: trimmed),
+                  seen.insert(text.lowercased()).inserted else { return nil }
+            return SuggestTerm(text: text, forget: "history")
+        }
+        return Array(terms.prefix(3))
+    }
+
+    private func mergedSpotifySuggestions(_ remote: SuggestResponse, query trimmed: String) -> SuggestResponse {
+        let localTerms = matchingSpotifyHistoryTerms(for: trimmed)
+        var seen = Set<String>()
+        var combined: [SuggestTerm] = []
+        for term in localTerms {
+            if seen.insert(term.text.lowercased()).inserted {
+                combined.append(term)
+            }
+        }
+        for term in remote.suggestions {
+            if seen.insert(term.text.lowercased()).inserted {
+                combined.append(term)
+            }
+        }
+        var out = remote
+        out.suggestions = Array(combined.prefix(6))
+        out.catalog = nil
+        return out
+    }
+
+    func fillSearchQuery(_ text: String) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        searchSubmitted = false
+        onSearchQueryChanged(trimmed)
+    }
+
+    func resumeSuggestionsIfNeeded() {
+        guard searchSubmitted else { return }
+        searchSubmitted = false
+        let trimmed = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        onSearchQueryChanged(trimmed)
+    }
+
     func onSearchQueryChanged(_ q: String) {
         guard !searchSubmitted || q != searchQuery else { return }
         suggestTask?.cancel()
@@ -1775,23 +1833,30 @@ final class PlayerStore: ObservableObject {
         searchQuery = q
         loadingSearch = false
         searchResults = nil
-        suggest = SuggestResponse()
         searchError = nil
         usingLocalSearch = false
 
         let trimmed = q.trimmingCharacters(in: .whitespacesAndNewlines)
         let mode = platform
-        if mode == .SPOTIFY && !trimmed.isEmpty {
-            var seen = Set<String>()
-            let terms = recentSearchEntriesSp.compactMap { entry -> SuggestTerm? in
-                let text = entry.track?.title ?? entry.query
-                guard text.localizedCaseInsensitiveContains(trimmed), seen.insert(text.lowercased()).inserted else { return nil }
-                return SuggestTerm(text: text)
-            }
-            suggest.suggestions = Array(terms.prefix(5))
+        if trimmed.isEmpty {
+            suggest = SuggestResponse()
+            loadingSuggestions = false
+            return
         }
-        loadingSuggestions = !trimmed.isEmpty
-        guard loadingSuggestions else { return }
+
+        if mode == .SPOTIFY {
+            let localTerms = matchingSpotifyHistoryTerms(for: trimmed)
+            // Keep existing suggestions/hits visible while typing next character to avoid flicker;
+            // only seed local history terms when list is currently empty or query was shortened.
+            if !suggest.hasAnyContent {
+                suggest = SuggestResponse(suggestions: localTerms)
+            } else if !localTerms.isEmpty {
+                var updated = suggest
+                updated.suggestions = mergedSpotifySuggestions(suggest, query: trimmed).suggestions
+                suggest = updated
+            }
+        }
+        loadingSuggestions = true
 
         suggestTask = Task {
             defer {
@@ -1801,26 +1866,28 @@ final class PlayerStore: ObservableObject {
             }
             if mode == .SPOTIFY, let cached = await spotify.cachedSuggestions(trimmed) {
                 guard !Task.isCancelled, !searchSubmitted, platform == mode, searchQuery == q else { return }
-                suggest = SuggestResponse(catalog: cached)
+                suggest = mergedSpotifySuggestions(cached, query: trimmed)
                 return
             }
-            try? await Task.sleep(for: .milliseconds(mode == .SPOTIFY ? 300 : 200))
+            try? await Task.sleep(for: .milliseconds(mode == .SPOTIFY ? 180 : 180))
             guard !Task.isCancelled, !searchSubmitted else { return }
             do {
                 let res = mode == .YOUTUBE
                     ? try await ytm.suggestions(trimmed)
                     : try await spotify.suggestions(trimmed)
                 if !Task.isCancelled && platform == mode && searchQuery == q && !searchSubmitted {
-                    suggest = res
+                    suggest = mode == .SPOTIFY ? mergedSpotifySuggestions(res, query: trimmed) : res
                 }
             } catch {
                 if error is CancellationError || Task.isCancelled || searchSubmitted { return }
                 if SpotifyRequestCooldown.deadline(for: error) != nil {
                     usingLocalSearch = true
-                    suggest.catalog = localSpotifyResults(trimmed)
+                    let local = localSpotifyResults(trimmed)
+                    let localHits = local.spotifyTop ?? local.tracks.prefix(6).map(SpotifySearchHit.song)
+                    suggest = mergedSpotifySuggestions(SuggestResponse(spotifyHits: localHits), query: trimmed)
                     return
                 }
-                if platform == mode && searchQuery == q && suggest.suggestions.isEmpty && suggest.hits.isEmpty {
+                if platform == mode && searchQuery == q && !suggest.hasAnyContent {
                     self.searchError = error.localizedDescription
                 }
             }
@@ -2254,6 +2321,8 @@ final class PlayerStore: ObservableObject {
                             self.applyTranslationIfNeeded(trackId: track.id, base: fetched, lang: self.settings.lyricsTranslateLang)
                             if fetched.isSynthesizedPlain, let plain = fetched.plain, !plain.isEmpty {
                                 self.triggerBackgroundPlainAlignment(track: track, plain: plain, seq: mySeq)
+                            } else if let remixText = self.remixReferenceTextIfNeeded(track: track, lyrics: fetched, audio: self.activeAudio) {
+                                self.triggerBackgroundPlainAlignment(track: track, plain: remixText, seq: mySeq)
                             }
                         }
                     }
@@ -2292,6 +2361,8 @@ final class PlayerStore: ObservableObject {
                 sourceLabel = stream.sourceLabel
                 if lyrics.isSynthesizedPlain, let plain = lyrics.plain, !plain.isEmpty {
                     triggerBackgroundPlainAlignment(track: track, plain: plain, seq: mySeq)
+                } else if let remixText = remixReferenceTextIfNeeded(track: track, lyrics: lyrics, audio: stream) {
+                    triggerBackgroundPlainAlignment(track: track, plain: remixText, seq: mySeq)
                 }
 
                 if let url = URL(string: stream.url) {
@@ -2328,6 +2399,26 @@ final class PlayerStore: ObservableObject {
     }
 
     private var aligningTrackId: String? = nil
+
+    /// Spotify tracks played via YouTube Music fallback often have a different intro/timing than Spotify's
+    /// own lyrics (especially Remix/speed-edits or when stream duration differs by >= 4s). Automatically
+    /// use the exact lyric text as `referenceLyrics` to align against the actual YouTube audio once.
+    private func remixReferenceTextIfNeeded(track: TrackItem, lyrics: LyricsResponse, audio: ResolvedAudio?) -> String? {
+        guard track.isSpotify,
+              let audio,
+              audio.sourceId == .YOUTUBE,
+              lyrics.source != "Cloud Lyrics",
+              !lyrics.lines.isEmpty else { return nil }
+        let lowerTitle = track.title.lowercased()
+        let isRemixOrEdit = ["remix", "vmix", "vinahouse", "sped up", "speed up", "slowed", "nightcore", "mix"]
+            .contains { lowerTitle.contains($0) }
+        let targetDurSec = track.effectiveDurationSec
+        let streamDurSec = Int(audio.durationMs / 1000)
+        let durMismatch = targetDurSec > 0 && streamDurSec > 0 && abs(streamDurSec - targetDurSec) >= 4
+        guard isRemixOrEdit || durMismatch else { return nil }
+        let text = lyrics.lines.filter { !$0.instrumental }.map(\.text).joined(separator: "\n")
+        return text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : text
+    }
 
     private func triggerBackgroundPlainAlignment(track: TrackItem, plain: String, seq: UInt64? = nil) {
         if aligningTrackId == track.id { return }

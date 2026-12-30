@@ -71,6 +71,7 @@ final class SpotifyEngine {
     private let requestCooldown = SpotifyRequestCooldown.shared
     private let reads = SpotifySearchCache<(Data, URLResponse)>()
     private let searchCache = SpotifySearchCache<SearchResponse>()
+    private let suggestionCache = SpotifySearchCache<SuggestResponse>()
     private let collections = SpotifySearchCache<CollectionDetail>()
     private let publicShows = SpotifySearchCache<SpotifyPublicPodcasts.ShowPage>()
     private let previews = SpotifySearchCache<SpotifyPodcastEpisode>()
@@ -87,10 +88,12 @@ final class SpotifyEngine {
         return SHA256.hash(data: Data(identity.utf8)).map { String(format: "%02x", $0) }.joined()
     }
 
-    func cachedSuggestions(_ query: String) async -> SearchResponse? {
+    func cachedSuggestions(_ query: String) async -> SuggestResponse? {
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !q.isEmpty else { return nil }
         let session = credentials()
-        let key = catalogKey("all:" + query, cookie: session.cookie)
-        let hit = await SpotifyCatalogCache.shared.read(SearchResponse.self, group: .search, key: key, age: 300)
+        let key = catalogKey("suggest:" + q, cookie: session.cookie)
+        let hit = await SpotifyCatalogCache.shared.read(SuggestResponse.self, group: .search, key: key, age: 300)
         return session.generation == credentials().generation ? hit : nil
     }
 
@@ -980,10 +983,91 @@ final class SpotifyEngine {
     func suggestions(_ query: String) async throws -> SuggestResponse {
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !q.isEmpty else { return SuggestResponse() }
-        let catalog = try await SpotifyRequestCooldown.$intent.withValue(.suggestion) {
-            try await search(q, suggestion: true)
+        return try await SpotifyRequestCooldown.$intent.withValue(.suggestion) {
+            try await catalog(.search, "suggest:" + q.lowercased(), age: 300, requests: suggestionCache, usable: {
+                !$0.suggestions.isEmpty || !$0.spotifyHits.isEmpty
+            }) { [self] in
+                try await fetchSearchSuggestionsRaw(q)
+            }
         }
-        return SuggestResponse(catalog: catalog)
+    }
+
+    private func fetchSearchSuggestionsRaw(_ q: String) async throws -> SuggestResponse {
+        do {
+            let response = try await pathfinder("searchSuggestions", variables: [
+                "query": q, "offset": 0, "limit": 20, "numberOfTopResults": 20,
+                "includeAuthors": false, "includeAlbumPreReleases": false, "includeEpisodeContentRatingsV2": false
+            ])
+            try Task.checkCancellation()
+            let search = JsonSafe.dict(JsonSafe.dict(response["data"])?["searchV2"])
+            let rows = JsonSafe.dictArray(JsonSafe.dict(search?["topResultsV2"])?["itemsV2"])
+
+            var terms: [SuggestTerm] = []
+            var seenTerms = Set<String>()
+            var topHits: [SpotifySearchHit] = []
+            var seenHits = Set<SpotifySearchHit>()
+
+            for row in rows {
+                let item = JsonSafe.dict(row["item"]) ?? row
+                let data = JsonSafe.dict(item["data"]) ?? item
+                let itemType = JsonSafe.string(item["__typename"]) ?? ""
+                let dataType = JsonSafe.string(data["__typename"]) ?? ""
+                if itemType == "SearchAutoCompleteEntity" || dataType == "SearchAutoCompleteEntity" {
+                    if let rawText = JsonSafe.string(data["text"]) ?? JsonSafe.string(item["text"]) {
+                        let text = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !text.isEmpty && seenTerms.insert(text.lowercased()).inserted {
+                            terms.append(SuggestTerm(text: text))
+                        }
+                    }
+                    continue
+                }
+                if let hit = parseSpotifyTopHit(item), seenHits.insert(hit).inserted {
+                    topHits.append(hit)
+                }
+            }
+
+            if !terms.isEmpty || !topHits.isEmpty {
+                return SuggestResponse(
+                    suggestions: Array(terms.prefix(6)),
+                    spotifyHits: Array(topHits.prefix(10))
+                )
+            }
+        } catch {
+            if error is CancellationError || Task.isCancelled { throw error }
+            if SpotifyRequestCooldown.deadline(for: error) != nil { throw error }
+        }
+
+        // Fallback when searchSuggestions returns empty or fails (e.g. guest session)
+        let fallback = try await search(q, suggestion: true)
+        var hits: [SpotifySearchHit] = fallback.spotifyTop ?? []
+        if hits.isEmpty {
+            hits.append(contentsOf: fallback.tracks.prefix(4).map(SpotifySearchHit.song))
+            hits.append(contentsOf: fallback.artists.prefix(2).map(SpotifySearchHit.music))
+            hits.append(contentsOf: fallback.playlists.prefix(2).map(SpotifySearchHit.music))
+            if let pods = fallback.podcasts {
+                hits.append(contentsOf: pods.shows.prefix(2).map(SpotifySearchHit.show))
+                hits.append(contentsOf: pods.episodes.prefix(2).map(SpotifySearchHit.episode))
+            }
+        }
+        return SuggestResponse(spotifyHits: Array(hits.prefix(10)))
+    }
+
+    private func parseSpotifyTopHit(_ item: [String: Any]) -> SpotifySearchHit? {
+        let raw = JsonSafe.dict(item["data"]) ?? item
+        let trackData = JsonSafe.dict(raw["track"]) ?? raw
+        let uri = JsonSafe.string(item["uri"]) ?? JsonSafe.string(item["_uri"]) ?? JsonSafe.string(raw["uri"]) ?? JsonSafe.string(trackData["uri"])
+        if let song = parsePfTrack(trackData, uriHint: uri) { return .song(song) }
+        if let artist = parsePfArtistCard(item) { return .music(artist) }
+        if let show = SpotifyPodcastPayload.show(item, uri: uri) { return .show(show) }
+        if let episode = SpotifyPodcastPayload.episode(item, uri: uri) { return .episode(episode) }
+        let kind = JsonSafe.string(raw["__typename"]) ?? ""
+        if uri?.hasPrefix("spotify:album:") == true || kind.contains("Album") {
+            return parsePfAlbumCard(raw).map(SpotifySearchHit.music)
+        }
+        if uri?.hasPrefix("spotify:playlist:") == true || kind.contains("Playlist") {
+            return parsePfPlaylistCard(raw).map(SpotifySearchHit.music)
+        }
+        return nil
     }
 
     func search(_ query: String, suggestion: Bool = false) async throws -> SearchResponse {
@@ -1131,22 +1215,7 @@ final class SpotifyEngine {
                 let uri = JsonSafe.string(item["uri"]) ?? JsonSafe.string(item["_uri"]) ?? JsonSafe.string(data["uri"])
                 return parsePfTrack(data, uriHint: uri)
             }
-            let top = SpotifySearchItems.items(s["topResultsV2"]).compactMap { item -> SpotifySearchHit? in
-                let data = JsonSafe.dict(item["data"]) ?? item
-                let uri = JsonSafe.string(item["uri"]) ?? JsonSafe.string(item["_uri"]) ?? JsonSafe.string(data["uri"])
-                if let song = track(item) { return .song(song) }
-                if let artist = parsePfArtistCard(item) { return .music(artist) }
-                if let show = SpotifyPodcastPayload.show(item, uri: uri) { return .show(show) }
-                if let episode = SpotifyPodcastPayload.episode(item, uri: uri) { return .episode(episode) }
-                let kind = JsonSafe.string(data["__typename"]) ?? ""
-                if uri?.hasPrefix("spotify:album:") == true || kind.contains("Album") {
-                    return parsePfAlbumCard(data).map(SpotifySearchHit.music)
-                }
-                if uri?.hasPrefix("spotify:playlist:") == true || kind.contains("Playlist") {
-                    return parsePfPlaylistCard(data).map(SpotifySearchHit.music)
-                }
-                return nil
-            }
+            let top = SpotifySearchItems.items(s["topResultsV2"]).compactMap { parseSpotifyTopHit($0) }
             return SearchResponse(
                 spotifyTop: top, query: q,
                 tracks: SpotifySearchItems.items(s["tracksV2"]).compactMap(track),

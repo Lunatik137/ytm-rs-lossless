@@ -163,6 +163,11 @@ struct SuggestResponse: Codable, Hashable {
     var catalog: SearchResponse? = nil
     var suggestions: [SuggestTerm] = []
     var hits: [CardItem] = []
+    var spotifyHits: [SpotifySearchHit] = []
+
+    var hasAnyContent: Bool {
+        !suggestions.isEmpty || !hits.isEmpty || !spotifyHits.isEmpty
+    }
 }
 
 struct RecentSearchEntry: Codable, Hashable, Identifiable {
