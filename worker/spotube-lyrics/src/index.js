@@ -759,6 +759,7 @@ export default {
       if (request.method === "POST" && path === "/lyrics/transcribe") {
         const form = await request.formData();
         const key = sanitizeKey(form.get("key"));
+        const aliasKey = sanitizeKey(form.get("aliasKey"));
         const title = String(form.get("title") || "");
         const artist = String(form.get("artist") || "");
         const language = typeof form.get("language") === "string" ? form.get("language") : "";
@@ -809,6 +810,9 @@ export default {
                   updatedAt: new Date().toISOString(),
                 };
                 await env.LYRICS_KV.put(`lyrics:${key}`, JSON.stringify(record));
+                if (aliasKey && aliasKey !== key) {
+                  await env.LYRICS_KV.put(`lyrics:${aliasKey}`, JSON.stringify({ ...record, key: aliasKey }));
+                }
                 return jsonResponse({ cached: false, ...record });
               }
             }

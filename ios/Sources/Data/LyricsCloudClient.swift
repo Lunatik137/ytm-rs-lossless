@@ -166,6 +166,7 @@ final class LyricsCloudClient {
 
     func transcribeTrackAudio(
         key: String,
+        aliasKey: String? = nil,
         title: String,
         artist: String,
         audioData: Data,
@@ -194,6 +195,9 @@ final class LyricsCloudClient {
             body.append(Data("\(value)\r\n".utf8))
         }
         appendField("key", key)
+        if let aliasKey, !aliasKey.isEmpty, aliasKey != key {
+            appendField("aliasKey", aliasKey)
+        }
         appendField("title", title)
         appendField("artist", artist)
         if songDurMs > 0 {

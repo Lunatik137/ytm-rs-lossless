@@ -231,16 +231,19 @@ final class LyricsEngine {
         activeAudio: ResolvedAudio? = nil
     ) async -> LyricsResponse? {
         let knownVideoID = track.youtubeVideoID ?? activeAudio?.resolvedVideoId
-        let cacheKey = knownVideoID.map { "yt:\($0)" } ?? track.id
+        let cacheKey = track.youtubeVideoID.map { "yt:\($0)" } ?? track.id
+        let aliasKey: String? = (track.youtubeVideoID == nil && knownVideoID != nil) ? "yt:\(knownVideoID!)" : nil
         let hasRef = (referenceLyrics?.count ?? 0) >= 3
-        // Check Cloudflare KV first (0 tokens if already cached at desired quality).
-        if let cached = await LyricsCloudClient.shared.fetchCachedLyrics(key: cacheKey, songDurMs: songDurMs),
-           !cached.isEmpty {
-            let quality = LyricsCloudClient.shared.readMemoryLyricsQuality(key: cacheKey)
-            if !hasRef || quality == "ref-aligned" {
-                let plain = cached.filter { !$0.instrumental }.map(\.text).joined(separator: "\n")
-                let hasWords = cached.contains { !$0.words.isEmpty }
-                return LyricsResponse(lines: cached, plain: plain, source: "Cloud Lyrics", isWordSynced: hasWords)
+        // Check Cloudflare KV first (primary key, then YouTube alias key) — 0 tokens if already cached at desired quality.
+        for lookupKey in [cacheKey, aliasKey].compactMap({ $0 }) {
+            if let cached = await LyricsCloudClient.shared.fetchCachedLyrics(key: lookupKey, songDurMs: songDurMs),
+               !cached.isEmpty {
+                let quality = LyricsCloudClient.shared.readMemoryLyricsQuality(key: lookupKey)
+                if !hasRef || quality == "ref-aligned" {
+                    let plain = cached.filter { !$0.instrumental }.map(\.text).joined(separator: "\n")
+                    let hasWords = cached.contains { !$0.words.isEmpty }
+                    return LyricsResponse(lines: cached, plain: plain, source: "Cloud Lyrics", isWordSynced: hasWords)
+                }
             }
         }
 
@@ -317,6 +320,7 @@ final class LyricsEngine {
         guard let finalAudio = audioData, !finalAudio.isEmpty else { return nil }
         guard let lines = await LyricsCloudClient.shared.transcribeTrackAudio(
             key: cacheKey,
+            aliasKey: aliasKey,
             title: track.title,
             artist: track.artist,
             audioData: finalAudio,
@@ -337,13 +341,19 @@ final class LyricsEngine {
         async let captions = ytm.videoCaptions(for: videoID, songDurMs: songDurMs)
         async let plainLyrics = try? ytm.lyrics(for: videoID)
         let cap = await captions
+        let officialPlain = await plainLyrics
+        // Only prefer YouTube Captions over official YouTube Music plain lyrics when captions are manually authored.
+        // Auto-generated ASR captions mishear Vietnamese/rap words; official plain lyrics + `ref-aligned` AI produces 100% accurate text + timing.
+        if cap.isManual && cap.lines.contains(where: { !$0.instrumental }) {
+            let plain = cap.lines.filter { !$0.instrumental }.map(\.text).joined(separator: "\n")
+            return LyricsResponse(lines: cap.lines, plain: plain, source: "YouTube Captions Manual", isWordSynced: false)
+        }
+        if let text = officialPlain, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return LyricsResponse(plain: text, source: "YouTube Music")
+        }
         if cap.lines.contains(where: { !$0.instrumental }) {
             let plain = cap.lines.filter { !$0.instrumental }.map(\.text).joined(separator: "\n")
-            let src = cap.isManual ? "YouTube Captions Manual" : "YouTube Captions"
-            return LyricsResponse(lines: cap.lines, plain: plain, source: src, isWordSynced: false)
-        }
-        if let text = await plainLyrics {
-            return LyricsResponse(plain: text, source: "YouTube Music")
+            return LyricsResponse(lines: cap.lines, plain: plain, source: "YouTube Captions", isWordSynced: false)
         }
         return nil
     }
