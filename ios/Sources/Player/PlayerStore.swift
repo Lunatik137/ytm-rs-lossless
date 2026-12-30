@@ -2400,13 +2400,13 @@ final class PlayerStore: ObservableObject {
 
     private var aligningTrackId: String? = nil
 
-    /// Spotify tracks played via YouTube Music fallback often have a different intro/timing than Spotify's
-    /// own lyrics (especially Remix/speed-edits or when stream duration differs by >= 4s). Automatically
-    /// use the exact lyric text as `referenceLyrics` to align against the actual YouTube audio once.
+    /// Spotify tracks played via non-Spotify streams (NetEase/Qobuz/Tidal/YouTube) often have a different
+    /// intro/timing than synced lyrics from Spotify/LRCLIB (especially Remix/speed-edits or when stream duration
+    /// differs by >= 4s). Automatically use the exact lyric text as `referenceLyrics` to align against the actual
+    /// audio once and cache `ref-aligned` in KV.
     private func remixReferenceTextIfNeeded(track: TrackItem, lyrics: LyricsResponse, audio: ResolvedAudio?) -> String? {
         guard track.isSpotify,
               let audio,
-              audio.sourceId == .YOUTUBE,
               lyrics.source != "Cloud Lyrics",
               !lyrics.lines.isEmpty else { return nil }
         let lowerTitle = track.title.lowercased()

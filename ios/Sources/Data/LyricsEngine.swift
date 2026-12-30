@@ -122,7 +122,7 @@ final class LyricsEngine {
         // Only search YouTube for captions if this track doesn't already have a YouTube video ID
         // (when track.youtubeVideoID != nil, fetchYouTubeMusic already ran in the parallel race above).
         if !hasSyncedAfterRetimed && track.youtubeVideoID == nil {
-            if let fallbackYtm = await withTimeout(3.0, op: {
+            if let fallbackYtm = await withTimeout(5.0, op: {
                 await self.fetchYouTubeMusicBySearch(track: track, cleanTitle: cleanTitle, cleanArtist: cleanArtist)
             }), !fallbackYtm.lines.isEmpty || !(fallbackYtm.plain ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 candidates.append(fallbackYtm)
@@ -232,8 +232,9 @@ final class LyricsEngine {
     ) async -> LyricsResponse? {
         let knownVideoID = track.youtubeVideoID ?? activeAudio?.resolvedVideoId
         let cacheKey = track.youtubeVideoID.map { "yt:\($0)" } ?? track.id
-        let aliasKey: String? = (track.youtubeVideoID == nil && knownVideoID != nil) ? "yt:\(knownVideoID!)" : nil
-        let hasRef = (referenceLyrics?.count ?? 0) >= 3
+        var aliasKey: String? = (track.youtubeVideoID == nil && knownVideoID != nil) ? "yt:\(knownVideoID!)" : nil
+        var effectiveReferenceLyrics = referenceLyrics
+        let hasRef = (effectiveReferenceLyrics?.count ?? 0) >= 3
         // Check Cloudflare KV first (primary key, then YouTube alias key) — 0 tokens if already cached at desired quality.
         for lookupKey in [cacheKey, aliasKey].compactMap({ $0 }) {
             if let cached = await LyricsCloudClient.shared.fetchCachedLyrics(key: lookupKey, songDurMs: songDurMs),
@@ -254,9 +255,10 @@ final class LyricsEngine {
         var audioData: Data? = nil
         var filename = "track.m4a"
         var uploadMime = "audio/mp4"
+        var resolvedVideoID = knownVideoID
 
-        // Path 1: Reuse the exact lightweight non-HLS stream already resolved & playing in PlayerStore.
-        if let active = activeAudio, !active.url.isEmpty, !active.isHls, !active.lossless {
+        // Path 1: Reuse the exact non-HLS stream already resolved & playing in PlayerStore when within Worker size limit.
+        if let active = activeAudio, !active.url.isEmpty, !active.isHls {
             if active.isLocal {
                 let fileURL = URL(fileURLWithPath: active.url)
                 if let local = try? Data(contentsOf: fileURL), !local.isEmpty, local.count <= 15_500_000 {
@@ -265,8 +267,9 @@ final class LyricsEngine {
                     if ext == "mp3" { filename = "track.mp3"; uploadMime = "audio/mpeg" }
                     else if ext == "webm" { filename = "track.webm"; uploadMime = "audio/webm" }
                     else if ext == "ogg" || ext == "opus" { filename = "track.ogg"; uploadMime = "audio/ogg" }
+                    else if ext == "flac" { filename = "track.flac"; uploadMime = "audio/flac" }
                 }
-            } else if let streamURL = URL(string: active.url) {
+            } else if !active.lossless, let streamURL = URL(string: active.url) {
                 var req = URLRequest(url: streamURL, timeoutInterval: 35)
                 for (k, v) in active.httpHeaders {
                     req.setValue(v, forHTTPHeaderField: k)
@@ -285,7 +288,6 @@ final class LyricsEngine {
         // Path 2: Use known YouTube videoId (from track OR LosslessResolver's `resolvedVideoId`, even when streaming HLS/FLAC)
         // to fetch direct M4A/WebM audio for Groq Whisper.
         if audioData == nil {
-            var resolvedVideoID = knownVideoID
             if resolvedVideoID == nil {
                 for query in LosslessMatching.buildQueries(track).prefix(3) {
                     guard let res = try? await ytm.search(query) else { continue }
@@ -298,6 +300,9 @@ final class LyricsEngine {
                         break
                     }
                 }
+            }
+            if track.youtubeVideoID == nil, let vid = resolvedVideoID {
+                aliasKey = "yt:\(vid)"
             }
             guard let videoID = resolvedVideoID,
                   let direct = await ytm.resolveDirectAudioForTranscription(videoId: videoID) else { return nil }
@@ -317,6 +322,20 @@ final class LyricsEngine {
             }
         }
 
+        // Last-chance official reference lyrics check: never run blind Whisper ASR when YouTube Music
+        // has official human-written plain lyrics for the resolved videoId.
+        if (effectiveReferenceLyrics?.count ?? 0) < 3, let vid = resolvedVideoID {
+            if let official = await withTimeout(2.5, op: { try? await self.ytm.lyrics(for: vid) }) {
+                let refLines = official
+                    .split(whereSeparator: \.isNewline)
+                    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .filter { !$0.isEmpty }
+                if refLines.count >= 3 {
+                    effectiveReferenceLyrics = refLines
+                }
+            }
+        }
+
         guard let finalAudio = audioData, !finalAudio.isEmpty else { return nil }
         guard let lines = await LyricsCloudClient.shared.transcribeTrackAudio(
             key: cacheKey,
@@ -327,7 +346,7 @@ final class LyricsEngine {
             filename: filename,
             mimeType: uploadMime,
             songDurMs: songDurMs,
-            referenceLyrics: referenceLyrics
+            referenceLyrics: effectiveReferenceLyrics
         ), !lines.isEmpty else { return nil }
 
         let plain = lines.filter { !$0.instrumental }.map(\.text).joined(separator: "\n")
@@ -371,7 +390,7 @@ final class LyricsEngine {
         let query = [cleanTitle, cleanArtist].filter { !$0.isEmpty }.joined(separator: " ")
         guard !query.isEmpty,
               let response = try? await ytm.search(query) else { return nil }
-        let results = response.videos + response.tracks
+        let results = response.tracks + response.videos
         guard !results.isEmpty else { return nil }
         let wantTitle = LosslessMatching.norm(cleanTitle)
         let wantDur = track.effectiveDurationSec
@@ -381,6 +400,15 @@ final class LyricsEngine {
             let titleOk = !wantTitle.isEmpty && (t == wantTitle || t.contains(wantTitle) || wantTitle.contains(t))
             let durOk = wantDur <= 0 || item.effectiveDurationSec <= 0 || abs(item.effectiveDurationSec - wantDur) <= 15
             return titleOk && durOk && !hasLyricsVersionConflict(track.title, item.title)
+        }
+        // Check official YouTube Music plain lyrics FIRST (fast, ~0.5s, 100% verbatim human text)
+        // before spending seconds fetching auto-generated YouTube Captions.
+        for item in matches.prefix(3) {
+            if let videoID = item.youtubeVideoID,
+               let text = try? await ytm.lyrics(for: videoID),
+               !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return LyricsResponse(plain: text, source: "YouTube Music")
+            }
         }
         let songDurMs = Int64(track.effectiveDurationSec) * 1000
         var asrFallback: LyricsResponse? = nil
@@ -394,15 +422,6 @@ final class LyricsEngine {
             if asrFallback == nil && cap.lines.contains(where: { !$0.instrumental }) {
                 let plain = cap.lines.filter { !$0.instrumental }.map(\.text).joined(separator: "\n")
                 asrFallback = LyricsResponse(lines: cap.lines, plain: plain, source: "YouTube Captions", isWordSynced: false)
-            }
-        }
-        // Prefer official YouTube Music plain lyrics over auto-generated ASR captions so `ref-aligned` AI
-        // produces 100% verbatim text + accurate timing instead of polishing misheard ASR captions.
-        for item in matches.prefix(2) {
-            if let videoID = item.youtubeVideoID,
-               let text = try? await ytm.lyrics(for: videoID),
-               !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                return LyricsResponse(plain: text, source: "YouTube Music")
             }
         }
         return asrFallback
