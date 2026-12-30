@@ -488,6 +488,8 @@ final class PlayerStore: ObservableObject {
                     applyTranslationIfNeeded(trackId: track.id, base: fetched, lang: settings.lyricsTranslateLang)
                     if fetched.isSynthesizedPlain, let plain = fetched.plain, !plain.isEmpty {
                         triggerBackgroundPlainAlignment(track: track, plain: plain)
+                    } else if let remixText = remixReferenceTextIfNeeded(track: track, lyrics: fetched, audio: activeAudio) {
+                        triggerBackgroundPlainAlignment(track: track, plain: remixText)
                     }
                 }
             }
@@ -803,12 +805,19 @@ final class PlayerStore: ObservableObject {
                         self.applyTranslationIfNeeded(trackId: nextTrack.id, base: fetched, lang: self.settings.lyricsTranslateLang)
                         if fetched.isSynthesizedPlain, let plain = fetched.plain, !plain.isEmpty {
                             self.triggerBackgroundPlainAlignment(track: nextTrack, plain: plain)
+                        } else if let remixText = self.remixReferenceTextIfNeeded(track: nextTrack, lyrics: fetched, audio: self.activeAudio) {
+                            self.triggerBackgroundPlainAlignment(track: nextTrack, plain: remixText)
                         }
                     }
                 }
             }
         } else {
             applyTranslationIfNeeded(trackId: nextTrack.id, base: lyr, lang: settings.lyricsTranslateLang)
+            if lyr.isSynthesizedPlain, let plain = lyr.plain, !plain.isEmpty {
+                triggerBackgroundPlainAlignment(track: nextTrack, plain: plain)
+            } else if let remixText = remixReferenceTextIfNeeded(track: nextTrack, lyrics: lyr, audio: activeAudio) {
+                triggerBackgroundPlainAlignment(track: nextTrack, plain: remixText)
+            }
         }
         if mixState == .completed { mixState = .idle }
     }
@@ -1584,25 +1593,64 @@ final class PlayerStore: ObservableObject {
         }
     }
 
+    static func primaryArtistName(from rawArtist: String) -> String {
+        let trimmed = rawArtist.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        for sep in [",", "&", " feat. ", " ft. ", " và ", " x "] {
+            if let range = trimmed.range(of: sep, options: .caseInsensitive) {
+                let head = String(trimmed[..<range.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !head.isEmpty { return head }
+            }
+        }
+        return trimmed
+    }
+
     func openTrackArtist(_ track: TrackItem) async {
-        let name = track.artist.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !name.isEmpty else { return }
+        let primary = Self.primaryArtistName(from: track.artist)
+        guard !primary.isEmpty else { return }
         let mode: PlatformMode = track.isSpotify ? .SPOTIFY : .YOUTUBE
         nowPlayingOpen = false
         if platform != mode { switchPlatform(to: mode) }
-        selectTab(.SEARCH)
-        let initialQuery = searchQuery
-        let initialSearchActive = searchActive
-        let page = try? await searchLibraryArtists(name, on: mode)
-        guard !Task.isCancelled, tab == .SEARCH, platform == mode, collectionDetail == nil,
-              searchQuery == initialQuery, searchActive == initialSearchActive else { return }
-        if let artist = page?.artists.first(where: {
-            $0.title.compare(name, options: [.caseInsensitive, .diacriticInsensitive]) == .orderedSame
-        }) {
-            openCard(artist)
-        } else {
-            submitSearch(name)
+
+        if mode == .SPOTIFY, let direct = await spotify.resolvePrimaryArtist(forTrackId: track.spotifyTrackId) {
+            openCard(direct)
+            return
         }
+
+        let page = try? await searchLibraryArtists(primary, on: mode)
+        if let artist = page?.artists.first(where: {
+            $0.title.compare(primary, options: [.caseInsensitive, .diacriticInsensitive]) == .orderedSame
+        }) ?? page?.artists.first {
+            openCard(artist)
+            return
+        }
+
+        selectTab(.SEARCH)
+        submitSearch(primary)
+    }
+
+    func toggleFollowArtist(_ artistId: String, currentlyFollowed: Bool) async -> Bool {
+        let target = !currentlyFollowed
+        let ok = await spotify.setArtistFollowed(artistId, follow: target)
+        if ok, var detail = collectionDetail, detail.kind == "artist", detail.id == artistId {
+            detail.artistProfile?.isFollowed = target
+            collectionDetail = detail
+            statusMessage = target ? "Đã theo dõi \(detail.title)" : "Đã bỏ theo dõi \(detail.title)"
+        }
+        return ok
+    }
+
+    func resolvePreviewAudio(for track: TrackItem) async -> ResolvedAudio? {
+        if currentTrack?.id == track.id, let activeAudio {
+            return activeAudio
+        }
+        return (try? await resolver.resolve(track: track, settings: settings))?.selected
+    }
+
+    func pauseMainPlaybackForPreview() -> Bool {
+        guard isPlaying else { return false }
+        togglePlayPause()
+        return true
     }
 
     func openPersonalPlaylist(_ id: UUID) {

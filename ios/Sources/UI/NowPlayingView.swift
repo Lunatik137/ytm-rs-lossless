@@ -305,10 +305,15 @@ struct NowPlayingView: View {
                                 .font(.system(size: 22, weight: .bold))
                                 .foregroundColor(.white)
                                 .lineLimit(2)
-                            Text(t.artist)
-                                .font(.system(size: 15))
-                                .foregroundColor(.white.opacity(0.75))
-                                .lineLimit(1)
+                            Button {
+                                Task { await store.openTrackArtist(t) }
+                            } label: {
+                                Text(t.artist)
+                                    .font(.system(size: 15))
+                                    .foregroundColor(.white.opacity(0.75))
+                                    .lineLimit(1)
+                            }
+                            .buttonStyle(.plain)
                         }
                         Spacer()
                         PlaylistSaveButton(store: store, library: store.library(on: t.libraryPlatform), track: t, accent: accent)
@@ -1095,7 +1100,8 @@ struct TrackActionsSheet: View {
                 }
             }
             if !track.artist.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                PlaylistActionRow(title: "Xem nghệ sĩ", icon: "person.crop.circle") {
+                let primaryArtist = PlayerStore.primaryArtistName(from: track.artist)
+                PlaylistActionRow(title: "Xem nghệ sĩ", subtitle: primaryArtist, icon: "person.crop.circle") {
                     dismiss()
                     Task { await store.openTrackArtist(track) }
                 }

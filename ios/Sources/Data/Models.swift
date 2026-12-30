@@ -81,6 +81,7 @@ struct TrackItem: Codable, Hashable, Identifiable {
     var isrc: String? = nil
     var localPath: String? = nil
     var youtubeVideoOnly: Bool? = nil
+    var playcount: Int64? = nil
 
     enum CodingKeys: String, CodingKey {
         case id, title, artist, album, thumb
@@ -88,6 +89,7 @@ struct TrackItem: Codable, Hashable, Identifiable {
         case duration, explicit, spotify, isrc
         case localPath = "local_path"
         case youtubeVideoOnly = "youtube_video_only"
+        case playcount
     }
 
     var effectiveDurationSec: Int {
@@ -312,6 +314,75 @@ struct YtmLibraryResponse: Codable, Hashable {
     var playlists: [CardItem] = []
 }
 
+struct ArtistReleaseItem: Codable, Hashable, Identifiable {
+    var id: String = ""
+    var title: String = ""
+    var releaseType: String = "Album"
+    var year: Int? = nil
+    var thumb: String? = nil
+    var trackCount: Int? = nil
+
+    var localizedType: String {
+        switch releaseType.uppercased() {
+        case "SINGLE": return "Đĩa đơn"
+        case "EP": return "EP"
+        case "COMPILATION": return "Tuyển tập"
+        default: return "Album"
+        }
+    }
+
+    var subtitleText: String {
+        if let year, year > 0 {
+            return "\(localizedType) · \(year)"
+        }
+        return localizedType
+    }
+
+    var asCard: CardItem {
+        CardItem(title: title, subtitle: subtitleText, thumb: thumb, kind: "album", id: id)
+    }
+}
+
+struct ArtistSocialLink: Codable, Hashable, Identifiable {
+    var name: String = ""
+    var url: String = ""
+
+    var id: String { "\(name):\(url)" }
+}
+
+struct ArtistProfileDetail: Codable, Hashable {
+    var headerImage: String? = nil
+    var avatarImage: String? = nil
+    var galleryImages: [String] = []
+    var verified: Bool = false
+    var monthlyListeners: Int64? = nil
+    var followers: Int64? = nil
+    var isFollowed: Bool = false
+    var biography: String = ""
+    var popularReleases: [ArtistReleaseItem] = []
+    var albums: [ArtistReleaseItem] = []
+    var singles: [ArtistReleaseItem] = []
+    var compilations: [ArtistReleaseItem] = []
+    var featuring: [CardItem] = []
+    var relatedArtists: [CardItem] = []
+    var externalLinks: [ArtistSocialLink] = []
+
+    var allReleases: [ArtistReleaseItem] {
+        var seen = Set<String>()
+        var result: [ArtistReleaseItem] = []
+        for item in (popularReleases + albums + singles + compilations) {
+            if !item.id.isEmpty && seen.insert(item.id).inserted {
+                result.append(item)
+            }
+        }
+        return result
+    }
+
+    var earliestReleaseYear: Int? {
+        allReleases.compactMap(\.year).filter { $0 > 1900 }.min()
+    }
+}
+
 struct CollectionDetail: Codable, Hashable, Identifiable {
     var id: String = ""
     var kind: String = ""
@@ -325,9 +396,17 @@ struct CollectionDetail: Codable, Hashable, Identifiable {
     var playlistEpisodes: [SpotifyPodcastEpisode]?
     var playlistOrder: [String]?
     var spotifyOwnerID: String?
+    var artistProfile: ArtistProfileDetail? = nil
 
     var playlistCard: CardItem {
         CardItem(title: title, subtitle: subtitle, thumb: thumb, kind: kind, id: id, spotifyOwnerID: spotifyOwnerID)
+    }
+
+    var artistShareURL: URL? {
+        guard kind == "artist", platform == .SPOTIFY else { return nil }
+        let clean = id.hasPrefix("spotify:artist:") ? String(id.dropFirst("spotify:artist:".count)) : id
+        guard clean.range(of: #"^[A-Za-z0-9]{22}$"#, options: .regularExpression) != nil else { return nil }
+        return URL(string: "https://open.spotify.com/artist/\(clean)")
     }
 
     var playlistShareURL: URL? {

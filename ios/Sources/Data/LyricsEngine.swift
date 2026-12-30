@@ -270,15 +270,10 @@ final class LyricsEngine {
                     else if ext == "flac" { filename = "track.flac"; uploadMime = "audio/flac" }
                 }
             } else if !active.lossless, let streamURL = URL(string: active.url) {
-                var req = URLRequest(url: streamURL, timeoutInterval: 35)
-                for (k, v) in active.httpHeaders {
-                    req.setValue(v, forHTTPHeaderField: k)
-                }
-                if let (data, resp) = try? await http.data(for: req),
-                   let httpResp = resp as? HTTPURLResponse, (200...299).contains(httpResp.statusCode),
-                   !data.isEmpty, data.count <= 15_500_000 {
-                    audioData = data
-                    let mime = (httpResp.mimeType ?? active.codec).lowercased()
+                if let downloaded = await downloadAudioFast(url: streamURL, headers: active.httpHeaders),
+                   !downloaded.data.isEmpty, downloaded.data.count <= 15_500_000 {
+                    audioData = downloaded.data
+                    let mime = (downloaded.mimeType ?? active.codec).lowercased()
                     if mime.contains("webm") { filename = "track.webm"; uploadMime = "audio/webm" }
                     else if mime.contains("mpeg") || mime.contains("mp3") { filename = "track.mp3"; uploadMime = "audio/mpeg" }
                 }
@@ -305,17 +300,11 @@ final class LyricsEngine {
                 aliasKey = "yt:\(vid)"
             }
             guard let videoID = resolvedVideoID,
-                  let direct = await ytm.resolveDirectAudioForTranscription(videoId: videoID) else { return nil }
-
-            var req = URLRequest(url: direct.url, timeoutInterval: 35)
-            for (k, v) in direct.headers {
-                req.setValue(v, forHTTPHeaderField: k)
-            }
-            guard let (data, resp) = try? await http.data(for: req),
-                  let httpResp = resp as? HTTPURLResponse, (200...299).contains(httpResp.statusCode),
-                  !data.isEmpty, data.count <= 15_500_000 else { return nil }
-            audioData = data
-            let mime = (httpResp.mimeType ?? direct.mimeType).lowercased()
+                  let direct = await ytm.resolveDirectAudioForTranscription(videoId: videoID),
+                  let downloaded = await downloadAudioFast(url: direct.url, headers: direct.headers),
+                  !downloaded.data.isEmpty, downloaded.data.count <= 15_500_000 else { return nil }
+            audioData = downloaded.data
+            let mime = (downloaded.mimeType ?? direct.mimeType).lowercased()
             if mime.contains("webm") {
                 filename = "track.webm"
                 uploadMime = "audio/webm"
@@ -352,6 +341,58 @@ final class LyricsEngine {
         let plain = lines.filter { !$0.instrumental }.map(\.text).joined(separator: "\n")
         let hasWords = lines.contains { !$0.words.isEmpty }
         return LyricsResponse(lines: lines, plain: plain, source: "Cloud Lyrics", isWordSynced: hasWords)
+    }
+
+    /// Downloads audio quickly for Whisper transcription.
+    /// YouTube `googlevideo.com` aggressively throttles single-shot GETs without `&range=` to ~30 KB/s
+    /// (40s+ timeout for a 1.3 MB song), whereas 512 KB `&range=start-end` chunks finish in <0.5s.
+    private func downloadAudioFast(url: URL, headers: [String: String]) async -> (data: Data, mimeType: String?)? {
+        let isGoogleVideo = (url.host ?? "").lowercased().contains("googlevideo.com")
+        if isGoogleVideo {
+            var headReq = URLRequest(url: url, timeoutInterval: 10)
+            headReq.httpMethod = "HEAD"
+            for (k, v) in headers { headReq.setValue(v, forHTTPHeaderField: k) }
+            if let (_, resp) = try? await http.data(for: headReq),
+               let httpResp = resp as? HTTPURLResponse, (200...299).contains(httpResp.statusCode) {
+                let total = Int(httpResp.expectedContentLength)
+                let mime = httpResp.mimeType
+                if total > 0 && total <= 15_500_000 {
+                    let chunkSize = 512 * 1024
+                    var combined = Data()
+                    combined.reserveCapacity(total)
+                    var start = 0
+                    let baseStr = url.absoluteString
+                    let sep = baseStr.contains("?") ? "&" : "?"
+                    var failed = false
+                    while start < total {
+                        let end = min(total - 1, start + chunkSize - 1)
+                        guard let chunkURL = URL(string: "\(baseStr)\(sep)range=\(start)-\(end)") else {
+                            failed = true
+                            break
+                        }
+                        var cReq = URLRequest(url: chunkURL, timeoutInterval: 12)
+                        for (k, v) in headers { cReq.setValue(v, forHTTPHeaderField: k) }
+                        guard let (cData, cResp) = try? await http.data(for: cReq),
+                              let cHttp = cResp as? HTTPURLResponse, (200...299).contains(cHttp.statusCode),
+                              !cData.isEmpty else {
+                            failed = true
+                            break
+                        }
+                        combined.append(cData)
+                        start += cData.count
+                    }
+                    if !failed && !combined.isEmpty {
+                        return (combined, mime)
+                    }
+                }
+            }
+        }
+        var req = URLRequest(url: url, timeoutInterval: 35)
+        for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
+        guard let (data, resp) = try? await http.data(for: req),
+              let httpResp = resp as? HTTPURLResponse, (200...299).contains(httpResp.statusCode),
+              !data.isEmpty, data.count <= 15_500_000 else { return nil }
+        return (data, httpResp.mimeType)
     }
 
     private func fetchYouTubeMusic(_ track: TrackItem) async -> LyricsResponse? {

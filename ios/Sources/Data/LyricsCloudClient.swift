@@ -18,8 +18,8 @@ final class LyricsCloudClient {
             self.session = session
         } else {
             let cfg = URLSessionConfiguration.default
-            cfg.timeoutIntervalForRequest = 15
-            cfg.timeoutIntervalForResource = 25
+            cfg.timeoutIntervalForRequest = 30
+            cfg.timeoutIntervalForResource = 60
             self.session = URLSession(configuration: cfg)
         }
     }

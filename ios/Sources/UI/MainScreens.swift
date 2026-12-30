@@ -969,6 +969,8 @@ struct CollectionDetailView: View {
         Group {
             if detail.kind == "playlist" {
                 playlistDetail
+            } else if detail.kind == "artist" {
+                ArtistDetailView(store: store, detail: detail)
             } else {
                 standardDetail
             }

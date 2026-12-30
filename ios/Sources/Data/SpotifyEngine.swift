@@ -2260,15 +2260,131 @@ final class SpotifyEngine {
 
         case "artist":
             if let pf = try? await pathfinder("queryArtistOverview", variables: ["uri": "spotify:artist:\(cleanId)", "locale": "", "includePrerelease": true]),
-               let artist = JsonSafe.dict(JsonSafe.dict(pf["data"])?["artistUnion"]) {
-                let name = JsonSafe.string(JsonSafe.dict(artist["profile"])?["name"]) ?? fallbackTitle
-                let thumb = pickPfCoverSources(JsonSafe.dict(JsonSafe.dict(artist["visuals"])?["avatarImage"])?["sources"]) ?? fallbackThumb
-                let tracks = JsonSafe.dictArray(JsonSafe.dict(JsonSafe.dict(artist["discography"])?["topTracks"])?["items"]).compactMap { row -> TrackItem? in
-                    guard let tObj = JsonSafe.dict(row["track"]) else { return nil }
-                    return parsePfTrack(tObj, uriHint: JsonSafe.string(tObj["uri"]))
+               let artist = JsonSafe.dict(JsonSafe.dict(pf["data"])?["artistUnion"]),
+               JsonSafe.string(artist["__typename"]) != "NotFound" {
+                let profileObj = JsonSafe.dict(artist["profile"])
+                let visualsObj = JsonSafe.dict(artist["visuals"])
+                let statsObj = JsonSafe.dict(artist["stats"])
+                let discogObj = JsonSafe.dict(artist["discography"])
+                let relatedObj = JsonSafe.dict(artist["relatedContent"])
+
+                let name = JsonSafe.string(profileObj?["name"]) ?? fallbackTitle
+                let avatar = pickPfCoverSources(JsonSafe.dict(visualsObj?["avatarImage"])?["sources"]) ?? fallbackThumb
+                let header = pickPfCoverSources(JsonSafe.dict(visualsObj?["headerImage"])?["sources"])
+                let gallery: [String] = JsonSafe.dictArray(JsonSafe.dict(visualsObj?["gallery"])?["items"]).compactMap {
+                    pickPfCoverSources($0["sources"])
                 }
-                if !tracks.isEmpty {
-                    return CollectionDetail(id: cleanId, kind: "artist", title: name, subtitle: "Bài hát phổ biến", thumb: thumb, tracks: tracks, platform: .SPOTIFY)
+                let verified = JsonSafe.bool(profileObj?["verified"]) ?? false
+                let monthlyListeners = JsonSafe.int64(statsObj?["monthlyListeners"])
+                let followers = JsonSafe.int64(statsObj?["followers"])
+                let isFollowed = JsonSafe.bool(artist["saved"]) ?? false
+                let rawBio = JsonSafe.string(JsonSafe.dict(profileObj?["biography"])?["text"]) ?? ""
+                let cleanBio = Self.cleanArtistBiography(rawBio)
+
+                let tracks = JsonSafe.dictArray(JsonSafe.dict(discogObj?["topTracks"])?["items"]).compactMap { row -> TrackItem? in
+                    guard let tObj = JsonSafe.dict(row["track"]),
+                          var item = parsePfTrack(tObj, uriHint: JsonSafe.string(tObj["uri"])) else { return nil }
+                    if let pcStr = JsonSafe.string(tObj["playcount"]), let pc = Int64(pcStr) {
+                        item.playcount = pc
+                    } else if let pc = JsonSafe.int64(tObj["playcount"]) {
+                        item.playcount = pc
+                    }
+                    if let rating = JsonSafe.string(JsonSafe.dict(tObj["contentRating"])?["label"]),
+                       rating.uppercased() == "EXPLICIT" {
+                        item.explicit = true
+                    }
+                    return item
+                }
+
+                func parseReleaseItems(_ container: Any?, defaultType: String) -> [ArtistReleaseItem] {
+                    var out: [ArtistReleaseItem] = []
+                    var seen = Set<String>()
+                    for entry in JsonSafe.dictArray(JsonSafe.dict(container)?["items"]) {
+                        let innerList = JsonSafe.dictArray(JsonSafe.dict(entry["releases"])?["items"])
+                        let candidates = innerList.isEmpty ? [entry] : innerList
+                        for rel in candidates {
+                            let uri = JsonSafe.string(rel["uri"]) ?? ""
+                            let rid = JsonSafe.string(rel["id"])
+                                ?? (uri.hasPrefix("spotify:album:") ? String(uri.dropFirst("spotify:album:".count)) : nil)
+                            guard let rid, !rid.isEmpty, seen.insert(rid).inserted,
+                                  let rname = JsonSafe.string(rel["name"])?.trimmingCharacters(in: .whitespacesAndNewlines),
+                                  !rname.isEmpty else { continue }
+                            let rType = JsonSafe.string(rel["type"]) ?? defaultType
+                            let year = JsonSafe.int(JsonSafe.dict(rel["date"])?["year"])
+                            let cover = pickPfCoverSources(JsonSafe.dict(rel["coverArt"])?["sources"])
+                            let trackCount = JsonSafe.int(JsonSafe.dict(rel["tracks"])?["totalCount"])
+                            out.append(ArtistReleaseItem(
+                                id: rid, title: rname, releaseType: rType, year: year, thumb: cover, trackCount: trackCount
+                            ))
+                        }
+                    }
+                    return out
+                }
+
+                let popularReleases = parseReleaseItems(discogObj?["popularReleasesAlbums"], defaultType: "ALBUM")
+                let albums = parseReleaseItems(discogObj?["albums"], defaultType: "ALBUM")
+                let singles = parseReleaseItems(discogObj?["singles"], defaultType: "SINGLE")
+                let compilations = parseReleaseItems(discogObj?["compilations"], defaultType: "COMPILATION")
+
+                var featuring: [CardItem] = []
+                var seenFeat = Set<String>()
+                for item in JsonSafe.dictArray(JsonSafe.dict(relatedObj?["featuringV2"])?["items"]) {
+                    let data = JsonSafe.dict(item["data"]) ?? item
+                    if let card = parsePfPlaylistCard(data), seenFeat.insert(card.id).inserted {
+                        let desc = Self.cleanPlaylistDescription(JsonSafe.string(data["description"]))
+                        var enriched = card
+                        if let desc, !desc.isEmpty { enriched.subtitle = desc }
+                        featuring.append(enriched)
+                    }
+                }
+                for item in JsonSafe.dictArray(JsonSafe.dict(relatedObj?["appearsOn"])?["items"]) {
+                    for rel in JsonSafe.dictArray(JsonSafe.dict(item["releases"])?["items"]) {
+                        if let card = parsePfAlbumCard(rel), seenFeat.insert(card.id).inserted {
+                            featuring.append(card)
+                        }
+                    }
+                }
+
+                let relatedArtists = JsonSafe.dictArray(JsonSafe.dict(relatedObj?["relatedArtists"])?["items"]).compactMap {
+                    parsePfArtistCard($0)
+                }
+
+                let externalLinks = JsonSafe.dictArray(JsonSafe.dict(profileObj?["externalLinks"])?["items"]).compactMap { item -> ArtistSocialLink? in
+                    guard let linkName = JsonSafe.string(item["name"])?.trimmingCharacters(in: .whitespacesAndNewlines),
+                          let linkUrl = JsonSafe.string(item["url"])?.trimmingCharacters(in: .whitespacesAndNewlines),
+                          !linkName.isEmpty, !linkUrl.isEmpty else { return nil }
+                    return ArtistSocialLink(name: linkName, url: linkUrl)
+                }
+
+                let artistProfile = ArtistProfileDetail(
+                    headerImage: header,
+                    avatarImage: avatar,
+                    galleryImages: gallery,
+                    verified: verified,
+                    monthlyListeners: monthlyListeners,
+                    followers: followers,
+                    isFollowed: isFollowed,
+                    biography: cleanBio,
+                    popularReleases: popularReleases,
+                    albums: albums,
+                    singles: singles,
+                    compilations: compilations,
+                    featuring: featuring,
+                    relatedArtists: relatedArtists,
+                    externalLinks: externalLinks
+                )
+
+                if !tracks.isEmpty || !artistProfile.allReleases.isEmpty {
+                    return CollectionDetail(
+                        id: cleanId,
+                        kind: "artist",
+                        title: name,
+                        subtitle: "Nghệ sĩ",
+                        thumb: avatar,
+                        tracks: tracks,
+                        platform: .SPOTIFY,
+                        artistProfile: artistProfile
+                    )
                 }
             }
             let top = try await webApiGet("https://api.spotify.com/v1/artists/\(cleanId)/top-tracks?market=US")
@@ -2497,6 +2613,49 @@ final class SpotifyEngine {
         }
         await SpotifyCatalogCache.shared.clear(.collections)
         return JsonSafe.parseObject(data) ?? [:]
+    }
+
+    func setArtistFollowed(_ artistId: String, follow: Bool) async -> Bool {
+        let cleanId = artistId.hasPrefix("spotify:artist:") ? String(artistId.dropFirst("spotify:artist:".count)) : artistId
+        guard !cleanId.isEmpty else { return false }
+        let op = follow ? "addToLibrary" : "removeFromLibrary"
+        if let resp = try? await pathfinder(op, variables: ["libraryItemUris": ["spotify:artist:\(cleanId)"]]),
+           resp["errors"] == nil {
+            return true
+        }
+        return false
+    }
+
+    func resolvePrimaryArtist(forTrackId trackId: String) async -> CardItem? {
+        let cleanId = trackId.hasPrefix("sp:") ? String(trackId.dropFirst(3)) : trackId
+        guard cleanId.range(of: #"^[A-Za-z0-9]{22}$"#, options: .regularExpression) != nil else { return nil }
+        if let obj = try? await webApiGet("https://api.spotify.com/v1/tracks/\(cleanId)"),
+           let first = JsonSafe.dictArray(obj["artists"]).first,
+           let aid = JsonSafe.string(first["id"]), !aid.isEmpty,
+           let name = JsonSafe.string(first["name"]), !name.isEmpty {
+            return CardItem(title: name, subtitle: "Nghệ sĩ", thumb: nil, kind: "artist", id: aid, round: true)
+        }
+        return nil
+    }
+
+    private static func cleanArtistBiography(_ raw: String) -> String {
+        guard !raw.isEmpty else { return "" }
+        var s = raw
+            .replacingOccurrences(of: "<br\\s*/?>", with: "\n", options: .regularExpression)
+            .replacingOccurrences(of: "</p>", with: "\n\n", options: .caseInsensitive)
+            .replacingOccurrences(of: "<[^>]+>", with: "", options: .regularExpression)
+            .replacingOccurrences(of: "&amp;", with: "&")
+            .replacingOccurrences(of: "&quot;", with: "\"")
+            .replacingOccurrences(of: "&#34;", with: "\"")
+            .replacingOccurrences(of: "&#39;", with: "'")
+            .replacingOccurrences(of: "&apos;", with: "'")
+            .replacingOccurrences(of: "&lt;", with: "<")
+            .replacingOccurrences(of: "&gt;", with: ">")
+            .replacingOccurrences(of: "&nbsp;", with: " ")
+        while s.contains("\n\n\n") {
+            s = s.replacingOccurrences(of: "\n\n\n", with: "\n\n")
+        }
+        return s.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     func setLiked(spotifyTrackId: String, like: Bool) async -> Bool {
