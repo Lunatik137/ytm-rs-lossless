@@ -518,14 +518,27 @@ class LosslessResolver(
         if (!track.isSpotify && track.id.isNotBlank() && !track.id.startsWith("sp:")) {
             return track.id
         }
-        for (query in LosslessMatching.buildQueries(track).take(2)) {
-            val match = ytm.search(query).tracks
+        val candidates = mutableListOf<TrackItem>()
+        for (query in LosslessMatching.youtubeQueries(track)) {
+            val page = try {
+                ytm.search(query)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: java.io.IOException) {
+                if (candidates.isEmpty()) throw e
+                break
+            }
+            val tracks = page.tracks
                 .filter { it.id.isNotBlank() && !it.id.startsWith("sp:") }
+            candidates.addAll(tracks)
+            val match = tracks
                 .map { it to LosslessMatching.scoreMatch(track, it.title, it.artist, it.effectiveDurationSec, it.isrc) }
                 .filter { it.second > 0.0 }
                 .maxByOrNull { it.second }
             if (match != null) return match.first.id
         }
+        candidates.map { it to LosslessMatching.youtubeFallback(track, it) }
+            .filter { it.second > 0 }.maxByOrNull { it.second }?.let { return it.first.id }
         error("Không tìm thấy bản thu khớp với «${track.title}» trên YouTube Music")
     }
 
@@ -1223,6 +1236,44 @@ class LosslessResolver(
 }
 
 object LosslessMatching {
+    private val versionTags = Regex("""\b(live|remix|acoustic|karaoke|cover|sped up|slowed|instrumental|nonstop|edit|demo|remaster(?:ed)?|nightcore|lo fi|lofi)\b""")
+
+    private fun core(title: String) = stripFeaturing(cleanTitle(title))
+        .substringBefore(" - ").substringBefore(" (").substringBefore(" [").trim()
+
+    internal fun youtubeQueries(track: TrackItem): List<String> {
+        val primary = firstArtist(track.artist)
+        val base = buildQueries(track)
+        if (base.isEmpty()) return base
+        return (base.take(1) + "${track.title} $primary".trim() +
+            "${core(track.title)} $primary".trim() + base).distinctBy { it.lowercase() }.take(3)
+    }
+
+    // Only for YouTube playback after strict matching has exhausted all searches.
+    internal fun youtubeFallback(target: TrackItem, candidate: TrackItem): Int {
+        val delta = abs(target.effectiveDurationSec - candidate.effectiveDurationSec)
+        if (candidate.effectiveDurationSec !in 45..420 || target.effectiveDurationSec !in 45..420 || delta > 10) return 0
+        val code = recordingCode(target.isrc)
+        val other = recordingCode(candidate.isrc)
+        if (code != null && other != null && code != other) return 0
+        val artist = norm(firstArtist(target.artist))
+        if (artist.isEmpty() || candidate.artist.split(",", ";", "、", " & ", " feat. ", " ft. ", ignoreCase = true)
+                .none { norm(it.trim().replace(topicSuffix, "")) == artist }) return 0
+        val a = recordingTitle(target.title, artist)
+        val b = recordingTitle(candidate.title, artist)
+        fun tags(text: String) = versionTags.findAll(text).map { it.value }.toSet()
+        if (tags(a) != tags(b)) return 0
+        if (a.isNotBlank() && a == b) return 100 - delta
+        if (delta > 4) return 0
+        val words = norm(core(target.title)).split(' ')
+        val short = words.joinToString("") { it.take(1) }
+        val otherCore = norm(core(candidate.title))
+        if (words.size >= 4 && short == otherCore.replace(" ", "")) return 60 - delta
+        if (words.size < 3 || otherCore.length < 10 || words.joinToString(" ") != otherCore) return 0
+        if (a != otherCore && b != otherCore) return 0
+        return 80 - delta
+    }
+
     fun buildQueries(track: TrackItem): List<String> {
         val bare = stripFeaturing(cleanTitle(track.title))
         if (bare.isBlank()) return emptyList()

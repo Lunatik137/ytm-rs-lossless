@@ -312,6 +312,8 @@ fun NowPlayingSheet(
                 }
             })
     }
+    var showFlowSound by remember { mutableStateOf(false) }
+    if (showFlowSound) FlowSound(state.settings, track, vm) { showFlowSound = false }
     var showSleepSheet by remember { mutableStateOf(false) }
 
     val liked = track.id in state.likedIds
@@ -717,13 +719,11 @@ fun NowPlayingSheet(
                                 }
 
                                 FeatureChip(
-                                    text = "EQ",
-                                    active = state.settings.eqEnabled,
+                                    text = "Âm thanh",
+                                    active = state.settings.eqEnabled || (state.settings.songStages[track.id] ?: state.settings.flowStage).enabled,
                                     accent = accent
                                 ) {
-                                    onDismiss()
-                                    vm.selectTab(com.ytmrs.lossless.data.MainTab.SETTINGS)
-                                    vm.openSettingsSection("sound")
+                                    showFlowSound = true
                                 }
                             }
 

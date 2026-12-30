@@ -17,6 +17,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.rounded.Album
 import androidx.compose.material.icons.rounded.GridView
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material3.*
@@ -83,10 +84,9 @@ fun GenresScreen(
                 accent = accent,
                 bottomPadding = bottomPadding,
                 onRefresh = { vm.refreshBrowse() },
+                onPreview = vm::hydrateBrowseArtwork,
                 onExpandSection = { sec ->
-                    if (state.platform == PlatformMode.YOUTUBE) {
-                        vm.hydrateYtmBrowseArtwork(sec.categories)
-                    }
+                    vm.hydrateBrowseArtwork(sec.categories)
                     backStack = backStack + GenreRoute.SectionFull(sec)
                 },
                 onSelectCategory = { cat ->
@@ -128,6 +128,7 @@ private fun GenresRootView(
     accent: Color,
     bottomPadding: androidx.compose.ui.unit.Dp,
     onRefresh: () -> Unit,
+    onPreview: (List<SpotifyBrowseCategory>) -> Unit,
     onExpandSection: (SpotifyBrowseSection) -> Unit,
     onSelectCategory: (SpotifyBrowseCategory) -> Unit
 ) {
@@ -217,6 +218,9 @@ private fun GenresRootView(
                         }
                     }
                     val preview = if (section.categories.size > 6) section.categories.take(6) else section.categories
+                    LaunchedEffect(preview.map { it.uri }, loading) {
+                        if (!loading) onPreview(preview)
+                    }
                     GenreTwoColumnGrid(preview, onSelectCategory)
                 }
             }
@@ -459,6 +463,12 @@ fun GenreTileCard(
             )
             .clickable(onClick = onClick)
     ) {
+        Icon(
+            Icons.Rounded.Album,
+            contentDescription = null,
+            tint = Color.White.copy(alpha = 0.32f),
+            modifier = Modifier.size(60.dp).align(Alignment.BottomEnd).offset(x = 6.dp, y = 6.dp)
+        )
         if (category.artworkUrl.isNotBlank()) {
             AsyncImage(
                 model = YtmEngine.upscaleThumb(category.artworkUrl, 300),

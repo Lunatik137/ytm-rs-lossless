@@ -34,7 +34,9 @@ data class ArtworkPalette(
 )
 
 fun basePaletteFor(platform: PlatformMode, preset: ThemePreset): ArtworkPalette = when (preset) {
-    ThemePreset.KAWARP -> ArtworkPalette(
+    ThemePreset.KAWARP -> if (platform == PlatformMode.SPOTIFY) {
+        basePaletteFor(platform, ThemePreset.SPOTIFY_DARK)
+    } else ArtworkPalette(
         primary = Color(0xFFFF2A4B),
         secondary = Color(0xFFFF8F24),
         deep = Color(0xFF2B0A18),

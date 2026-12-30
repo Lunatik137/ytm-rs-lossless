@@ -558,6 +558,8 @@ private class PcmGainSink(
     private var streamOffsetUs = 0L
     private var pendingOverlap: LocalPcmOverlap? = null
     private var pendingOverlapEnd = 0L
+    private val flowProcessor = FlowStageProcessor()
+    private var processStage = false
 
     override fun setOutputStreamOffsetUs(outputStreamOffsetUs: Long) {
         streamOffsetUs = outputStreamOffsetUs
@@ -587,7 +589,16 @@ private class PcmGainSink(
     }
 
     override fun handleBuffer(buffer: ByteBuffer, presentationTimeUs: Long, encodedAccessUnitCount: Int): Boolean {
-        if (sourceStart < 0 && !bypassingBuffer) updateGainRoute()
+        if (sourceStart < 0 && !bypassingBuffer) {
+            updateGainRoute()
+            if (StageBus.watching != null && !processStage && channels == 2 && bytesPerSample > 0 && rate > 0) {
+                var at = buffer.position()
+                while (at + 2*bytesPerSample <= buffer.limit()) {
+                    flowProcessor.measure(readSample(buffer,at),readSample(buffer,at+bytesPerSample))
+                    at += 2*bytesPerSample
+                }
+            }
+        }
         if (!software || bypassingBuffer) {
             val complete = super.handleBuffer(buffer, presentationTimeUs, encodedAccessUnitCount)
             bypassingBuffer = !complete
@@ -619,7 +630,18 @@ private class PcmGainSink(
                     pendingOverlap = mix
                     pendingOverlapEnd = relative + 1
                 }
-                repeat(channels) { channel ->
+                if (processStage) {
+                    fun input(channel: Int): Float {
+                        val sample = readSample(buffer, offset + channel * bytesPerSample)
+                        if (mix == null) return sample * gain
+                        val incoming = mix.head.samples[(mix.cueFrame + relative.toInt()) * channels + channel]
+                        return mix.kernel.mixChannel(channel, sample, incoming) * gain
+                    }
+                    flowProcessor.frame(input(0), input(1))
+                    writeSample(flowProcessor.left)
+                    writeSample(flowProcessor.right)
+                    offset += frameBytes
+                } else repeat(channels) { channel ->
                     if (mix != null) {
                         val a = readSample(buffer, offset)
                         val b = mix.head.samples[(mix.cueFrame + relative.toInt()) * channels + channel]
@@ -666,6 +688,7 @@ private class PcmGainSink(
     }
 
     private fun clearInput() {
+        flowProcessor.reset()
         pendingBytes = 0
         pendingOverlap = null
         sourceStart = -1
@@ -694,7 +717,8 @@ private class PcmGainSink(
     }
 
     private fun updateGainRoute() {
-        val next = bytesPerSample > 0 && channels > 0 && rate > 0 && enabled()
+        processStage = channels == 2 && flowProcessor.begin(rate, StageBus.config, StageBus.comparing)
+        val next = bytesPerSample > 0 && channels > 0 && rate > 0 && (enabled() || processStage)
         if (next != software) {
             previousGain = Float.NaN
             software = next

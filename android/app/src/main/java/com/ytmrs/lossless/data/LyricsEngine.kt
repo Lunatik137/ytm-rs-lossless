@@ -101,7 +101,8 @@ class LyricsEngine(
     suspend fun fetchAll(
         track: TrackItem,
         settings: AppSettings,
-        pinnedSource: LyricSourceId? = null
+        pinnedSource: LyricSourceId? = null,
+        onSynced: ((LyricsResponse) -> Unit)? = null
     ): LyricsBundle = withContext(Dispatchers.IO) {
         val cleanTitle = stripFeat(cleanTitleForSearch(track.title))
         val cleanArtist = track.artist.split(",", "&", "feat.", "ft.", " và ").firstOrNull()?.trim().orEmpty()
@@ -115,9 +116,10 @@ class LyricsEngine(
             cached.available
         } else {
             val fetchedMap = coroutineScope {
+                val published = java.util.concurrent.atomic.AtomicBoolean(false)
                 val baseMap = enabled.map { src ->
                     src to async {
-                        withTimeoutOrNull(6500L) {
+                        val fetched = try { withTimeoutOrNull(4500L) {
                             when (src) {
                                 LyricSourceId.UNISON -> fetchUnison(track, cleanTitle, cleanArtist)
                                 LyricSourceId.SPOTIFY -> fetchSpotify(track)
@@ -128,6 +130,17 @@ class LyricsEngine(
                                 LyricSourceId.CLOUD -> fetchCloudCachedLyrics(track)
                                 LyricSourceId.YOUTUBE -> fetchYoutube(track, cleanTitle, cleanArtist)
                             }
+                        } } catch (e: kotlinx.coroutines.CancellationException) {
+                            throw e
+                        } catch (_: Exception) { null }
+                        fetched?.let { result ->
+                            val response = result.copy(sourceId = result.sourceId ?: src)
+                            if (onSynced != null && (pinnedSource == src ||
+                                    (pinnedSource == null && response.source != "YouTube Captions")) &&
+                                response.lines.count { !it.instrumental && it.startMs > 0 } >= 3 &&
+                                !isSeverelyTruncated(response,track.effectiveDurationSec*1000L) &&
+                                published.compareAndSet(false,true)) onSynced(response)
+                            response
                         }
                     }
                 }.mapNotNull { (src, job) ->
@@ -142,7 +155,7 @@ class LyricsEngine(
                     resp.lines.any { !it.instrumental && it.startMs > 0L } && !isSeverelyTruncated(resp, songDurMs)
                 }
                 if (!hasGoodSynced && LyricSourceId.LRCLIB in enabled) {
-                    val retimed = withTimeoutOrNull(6000L) { fetchOriginalRetimed(track, cleanTitle, cleanArtist) }
+                    val retimed = withTimeoutOrNull(3000L) { fetchOriginalRetimed(track, cleanTitle, cleanArtist) }
                     if (retimed != null && retimed.lines.isNotEmpty()) {
                         baseMap[LyricSourceId.LRCLIB] = retimed
                     }
@@ -150,7 +163,11 @@ class LyricsEngine(
 
                 // If only ASR YouTube captions landed and CLOUD is enabled, try KV / Gemini polish once.
                 val ccResp = baseMap[LyricSourceId.YOUTUBE_CC]
-                if (ccResp != null && ccResp.source == "YouTube Captions" && ccResp.lines.isNotEmpty() &&
+                val hasHumanText = baseMap.any { (id, value) ->
+                    (id != LyricSourceId.YOUTUBE_CC || value.source == "YouTube Captions Manual") &&
+                        (!value.plain.isNullOrBlank() || value.lines.any { !it.instrumental })
+                }
+                if (!hasHumanText && ccResp != null && ccResp.source == "YouTube Captions" && ccResp.lines.isNotEmpty() &&
                     LyricSourceId.CLOUD in enabled && LyricSourceId.CLOUD !in baseMap
                 ) {
                     val polished = withTimeoutOrNull(14_000L) {
@@ -168,7 +185,7 @@ class LyricsEngine(
                         )
                     }
                 }
-                if (settings.audioTranscription && LyricSourceId.CLOUD in enabled &&
+                if (!hasHumanText && settings.audioTranscription && LyricSourceId.CLOUD in enabled &&
                     baseMap.values.none { response -> response.lines.any { it.startMs > 0 } }) {
                     val raw = localAudio(track.id)?.let { transcribeDownload(http, it, track) }
                     raw?.let { parseWorkerLines(it, songDurMs) }?.let { lines ->
@@ -178,12 +195,13 @@ class LyricsEngine(
                 }
                 baseMap
             }
-            val ordered = enabled.mapNotNull { fetchedMap[it] }.map { resp ->
+            val ordered = enabled.mapNotNull { fetchedMap[it] }
+                .sortedByDescending { scoreResponse(it, track.effectiveDurationSec * 1000L) }.map { resp ->
                 if (resp.lines.isEmpty() && !resp.plain.isNullOrBlank()) {
                     val synth = LyricsParser.synthesizePlainLines(resp.plain, track.effectiveDurationSec * 1000L)
                     if (synth.isNotEmpty()) resp.copy(lines = synth) else resp
                 } else resp
-            }.sortedByDescending { scoreResponse(it, track.effectiveDurationSec * 1000L) }
+            }
             if (ordered.isNotEmpty()) {
                 synchronized(bundleCache) {
                     bundleCache[cacheKey] = LyricsBundle(selected = ordered.first(), available = ordered)
@@ -373,6 +391,7 @@ class LyricsEngine(
         }
         for (getUrl in getUrls) {
             requestJsonObject(getUrl)?.let { obj ->
+                if (!artistMatches(cleanArtist, obj["artistName"]?.primOrNull?.contentOrNull.orEmpty())) return@let
                 val parsed = parseLrclibObject(obj, songDurMs)
                 if (parsed.lines.isNotEmpty() || !parsed.plain.isNullOrBlank()) return parsed
             }
@@ -383,24 +402,22 @@ class LyricsEngine(
             "https://lrclib.net/api/search?q=${enc(listOf(cleanTitle, cleanArtist).filter { it.isNotBlank() }.joinToString(" "))}",
             if (cleanArtist.isNotBlank()) "https://lrclib.net/api/search?track_name=${enc(cleanTitle)}" else null
         )
-        for ((idx, searchUrl) in searchUrls.withIndex()) {
+        for (searchUrl in searchUrls) {
             val arr = requestJsonArray(searchUrl) ?: continue
             val list = arr.mapNotNull { it as? JsonObject }.filter { item ->
                 val hasText = !item["syncedLyrics"]?.primOrNull?.contentOrNull.isNullOrBlank() ||
                     !item["plainLyrics"]?.primOrNull?.contentOrNull.isNullOrBlank()
                 if (!hasText) return@filter false
-                if (idx > 0) {
-                    val t = norm(item["trackName"]?.primOrNull?.contentOrNull.orEmpty())
-                    wantTitle.isNotEmpty() && t == wantTitle
-                } else true
+                val t = norm(stripFeat(item["trackName"]?.primOrNull?.contentOrNull.orEmpty()))
+                wantTitle.isNotEmpty() && t == wantTitle &&
+                    artistMatches(cleanArtist, item["artistName"]?.primOrNull?.contentOrNull.orEmpty())
             }
             if (list.isEmpty()) continue
             val filtered = list.filter {
                 val d = it["duration"]?.primOrNull?.contentOrNull?.toDoubleOrNull()?.times(1000)?.toLong() ?: 0L
                 songDurMs <= 0L || d <= 0L || abs(d - songDurMs) <= 12_000L
             }
-            val pool = filtered.ifEmpty { if (idx == 0) list else emptyList() }
-            val best = pool.minByOrNull {
+            val best = filtered.minByOrNull {
                 val syncedMissing = if (it["syncedLyrics"]?.primOrNull?.contentOrNull.isNullOrBlank()) 1L else 0L
                 val d = it["duration"]?.primOrNull?.contentOrNull?.toDoubleOrNull()?.times(1000)?.toLong() ?: 0L
                 syncedMissing * 100_000L + if (songDurMs > 0L && d > 0L) abs(d - songDurMs) else 0L
@@ -691,7 +708,6 @@ class LyricsEngine(
         val arr = requestJsonArray("https://lrclib.net/api/search?q=${enc(query)}") ?: return null
 
         val wantTitle = norm(origTitle)
-        val wantArtist = norm(cleanArtist)
         data class Cand(val durSec: Double, val lines: List<LyricLine>, val plain: String)
         val cands = mutableListOf<Cand>()
         for (el in arr) {
@@ -699,9 +715,8 @@ class LyricsEngine(
             if (item["instrumental"]?.primOrNull?.booleanOrNull == true) continue
             val synced = item["syncedLyrics"]?.primOrNull?.contentOrNull?.takeIf { it.isNotBlank() } ?: continue
             val candTitle = norm(item["trackName"]?.primOrNull?.contentOrNull.orEmpty())
-            val candArtist = norm(item["artistName"]?.primOrNull?.contentOrNull.orEmpty())
             if (candTitle != wantTitle) continue
-            if (candArtist != wantArtist && !candArtist.contains(wantArtist) && !wantArtist.contains(candArtist)) continue
+            if (!artistMatches(cleanArtist,item["artistName"]?.primOrNull?.contentOrNull.orEmpty())) continue
             val origDurSec = item["duration"]?.primOrNull?.doubleOrNull ?: continue
             if (origDurSec < 30.0 || edit.ratio(editDurSec, origDurSec) == null) continue
             val origDurMs = (origDurSec * 1000.0).roundToLong()
@@ -728,13 +743,20 @@ class LyricsEngine(
         )
     }
 
+    internal fun artistMatches(expected: String, candidate: String): Boolean {
+        val key = norm(expected)
+        if (key.isBlank()) return true
+        return norm(candidate) == key || candidate.split(",", ";", "&", "、", " feat. ", " ft. ", " x ", ignoreCase=true)
+            .any { norm(it) == key }
+    }
+
     internal fun scoreResponse(resp: LyricsResponse, songDurMs: Long = 0L): Int {
         val vocalLines = resp.lines.filter { !it.instrumental }
         val tier = when {
             resp.isWordSynced && vocalLines.isNotEmpty() -> 300
             vocalLines.any { it.startMs > 0L } -> when (resp.source) {
                 "YouTube Captions Manual" -> 250
-                "YouTube Captions" -> 180
+                  "YouTube Captions" -> 70
                 else -> 200
             }
             else -> 100
@@ -750,13 +772,14 @@ class LyricsEngine(
             resp.source == "Original · Retimed" -> 8
             else -> 10
         }
-        val penalty = if (isSeverelyTruncated(resp, songDurMs)) 50 else 0
+        val penalty = if (isSeverelyTruncated(resp, songDurMs)) 300 else 0
         return tier + bias - penalty
     }
 
     internal fun isSeverelyTruncated(resp: LyricsResponse, songDurMs: Long): Boolean {
         if (songDurMs < 75_000L) return false
         val vocalLines = resp.lines.filter { !it.instrumental }
+        if (vocalLines.size < 3 || vocalLines.none { it.startMs > 0L }) return false
         val lastStart = vocalLines.lastOrNull()?.startMs ?: return false
         val coverage = lastStart.toDouble() / songDurMs.toDouble()
         return (vocalLines.size < 16 && coverage < 0.55) || coverage < 0.48

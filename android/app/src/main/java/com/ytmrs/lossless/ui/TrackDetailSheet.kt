@@ -671,6 +671,17 @@ fun TrackDetailSheet(
                 }
             }
 
+            if (!isCurrent && state.queueIndex in state.queue.indices && state.podcastActiveEpisode == null &&
+                !state.shuffleEnabled && !state.isMixing) {
+                item {
+                    TextButton(onClick = { vm.enqueueNext(track); onDismiss() }, modifier = Modifier.fillMaxWidth()) {
+                        Icon(Icons.Rounded.QueuePlayNext, contentDescription = null, tint = accent)
+                        Spacer(Modifier.width(10.dp))
+                        Text("Phát tiếp theo", color = accent)
+                    }
+                }
+            }
+
             // PC-parity Audio Stream Spec Card
             item {
                 Surface(
