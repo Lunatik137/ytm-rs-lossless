@@ -277,7 +277,9 @@ struct ArtistDetailView: View {
                         Text(isFollowed ? "Đang theo dõi" : "Theo dõi")
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(.white)
-                            .padding(.horizontal, 18)
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                            .padding(.horizontal, 16)
                             .frame(height: 36)
                             .overlay(
                                 Capsule().stroke(Color.white.opacity(isFollowed ? 0.85 : 0.45), lineWidth: 1)
@@ -334,7 +336,10 @@ struct ArtistDetailView: View {
 
                 Button {
                     UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-                    if isPlayingThisArtist {
+                    let currentInArtist = store.currentTrack.map { cur in
+                        detail.tracks.contains(where: { $0.libraryKey == cur.libraryKey })
+                    } ?? false
+                    if isPlayingThisArtist || currentInArtist {
                         store.togglePlayPause()
                     } else if !detail.tracks.isEmpty {
                         let list = store.shuffleEnabled ? detail.tracks.shuffled() : detail.tracks
@@ -409,8 +414,19 @@ struct ArtistDetailView: View {
 
                         Spacer()
 
+                        let downloaded = store.downloadedTracks.contains { $0.libraryKey == track.libraryKey }
+                        CircularDownloadButton(
+                            isDownloaded: downloaded,
+                            progress: store.downloadProgress[track.id],
+                            accent: AppColors.spotifyGreen,
+                            size: 28
+                        ) {
+                            store.downloadTrack(track)
+                        }
+                        .accessibilityLabel(downloaded ? "Đã tải xuống" : "Tải bài hát")
+
                         Button {
-                            store.detailTrack = track
+                            activeOptionsTrack = track
                         } label: {
                             Image(systemName: "ellipsis")
                                 .font(.system(size: 16))
@@ -962,43 +978,124 @@ private final class ArtistPreviewAudioController: ObservableObject {
         didSet { player?.isMuted = isMuted }
     }
 
+    private struct PreparedPreview {
+        let item: AVPlayerItem
+        let isShortPreview: Bool
+        let seekTargetSec: Double
+    }
+
     private var player: AVPlayer?
     private var loadTask: Task<Void, Never>?
+    private var preloadTasks: [String: Task<Void, Never>] = [:]
+    private var warmCache: [String: PreparedPreview] = [:]
     private var activeTrackId: String?
 
-    func playPreview(for track: TrackItem, store: PlayerStore) {
-        if activeTrackId == track.id, player != nil { return }
-        stop()
+    func playDirectAudioURL(_ url: URL?, id: String) {
+        if activeTrackId == id, player != nil { return }
+        loadTask?.cancel()
+        loadTask = nil
+        player?.pause()
+        player = nil
+        activeTrackId = id
+        isPlaying = false
+        guard let url else {
+            isLoading = false
+            return
+        }
+        let item = AVPlayerItem(url: url)
+        item.preferredForwardBufferDuration = 2.0
+        startPrepared(PreparedPreview(item: item, isShortPreview: true, seekTargetSec: 0), trackId: id)
+    }
+
+    func playPreview(for track: TrackItem, store: PlayerStore, upcoming: [TrackItem]) {
+        if activeTrackId == track.id, player != nil {
+            schedulePreloads(upcoming, keeping: track.id, store: store)
+            return
+        }
+        loadTask?.cancel()
+        loadTask = nil
+        player?.pause()
+        player = nil
         activeTrackId = track.id
+        isPlaying = false
+
+        if let ready = warmCache.removeValue(forKey: track.id) {
+            startPrepared(ready, trackId: track.id)
+            schedulePreloads(upcoming, keeping: track.id, store: store)
+            return
+        }
+
         isLoading = true
         loadTask = Task { [weak self] in
             guard let self else { return }
-            let resolved = await store.resolvePreviewAudio(for: track)
-            guard !Task.isCancelled, self.activeTrackId == track.id,
-                  let resolved, let url = URL(string: resolved.url) else {
-                self.isLoading = false
-                return
-            }
-            let asset: AVURLAsset
-            if resolved.httpHeaders.isEmpty {
-                asset = AVURLAsset(url: url)
-            } else {
-                asset = AVURLAsset(url: url, options: ["AVURLAssetHTTPHeaderFieldsKey": resolved.httpHeaders])
-            }
-            let item = AVPlayerItem(asset: asset)
-            let avPlayer = AVPlayer(playerItem: item)
-            avPlayer.isMuted = self.isMuted
-            let durSec = max(track.effectiveDurationSec, Int(resolved.durationMs / 1000))
-            if durSec >= 70 {
-                let hookStart = CMTime(seconds: min(32.0, Double(durSec) * 0.25), preferredTimescale: 600)
-                await avPlayer.seek(to: hookStart, toleranceBefore: .zero, toleranceAfter: .zero)
-            }
+            let prepared = await Self.prepareItem(for: track, store: store)
             guard !Task.isCancelled, self.activeTrackId == track.id else { return }
-            self.player = avPlayer
-            avPlayer.play()
-            self.isLoading = false
-            self.isPlaying = true
+            if let prepared {
+                self.startPrepared(prepared, trackId: track.id)
+            } else {
+                self.isLoading = false
+            }
+            self.schedulePreloads(upcoming, keeping: track.id, store: store)
         }
+    }
+
+    private func startPrepared(_ prepared: PreparedPreview, trackId: String) {
+        let avPlayer = AVPlayer(playerItem: prepared.item)
+        avPlayer.automaticallyWaitsToMinimizeStalling = false
+        avPlayer.isMuted = isMuted
+        player = avPlayer
+        isLoading = false
+        isPlaying = true
+        if !prepared.isShortPreview && prepared.seekTargetSec > 0 {
+            let target = CMTime(seconds: prepared.seekTargetSec, preferredTimescale: 600)
+            Task { [weak self, weak avPlayer] in
+                await avPlayer?.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero)
+                guard let self, self.activeTrackId == trackId else { return }
+                avPlayer?.play()
+            }
+        } else {
+            avPlayer.play()
+        }
+    }
+
+    private func schedulePreloads(_ upcoming: [TrackItem], keeping activeId: String, store: PlayerStore) {
+        let keepIds = Set([activeId] + upcoming.prefix(2).map(\.id))
+        for (id, task) in preloadTasks where !keepIds.contains(id) {
+            task.cancel()
+            preloadTasks.removeValue(forKey: id)
+        }
+        for id in Array(warmCache.keys) where !keepIds.contains(id) {
+            warmCache.removeValue(forKey: id)
+        }
+
+        for nextTrack in upcoming.prefix(2) {
+            let tid = nextTrack.id
+            if warmCache[tid] != nil || preloadTasks[tid] != nil { continue }
+            preloadTasks[tid] = Task(priority: .utility) { [weak self] in
+                defer { self?.preloadTasks.removeValue(forKey: tid) }
+                let prepared = await Self.prepareItem(for: nextTrack, store: store)
+                guard !Task.isCancelled, let self, let prepared else { return }
+                if self.warmCache.count >= 3 {
+                    if let evict = self.warmCache.keys.first(where: { $0 != self.activeTrackId }) {
+                        self.warmCache.removeValue(forKey: evict)
+                    }
+                }
+                self.warmCache[tid] = prepared
+            }
+        }
+    }
+
+    private static func prepareItem(for track: TrackItem, store: PlayerStore) async -> PreparedPreview? {
+        guard let stream = await store.resolveFastPreview(for: track), !Task.isCancelled else { return nil }
+        let asset: AVURLAsset = stream.headers.isEmpty
+            ? AVURLAsset(url: stream.url)
+            : AVURLAsset(url: stream.url, options: ["AVURLAssetHTTPHeaderFieldsKey": stream.headers])
+        let item = AVPlayerItem(asset: asset)
+        item.preferredForwardBufferDuration = 5
+        let seekSec: Double = (!stream.isShortPreview && stream.durationSec >= 70)
+            ? min(32.0, Double(stream.durationSec) * 0.25)
+            : 0
+        return PreparedPreview(item: item, isShortPreview: stream.isShortPreview, seekTargetSec: seekSec)
     }
 
     func toggleMute() {
@@ -1008,11 +1105,560 @@ private final class ArtistPreviewAudioController: ObservableObject {
     func stop() {
         loadTask?.cancel()
         loadTask = nil
+        for task in preloadTasks.values { task.cancel() }
+        preloadTasks.removeAll()
+        warmCache.removeAll()
         player?.pause()
         player = nil
         activeTrackId = nil
         isPlaying = false
         isLoading = false
+    }
+}
+
+struct PlaylistTrackPreviewFeedView: View {
+    @ObservedObject var store: PlayerStore
+    let title: String
+    let items: [PlaylistDraftItem]
+
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @StateObject private var audio = ArtistPreviewAudioController()
+    @State private var currentIndex = 0
+    @State private var dragOffsetY: CGFloat = 0
+    @State private var dragOffsetX: CGFloat = 0
+    @State private var dragAxis: DragAxis? = nil
+    @State private var isSettlingPage = false
+    @State private var cardColors: [String: Color] = [:]
+    @State private var wasMainPlaying = false
+    @State private var videoPlayer: AVPlayer? = nil
+    @State private var videoEmbedProgress: PodcastPlaybackProgress? = nil
+    @State private var activeSaveTrack: TrackItem? = nil
+    @State private var activeOptionsTrack: TrackItem? = nil
+
+    private enum DragAxis {
+        case vertical, horizontal
+    }
+
+    init(store: PlayerStore, title: String, tracks: [TrackItem]) {
+        self.store = store
+        self.title = title
+        self.items = tracks.enumerated().map { PlaylistDraftItem(id: $0.offset, track: $0.element, episode: nil) }
+    }
+
+    init(store: PlayerStore, title: String, items: [PlaylistDraftItem]) {
+        self.store = store
+        self.title = title
+        self.items = items
+    }
+
+    private static let fallbackColors: [Color] = [
+        Color(hex: 0x8F5E32),
+        Color(hex: 0x7D426E),
+        Color(hex: 0x223E6D),
+        Color(hex: 0x8E1420),
+        Color(hex: 0x2E5C4D),
+        Color(hex: 0x5A3D7A)
+    ]
+
+    private func itemKey(for index: Int) -> String {
+        guard items.indices.contains(index) else { return "\(index)" }
+        let item = items[index]
+        if let t = item.track { return "t:\(t.id)" }
+        if let e = item.episode { return "e:\(e.id)" }
+        return "\(index)"
+    }
+
+    private func bgColor(for index: Int) -> Color {
+        guard items.indices.contains(index) else { return Color(hex: 0x1A1A1A) }
+        return cardColors[itemKey(for: index)] ?? Self.fallbackColors[index % Self.fallbackColors.count]
+    }
+
+    var body: some View {
+        GeometryReader { geo in
+            let pageH = max(geo.size.height, 1)
+            let pageW = max(geo.size.width, 1)
+            ZStack {
+                Color.black.ignoresSafeArea()
+
+                if dragOffsetY > 0, items.indices.contains(currentIndex - 1) {
+                    previewPage(for: items[currentIndex - 1], index: currentIndex - 1, isCurrent: false,
+                                safeTop: geo.safeAreaInsets.top, safeBottom: geo.safeAreaInsets.bottom)
+                        .frame(width: pageW, height: pageH)
+                        .offset(y: -pageH + dragOffsetY)
+                }
+
+                if items.indices.contains(currentIndex) {
+                    previewPage(for: items[currentIndex], index: currentIndex, isCurrent: true,
+                                safeTop: geo.safeAreaInsets.top, safeBottom: geo.safeAreaInsets.bottom)
+                        .frame(width: pageW, height: pageH)
+                        .offset(x: dragOffsetX, y: dragOffsetY)
+                }
+
+                if dragOffsetY < 0, items.indices.contains(currentIndex + 1) {
+                    previewPage(for: items[currentIndex + 1], index: currentIndex + 1, isCurrent: false,
+                                safeTop: geo.safeAreaInsets.top, safeBottom: geo.safeAreaInsets.bottom)
+                        .frame(width: pageW, height: pageH)
+                        .offset(y: pageH + dragOffsetY)
+                }
+            }
+            .frame(width: pageW, height: pageH)
+            .clipped()
+            .contentShape(Rectangle())
+            .gesture(
+                DragGesture(minimumDistance: 12)
+                    .onChanged { value in
+                        guard !isSettlingPage else { return }
+                        let tx = value.translation.width
+                        let ty = value.translation.height
+                        if dragAxis == nil {
+                            dragAxis = abs(tx) > abs(ty) * 1.15 ? .horizontal : .vertical
+                        }
+                        if dragAxis == .horizontal {
+                            dragOffsetX = tx * 0.85
+                            dragOffsetY = 0
+                        } else {
+                            dragOffsetX = 0
+                            let canPrev = currentIndex > 0
+                            let canNext = currentIndex + 1 < items.count
+                            if (ty > 0 && !canPrev) || (ty < 0 && !canNext) {
+                                dragOffsetY = ty * 0.24
+                            } else {
+                                dragOffsetY = ty
+                            }
+                        }
+                    }
+                    .onEnded { value in
+                        guard !isSettlingPage else { return }
+                        let axis = dragAxis ?? (abs(value.translation.width) > abs(value.translation.height) ? .horizontal : .vertical)
+                        dragAxis = nil
+                        if axis == .horizontal {
+                            let projectedX = value.predictedEndTranslation.width
+                            if abs(value.translation.width) > 90 || abs(projectedX) > 220 {
+                                isSettlingPage = true
+                                let exitX: CGFloat = value.translation.width >= 0 ? pageW : -pageW
+                                withAnimation(.easeOut(duration: 0.20)) { dragOffsetX = exitX }
+                                DispatchQueue.main.asyncAfter(deadline: .now() + 0.19) {
+                                    audio.stop()
+                                    dismiss()
+                                }
+                            } else {
+                                withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) { dragOffsetX = 0 }
+                            }
+                            return
+                        }
+                        let threshold = min(pageH * 0.18, 120)
+                        let predicted = value.predictedEndTranslation.height
+                        if (value.translation.height < -threshold || predicted < -240), currentIndex + 1 < items.count {
+                            isSettlingPage = true
+                            withAnimation(.easeOut(duration: 0.22)) { dragOffsetY = -pageH }
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.22) {
+                                var tx = Transaction(); tx.disablesAnimations = true
+                                withTransaction(tx) {
+                                    currentIndex += 1
+                                    dragOffsetY = 0
+                                }
+                                isSettlingPage = false
+                                playCurrentItem()
+                            }
+                        } else if (value.translation.height > threshold || predicted > 240), currentIndex > 0 {
+                            isSettlingPage = true
+                            withAnimation(.easeOut(duration: 0.22)) { dragOffsetY = pageH }
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.22) {
+                                var tx = Transaction(); tx.disablesAnimations = true
+                                withTransaction(tx) {
+                                    currentIndex -= 1
+                                    dragOffsetY = 0
+                                }
+                                isSettlingPage = false
+                                playCurrentItem()
+                            }
+                        } else {
+                            withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) { dragOffsetY = 0 }
+                        }
+                    }
+            )
+            .overlay(alignment: .top) {
+                HStack {
+                    Button {
+                        audio.stop()
+                        dismiss()
+                    } label: {
+                        Image(systemName: "chevron.left")
+                            .font(.system(size: 20, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .frame(width: 44, height: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    Spacer()
+                    Text(title)
+                        .font(.system(size: 16, weight: .bold))
+                        .foregroundStyle(.white)
+                        .lineLimit(1)
+                    Spacer()
+                    Button {
+                        audio.toggleMute()
+                    } label: {
+                        Image(systemName: audio.isMuted ? "speaker.slash" : "speaker.wave.2")
+                            .font(.system(size: 18, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .frame(width: 44, height: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 12)
+                .padding(.top, max(geo.safeAreaInsets.top, 12))
+            }
+        }
+        .ignoresSafeArea()
+        .preferredColorScheme(.dark)
+        .onAppear {
+            wasMainPlaying = store.isPlaying
+            if store.isPlaying { store.togglePlayPause() }
+            playCurrentItem()
+            prefetchColors(around: 0)
+        }
+        .onDisappear {
+            audio.stop()
+            videoPlayer?.pause()
+            videoPlayer = nil
+            if wasMainPlaying && !store.isPlaying {
+                store.togglePlayPause()
+            }
+        }
+        .onChange(of: currentIndex) { idx in
+            prefetchColors(around: idx)
+        }
+        .overlay(alignment: .bottom) {
+            if let msg = store.statusMessage {
+                Text(msg)
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .lineLimit(1)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .playerGlass(cornerRadius: 20)
+                    .padding(.bottom, 120)
+                    .transition(.opacity.combined(with: .move(edge: .bottom)))
+            }
+        }
+        .sheet(item: $activeOptionsTrack) { TrackActionsSheet(store: store, track: $0) }
+        .sheet(item: $activeSaveTrack) { track in
+            PlaylistEditorSheet(
+                store: store,
+                library: store.library(on: track.libraryPlatform),
+                track: track,
+                onClose: { activeSaveTrack = nil }
+            )
+        }
+    }
+
+    @ViewBuilder
+    private func previewPage(for item: PlaylistDraftItem, index: Int, isCurrent: Bool,
+                             safeTop: CGFloat, safeBottom: CGFloat) -> some View {
+        if let track = item.track {
+            musicStyleCard(
+                artworkURL: track.artworkURL,
+                fallbackURL: track.youtubeThumbnailURL,
+                avatarURL: track.artworkURL,
+                creatorTitle: track.artist,
+                tags: ["#nhạc", "#danh sách phát"],
+                itemTitle: track.title,
+                itemSubtitle: track.artist,
+                index: index,
+                isCurrent: isCurrent,
+                safeTop: safeTop,
+                safeBottom: safeBottom,
+                isSaved: store.library(on: track.libraryPlatform).contains(track) || store.isLiked(track),
+                onToggleSave: { activeSaveTrack = track },
+                onMore: { activeOptionsTrack = track },
+                onPlayFull: {
+                    audio.stop()
+                    wasMainPlaying = false
+                    let allTracks = items.compactMap(\.track)
+                    let startIdx = allTracks.firstIndex(where: { $0.libraryKey == track.libraryKey }) ?? 0
+                    store.playQueue(allTracks, startIndex: startIdx)
+                    dismiss()
+                },
+                onShare: {
+                    if let url = URL(string: track.isSpotify ? "https://open.spotify.com/track/\(track.spotifyTrackId)" : "https://music.youtube.com/watch?v=\(track.id)") {
+                        UIPasteboard.general.string = url.absoluteString
+                        store.statusMessage = "Đã sao chép liên kết bài hát"
+                    }
+                }
+            )
+        } else if let episode = item.episode, episode.hasVideo {
+            // Video podcast: directly embed Spotify Podcast Short video with live captions
+            ZStack {
+                Color.black
+                if isCurrent {
+                    PodcastShortVideo(
+                        podcasts: store.spotifyPodcasts,
+                        episode: episode,
+                        muted: Binding(get: { audio.isMuted }, set: { if $0 != audio.isMuted { audio.toggleMute() } }),
+                        activePlayer: $videoPlayer,
+                        embedProgress: $videoEmbedProgress,
+                        playingAllowed: true,
+                        onEnd: { _ in }
+                    )
+                    .id(episode.id)
+                } else {
+                    AsyncArtworkView(urlString: episode.videoArtwork ?? episode.artwork, cornerRadius: 0, fallbackIcon: "video")
+                }
+
+                LinearGradient(
+                    stops: [
+                        .init(color: .black.opacity(0.55), location: 0),
+                        .init(color: .clear, location: 0.22),
+                        .init(color: .clear, location: 0.62),
+                        .init(color: .black.opacity(0.88), location: 1.0)
+                    ],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+                .allowsHitTesting(false)
+
+                VStack(alignment: .leading, spacing: 12) {
+                    Spacer()
+                    HStack(spacing: 10) {
+                        AsyncArtworkView(urlString: episode.show?.artwork ?? episode.artwork, cornerRadius: 18, fallbackIcon: "mic")
+                            .frame(width: 36, height: 36)
+                            .clipShape(Circle())
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(episode.show?.title ?? "Podcast")
+                                .font(.system(size: 15, weight: .bold))
+                                .foregroundStyle(.white)
+                                .lineLimit(1)
+                            Text("Podcast hình ảnh")
+                                .font(.caption)
+                                .foregroundStyle(Color.white.opacity(0.75))
+                        }
+                        Spacer()
+                    }
+                    Button {
+                        audio.stop()
+                        videoPlayer?.pause()
+                        wasMainPlaying = false
+                        store.playPodcast(episode)
+                        dismiss()
+                    } label: {
+                        HStack(spacing: 12) {
+                            AsyncArtworkView(urlString: episode.artwork ?? episode.show?.artwork, cornerRadius: 6, fallbackIcon: "video")
+                                .frame(width: 44, height: 44)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(episode.title)
+                                    .font(.system(size: 15, weight: .bold))
+                                    .foregroundStyle(.white)
+                                    .lineLimit(1)
+                                Text(episode.show?.title ?? "Podcast")
+                                    .font(.system(size: 13))
+                                    .foregroundStyle(Color.white.opacity(0.75))
+                                    .lineLimit(1)
+                            }
+                            Spacer(minLength: 8)
+                            Image(systemName: "play.circle.fill")
+                                .font(.system(size: 26))
+                                .foregroundStyle(AppColors.spotifyGreen)
+                        }
+                        .padding(10)
+                        .background(Color.white.opacity(0.14), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 18)
+                .padding(.bottom, max(safeBottom, 20) + 12)
+            }
+        } else if let episode = item.episode {
+            // Audio podcast: styled identically to a music track preview card
+            musicStyleCard(
+                artworkURL: episode.artwork ?? episode.show?.artwork,
+                fallbackURL: episode.show?.artwork,
+                avatarURL: episode.show?.artwork ?? episode.artwork,
+                creatorTitle: episode.show?.title ?? "Podcast",
+                tags: ["#podcast", "#âm thanh"],
+                itemTitle: episode.title,
+                itemSubtitle: episode.show?.title ?? "Podcast",
+                index: index,
+                isCurrent: isCurrent,
+                safeTop: safeTop,
+                safeBottom: safeBottom,
+                isSaved: false,
+                onToggleSave: {
+                    audio.stop()
+                    wasMainPlaying = false
+                    store.playPodcast(episode)
+                    dismiss()
+                },
+                onMore: nil,
+                onPlayFull: {
+                    audio.stop()
+                    wasMainPlaying = false
+                    store.playPodcast(episode)
+                    dismiss()
+                },
+                onShare: {
+                    UIPasteboard.general.string = episode.url.absoluteString
+                    store.statusMessage = "Đã sao chép liên kết tập podcast"
+                }
+            )
+        }
+    }
+
+    private func musicStyleCard(
+        artworkURL: String?,
+        fallbackURL: String?,
+        avatarURL: String?,
+        creatorTitle: String,
+        tags: [String],
+        itemTitle: String,
+        itemSubtitle: String,
+        index: Int,
+        isCurrent: Bool,
+        safeTop: CGFloat,
+        safeBottom: CGFloat,
+        isSaved: Bool,
+        onToggleSave: @escaping () -> Void,
+        onMore: (() -> Void)?,
+        onPlayFull: @escaping () -> Void,
+        onShare: @escaping () -> Void
+    ) -> some View {
+        let baseBg = bgColor(for: index)
+        return ZStack {
+            LinearGradient(
+                stops: [
+                    .init(color: baseBg.opacity(0.95), location: 0.0),
+                    .init(color: baseBg.opacity(0.82), location: 0.55),
+                    .init(color: Color.black.opacity(0.88), location: 1.0)
+                ],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+
+            VStack(spacing: 0) {
+                Spacer(minLength: max(safeTop, 44) + 32)
+
+                HStack(spacing: 14) {
+                    PreviewWaveformView(active: isCurrent && audio.isPlaying && !audio.isMuted, mirrored: false)
+                    AsyncArtworkView(urlString: artworkURL, cornerRadius: 12, fallbackURLString: fallbackURL)
+                        .frame(width: 230, height: 230)
+                        .shadow(color: .black.opacity(0.45), radius: 24, y: 12)
+                    PreviewWaveformView(active: isCurrent && audio.isPlaying && !audio.isMuted, mirrored: true)
+                }
+
+                Spacer(minLength: 24)
+
+                VStack(alignment: .leading, spacing: 14) {
+                    HStack(spacing: 10) {
+                        AsyncArtworkView(urlString: avatarURL, cornerRadius: 18)
+                            .frame(width: 36, height: 36)
+                            .clipShape(Circle())
+                        Text(creatorTitle)
+                            .font(.system(size: 15, weight: .bold))
+                            .foregroundStyle(.white)
+                            .lineLimit(1)
+                        Spacer()
+                        Button(action: onShare) {
+                            Image(systemName: "square.and.arrow.up")
+                                .font(.system(size: 19, weight: .medium))
+                                .foregroundStyle(.white)
+                                .frame(width: 40, height: 40)
+                        }
+                        .buttonStyle(.plain)
+                    }
+
+                    HStack(spacing: 10) {
+                        ForEach(tags, id: \.self) { tag in
+                            Text(tag)
+                                .font(.system(size: 13.5, weight: .medium))
+                                .foregroundStyle(Color.white.opacity(0.85))
+                        }
+                        Spacer()
+                        if let onMore {
+                            Button(action: onMore) {
+                                Image(systemName: "ellipsis")
+                                    .font(.system(size: 18, weight: .semibold))
+                                    .foregroundStyle(.white)
+                                    .frame(width: 36, height: 32)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+
+                    Button(action: onPlayFull) {
+                        HStack(spacing: 12) {
+                            AsyncArtworkView(urlString: artworkURL, cornerRadius: 6, fallbackURLString: fallbackURL)
+                                .frame(width: 44, height: 44)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(itemTitle)
+                                    .font(.system(size: 15.5, weight: .bold))
+                                    .foregroundStyle(.white)
+                                    .lineLimit(1)
+                                Text(itemSubtitle)
+                                    .font(.system(size: 13))
+                                    .foregroundStyle(Color.white.opacity(0.75))
+                                    .lineLimit(1)
+                            }
+                            Spacer(minLength: 8)
+                            Button(action: onToggleSave) {
+                                Image(systemName: isSaved ? "checkmark.circle.fill" : "plus.circle")
+                                    .font(.system(size: 23))
+                                    .foregroundStyle(isSaved ? AppColors.spotifyGreen : Color.white.opacity(0.85))
+                            }
+                            .buttonStyle(.plain)
+                        }
+                        .padding(10)
+                        .background(Color.white.opacity(0.14), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 18)
+                .padding(.bottom, max(safeBottom, 20) + 12)
+            }
+        }
+    }
+
+    private func playCurrentItem() {
+        guard items.indices.contains(currentIndex) else { return }
+        let item = items[currentIndex]
+        if let track = item.track {
+            videoPlayer?.pause()
+            videoPlayer = nil
+            let upcoming = (currentIndex + 1 ..< min(items.count, currentIndex + 4)).compactMap { items[$0].track }
+            audio.playPreview(for: track, store: store, upcoming: upcoming)
+        } else if let episode = item.episode {
+            if episode.hasVideo {
+                audio.stop()
+            } else {
+                videoPlayer?.pause()
+                videoPlayer = nil
+                audio.playDirectAudioURL(episode.previewURL, id: "ep:\(episode.id)")
+            }
+        }
+    }
+
+    private func prefetchColors(around index: Int) {
+        let range = max(0, index - 1)...min(items.count - 1, index + 2)
+        for idx in range where items.indices.contains(idx) {
+            let key = itemKey(for: idx)
+            guard cardColors[key] == nil else { continue }
+            let item = items[idx]
+            let primary = item.track?.artworkURL ?? item.episode?.artwork ?? item.episode?.show?.artwork
+            let fallback = item.track?.youtubeThumbnailURL ?? item.episode?.show?.artwork
+            let urls = ArtworkURL.candidates(primary: primary, fallback: fallback)
+            guard !urls.isEmpty else { continue }
+            Task {
+                guard let image = await ArtworkLoader.shared.image(from: urls, maximumPixels: 96) else { return }
+                let extracted = await Task.detached(priority: .utility) {
+                    ArtworkPalette.extract(from: image)?.primary
+                }.value
+                if let color = extracted {
+                    await MainActor.run { cardColors[key] = color }
+                }
+            }
+        }
     }
 }
 
@@ -1026,11 +1672,19 @@ private struct ArtistTrackPreviewFeedView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @StateObject private var audio = ArtistPreviewAudioController()
     @State private var currentIndex = 0
-    @State private var transitionFromBottom = true
     @State private var dragOffsetY: CGFloat = 0
+    @State private var dragOffsetX: CGFloat = 0
+    @State private var dragAxis: PreviewDragAxis? = nil
+    @State private var isSettlingPage = false
     @State private var cardColors: [String: Color] = [:]
     @State private var wasMainPlaying = false
     @State private var togglingFollow = false
+    @State private var activeOptionsTrack: TrackItem? = nil
+    @State private var activeSaveTrack: TrackItem? = nil
+
+    private enum PreviewDragAxis {
+        case vertical, horizontal
+    }
 
     private var tracks: [TrackItem] { detail.tracks }
 
@@ -1050,59 +1704,118 @@ private struct ArtistTrackPreviewFeedView: View {
     }
 
     var body: some View {
-        ZStack {
-            bgColor(for: currentIndex)
-                .ignoresSafeArea()
-                .animation(.easeInOut(duration: 0.35), value: currentIndex)
-                .animation(.easeInOut(duration: 0.35), value: tracks.indices.contains(currentIndex) ? cardColors[tracks[currentIndex].id] : nil)
+        GeometryReader { geo in
+            let pageH = max(geo.size.height, 1)
+            let pageW = max(geo.size.width, 1)
+            ZStack {
+                Color.black.ignoresSafeArea()
 
-            if tracks.indices.contains(currentIndex) {
-                let activeTrack = tracks[currentIndex]
-                previewCard(for: activeTrack, index: currentIndex)
-                    .id(activeTrack.id)
-                    .transition(
-                        reduceMotion
-                            ? .opacity
-                            : .asymmetric(
-                                insertion: .move(edge: transitionFromBottom ? .bottom : .top).combined(with: .opacity),
-                                removal: .move(edge: transitionFromBottom ? .top : .bottom).combined(with: .opacity)
-                            )
-                    )
-                    .offset(y: dragOffsetY)
-                    .gesture(
-                        DragGesture(minimumDistance: 16)
-                            .onChanged { value in
-                                let dy = value.translation.height
-                                if (currentIndex == 0 && dy > 0) || (currentIndex == tracks.count - 1 && dy < 0) {
-                                    dragOffsetY = dy * 0.25
-                                } else {
-                                    dragOffsetY = dy
-                                }
-                            }
-                            .onEnded { value in
-                                let dy = value.translation.height
-                                let velocity = value.predictedEndTranslation.height - dy
-                                let shouldNext = (dy < -70 || velocity < -180) && currentIndex + 1 < tracks.count
-                                let shouldPrev = (dy > 70 || velocity > 180) && currentIndex > 0
-                                if shouldNext {
-                                    transitionFromBottom = true
-                                    UIImpactFeedbackGenerator(style: .soft).impactOccurred()
-                                } else if shouldPrev {
-                                    transitionFromBottom = false
-                                    UIImpactFeedbackGenerator(style: .soft).impactOccurred()
-                                }
-                                withAnimation(reduceMotion ? .easeInOut(duration: 0.2) : .spring(response: 0.36, dampingFraction: 0.86)) {
-                                    if shouldNext {
-                                        currentIndex += 1
-                                    } else if shouldPrev {
-                                        currentIndex -= 1
-                                    }
-                                    dragOffsetY = 0
-                                }
-                            }
-                    )
+                // Previous card (visible only while dragging down)
+                if dragOffsetY > 0, tracks.indices.contains(currentIndex - 1) {
+                    fullBleedCard(for: tracks[currentIndex - 1], index: currentIndex - 1, isCurrent: false, safeTop: geo.safeAreaInsets.top, safeBottom: geo.safeAreaInsets.bottom)
+                        .frame(width: pageW, height: pageH)
+                        .offset(y: -pageH + dragOffsetY)
+                }
+
+                // Current card
+                if tracks.indices.contains(currentIndex) {
+                    fullBleedCard(for: tracks[currentIndex], index: currentIndex, isCurrent: true, safeTop: geo.safeAreaInsets.top, safeBottom: geo.safeAreaInsets.bottom)
+                        .frame(width: pageW, height: pageH)
+                        .offset(x: dragOffsetX, y: dragOffsetY)
+                }
+
+                // Next card (visible only while dragging up)
+                if dragOffsetY < 0, tracks.indices.contains(currentIndex + 1) {
+                    fullBleedCard(for: tracks[currentIndex + 1], index: currentIndex + 1, isCurrent: false, safeTop: geo.safeAreaInsets.top, safeBottom: geo.safeAreaInsets.bottom)
+                        .frame(width: pageW, height: pageH)
+                        .offset(y: pageH + dragOffsetY)
+                }
             }
+            .frame(width: pageW, height: pageH)
+            .contentShape(Rectangle())
+            .clipped()
+            .simultaneousGesture(
+                DragGesture(minimumDistance: 12)
+                    .onChanged { value in
+                        guard !isSettlingPage else { return }
+                        let dx = value.translation.width
+                        let dy = value.translation.height
+                        if dragAxis == nil {
+                            if abs(dx) > abs(dy) * 1.15 && abs(dx) > 10 {
+                                dragAxis = .horizontal
+                            } else if abs(dy) > 10 {
+                                dragAxis = .vertical
+                            }
+                        }
+                        switch dragAxis {
+                        case .horizontal:
+                            dragOffsetX = dx
+                        case .vertical:
+                            if (currentIndex == 0 && dy > 0) || (currentIndex == tracks.count - 1 && dy < 0) {
+                                dragOffsetY = dy * 0.25
+                            } else {
+                                dragOffsetY = dy
+                            }
+                        case nil:
+                            break
+                        }
+                    }
+                    .onEnded { value in
+                        guard !isSettlingPage else { return }
+                        let axis = dragAxis
+                        dragAxis = nil
+                        let dx = value.translation.width
+                        let dy = value.translation.height
+                        let vx = value.predictedEndTranslation.width - dx
+                        let vy = value.predictedEndTranslation.height - dy
+
+                        if axis == .horizontal {
+                            let shouldDismiss = (dx < -80 || vx < -220) || (dx > 80 || vx > 220)
+                            if shouldDismiss {
+                                isSettlingPage = true
+                                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                withAnimation(.easeOut(duration: 0.22)) {
+                                    dragOffsetX = dx < 0 ? -pageW : pageW
+                                }
+                                DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
+                                    audio.stop()
+                                    dismiss()
+                                }
+                            } else {
+                                withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                                    dragOffsetX = 0
+                                }
+                            }
+                            return
+                        }
+
+                        let shouldNext = (dy < -75 || vy < -200) && currentIndex + 1 < tracks.count
+                        let shouldPrev = (dy > 75 || vy > 200) && currentIndex > 0
+                        if shouldNext || shouldPrev {
+                            isSettlingPage = true
+                            UIImpactFeedbackGenerator(style: .soft).impactOccurred()
+                            let targetY = shouldNext ? -pageH : pageH
+                            withAnimation(reduceMotion ? .easeOut(duration: 0.16) : .easeOut(duration: 0.24)) {
+                                dragOffsetY = targetY
+                            }
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.24) {
+                                var tx = Transaction()
+                                tx.disablesAnimations = true
+                                withTransaction(tx) {
+                                    currentIndex += shouldNext ? 1 : -1
+                                    dragOffsetY = 0
+                                    isSettlingPage = false
+                                }
+                            }
+                        } else {
+                            withAnimation(.spring(response: 0.3, dampingFraction: 0.86)) {
+                                dragOffsetY = 0
+                            }
+                        }
+                    }
+            )
         }
+        .ignoresSafeArea()
         .onAppear {
             wasMainPlaying = store.pauseMainPlaybackForPreview()
             startCurrentPreview()
@@ -1116,22 +1829,50 @@ private struct ArtistTrackPreviewFeedView: View {
                 store.togglePlayPause()
             }
         }
+        .overlay(alignment: .bottom) {
+            if let msg = store.statusMessage {
+                Text(msg)
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .lineLimit(1)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .playerGlass(cornerRadius: 20)
+                    .padding(.bottom, 120)
+                    .transition(.opacity.combined(with: .move(edge: .bottom)))
+            }
+        }
+        .sheet(item: $activeOptionsTrack) { TrackActionsSheet(store: store, track: $0) }
+        .sheet(item: $activeSaveTrack) { track in
+            PlaylistEditorSheet(
+                store: store,
+                library: store.library(on: track.libraryPlatform),
+                track: track,
+                onClose: { activeSaveTrack = nil }
+            )
+        }
     }
 
     private func startCurrentPreview() {
         guard tracks.indices.contains(currentIndex) else { return }
         let track = tracks[currentIndex]
-        audio.playPreview(for: track, store: store)
+        var upcoming: [TrackItem] = []
+        if tracks.indices.contains(currentIndex + 1) { upcoming.append(tracks[currentIndex + 1]) }
+        if tracks.indices.contains(currentIndex + 2) { upcoming.append(tracks[currentIndex + 2]) }
+        audio.playPreview(for: track, store: store, upcoming: upcoming)
         loadDominantColor(for: track)
-        if tracks.indices.contains(currentIndex + 1) {
-            loadDominantColor(for: tracks[currentIndex + 1])
+        for nextTrack in upcoming {
+            loadDominantColor(for: nextTrack)
+        }
+        if tracks.indices.contains(currentIndex - 1) {
+            loadDominantColor(for: tracks[currentIndex - 1])
         }
     }
 
     private func loadDominantColor(for track: TrackItem) {
         guard cardColors[track.id] == nil,
               let urlStr = track.artworkURL, let url = URL(string: urlStr) else { return }
-        Task {
+        Task.detached(priority: .utility) {
             guard let (data, _) = try? await URLSession.shared.data(from: url),
                   let image = UIImage(data: data),
                   let palette = ArtworkPalette.extract(from: image) else { return }
@@ -1142,15 +1883,20 @@ private struct ArtistTrackPreviewFeedView: View {
     }
 
     @ViewBuilder
-    private func previewCard(for track: TrackItem, index: Int) -> some View {
+    private func fullBleedCard(for track: TrackItem, index: Int, isCurrent: Bool, safeTop: CGFloat, safeBottom: CGFloat) -> some View {
         let artists = track.artist
             .split(separator: ",")
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
         let extraCount = max(0, artists.count - 1)
         let tags = Self.hashtags(for: track, artistName: detail.title)
+        let waveActive = isCurrent && audio.isPlaying && !audio.isMuted
 
-        VStack(spacing: 0) {
+        ZStack {
+            bgColor(for: index)
+                .animation(.easeInOut(duration: 0.3), value: cardColors[track.id])
+
+            VStack(spacing: 0) {
                 // Top bar
                 HStack {
                     Button {
@@ -1187,19 +1933,19 @@ private struct ArtistTrackPreviewFeedView: View {
                     .accessibilityLabel(audio.isMuted ? "Bật âm thanh preview" : "Tắt âm thanh preview")
                 }
                 .padding(.horizontal, 12)
-                .padding(.top, 8)
+                .padding(.top, max(safeTop, 12) + 4)
 
                 Spacer()
 
                 // Center Artwork + Dual Animated Waveforms
                 HStack(spacing: 14) {
-                    PreviewWaveformView(active: audio.isPlaying && !audio.isMuted, mirrored: true)
+                    PreviewWaveformView(active: waveActive, mirrored: true)
                     AsyncArtworkView(urlString: track.artworkURL, cornerRadius: 8, fallbackURLString: track.youtubeThumbnailURL)
                         .frame(width: 236, height: 236)
                         .shadow(color: .black.opacity(0.32), radius: 18, y: 10)
-                        .scaleEffect((audio.isPlaying && !audio.isMuted) || reduceMotion ? 1.0 : 0.94)
-                        .animation(reduceMotion ? nil : .spring(response: 0.38, dampingFraction: 0.8), value: audio.isPlaying && !audio.isMuted)
-                    PreviewWaveformView(active: audio.isPlaying && !audio.isMuted, mirrored: false)
+                        .scaleEffect(waveActive || reduceMotion ? 1.0 : 0.94)
+                        .animation(reduceMotion ? nil : .spring(response: 0.38, dampingFraction: 0.8), value: waveActive)
+                    PreviewWaveformView(active: waveActive, mirrored: false)
                 }
                 .padding(.horizontal, 6)
 
@@ -1284,7 +2030,7 @@ private struct ArtistTrackPreviewFeedView: View {
                         }
                         Spacer()
                         Button {
-                            store.detailTrack = track
+                            activeOptionsTrack = track
                         } label: {
                             Image(systemName: "ellipsis")
                                 .font(.system(size: 18, weight: .semibold))
@@ -1331,20 +2077,27 @@ private struct ArtistTrackPreviewFeedView: View {
                         }
                         .buttonStyle(.plain)
 
-                        PlaylistSaveButton(
-                            store: store,
-                            library: store.library(on: track.libraryPlatform),
-                            track: track,
-                            accent: .white
-                        )
+                        let saved = store.library(on: track.libraryPlatform).contains(track) || store.isLiked(track)
+                        Button {
+                            activeSaveTrack = track
+                        } label: {
+                            Image(systemName: saved ? "checkmark.circle.fill" : "plus.circle")
+                                .font(.system(size: 23, weight: .regular))
+                                .foregroundStyle(saved ? AppColors.spotifyGreen : .white)
+                                .frame(width: 40, height: 40)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Lưu vào danh sách phát")
                     }
                     .padding(10)
                     .background(Color.white.opacity(0.14), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
                 }
                 .padding(.horizontal, 16)
-                .padding(.bottom, 18)
+                .padding(.bottom, max(safeBottom, 16) + 12)
             }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .contentShape(Rectangle())
     }
 
     private static func hashtags(for track: TrackItem, artistName: String) -> [String] {

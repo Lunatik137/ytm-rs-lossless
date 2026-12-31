@@ -19,6 +19,9 @@ struct PersonalPlaylistView: View {
     @State private var details: TrackItem?
     @State private var refresh = 0
     @State private var error: String?
+    @State private var showingPreview = false
+    @State private var showingAddPicker = false
+    @State private var confirmingDownload = false
 
     var body: some View {
         if let playlist = library.playlists.first(where: { $0.id == playlistID }) {
@@ -98,6 +101,41 @@ struct PersonalPlaylistView: View {
             .fullScreenCover(isPresented: $editingCover) {
                 editor(playlist, coverOnly: true)
             }
+            .fullScreenCover(isPresented: $showingPreview) {
+                let previewItems = PlaylistDraftItem.items(tracks: playlist.tracks, episodes: playlist.episodes)
+                PlaylistTrackPreviewFeedView(store: store, title: playlist.title, items: previewItems)
+            }
+            .sheet(isPresented: $showingAddPicker) {
+                NavigationStack {
+                    ScrollView {
+                        PlaylistAddSection(
+                            store: store,
+                            mode: store.platform,
+                            tracks: playlist.tracks,
+                            episodes: playlist.episodes,
+                            refresh: refresh,
+                            addTrack: { track in
+                                guard let current = library.playlists.first(where: { $0.id == playlistID }), !current.contains(track) else { return }
+                                try library.toggleTrack(track, in: playlistID)
+                            },
+                            addEpisode: { episode in
+                                guard let current = library.playlists.first(where: { $0.id == playlistID }), !current.contains(episode) else { return }
+                                try library.toggleEpisode(episode, in: playlistID)
+                            }
+                        )
+                        .padding(.top, 12)
+                    }
+                    .background(playlistDetailSurface.ignoresSafeArea())
+                    .navigationTitle("Thêm vào danh sách phát")
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar {
+                        ToolbarItem(placement: .topBarTrailing) {
+                            Button("Xong") { showingAddPicker = false }
+                        }
+                    }
+                }
+                .preferredColorScheme(.dark)
+            }
             .appDialog("Xóa khỏi danh sách phát?", message: pendingRemoval?.track?.title ?? pendingRemoval?.episode?.title,
                        isPresented: Binding(get: { pendingRemoval != nil }, set: { if !$0 { pendingRemoval = nil } }),
                        confirmTitle: "Xóa", cancelTitle: "Hủy", role: .destructive) {
@@ -111,6 +149,15 @@ struct PersonalPlaylistView: View {
                 } catch { self.error = error.localizedDescription }
             }
             .libraryError($error)
+            .appDialog(
+                "Tải xuống danh sách?",
+                message: "Tải \(playlist.tracks.count) bài hát trong “\(playlist.title)” về máy để nghe ngoại tuyến?",
+                isPresented: $confirmingDownload,
+                confirmTitle: "Tải xuống",
+                cancelTitle: "Hủy"
+            ) {
+                for t in playlist.tracks { store.downloadTrack(t) }
+            }
         } else {
             Button("Quay lại", action: store.closeCollection)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -119,21 +166,85 @@ struct PersonalPlaylistView: View {
     }
 
     private func playlistControls(_ playlist: PersonalPlaylist) -> some View {
-        HStack(spacing: 10) {
-            PlaylistIconButton(icon: "square.and.arrow.up", title: "Chia sẻ playlist") { panel = .share }
-            PlaylistIconButton(icon: "ellipsis", title: "Tùy chọn playlist") { panel = .actions }
-            Spacer(minLength: 2)
-            PlaylistEditButton(expanded: $editExpanded)
-            if !playlist.tracks.isEmpty {
-                PlaylistIconButton(icon: "play.fill", title: "Phát playlist") {
-                    try? library.recordPlaylistPlayback(playlist.id)
-                    if playlist.episodes.isEmpty { store.playQueue(playlist.tracks) }
-                    else { store.playMixedPlaylist(PlaylistDraftItem.items(tracks: playlist.tracks, episodes: playlist.episodes)) }
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 14) {
+                if !playlist.tracks.isEmpty || !playlist.episodes.isEmpty {
+                    PlaylistPreviewButton(
+                        artworkURL: playlist.tracks.first?.artworkURL ?? playlist.episodes.first?.artwork,
+                        fallbackURL: playlist.tracks.first?.youtubeThumbnailURL ?? playlist.episodes.first?.show?.artwork
+                    ) {
+                        showingPreview = true
+                    }
                 }
-            } else if let first = playlist.episodes.first {
-                PlaylistIconButton(icon: "play.fill", title: "Phát playlist") {
-                    try? library.recordPlaylistPlayback(playlist.id)
-                    store.playPodcast(first, playlist: playlist.episodes)
+                Button {
+                    confirmingDownload = true
+                } label: {
+                    Image(systemName: "arrow.down.circle")
+                        .font(.system(size: 22))
+                        .foregroundStyle(Color.white.opacity(playlist.tracks.isEmpty ? 0.35 : 0.80))
+                        .frame(width: 34, height: 44)
+                }
+                .buttonStyle(.plain)
+                .disabled(playlist.tracks.isEmpty)
+                .accessibilityLabel("Tải xuống danh sách")
+
+                Button { panel = .share } label: {
+                    Image(systemName: "square.and.arrow.up")
+                        .font(.system(size: 20))
+                        .foregroundStyle(Color.white.opacity(0.80))
+                        .frame(width: 34, height: 44)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Chia sẻ playlist")
+
+                Button { panel = .actions } label: {
+                    Image(systemName: "ellipsis")
+                        .font(.system(size: 20))
+                        .foregroundStyle(Color.white.opacity(0.80))
+                        .frame(width: 34, height: 44)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Tùy chọn playlist")
+
+                Spacer(minLength: 4)
+
+                if !playlist.tracks.isEmpty {
+                    PlaylistPrimaryPlaybackControls(store: store, tracks: playlist.tracks) {
+                        try? library.recordPlaylistPlayback(playlist.id)
+                        if playlist.episodes.isEmpty {
+                            let list = store.shuffleEnabled ? playlist.tracks.shuffled() : playlist.tracks
+                            store.playQueue(list, startIndex: 0)
+                        } else {
+                            store.playMixedPlaylist(PlaylistDraftItem.items(tracks: playlist.tracks, episodes: playlist.episodes))
+                        }
+                    }
+                } else if let first = playlist.episodes.first {
+                    Button {
+                        try? library.recordPlaylistPlayback(playlist.id)
+                        store.playPodcast(first, playlist: playlist.episodes)
+                    } label: {
+                        Image(systemName: "play.fill")
+                            .font(.system(size: 21, weight: .bold))
+                            .foregroundStyle(.black)
+                            .offset(x: 1.5)
+                            .frame(width: 52, height: 52)
+                            .background(AppColors.spotifyGreen, in: Circle())
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 10) {
+                    PlaylistPillActionButton(icon: "plus", title: "Thêm") {
+                        showingAddPicker = true
+                    }
+                    PlaylistPillActionButton(icon: "line.3.horizontal", title: "Chỉnh sửa") {
+                        itemDraft = playlist
+                    }
+                    PlaylistPillActionButton(icon: "pencil", title: "Tên và thông tin chi tiết") {
+                        panel = .edit
+                    }
                 }
             }
         }

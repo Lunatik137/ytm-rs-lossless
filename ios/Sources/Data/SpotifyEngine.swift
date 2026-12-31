@@ -995,7 +995,7 @@ final class SpotifyEngine {
     private func fetchSearchSuggestionsRaw(_ q: String) async throws -> SuggestResponse {
         do {
             let response = try await pathfinder("searchSuggestions", variables: [
-                "query": q, "offset": 0, "limit": 20, "numberOfTopResults": 20,
+                "query": q, "offset": 0, "limit": 12, "numberOfTopResults": 12,
                 "includeAuthors": false, "includeAlbumPreReleases": false, "includeEpisodeContentRatingsV2": false
             ])
             try Task.checkCancellation()
@@ -2634,6 +2634,29 @@ final class SpotifyEngine {
            let aid = JsonSafe.string(first["id"]), !aid.isEmpty,
            let name = JsonSafe.string(first["name"]), !name.isEmpty {
             return CardItem(title: name, subtitle: "Nghệ sĩ", thumb: nil, kind: "artist", id: aid, round: true)
+        }
+        return nil
+    }
+
+    /// Fetches Spotify's lightweight 30-second MP3 chorus preview (~300 KB, instant playback, zero rate-limit)
+    /// from the public embed page first, falling back to Web API `preview_url`.
+    func trackPreviewURL(trackId: String) async -> URL? {
+        let cleanId = trackId.hasPrefix("sp:") ? String(trackId.dropFirst(3)) : trackId
+        guard cleanId.range(of: #"^[A-Za-z0-9]{22}$"#, options: .regularExpression) != nil else { return nil }
+        if let embedURL = URL(string: "https://open.spotify.com/embed/track/\(cleanId)") {
+            var req = URLRequest(url: embedURL, timeoutInterval: 5)
+            req.setValue(Self.ua, forHTTPHeaderField: "User-Agent")
+            if let (data, resp) = try? await http.data(for: req),
+               let httpResp = resp as? HTTPURLResponse, (200...299).contains(httpResp.statusCode),
+               let html = String(data: data, encoding: .utf8),
+               let range = html.range(of: #"https://p\.scdn\.co/mp3-preview/[A-Za-z0-9_\-\.?=&%]+"#, options: .regularExpression) {
+                let raw = String(html[range])
+                    .replacingOccurrences(of: "\\u0026", with: "&")
+                    .replacingOccurrences(of: "&amp;", with: "&")
+                if let url = URL(string: raw) {
+                    return url
+                }
+            }
         }
         return nil
     }

@@ -3572,13 +3572,18 @@ impl Backend {
 
         let mut best_fallback: Option<(f64, Track)> = None;
         let mut best_full_version: Option<(f64, Track)> = None;
+        let mut best_edition_rescue: Option<(f64, Track)> = None;
         for query in &queries {
             let (songs_res, videos_res) = tokio::join!(
                 ytm::search_songs(&self.api, query, false),
                 ytm::search_videos(&self.api, query, false),
             );
+            let mut song_ids = std::collections::HashSet::new();
             let mut pool = Vec::new();
             if let Ok(s) = songs_res {
+                for item in &s {
+                    song_ids.insert(item.id.clone());
+                }
                 pool.extend(s);
             }
             if let Ok(v) = videos_res {
@@ -3627,7 +3632,17 @@ impl Backend {
                     u64::from(cand.duration.unwrap_or(0)),
                 );
                 if s3 > 0.0 && best_full_version.as_ref().is_none_or(|(best, _)| s3 > *best) {
-                    best_full_version = Some((s3, cand));
+                    best_full_version = Some((s3, cand.clone()));
+                }
+                let s4 = crate::ext::native_lossless::score_youtube_edition_rescue(
+                    &target,
+                    &cand.title,
+                    &cand.artist_line(),
+                    u64::from(cand.duration.unwrap_or(0)),
+                    song_ids.contains(&cand.id),
+                );
+                if s4 > 0.0 && best_edition_rescue.as_ref().is_none_or(|(best, _)| s4 > *best) {
+                    best_edition_rescue = Some((s4, cand));
                 }
             }
             if best_fallback.as_ref().is_some_and(|(s, _)| *s >= 0.65) {
@@ -3640,6 +3655,10 @@ impl Backend {
         }
         if let Some((score, matched)) = best_full_version {
             log::info!("spotify fallback (yt full-version {score:.2}): \"{}\" -> yt:{}", track.title, matched.id);
+            return Ok(matched.id);
+        }
+        if let Some((score, matched)) = best_edition_rescue {
+            log::info!("spotify fallback (yt edition-rescue {score:.2}): \"{}\" -> yt:{}", track.title, matched.id);
             return Ok(matched.id);
         }
         anyhow::bail!("no matching YouTube Music recording for {} {}", track.artist_line(), track.title)

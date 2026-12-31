@@ -25,7 +25,367 @@ extension PersonalPlaylist {
     }
 }
 
-let playlistDetailSurface = Color(hex: 0x101115)
+let playlistDetailSurface = Color(hex: 0x121212)
+
+/// Iconic purple-to-lavender gradient square with a centered white heart (Liked Songs).
+struct LikedSongsHeartIcon: View {
+    var size: CGFloat = 56
+    var cornerRadius: CGFloat = 8
+    var heartSize: CGFloat = 22
+    var filled: Bool = true
+
+    var body: some View {
+        ZStack {
+            LinearGradient(
+                colors: [Color(hex: 0x450AF5), Color(hex: 0x8E8EE5), Color(hex: 0xC4EFD9)],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            )
+            Image(systemName: filled ? "heart.fill" : "heart")
+                .font(.system(size: heartSize, weight: .bold))
+                .foregroundStyle(.white)
+        }
+        .frame(width: size, height: size)
+        .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+    }
+}
+
+/// Spotify-style vertical mini preview card with stacked-deck strip and an entrance
+/// animation where two white border arcs split/glide around the edges then converge
+/// into a complete rounded border.
+struct PlaylistPreviewButton: View {
+    let artworkURL: String?
+    let fallbackURL: String?
+    let action: () -> Void
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var splitPhase: CGFloat = 0
+    @State private var borderSpan: CGFloat = 0.08
+    @State private var borderOpacity: Double = 0.95
+
+    var body: some View {
+        Button(action: action) {
+            ZStack(alignment: .trailing) {
+                // Stacked card peek strip on the right edge
+                RoundedRectangle(cornerRadius: 2.5, style: .continuous)
+                    .fill(Color.white.opacity(0.62))
+                    .frame(width: 4, height: 32)
+                    .offset(x: 4.5)
+
+                AsyncArtworkView(urlString: artworkURL, cornerRadius: 6, fallbackURLString: fallbackURL, fallbackIcon: "music.note")
+                    .frame(width: 32, height: 42)
+                    .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    .overlay {
+                        ZStack {
+                            let startA = 0.22 + splitPhase * 0.28
+                            let endA = min(1.0, startA + borderSpan)
+                            let overflowA = max(0, (startA + borderSpan) - 1.0)
+
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .trim(from: startA, to: endA)
+                                .stroke(Color.white.opacity(borderOpacity), style: StrokeStyle(lineWidth: 1.8, lineCap: .round))
+                            if overflowA > 0 {
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    .trim(from: 0, to: overflowA)
+                                    .stroke(Color.white.opacity(borderOpacity), style: StrokeStyle(lineWidth: 1.8, lineCap: .round))
+                            }
+
+                            let rawStartB = 0.72 + splitPhase * 0.28
+                            let startB = rawStartB >= 1.0 ? rawStartB - 1.0 : rawStartB
+                            let endB = min(1.0, startB + borderSpan)
+                            let overflowB = max(0, (startB + borderSpan) - 1.0)
+
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .trim(from: startB, to: endB)
+                                .stroke(Color.white.opacity(borderOpacity), style: StrokeStyle(lineWidth: 1.8, lineCap: .round))
+                            if overflowB > 0 {
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    .trim(from: 0, to: overflowB)
+                                    .stroke(Color.white.opacity(borderOpacity), style: StrokeStyle(lineWidth: 1.8, lineCap: .round))
+                            }
+                        }
+                    }
+            }
+            .padding(.trailing, 5)
+            .frame(height: 44)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Xem preview danh sách phát")
+        .onAppear {
+            if reduceMotion {
+                splitPhase = 1.0
+                borderSpan = 0.50
+                borderOpacity = 0.45
+                return
+            }
+            splitPhase = 0
+            borderSpan = 0.09
+            borderOpacity = 0.95
+            withAnimation(.easeInOut(duration: 0.85).delay(0.12)) {
+                splitPhase = 1.0
+                borderSpan = 0.50
+            }
+            withAnimation(.easeOut(duration: 0.35).delay(1.05)) {
+                borderOpacity = 0.45
+            }
+        }
+    }
+}
+
+/// Spotify-style dark capsule pill button (+ Thêm, Chỉnh sửa, Tên và thông tin chi tiết).
+struct PlaylistPillActionButton: View {
+    let icon: String
+    let title: String
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 6) {
+                Image(systemName: icon)
+                    .font(.system(size: 13, weight: .semibold))
+                Text(title)
+                    .font(.system(size: 13, weight: .semibold))
+                    .lineLimit(1)
+            }
+            .foregroundStyle(.white)
+            .padding(.horizontal, 14)
+            .frame(height: 36)
+            .background(Color.white.opacity(0.11), in: Capsule())
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+/// Big circular Spotify-green Play/Pause button + Shuffle toggle.
+struct PlaylistPrimaryPlaybackControls: View {
+    @ObservedObject var store: PlayerStore
+    let tracks: [TrackItem]
+    let onPlay: () -> Void
+
+    private var isPlayingThisCollection: Bool {
+        guard store.isPlaying, let current = store.currentTrack else { return false }
+        return tracks.contains(where: { $0.libraryKey == current.libraryKey })
+    }
+
+    var body: some View {
+        HStack(spacing: 14) {
+            Button {
+                store.toggleShuffle()
+            } label: {
+                VStack(spacing: 3) {
+                    Image(systemName: "shuffle")
+                        .font(.system(size: 19, weight: .semibold))
+                        .foregroundStyle(store.shuffleEnabled ? AppColors.spotifyGreen : Color.white.opacity(0.75))
+                    Circle()
+                        .fill(store.shuffleEnabled ? AppColors.spotifyGreen : Color.clear)
+                        .frame(width: 4, height: 4)
+                }
+                .frame(width: 38, height: 44)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Phát ngẫu nhiên")
+
+            Button {
+                let currentInCollection = store.currentTrack.map { cur in
+                    tracks.contains(where: { $0.libraryKey == cur.libraryKey })
+                } ?? false
+                if isPlayingThisCollection || currentInCollection {
+                    store.togglePlayPause()
+                } else {
+                    onPlay()
+                }
+            } label: {
+                Image(systemName: isPlayingThisCollection ? "pause.fill" : "play.fill")
+                    .font(.system(size: 21, weight: .bold))
+                    .foregroundStyle(.black)
+                    .offset(x: isPlayingThisCollection ? 0 : 1.5)
+                    .frame(width: 52, height: 52)
+                    .background(AppColors.spotifyGreen, in: Circle())
+                    .shadow(color: AppColors.spotifyGreen.opacity(0.28), radius: 10, y: 4)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(isPlayingThisCollection ? "Tạm dừng" : "Phát danh sách")
+        }
+    }
+}
+
+/// Dedicated Spotify-style Liked Songs screen ("Bài hát đã thích").
+struct LikedSongsView: View {
+    @ObservedObject var store: PlayerStore
+    @State private var showingPreview = false
+    @State private var showingAddPicker = false
+    @State private var confirmingDownload = false
+    @State private var details: TrackItem?
+    @State private var refresh = 0
+
+    private var tracks: [TrackItem] {
+        store.platform == .SPOTIFY ? store.spotifyLibrary.likedTracks : store.ytmLibrary.liked
+    }
+
+    var body: some View {
+        ZStack(alignment: .top) {
+            LinearGradient(
+                stops: [
+                    .init(color: Color(hex: 0x2B44B5), location: 0.0),
+                    .init(color: Color(hex: 0x1A2968), location: 0.24),
+                    .init(color: playlistDetailSurface, location: 0.48),
+                    .init(color: playlistDetailSurface, location: 1.0)
+                ],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+            .ignoresSafeArea()
+
+            VStack(spacing: 0) {
+                HStack {
+                    Button(action: store.closeCollection) {
+                        Image(systemName: "chevron.left")
+                            .font(.system(size: 20, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .frame(width: 36, height: 36)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Quay lại")
+                    Spacer()
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 8)
+
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 16) {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("Bài hát đã thích")
+                                .font(.system(size: 28, weight: .bold))
+                                .foregroundStyle(.white)
+                                .accessibilityAddTraits(.isHeader)
+                            Text("\(tracks.count) bài hát")
+                                .font(.subheadline)
+                                .foregroundStyle(AppColors.textSecondary)
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.top, 8)
+
+                        HStack(spacing: 16) {
+                            if !tracks.isEmpty {
+                                PlaylistPreviewButton(
+                                    artworkURL: tracks.first?.artworkURL,
+                                    fallbackURL: tracks.first?.youtubeThumbnailURL
+                                ) {
+                                    showingPreview = true
+                                }
+                            }
+                            Button {
+                                confirmingDownload = true
+                            } label: {
+                                Image(systemName: "arrow.down.circle")
+                                    .font(.system(size: 22))
+                                    .foregroundStyle(tracks.isEmpty ? AppColors.textSecondary.opacity(0.45) : AppColors.textSecondary)
+                                    .frame(width: 36, height: 44)
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(tracks.isEmpty)
+                            .accessibilityLabel("Tải xuống danh sách")
+
+                            Spacer()
+
+                            PlaylistPrimaryPlaybackControls(store: store, tracks: tracks) {
+                                guard !tracks.isEmpty else { return }
+                                let list = store.shuffleEnabled ? tracks.shuffled() : tracks
+                                store.playQueue(list, startIndex: 0)
+                            }
+                            .disabled(tracks.isEmpty)
+                            .opacity(tracks.isEmpty ? 0.45 : 1)
+                        }
+                        .padding(.horizontal, 16)
+
+                        Button {
+                            showingAddPicker = true
+                        } label: {
+                            HStack(spacing: 14) {
+                                Image(systemName: "plus")
+                                    .font(.system(size: 20, weight: .regular))
+                                    .foregroundStyle(Color.white.opacity(0.75))
+                                    .frame(width: 48, height: 48)
+                                    .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+                                Text("Thêm bài hát")
+                                    .font(.system(size: 16, weight: .semibold))
+                                    .foregroundStyle(.white)
+                                Spacer()
+                            }
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 4)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+
+                        if tracks.isEmpty {
+                            Text("Các bài hát bạn nhấn thích sẽ xuất hiện tại đây.")
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                                .frame(maxWidth: .infinity, alignment: .center)
+                                .padding(.vertical, 32)
+                        } else {
+                            LazyVStack(spacing: 4) {
+                                LibraryTrackRows(store: store, tracks: tracks, onInfo: { details = $0 },
+                                                 onRemoveFromPlaylist: { track in
+                                    store.toggleLike(track)
+                                })
+                            }
+                        }
+                    }
+                    .padding(.bottom, 28)
+                }
+                .refreshable {
+                    await store.loadLibrary(force: true)?.value
+                    refresh += 1
+                }
+            }
+        }
+        .fullScreenCover(isPresented: $showingPreview) {
+            PlaylistTrackPreviewFeedView(store: store, title: "Bài hát đã thích", tracks: tracks)
+        }
+        .sheet(isPresented: $showingAddPicker) {
+            NavigationStack {
+                ScrollView {
+                    PlaylistAddSection(
+                        store: store,
+                        mode: store.platform,
+                        tracks: tracks,
+                        episodes: [],
+                        refresh: refresh,
+                        addTrack: { track in
+                            if !store.isLiked(track) { store.toggleLike(track) }
+                        },
+                        addEpisode: { _ in }
+                    )
+                    .padding(.top, 12)
+                }
+                .background(playlistDetailSurface.ignoresSafeArea())
+                .navigationTitle("Thêm vào Bài hát đã thích")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button("Xong") { showingAddPicker = false }
+                    }
+                }
+            }
+            .preferredColorScheme(.dark)
+        }
+        .sheet(item: $details) { TrackActionsSheet(store: store, track: $0) }
+        .appDialog(
+            "Tải xuống danh sách?",
+            message: "Tải \(tracks.count) bài hát trong “Bài hát đã thích” về máy để nghe ngoại tuyến?",
+            isPresented: $confirmingDownload,
+            confirmTitle: "Tải xuống",
+            cancelTitle: "Hủy"
+        ) {
+            for t in tracks { store.downloadTrack(t) }
+        }
+    }
+}
 
 struct PlaylistDetailPage<Artwork: View, Controls: View, Content: View>: View {
     let title: String
@@ -58,63 +418,61 @@ struct PlaylistDetailPage<Artwork: View, Controls: View, Content: View>: View {
 
     var body: some View {
         let request = PaletteRequest(source: source, generation: refreshGeneration)
-        return VStack(spacing: 0) {
-            HStack {
-                PlaylistIconButton(icon: "chevron.left", title: "Quay lại", action: onBack)
-                Spacer()
-            }
-            .padding(.horizontal, 18)
-            .padding(.vertical, 6)
-
-            ScrollView {
-                VStack(alignment: .leading, spacing: 18) {
-                    playlistHeader
-                    controls()
-                        .padding(.horizontal, 18)
-                    content()
-                        .environment(\.playlistSwipeRow, $revealedRow)
-                }
-                .animation(reduceMotion ? nil : .easeOut(duration: 0.2), value: tracks.count + episodesCount)
-                .padding(.top, 8)
-                .padding(.bottom, 20)
-                .frame(maxWidth: 760)
-                .frame(maxWidth: .infinity)
-            }
-            .refreshable { await onRefresh() }
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background {
+        return ZStack(alignment: .top) {
             GeometryReader { bounds in
                 ZStack(alignment: .top) {
                     playlistDetailSurface
                     LinearGradient(
-                        colors: [
-                            artworkPalette?.primary ?? Color(hex: 0x42454D),
-                            artworkPalette?.secondary ?? Color(hex: 0x292C33)
+                        stops: [
+                            .init(color: (artworkPalette?.primary ?? Color(hex: 0x5A3A20)).opacity(0.92), location: 0.0),
+                            .init(color: (artworkPalette?.secondary ?? Color(hex: 0x2B1D12)).opacity(0.75), location: 0.34),
+                            .init(color: playlistDetailSurface, location: 0.68),
+                            .init(color: playlistDetailSurface, location: 1.0)
                         ],
-                        startPoint: .leading,
-                        endPoint: .trailing
+                        startPoint: .top,
+                        endPoint: .bottom
                     )
-                    .opacity(0.65)
-                    .mask {
-                        LinearGradient(
-                            stops: [
-                                .init(color: .clear, location: 0),
-                                .init(color: .black, location: 0.16),
-                                .init(color: .black.opacity(0.65), location: 0.48),
-                                .init(color: .black.opacity(0.16), location: 0.82),
-                                .init(color: .clear, location: 1)
-                            ],
-                            startPoint: .top,
-                            endPoint: .bottom
-                        )
-                    }
-                    .frame(height: min(440, bounds.size.height * 0.9))
+                    .frame(height: max(560, bounds.size.height * 0.72))
                 }
             }
+            .ignoresSafeArea()
             .accessibilityHidden(true)
             .allowsHitTesting(false)
+
+            VStack(spacing: 0) {
+                HStack {
+                    Button(action: onBack) {
+                        Image(systemName: "chevron.left")
+                            .font(.system(size: 20, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .frame(width: 36, height: 36)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Quay lại")
+                    Spacer()
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 6)
+
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 16) {
+                        playlistHeader
+                        controls()
+                            .padding(.horizontal, 16)
+                        content()
+                            .environment(\.playlistSwipeRow, $revealedRow)
+                    }
+                    .animation(reduceMotion ? nil : .easeOut(duration: 0.2), value: tracks.count + episodesCount)
+                    .padding(.top, 2)
+                    .padding(.bottom, 24)
+                    .frame(maxWidth: 760)
+                    .frame(maxWidth: .infinity)
+                }
+                .refreshable { await onRefresh() }
+            }
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .task(id: request) {
             let palette = await request.source.palette()
             guard !Task.isCancelled else { return }
@@ -124,64 +482,119 @@ struct PlaylistDetailPage<Artwork: View, Controls: View, Content: View>: View {
         }
     }
 
-    @ViewBuilder private var cover: some View {
-        let size: CGFloat = dynamicTypeSize.isAccessibilitySize ? 128 : 112
+    private var isEmptyPlaylist: Bool {
+        tracks.isEmpty && episodesCount == 0
+    }
+
+    @ViewBuilder
+    private func coverView(size: CGFloat, cornerRadius: CGFloat) -> some View {
         if let onCover {
-            Button {
-                if armed { armed = false; onCover() }
-                else { withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.18)) { armed = true } }
-            } label: {
+            Button(action: onCover) {
                 artwork(size)
-                    .blur(radius: armed ? 4 : 0)
-                    .overlay {
-                        if armed {
-                            Color.black.opacity(0.38)
-                            Image(systemName: "pencil").font(.title).foregroundStyle(.white)
-                        }
-                    }
-                    .clipShape(RoundedRectangle(cornerRadius: 16))
+                    .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
             }
             .buttonStyle(.plain)
-            .accessibilityLabel(armed ? "Mở trình chỉnh sửa ảnh bìa" : "Hiện nút sửa ảnh bìa")
-            .task(id: armed) {
-                guard armed else { return }
-                do { try await Task.sleep(nanoseconds: 5_000_000_000) } catch { return }
-                armed = false
-            }
+            .accessibilityLabel("Chỉnh sửa ảnh bìa")
         } else {
             artwork(size)
+                .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
         }
     }
 
     private var playlistHeader: some View {
-        let layout = dynamicTypeSize.isAccessibilitySize
-            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 14))
-            : AnyLayout(HStackLayout(alignment: .center, spacing: 16))
+        let creatorInitial = subtitle.trimmingCharacters(in: .whitespacesAndNewlines).first.map { String($0).uppercased() } ?? "S"
         return VStack(alignment: .leading, spacing: 12) {
-            layout {
-                cover
-                    .shadow(color: .black.opacity(0.24), radius: 12, x: 0, y: 6)
-                VStack(alignment: .leading, spacing: 6) {
-                    Text(title)
-                        .font(.system(.title2, design: .rounded, weight: .bold))
-                        .accessibilityAddTraits(.isHeader)
-                        .onTapGesture { onEdit?() }
-                    if !subtitle.isEmpty {
-                        Text(subtitle).font(.subheadline.weight(.medium))
+            if isEmptyPlaylist {
+                // Horizontal compact header when the playlist is empty
+                HStack(alignment: .center, spacing: 16) {
+                    coverView(size: dynamicTypeSize.isAccessibilitySize ? 124 : 112, cornerRadius: 14)
+                        .shadow(color: .black.opacity(0.28), radius: 12, x: 0, y: 6)
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(alignment: .center, spacing: 10) {
+                            Text(title)
+                                .font(.system(size: 22, weight: .bold))
+                                .foregroundStyle(.white)
+                                .accessibilityAddTraits(.isHeader)
+                                .onTapGesture { onEdit?() }
+                            Spacer(minLength: 4)
+                            if let onEdit {
+                                Button("Thay đổi", action: onEdit)
+                                    .font(.system(size: 13, weight: .semibold))
+                                    .foregroundStyle(.white)
+                                    .padding(.horizontal, 12)
+                                    .frame(height: 30)
+                                    .background(Color.white.opacity(0.12), in: Capsule())
+                                    .buttonStyle(.plain)
+                            }
+                        }
+                        if !subtitle.isEmpty {
+                            HStack(spacing: 7) {
+                                Text(creatorInitial)
+                                    .font(.system(size: 11, weight: .bold))
+                                    .foregroundStyle(.black)
+                                    .frame(width: 20, height: 20)
+                                    .background(AppColors.spotifyGreen, in: Circle())
+                                Text(subtitle)
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(.white)
+                            }
+                        }
+                        HStack(spacing: 5) {
+                            Image(systemName: "globe")
+                                .font(.system(size: 12))
+                            Text(trackSummary)
+                                .font(.footnote)
+                        }
+                        .foregroundStyle(AppColors.textSecondary)
                     }
-                    Text(trackSummary).font(.footnote).foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
+            } else {
+                // Spotify-style centered large hero cover when the playlist has items
+                HStack {
+                    Spacer()
+                    coverView(size: dynamicTypeSize.isAccessibilitySize ? 200 : 224, cornerRadius: 6)
+                        .shadow(color: .black.opacity(0.42), radius: 22, x: 0, y: 12)
+                    Spacer()
+                }
+                .padding(.bottom, 4)
+
+                Text(title)
+                    .font(.system(size: 26, weight: .bold))
+                    .foregroundStyle(.white)
+                    .accessibilityAddTraits(.isHeader)
+                    .onTapGesture { onEdit?() }
+
+                if !subtitle.isEmpty {
+                    HStack(spacing: 8) {
+                        Text(creatorInitial)
+                            .font(.system(size: 12, weight: .bold))
+                            .foregroundStyle(.black)
+                            .frame(width: 22, height: 22)
+                            .background(AppColors.spotifyGreen, in: Circle())
+                        Text(subtitle)
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(.white)
+                    }
+                }
+
+                HStack(spacing: 6) {
+                    Image(systemName: "globe")
+                        .font(.system(size: 13))
+                    Text(trackSummary)
+                        .font(.system(size: 13))
+                }
+                .foregroundStyle(AppColors.textSecondary)
             }
 
             if !description.isEmpty {
                 Text(description)
                     .font(.subheadline)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(AppColors.textSecondary)
                     .onTapGesture { onEdit?() }
             }
         }
-        .padding(.horizontal, 18)
+        .padding(.horizontal, 16)
     }
 
     private var trackSummary: String {
@@ -510,13 +923,14 @@ private struct PlaylistDeleteRow: ViewModifier {
 }
 
 struct PlaylistEpisodeRow: View {
-    let store: PlayerStore
+    @ObservedObject var store: PlayerStore
     let episode: SpotifyPodcastEpisode
     var playlist: [SpotifyPodcastEpisode]?
     var mixedSelection: (rows: [PlaylistDraftItem], id: Int)?
     var onPlay: (() -> Void)?
 
     var body: some View {
+        let downloaded = store.isPodcastDownloaded(episode.id)
         HStack(spacing: 12) {
             Button {
                 onPlay?()
@@ -537,6 +951,15 @@ struct PlaylistEpisodeRow: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            CircularDownloadButton(
+                isDownloaded: downloaded,
+                progress: store.podcastDownloadProgress[episode.id],
+                accent: store.accentColor,
+                size: 28
+            ) {
+                store.downloadPodcast(episode)
+            }
+            .accessibilityLabel(downloaded ? "Đã tải xuống" : "Tải tập podcast")
             SpotifyEpisodeOptions(store: store, episode: episode,
                                   onShow: episode.show.map { show in { store.openPodcastShow(show) } },
                                   onDetails: { store.openPodcastEpisode(episode, playlist: playlist, mixedSelection: mixedSelection) })

@@ -1279,11 +1279,21 @@ enum LyricsParser {
             let charCount = max(1, line.text.count)
             let estimatedVocalMs = min(max(Int64(wordCount) * 380 + Int64(charCount) * 45, 1_400), 6_200)
             let hasExplicitEnd = line.endMs > line.startMs
+            let lastWordEnd: Int64? = line.words.map { $0.startMs + $0.durMs }.max()
             let effectiveEnd: Int64
             let wordSweepEnd: Int64
             if hasExplicitEnd {
-                effectiveEnd = line.endMs
-                wordSweepEnd = line.endMs
+                if let lwe = lastWordEnd, lwe > line.startMs, line.endMs - lwe >= 4_500 {
+                    // Explicit endMs was stretched across a long instrumental outro/interlude past the last word.
+                    effectiveEnd = lwe + 400
+                    wordSweepEnd = lwe
+                } else if line.words.isEmpty && (line.endMs - line.startMs) > estimatedVocalMs + 5_000 {
+                    effectiveEnd = line.startMs + estimatedVocalMs
+                    wordSweepEnd = effectiveEnd
+                } else {
+                    effectiveEnd = line.endMs
+                    wordSweepEnd = line.endMs
+                }
             } else if let ns = nextStart, ns > line.startMs {
                 let gap = ns - line.startMs
                 if gap > estimatedVocalMs + 5_000 {
@@ -1312,7 +1322,7 @@ enum LyricsParser {
         }
 
         var out: [LyricLine] = []
-        if let firstStart = withTiming.first?.startMs, firstStart >= 3500 {
+        if let firstStart = withTiming.first?.startMs, firstStart >= 3000 {
             out.append(LyricLine(startMs: 0, endMs: firstStart, instrumental: true))
         }
         for i in withTiming.indices {
@@ -1320,9 +1330,18 @@ enum LyricsParser {
             out.append(cur)
             if i + 1 < withTiming.count {
                 let next = withTiming[i + 1]
-                if next.startMs - cur.endMs > 5000 {
+                if next.startMs - cur.endMs >= 4000 {
                     out.append(LyricLine(startMs: cur.endMs, endMs: next.startMs, instrumental: true))
                 }
+            }
+        }
+        // Append trailing outro `• • •` when instrumental music continues after the last vocal line
+        // so the karaoke highlight moves cleanly off the final lyric line instead of getting stuck on it.
+        if let last = withTiming.last, !last.instrumental {
+            if songDurMs > 0 && songDurMs - last.endMs >= 3_500 {
+                out.append(LyricLine(startMs: last.endMs, endMs: songDurMs, instrumental: true))
+            } else if songDurMs <= 0 {
+                out.append(LyricLine(startMs: last.endMs, endMs: last.endMs + 4_000, instrumental: true))
             }
         }
         return out

@@ -16,10 +16,19 @@ final class AudioPlayerEngine {
     private weak var podcastRemote: PodcastRemoteSession?
     private var podcastID: String?
     private var lifecycle = Set<AnyCancellable>()
+    private var lastBackgroundTickUptime: TimeInterval = 0
     private var inBackground = UIApplication.shared.applicationState != .active
+    private var audioSessionActive = false
     private var nowPlayingInfo: [String: Any]? {
         didSet {
-            if inBackground { MPNowPlayingInfoCenter.default().nowPlayingInfo = nowPlayingInfo }
+            let center = MPNowPlayingInfoCenter.default()
+            center.nowPlayingInfo = nowPlayingInfo
+            if let info = nowPlayingInfo {
+                let rate = (info[MPNowPlayingInfoPropertyPlaybackRate] as? NSNumber)?.doubleValue ?? 0
+                center.playbackState = rate > 0 ? .playing : .paused
+            } else {
+                center.playbackState = .stopped
+            }
         }
     }
 
@@ -34,8 +43,6 @@ final class AudioPlayerEngine {
                 if self.inBackground, let timing = self.lastNowPlayingTiming {
                     self.nowPlayingInfo?[MPNowPlayingInfoPropertyElapsedPlaybackTime] =
                         timing.projectedPosition(at: ProcessInfo.processInfo.systemUptime)
-                } else {
-                    MPNowPlayingInfoCenter.default().nowPlayingInfo = self.inBackground ? self.nowPlayingInfo : nil
                 }
             }.store(in: &lifecycle)
         }
@@ -227,7 +234,8 @@ final class AudioPlayerEngine {
             "AVURLAssetHTTPHeaderFieldsKey": ["User-Agent": YtmEngine.visionOsUA].merging(headers) { _, value in value }
         ])
         let item = AVPlayerItem(asset: asset)
-        item.preferredForwardBufferDuration = 12.0
+        // Smaller initial forward buffer (~2.5s) lets AVPlayer emit first audio much faster on large FLAC streams.
+        item.preferredForwardBufferDuration = 2.5
         item.audioTimePitchAlgorithm = .spectral
 
         attachActiveItemObservers(item: item, track: track)
@@ -713,10 +721,13 @@ final class AudioPlayerEngine {
 
     // MARK: - Session, Interruptions & Remote Control
 
-    private func configureAudioSession() {
+    private func configureAudioSession(force: Bool = false) {
+        guard force || !audioSessionActive else { return }
         let session = AVAudioSession.sharedInstance()
-        try? session.setCategory(.playback, mode: .default, options: [])
+        try? session.setCategory(.playback, mode: .default, policy: .longFormAudio, options: [])
         try? session.setActive(true)
+        UIApplication.shared.beginReceivingRemoteControlEvents()
+        audioSessionActive = true
     }
 
     private func observeAudioInterruptions() {
@@ -730,6 +741,7 @@ final class AudioPlayerEngine {
             Task { @MainActor in
                 guard let self else { return }
                 if typeVal == AVAudioSession.InterruptionType.began.rawValue {
+                    self.audioSessionActive = false
                     let wasPlaying = self.playbackRequested || self.resumeAfterInterruption
                     self.pause()
                     self.resumeAfterInterruption = wasPlaying
@@ -830,6 +842,11 @@ final class AudioPlayerEngine {
         timeObserver = owner.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self, self.observedOwner === owner else { return }
+                if self.inBackground && self.mixingToken == nil {
+                    let now = ProcessInfo.processInfo.systemUptime
+                    guard now - self.lastBackgroundTickUptime >= 1.0 else { return }
+                    self.lastBackgroundTickUptime = now
+                }
                 let posSec = CMTimeGetSeconds(owner.currentTime())
                 let posMs = (posSec.isFinite && posSec >= 0) ? Int64(posSec * 1000.0) : 0
                 let durMs = self.effectiveDurationMs(for: owner.currentItem)
@@ -893,13 +910,14 @@ final class AudioPlayerEngine {
         nowPlayingInfo = info
 
         if let thumbStr = YtmEngine.upscaleThumb(track.thumb, px: 720),
-           thumbStr != lastLoadedArtworkUrl, let url = URL(string: thumbStr) {
-            artworkTask = Task {
-                guard let (data, _) = try? await URLSession.shared.data(from: url),
-                      let img = UIImage(data: data) else { return }
+           thumbStr != lastLoadedArtworkUrl {
+            let urls = ArtworkURL.candidates(primary: thumbStr, fallback: track.youtubeThumbnailURL)
+            artworkTask = Task { [weak self] in
+                guard let img = await ArtworkLoader.shared.image(from: urls, maximumPixels: 720),
+                      !Task.isCancelled else { return }
                 let artwork = MPMediaItemArtwork(boundsSize: img.size) { _ in img }
                 await MainActor.run {
-                    guard !Task.isCancelled, self.activePlayer.currentItem != nil else { return }
+                    guard let self, !Task.isCancelled, self.activePlayer.currentItem != nil else { return }
                     self.lastLoadedArtworkUrl = thumbStr
                     self.lastLoadedArtwork = artwork
                     var latest = self.nowPlayingInfo ?? [:]
@@ -957,6 +975,6 @@ struct NowPlayingTiming {
 
     func needsSync(after previous: NowPlayingTiming) -> Bool {
         if rate != previous.rate || duration != previous.duration { return true }
-        return abs(position - previous.projectedPosition(at: uptime)) > 0.75
+        return abs(position - previous.projectedPosition(at: uptime)) > 1.2
     }
 }

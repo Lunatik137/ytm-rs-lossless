@@ -384,7 +384,13 @@ struct SpotifyPodcastScreen: View {
     }
 
     private var addPodcastRow: some View {
-        LibraryAddRow(title: "Thêm podcast") { pickingShows = true }
+        LibraryAddRow(title: "Thêm podcast") {
+            if store.isLibrarySignedIn(on: .SPOTIFY) {
+                pickingShows = true
+            } else {
+                store.openLogin(.SPOTIFY)
+            }
+        }
     }
 
     private func refresh(force: Bool = true) async {

@@ -898,57 +898,101 @@ impl SpotifyService {
         }
         let mut out = SpotifySearchResults { query: q.to_owned(), ..Default::default() };
         let mut hits = Vec::new();
-        let (client, hashes) = self.connect(false).await?;
+        let mut last_err: Option<anyhow::Error> = None;
 
-        // Primary: Pathfinder v2 `searchDesktop` (returns tracks, albums, artists, playlists without 429).
-        if let Some(h) = hashes.get("searchDesktop") {
-            let vars = json!({
-                "searchTerm": q,
-                "offset": 0,
-                "limit": 15,
-                "numberOfTopResults": 5,
-                "includeAudiobooks": false,
-                "includeArtistHasConcertsField": false,
-                "includePreReleases": true,
-                "includeLocalConcertsField": false,
-                "includeAuthors": false
-            });
-            if let Ok(v) = client.query_v2("searchDesktop", h, vars).await {
-                out = parse_pathfinder_search(q, &v);
-                hits = parse_pathfinder_top_hits(&v);
+        // Try cached session first; if searchDesktop fails, returns GraphQL errors (401/PersistedQueryNotFound),
+        // or yields empty due to a stale token / dropped idle keep-alive socket, force-refresh session once and retry.
+        for attempt in 0..2 {
+            let (client, hashes) = match self.connect(attempt == 1).await {
+                Ok(pair) => pair,
+                Err(e) => {
+                    last_err = Some(e);
+                    continue;
+                }
+            };
+
+            // Primary: Pathfinder v2 `searchDesktop` (returns tracks, albums, artists, playlists without 429).
+            if let Some(h) = hashes.get("searchDesktop") {
+                let vars = json!({
+                    "searchTerm": q,
+                    "offset": 0,
+                    "limit": 15,
+                    "numberOfTopResults": 5,
+                    "includeAudiobooks": false,
+                    "includeArtistHasConcertsField": false,
+                    "includePreReleases": true,
+                    "includeLocalConcertsField": false,
+                    "includeAuthors": false
+                });
+                match client.query_v2("searchDesktop", h, vars).await {
+                    Ok(v) if v.get("errors").is_none() => {
+                        out = parse_pathfinder_search(q, &v);
+                        hits = parse_pathfinder_top_hits(&v);
+                    }
+                    Ok(v) => {
+                        last_err = Some(anyhow::anyhow!("Spotify searchDesktop GraphQL error: {}", v["errors"]));
+                    }
+                    Err(e) => {
+                        last_err = Some(e);
+                    }
+                }
             }
-        }
 
-        // REST fallback only if Pathfinder search yielded nothing.
-        if out.tracks.is_empty() && out.albums.is_empty() && out.artists.is_empty() && out.playlists.is_empty() && out.shows.is_empty() && out.episodes.is_empty() && out.top.is_empty() {
+            let is_empty = out.tracks.is_empty()
+                && out.albums.is_empty()
+                && out.artists.is_empty()
+                && out.playlists.is_empty()
+                && out.shows.is_empty()
+                && out.episodes.is_empty()
+                && out.top.is_empty();
+
+            if !is_empty {
+                last_err = None;
+                break;
+            }
+
+            // On first failure, retry immediately with a freshly connected session before falling back to REST.
+            if attempt == 0 {
+                continue;
+            }
+
+            // REST fallback only if Pathfinder search yielded nothing after refresh.
             let encoded: String = url::form_urlencoded::byte_serialize(q.as_bytes()).collect();
             let url = format!("https://api.spotify.com/v1/search?q={encoded}&type=track,artist,album,playlist,show,episode&limit=10&market=VN&best_match=true");
-            if let Ok(v) = self.web_get_raw(&client, &url).await {
-                parse_search_extras(&mut out, &v, true);
-                out.tracks = v["tracks"]["items"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(parse_web_track)
-                    .collect();
-                out.albums = v["albums"]["items"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(parse_web_album_card)
-                    .collect();
-                out.artists = v["artists"]["items"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(parse_web_artist_card)
-                    .collect();
-                out.playlists = v["playlists"]["items"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(parse_web_playlist_card)
-                    .collect();
+            match self.web_get_raw(&client, &url).await {
+                Ok(v) => {
+                    parse_search_extras(&mut out, &v, true);
+                    out.tracks = v["tracks"]["items"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(parse_web_track)
+                        .collect();
+                    out.albums = v["albums"]["items"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(parse_web_album_card)
+                        .collect();
+                    out.artists = v["artists"]["items"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(parse_web_artist_card)
+                        .collect();
+                    out.playlists = v["playlists"]["items"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(parse_web_playlist_card)
+                        .collect();
+                    last_err = None;
+                }
+                Err(e) => {
+                    if last_err.is_none() {
+                        last_err = Some(e);
+                    }
+                }
             }
         }
 
@@ -959,9 +1003,19 @@ impl SpotifyService {
                 out.top.push(SearchHit::Song(song.clone()));
             }
         }
+        let still_empty = out.top.is_empty()
+            && out.tracks.is_empty()
+            && out.shows.is_empty()
+            && out.episodes.is_empty()
+            && out.playlists.is_empty()
+            && out.artists.is_empty()
+            && out.albums.is_empty()
+            && hits.is_empty();
+        if still_empty && let Some(err) = last_err {
+            return Err(err);
+        }
         self.remember_tracks(&out.tracks);
-        if !out.top.is_empty() || !out.shows.is_empty() || !out.episodes.is_empty() ||
-            !out.playlists.is_empty() || !out.artists.is_empty() || !out.albums.is_empty() || !hits.is_empty() {
+        if !still_empty {
             *page = Some((Instant::now(), (out.clone(), hits.clone())));
         }
         Ok((out, hits))

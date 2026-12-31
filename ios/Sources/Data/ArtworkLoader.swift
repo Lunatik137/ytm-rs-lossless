@@ -56,12 +56,12 @@ actor ArtworkLoader {
         configuration.timeoutIntervalForRequest = 8
         configuration.timeoutIntervalForResource = 15
         configuration.httpShouldSetCookies = false
-        let cache = URLCache(memoryCapacity: 8 * 1024 * 1024, diskCapacity: 80 * 1024 * 1024,
+        let cache = URLCache(memoryCapacity: 4 * 1024 * 1024, diskCapacity: 80 * 1024 * 1024,
                              diskPath: "SpotubeArtwork")
         configuration.urlCache = cache
         self.cache = cache
         session = URLSession(configuration: configuration)
-        decoded.totalCostLimit = 32 * 1024 * 1024
+        decoded.totalCostLimit = 20 * 1024 * 1024
     }
 
     func image(from candidates: [URL], maximumPixels: Int) async -> UIImage? {
@@ -100,6 +100,10 @@ actor ArtworkLoader {
             catch { return nil }
         }
         return nil
+    }
+
+    func evictMemoryCache() {
+        decoded.removeAllObjects()
     }
 
     func clearCache() {

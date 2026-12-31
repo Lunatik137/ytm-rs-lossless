@@ -6,7 +6,7 @@ struct PodcastSaveSheet: View {
     @ObservedObject private var library: PersonalLibrary
     @ObservedObject private var podcasts: SpotifyPodcastStore
     @Environment(\.dismiss) private var dismiss
-    @State private var height: PresentationDetent = .height(300)
+    @State private var height: PresentationDetent = .medium
     @State private var selected: Set<UUID>
     @State private var bookmark: Bool?
     @State private var remote: [CardItem] = []
@@ -26,42 +26,43 @@ struct PodcastSaveSheet: View {
     }
 
     private var bookmarked: Bool { bookmark ?? podcasts.savedEpisodeIDs.contains(episode.id) }
-    private var expanded: Bool { height == .large }
 
     var body: some View {
         VStack(spacing: 0) {
-            if expanded {
-                HStack {
-                    Button("Hủy") { dismiss() }
-                    Spacer()
-                    Button("Xong", action: save)
-                }
-                .font(.subheadline.bold())
-                .padding(.horizontal, 16)
-                .frame(height: 44)
-            }
             HStack {
-                Text("Đã lưu vào").font(.headline).accessibilityAddTraits(.isHeader)
+                Button("Hủy") { dismiss() }
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.white)
+                    .frame(minHeight: 44)
                 Spacer()
                 Button("Danh sách phát mới") { creating = true }
-                    .font(.subheadline.bold()).foregroundStyle(AppColors.spotifyGreen)
+                    .font(.subheadline.bold())
+                    .foregroundStyle(AppColors.spotifyGreen)
                     .frame(minHeight: 44)
             }
-            .padding(.horizontal, 16)
-            .padding(.vertical, expanded ? 6 : 0)
+            .padding(.horizontal, 18)
+
+            HStack {
+                Text("Lưu vào")
+                    .font(.title3.bold())
+                    .accessibilityAddTraits(.isHeader)
+                Spacer()
+            }
+            .padding(.horizontal, 18)
+            .padding(.top, 4)
+            .padding(.bottom, 10)
+
+            Divider().opacity(0.18)
+
             ScrollView {
                 LazyVStack(spacing: 0) {
-                    if podcasts.signedIn {
-                        destination("Tập của bạn", subtitle: bookmarked ? "Đã lưu" : "Thư viện Spotify",
-                                    checked: bookmarked) {
-                            tile("bookmark.fill", color: Color(hex: 0x006450), tint: AppColors.spotifyGreen)
-                        } action: {
-                            bookmark = !bookmarked
-                        }
-                        Divider().padding(.vertical, 8)
-                    }
                     ForEach(library.playlists) { playlist in
-                        destination(playlist.title, subtitle: playlist.itemSummary, checked: selected.contains(playlist.id)) {
+                        destination(
+                            playlist.title,
+                            subtitle: playlist.tracks.isEmpty && playlist.episodes.isEmpty ? "Trống" : playlist.itemSummary,
+                            badge: nil,
+                            checked: selected.contains(playlist.id)
+                        ) {
                             PlaylistCover(playlist: playlist, size: 48, platform: .SPOTIFY)
                         } action: {
                             if selected.remove(playlist.id) == nil { selected.insert(playlist.id) }
@@ -69,12 +70,16 @@ struct PodcastSaveSheet: View {
                     }
                     ForEach(remote, id: \.id) { playlist in
                         let added = podcasts.episodePlaylistIDs[episode.id]?.contains(playlist.id) == true
-                        destination(playlist.title, subtitle: added ? "Đã thêm" : playlist.subtitle,
-                                    checked: added || pending.contains(playlist.id)) {
+                        destination(
+                            playlist.title,
+                            subtitle: added ? "Đã thêm" : (playlist.subtitle.isEmpty ? "Danh sách phát" : playlist.subtitle),
+                            badge: nil,
+                            checked: added || pending.contains(playlist.id)
+                        ) {
                             if playlist.thumb == nil {
                                 tile("music.note")
                             } else {
-                                AsyncArtworkView(urlString: playlist.thumb, cornerRadius: 4)
+                                AsyncArtworkView(urlString: playlist.thumb, cornerRadius: 6)
                                     .frame(width: 48, height: 48)
                             }
                         } action: {
@@ -82,25 +87,33 @@ struct PodcastSaveSheet: View {
                         }
                         .disabled(added)
                     }
-                    if loading { ProgressView().padding() }
-                    destination("Danh sách phát mới", subtitle: "", checked: nil) {
-                        tile("plus")
-                    } action: {
-                        creating = true
+                    if podcasts.signedIn {
+                        destination(
+                            "Tập của bạn",
+                            subtitle: "\(podcasts.savedEpisodeIDs.count) tập",
+                            badge: "Mặc định",
+                            checked: bookmarked
+                        ) {
+                            tile("bookmark.fill", color: Color(hex: 0x006450), tint: AppColors.spotifyGreen)
+                        } action: {
+                            bookmark = !bookmarked
+                        }
                     }
-                    if !expanded { done }
+                    if loading { ProgressView().padding(.vertical, 16) }
                 }
+                .padding(.top, 6)
+                .padding(.bottom, 16)
             }
-            if expanded { done }
+            done
         }
-        .padding(.top, 18)
+        .padding(.top, 14)
         .foregroundStyle(.white)
         .buttonStyle(.plain)
         .disabled(saving)
-        .background(Color(hex: 0x1E1E1E).opacity(expanded ? 1 : 0.52).ignoresSafeArea())
+        .background(Color(hex: 0x1A1B1E).ignoresSafeArea())
         .appSheetBackground()
         .preferredColorScheme(.dark)
-        .presentationDetents([.height(300), .large], selection: $height)
+        .presentationDetents([.medium, .large], selection: $height)
         .presentationDragIndicator(.visible)
         .interactiveDismissDisabled(saving)
         .libraryError($error)
@@ -147,31 +160,36 @@ struct PodcastSaveSheet: View {
         .padding(.vertical, 12)
     }
 
-    private func tile(_ icon: String, color: Color = .white.opacity(0.06), tint: Color = .secondary) -> some View {
-        Image(systemName: icon).font(.title2).foregroundStyle(tint)
-            .frame(width: 48, height: 48).background(color, in: RoundedRectangle(cornerRadius: 4))
+    private func tile(_ icon: String, color: Color = .white.opacity(0.08), tint: Color = .secondary) -> some View {
+        Image(systemName: icon).font(.title3).foregroundStyle(tint)
+            .frame(width: 48, height: 48).background(color, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
     }
 
-    private func destination<Cover: View>(_ title: String, subtitle: String, checked: Bool?,
+    private func destination<Cover: View>(_ title: String, subtitle: String, badge: String?, checked: Bool?,
                                           @ViewBuilder cover: () -> Cover, action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            HStack(spacing: 12) {
+            HStack(spacing: 14) {
                 cover().accessibilityHidden(true)
-                VStack(alignment: .leading, spacing: 5) {
-                    Text(title).font(.body).lineLimit(1)
+                VStack(alignment: .leading, spacing: 3) {
+                    if let badge {
+                        Text(badge)
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.secondary)
+                    }
+                    Text(title).font(.body.weight(.semibold)).foregroundStyle(.white).lineLimit(1)
                     if !subtitle.isEmpty {
                         Text(subtitle).font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
                     }
                 }
-                Spacer(minLength: 0)
+                Spacer(minLength: 8)
                 if let checked {
                     Image(systemName: checked ? "checkmark.circle.fill" : "plus.circle")
-                        .font(.system(size: 22, weight: .medium))
-                        .foregroundStyle(checked ? AppColors.spotifyGreen : Color.secondary)
+                        .font(.system(size: 24, weight: .regular))
+                        .foregroundStyle(checked ? AppColors.spotifyGreen : Color.white.opacity(0.68))
                         .accessibilityHidden(true)
                 }
             }
-            .padding(.horizontal, 16).padding(.vertical, 8).contentShape(Rectangle())
+            .padding(.horizontal, 18).padding(.vertical, 10).contentShape(Rectangle())
         }
         .accessibilityAddTraits(checked == true ? .isSelected : [])
     }

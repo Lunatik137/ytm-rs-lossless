@@ -1077,6 +1077,28 @@ struct TrackActionsSheet: View {
                 store.playlistEditorTarget = .track(track)
                 dismiss()
             }
+            Button {
+                store.toggleLike(track)
+                dismiss()
+            } label: {
+                let liked = store.isLiked(track)
+                HStack(spacing: 14) {
+                    LikedSongsHeartIcon(size: 26, cornerRadius: 5, heartSize: 12, filled: true)
+                        .frame(width: 28, height: 28)
+                    Text(liked ? "Đã lưu trong Bài hát đã thích" : "Thêm vào Bài hát đã thích")
+                        .font(.body.weight(.medium))
+                        .foregroundStyle(liked ? AppColors.spotifyGreen : .primary)
+                    Spacer(minLength: 0)
+                    if liked {
+                        Image(systemName: "checkmark.circle.fill")
+                            .font(.body)
+                            .foregroundStyle(AppColors.spotifyGreen)
+                    }
+                }
+                .frame(minHeight: 48)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
             ForEach(store.library(on: track.libraryPlatform).frequentPlaylists()) { playlist in
                 PlaylistActionRow(title: playlist.title, subtitle: playlist.contains(track) ? "Đã thêm" : "Thêm nhanh",
                                   icon: playlist.contains(track) ? "checkmark.circle" : "music.note.list") {

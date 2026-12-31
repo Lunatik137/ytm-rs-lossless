@@ -376,15 +376,15 @@ function buildAlignedLinesFromIndices(refLines, whisperWords, pairs, totalDurMs)
   const n = refLines.length;
   const lastWhisperEnd =
     whisperWords.length > 0 ? whisperWords[whisperWords.length - 1].endMs : 0;
-  const songEndMs = Math.max(
-    lastWhisperEnd + 500,
-    Number(totalDurMs) > 0 ? Number(totalDurMs) : 0,
-    n * 2500
-  );
+  const hardDurMs = Number(totalDurMs) > 0 ? Number(totalDurMs) : 0;
+  const songEndMs = hardDurMs > 0
+    ? Math.max(hardDurMs, lastWhisperEnd + 300)
+    : Math.max(lastWhisperEnd + 500, n * 2500);
 
-  // Extract raw anchors while enforcing monotonic word indices.
-  const anchors = new Array(n).fill(null);
-  let lastValidStartMs = -1;
+  // Collect all candidate anchors and select the Longest Increasing Subsequence (LIS) by startMs.
+  // This guarantees a single bad LLM jump (e.g. matching 1st chorus to 2nd chorus at 138s)
+  // is automatically discarded instead of wiping out all 30+ valid anchors after it.
+  const candidates = [];
   for (let i = 0; i < n; i++) {
     const pair = pairs[i];
     if (!pair) continue;
@@ -392,15 +392,88 @@ function buildAlignedLinesFromIndices(refLines, whisperWords, pairs, totalDurMs)
     const ws = whisperWords[s];
     const we = whisperWords[e];
     if (!ws || !we) continue;
-    if (lastValidStartMs >= 0 && ws.startMs + 250 < lastValidStartMs) {
-      // Discard non-monotonic jump; interpolation will place it cleanly.
-      continue;
-    }
-    const startMs = Math.max(lastValidStartMs >= 0 ? lastValidStartMs : 0, ws.startMs);
-    const endMs = Math.max(startMs + 300, we.endMs);
-    anchors[i] = { startMs, endMs, s, e };
-    lastValidStartMs = startMs;
+    if (hardDurMs > 0 && ws.startMs > hardDurMs + 1500) continue;
+    candidates.push({ i, s, e, startMs: ws.startMs, endMs: Math.max(ws.startMs + 300, we.endMs) });
   }
+
+  const anchors = new Array(n).fill(null);
+  if (candidates.length > 0) {
+    const m = candidates.length;
+    const dp = new Array(m).fill(1);
+    const parent = new Array(m).fill(-1);
+    let bestEnd = 0;
+    for (let j = 0; j < m; j++) {
+      for (let k = 0; k < j; k++) {
+        // Require at least 650ms per skipped line so an accidental late match on line 0
+        // (e.g. 36.9s when line 4 is 37.3s) cannot squish 4 lines into 0.4s.
+        const minGapMs = (candidates[j].i - candidates[k].i) * 650;
+        if (candidates[k].startMs + minGapMs <= candidates[j].startMs && dp[k] + 1 > dp[j]) {
+          dp[j] = dp[k] + 1;
+          parent[j] = k;
+        }
+      }
+      if (dp[j] > dp[bestEnd]) bestEnd = j;
+    }
+    const chain = [];
+    for (let cur = bestEnd; cur !== -1; cur = parent[cur]) {
+      chain.push(candidates[cur]);
+    }
+    chain.reverse();
+    let lastValidStartMs = -1;
+    for (const c of chain) {
+      let rawStart = c.startMs;
+      // If Whisper included stray beat/earlier-line words before a >= 2.8s internal silence gap,
+      // pull the line start forward to the real vocal cluster after the last big internal gap.
+      if (c.e > c.s) {
+        let splitIdx = -1;
+        for (let wIdx = c.s; wIdx < c.e; wIdx++) {
+          if (whisperWords[wIdx] && whisperWords[wIdx + 1]) {
+            const gap = whisperWords[wIdx + 1].startMs - whisperWords[wIdx].startMs;
+            if (gap >= 2800 && c.endMs - whisperWords[wIdx + 1].startMs <= 7500) {
+              splitIdx = wIdx + 1;
+            }
+          }
+        }
+        if (splitIdx > c.s && whisperWords[splitIdx]) {
+          rawStart = Math.max(rawStart, whisperWords[splitIdx].startMs - 300);
+        }
+      }
+      const startMs = Math.max(lastValidStartMs >= 0 ? lastValidStartMs : 0, rawStart);
+      const maxLineSpan = Math.max(5500, refLines[c.i].length * 115);
+      const endMs = Math.max(startMs + 300, Math.min(c.endMs, startMs + maxLineSpan));
+      anchors[c.i] = { startMs, endMs, s: c.s, e: c.e };
+      lastValidStartMs = startMs;
+    }
+    // Guard against Whisper matching a stray intro beat sound at 0-3s to a short ad-lib line 0
+    // (e.g. "Na na na na" at 0.8s followed by a 10s+ instrumental intro before line 1 at 16.9s).
+    if (
+      n >= 2 &&
+      anchors[0] &&
+      anchors[1] &&
+      anchors[0].startMs < 3500 &&
+      refLines[0].length <= 18 &&
+      anchors[1].startMs - anchors[0].endMs >= 8000
+    ) {
+      anchors[0] = null;
+    }
+  }
+
+  // Measure this song's own real singing pace (median ms/char across anchored lines)
+  // so unanchored lead-in lines match a fast rap/remix OR a slow ballad accurately.
+  const paceSamples = [];
+  for (let i = 0; i < n; i++) {
+    const a = anchors[i];
+    if (!a) continue;
+    const chars = Math.max(8, refLines[i].length);
+    const span = a.endMs - a.startMs;
+    if (span >= 500 && span <= 8000) {
+      paceSamples.push(span / chars);
+    }
+  }
+  paceSamples.sort((a, b) => a - b);
+  const medianMsPerChar = paceSamples.length >= 3
+    ? Math.min(95, Math.max(32, paceSamples[Math.floor(paceSamples.length / 2)]))
+    : 58;
 
   // Interpolate missing lines smoothly between surrounding anchors by character weight.
   let idx = 0;
@@ -412,14 +485,44 @@ function buildAlignedLinesFromIndices(refLines, whisperWords, pairs, totalDurMs)
     const gapStart = idx;
     while (idx < n && !anchors[idx]) idx++;
     const gapEnd = idx; // exclusive
+    const missingCount = gapEnd - gapStart;
 
     const prevAnchor = gapStart > 0 ? anchors[gapStart - 1] : null;
     const nextAnchor = gapEnd < n ? anchors[gapEnd] : null;
 
-    const windowStart = prevAnchor ? prevAnchor.endMs : Math.max(0, nextAnchor ? Math.max(0, nextAnchor.startMs - (gapEnd - gapStart) * 2800) : 0);
+    const estMissingMs = refLines
+      .slice(gapStart, gapEnd)
+      .reduce((sum, line) => sum + Math.min(4200, Math.max(1100, Math.round(line.length * medianMsPerChar))), 0);
+
+    let windowStart = prevAnchor
+      ? prevAnchor.endMs
+      : Math.max(0, nextAnchor ? Math.max(0, nextAnchor.startMs - estMissingMs) : 0);
     const windowEnd = nextAnchor
       ? Math.max(windowStart, nextAnchor.startMs)
-      : Math.max(windowStart + (gapEnd - gapStart) * 1500, songEndMs);
+      : Math.min(songEndMs, Math.max(windowStart + missingCount * 1500, songEndMs));
+
+    // If there is a long instrumental break / DJ drop between prevAnchor and nextAnchor,
+    // right-align the missing lead-in lines just before nextAnchor so the instrumental break
+    // stays empty (allowing the client to display `• • •` dots cleanly).
+    if (prevAnchor && nextAnchor && windowEnd - windowStart > estMissingMs + 5500) {
+      windowStart = Math.max(prevAnchor.endMs + 5200, windowEnd - estMissingMs);
+    }
+
+    // If an unanchored gap is squeezed (< 900ms/line) because nextAnchor absorbed its words,
+    // borrow surplus time from nextAnchor so no line flashes by in 0.2s.
+    const minNeededMs = missingCount * 950;
+    if (nextAnchor && windowEnd - windowStart < minNeededMs) {
+      const nextNatural = Math.max(1000, Math.round(refLines[gapEnd].length * medianMsPerChar * 0.7));
+      const nextSurplus = Math.max(0, (nextAnchor.endMs - nextAnchor.startMs) - nextNatural);
+      if (nextSurplus > 200) {
+        const borrow = Math.min(nextSurplus, minNeededMs - (windowEnd - windowStart));
+        nextAnchor.startMs += borrow;
+      }
+    }
+
+    const effectiveWindowEnd = nextAnchor
+      ? Math.max(windowStart, nextAnchor.startMs)
+      : windowEnd;
 
     const weights = [];
     let totalWeight = 0;
@@ -428,14 +531,116 @@ function buildAlignedLinesFromIndices(refLines, whisperWords, pairs, totalDurMs)
       weights.push(w);
       totalWeight += w;
     }
-    const span = Math.max(0, windowEnd - windowStart);
+    const span = Math.max(0, effectiveWindowEnd - windowStart);
     let cursor = windowStart;
     for (let k = gapStart; k < gapEnd; k++) {
       const isLast = k === gapEnd - 1;
       const share = span > 0 ? Math.round((span * weights[k - gapStart]) / Math.max(1, totalWeight)) : 0;
-      const endMs = isLast ? windowEnd : Math.min(windowEnd, cursor + share);
+      const endMs = isLast ? effectiveWindowEnd : Math.min(effectiveWindowEnd, cursor + share);
       anchors[k] = { startMs: cursor, endMs: Math.max(cursor + 100, endMs), s: -1, e: -1 };
       cursor = endMs;
+    }
+  }
+
+  // Post-pass: expand any under-spanned line (e.g. when LLM matched only the last word
+  // and the previous/next line absorbed its start/end) by first using short adjacent silence
+  // (<= 2.5s so real instrumental breaks stay untouched), then borrowing surplus time from a
+  // bloated previous or next line so no line drags slow while its neighbor sprints by.
+  for (let i = 0; i < n; i++) {
+    const cur = anchors[i];
+    if (!cur) continue;
+    const minNatural = Math.min(4200, Math.max(1050, Math.round(refLines[i].length * medianMsPerChar * 0.90)));
+    if (cur.endMs - cur.startMs < minNatural) {
+      const prev = i > 0 ? anchors[i - 1] : null;
+      const next = i + 1 < n ? anchors[i + 1] : null;
+      const prevEnd = prev ? prev.endMs : 0;
+      const nextStart = next ? next.startMs : songEndMs;
+
+      // 1. Expand into short free gap before cur (never bridge an instrumental break > 2.5s)
+      const gapBefore = cur.startMs - prevEnd;
+      if (gapBefore > 120 && gapBefore <= 2500) {
+        const pulledStart = Math.max(prevEnd + 100, cur.endMs - minNatural);
+        cur.startMs = Math.min(cur.startMs, pulledStart);
+      }
+      // 2. Expand into short free gap after cur
+      if (cur.endMs - cur.startMs < minNatural) {
+        const gapAfter = nextStart - cur.endMs;
+        if (gapAfter > 120 && gapAfter <= 2500) {
+          cur.endMs = Math.max(cur.endMs, Math.min(nextStart - 100, cur.startMs + minNatural));
+        }
+      }
+      // 3. Borrow surplus from bloated previous line
+      if (cur.endMs - cur.startMs < minNatural && prev) {
+        const prevNatural = Math.min(5200, Math.max(1200, Math.round(refLines[i - 1].length * medianMsPerChar * 1.05)));
+        const prevSurplus = Math.max(0, (prev.endMs - prev.startMs) - prevNatural);
+        if (prevSurplus > 150) {
+          const borrow = Math.min(prevSurplus, minNatural - (cur.endMs - cur.startMs));
+          prev.endMs -= borrow;
+          cur.startMs = prev.endMs;
+        }
+      }
+      // 4. Borrow surplus from bloated next line
+      if (cur.endMs - cur.startMs < minNatural && next) {
+        const nextNatural = Math.min(5200, Math.max(1200, Math.round(refLines[i + 1].length * medianMsPerChar * 1.05)));
+        const nextSurplus = Math.max(0, (next.endMs - next.startMs) - nextNatural);
+        if (nextSurplus > 150) {
+          const borrow = Math.min(nextSurplus, minNatural - (cur.endMs - cur.startMs));
+          next.startMs += borrow;
+          cur.endMs = next.startMs;
+        }
+      }
+    }
+    // Smooth long fast lines (e.g. 55+ char rap lines) into a short trailing gap (< 2.5s) before next line
+    // so the word sweep doesn't rush too fast and stall before the next line begins.
+    if (refLines[i].length >= 55 && i + 1 < n && anchors[i + 1]) {
+      const gapAfter = anchors[i + 1].startMs - cur.endMs;
+      if (gapAfter > 300 && gapAfter <= 2500) {
+        cur.endMs = anchors[i + 1].startMs - 150;
+      }
+    }
+  }
+
+  // Short-gap absorption: any dead gap between 150ms and 1800ms (too short to be an
+  // instrumental break, too long to be invisible) causes the previous line to sit frozen
+  // at 100% while starving the next line. Pull the next line earlier up to its natural
+  // tempo, then close the remaining micro-gap so vocal flow is seamless.
+  for (let i = 0; i + 1 < n; i++) {
+    const a = anchors[i];
+    const b = anchors[i + 1];
+    if (!a || !b) continue;
+    const gap = b.startMs - a.endMs;
+    if (gap <= 150 || gap > 1800) continue;
+    const bTarget = Math.min(4800, Math.max(1200, Math.round(refLines[i + 1].length * medianMsPerChar * 1.05)));
+    const bNeed = Math.max(0, bTarget - (b.endMs - b.startMs));
+    const giveToB = Math.min(gap, Math.max(Math.round(gap * 0.5), bNeed));
+    b.startMs -= giveToB;
+    a.endMs = b.startMs;
+  }
+
+  // Pairwise tempo-rebalance: if two contiguous lines (gap <= 300ms) have extreme speed
+  // contrast (one bloated > 1.35x median tempo and its neighbor rushed < 0.85x median tempo),
+  // shift their shared boundary proportionally by character length.
+  for (let i = 0; i + 1 < n; i++) {
+    const a = anchors[i];
+    const b = anchors[i + 1];
+    if (!a || !b) continue;
+    if (b.startMs - a.endMs > 300) continue;
+    const lenA = Math.max(4, refLines[i].length);
+    const lenB = Math.max(4, refLines[i + 1].length);
+    const rateA = (a.endMs - a.startMs) / lenA;
+    const rateB = (b.endMs - b.startMs) / lenB;
+    const fastRate = Math.min(rateA, rateB);
+    const slowRate = Math.max(rateA, rateB);
+    const extremeContrast =
+      slowRate > medianMsPerChar * 1.35 &&
+      (fastRate < medianMsPerChar * 0.85 || slowRate / Math.max(1, fastRate) >= 1.85);
+    if (extremeContrast) {
+      const totalSpan = b.endMs - a.startMs;
+      const split = a.startMs + Math.round((totalSpan * lenA) / (lenA + lenB));
+      if (split - a.startMs >= 800 && b.endMs - split >= 800) {
+        a.endMs = split;
+        b.startMs = split;
+      }
     }
   }
 
@@ -656,6 +861,9 @@ async function callGroqWhisper(env, audioFile, language, promptText, model = GRO
       const end = Math.max(start + 0.1, Number(seg.end) || start + 0.5);
       const text = String(seg.text || "").trim();
       if (!text) continue;
+      const noSpeechProb = Number(seg.no_speech_prob);
+      const avgLogprob = Number(seg.avg_logprob);
+      const compressionRatio = Number(seg.compression_ratio);
       const segWords = words
         .filter((w) => Number(w.start) >= start - 0.15 && Number(w.start) <= end + 0.15)
         .map((w) => {
@@ -668,7 +876,15 @@ async function callGroqWhisper(env, audioFile, language, promptText, model = GRO
           };
         })
         .filter((w) => w.text.length > 0);
-      cues.push({ start, end, text, timedWords: segWords });
+      cues.push({
+        start,
+        end,
+        text,
+        timedWords: segWords,
+        noSpeechProb: Number.isFinite(noSpeechProb) ? noSpeechProb : 0,
+        avgLogprob: Number.isFinite(avgLogprob) ? avgLogprob : 0,
+        compressionRatio: Number.isFinite(compressionRatio) ? compressionRatio : 1,
+      });
     }
   } else if (words.length > 0) {
     const timedWords = words
@@ -695,6 +911,68 @@ async function callGroqWhisper(env, audioFile, language, promptText, model = GRO
     text: String(data.text || "").trim(),
     cues,
   };
+}
+
+function isWhisperHallucinationLine(rawText) {
+  const text = String(rawText || "").trim();
+  if (!text) return true;
+  // Code / serial / numbered hallucinations on phonk/instrumental tracks (e.g., "XF-17", "XF-18", "A-12", "00:15")
+  if (/^[A-Za-z]{0,4}[-_./:#]?\d{1,5}[A-Za-z]?$/.test(text)) return true;
+  // Repeated punctuation or symbols only
+  if (/^[\p{P}\p{S}\d\s]+$/u.test(text)) return true;
+  // Known Whisper silence/outro hallucination boilerplate
+  const lower = text.toLowerCase();
+  const boilerplate = [
+    "thank you for watching",
+    "thanks for watching",
+    "please subscribe",
+    "like and subscribe",
+    "subtitles by",
+    "captions by",
+    "amara.org",
+    "mbc 뉴스",
+    "ご視聴ありがとうございました",
+    "cảm ơn các bạn đã theo dõi",
+    "đăng ký kênh",
+    "hãy subscribe",
+  ];
+  if (boilerplate.some((p) => lower.includes(p))) return true;
+  return false;
+}
+
+function filterHallucinatedAsrCues(cues) {
+  const input = Array.isArray(cues) ? cues : [];
+  if (input.length === 0) return [];
+  let droppedGarbage = 0;
+  const kept = [];
+  for (const cue of input) {
+    const text = cleanPolishedLine(cue.text || "");
+    const noSpeech = Number(cue.noSpeechProb || 0);
+    const avgLogprob = Number(cue.avgLogprob || 0);
+    const compression = Number(cue.compressionRatio || 1);
+    const lowConfidence = noSpeech >= 0.72 || avgLogprob <= -1.25 || compression >= 2.5;
+    if (!text || lowConfidence || isWhisperHallucinationLine(text)) {
+      droppedGarbage++;
+      continue;
+    }
+    const startMs = Math.max(0, Math.round((Number(cue.start) || 0) * 1000));
+    const endMs = Math.max(startMs + 300, Math.round((Number(cue.end) || 0) * 1000));
+    const words = Array.isArray(cue.timedWords) ? cue.timedWords : [];
+    kept.push({ startMs, endMs, text, words });
+  }
+  // If >= 50% of Whisper cues were hallucinated codes/low-confidence noise, treat track as instrumental.
+  if (input.length >= 4 && droppedGarbage / input.length >= 0.5) {
+    return [];
+  }
+  // Check for excessive sequential/code-like or single-token gibberish remaining
+  if (kept.length < 2) {
+    return [];
+  }
+  const uniqueNorm = new Set(kept.map((l) => l.text.toLowerCase()));
+  if (kept.length >= 6 && uniqueNorm.size <= 1) {
+    return [];
+  }
+  return kept;
 }
 
 export default {
@@ -823,15 +1101,7 @@ export default {
           }
         }
 
-        const rawLines = (transcribed.cues || [])
-          .map((cue) => {
-            const startMs = Math.max(0, Math.round((Number(cue.start) || 0) * 1000));
-            const endMs = Math.max(startMs + 300, Math.round((Number(cue.end) || 0) * 1000));
-            const text = cleanPolishedLine(cue.text || "");
-            const words = Array.isArray(cue.timedWords) ? cue.timedWords : [];
-            return { startMs, endMs, text, words };
-          })
-          .filter((l) => l.text.length > 0);
+        const rawLines = filterHallucinatedAsrCues(transcribed.cues || []);
 
         if (rawLines.length === 0) {
           return jsonResponse({ error: "No vocals detected" }, 404);

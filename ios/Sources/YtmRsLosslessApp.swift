@@ -90,13 +90,6 @@ struct RootView: View {
                         if store.nowPlayingOpen { updatePlayerPresentation(open: true) }
                     }
                 }
-                if case .track(let track) = store.playlistEditorTarget {
-                    let close = { store.playlistEditorTarget = nil }
-                    PlaylistTray(close: close) {
-                        PlaylistEditorSheet(store: store, library: store.library(on: track.libraryPlatform), track: track, onClose: close)
-                    }
-                    .id(track.libraryKey)
-                }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .coordinateSpace(name: "playerPresentation")
@@ -144,6 +137,21 @@ struct RootView: View {
             set: { if !$0 { store.dismissCancelPodcastDownload() } }
         ), confirmTitle: "Hủy tải", cancelTitle: "Tiếp tục tải", role: .destructive) {
             store.confirmCancelPodcastDownload()
+        }
+        .sheet(item: Binding<TrackItem?>(
+            get: {
+                if case .track(let track) = store.playlistEditorTarget { return track }
+                return nil
+            },
+            set: { if $0 == nil, case .track = store.playlistEditorTarget { store.playlistEditorTarget = nil } }
+        )) { track in
+            PlaylistEditorSheet(
+                store: store,
+                library: store.library(on: track.libraryPlatform),
+                track: track,
+                onClose: { store.playlistEditorTarget = nil }
+            )
+            .id(track.libraryKey)
         }
         .sheet(item: Binding<SpotifyPodcastEpisode?>(
             get: {
@@ -286,27 +294,35 @@ struct RootView: View {
     }
 
     private var showsArtworkDetail: Bool {
-        store.personalPlaylistID != nil || store.collectionDetail?.kind == "playlist"
+        store.likedSongsOpen || store.personalPlaylistID != nil || store.collectionDetail?.kind == "playlist"
             || store.podcastShow != nil || store.podcastEpisode != nil || store.showingSpotifyHistory
     }
 
     private var screenContent: some View {
         let showsDetail = store.collectionDetail != nil || showsArtworkDetail
+        let selectedIdx = visibleTabs.firstIndex(of: navigation.selected) ?? 0
         return ZStack {
             ZStack {
                 ForEach(MainTab.allCases, id: \.self) { tab in
                     let selected = tab == navigation.selected
+                    let tabIdx = visibleTabs.firstIndex(of: tab) ?? 0
                     if selected || navigation.visited.contains(tab) {
-                        tabContent(tab)
+                        EquatableView(content: FrozenTabContainer(active: selected && !showsDetail) {
+                            tabContent(tab)
+                        })
                             .environment(\.mainTabVisible, selected)
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
                             .opacity(selected ? 1 : 0)
+                            .offset(x: (reduceMotion || selected) ? 0 : (tabIdx < selectedIdx ? -14 : 14))
+                            .scaleEffect((reduceMotion || selected) ? 1.0 : 0.985)
                             .allowsHitTesting(selected)
                             .accessibilityHidden(!selected)
+                            .zIndex(selected ? 1 : 0)
                             .transition(.identity)
                     }
                 }
             }
+            .animation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.90), value: navigation.selected)
             .allowsHitTesting(!showsDetail)
             .accessibilityHidden(showsDetail)
 
@@ -320,6 +336,12 @@ struct RootView: View {
                 SpotifyPodcastShowScreen(store: store, show: show, podcasts: store.spotifyPodcasts)
                     .modifier(PodcastBackSwipe(close: store.closeCollection))
                     .id(show.id)
+                    .allowsHitTesting(store.podcastEpisode == nil)
+                    .accessibilityHidden(store.podcastEpisode != nil)
+                    .transition(reduceMotion ? .identity : .move(edge: .trailing))
+                    .zIndex(1)
+            } else if store.likedSongsOpen {
+                LikedSongsView(store: store)
                     .allowsHitTesting(store.podcastEpisode == nil)
                     .accessibilityHidden(store.podcastEpisode != nil)
                     .transition(reduceMotion ? .identity : .move(edge: .trailing))
@@ -454,12 +476,12 @@ struct RootView: View {
         .offset(y: reduceMotion ? 0 : miniVerticalOffset)
         .animation(pageAnimation, value: palette)
         .contentShape(Rectangle())
-        .highPriorityGesture(miniPlayerSwipe(height: height))
+        .gesture(miniPlayerSwipe(height: height))
         .accessibilityAction(named: Text("Dừng phát")) { store.stopPlayback() }
     }
 
     private func miniPlayerSwipe(height: CGFloat) -> some Gesture {
-        DragGesture(minimumDistance: 10, coordinateSpace: .named("playerPresentation"))
+        DragGesture(minimumDistance: 20, coordinateSpace: .named("playerPresentation"))
             .updating($miniGestureActive) { _, active, _ in active = true }
             .onChanged { swipe in
                 let drag = swipe.translation
@@ -523,6 +545,7 @@ struct RootView: View {
                         Image(systemName: t.systemIcon)
                             .font(.system(size: 18, weight: .semibold))
                             .foregroundColor(selected ? accent : AppColors.textSecondary)
+                            .scaleEffect((reduceMotion || !selected) ? 1.0 : 1.08)
                             .padding(.horizontal, 14)
                             .padding(.vertical, 5)
                             .navigationSelection(selected, glassEnabled: glassEnabled, accent: accent, namespace: navigationSelection)
@@ -541,6 +564,19 @@ struct RootView: View {
         .padding(.top, 4)
         .navigationDock(base: store.artworkPalette.darkBase, glassEnabled: glassEnabled)
         .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: navigation.selected)
+    }
+}
+
+private struct FrozenTabContainer<Content: View>: View, Equatable {
+    let active: Bool
+    let content: () -> Content
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        !lhs.active && !rhs.active
+    }
+
+    var body: some View {
+        content()
     }
 }
 

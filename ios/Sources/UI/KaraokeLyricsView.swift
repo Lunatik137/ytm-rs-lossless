@@ -131,7 +131,7 @@ struct KaraokeLyricsView: View {
             if lyrics.lines.isEmpty {
                 plainLyrics(lyrics, settings: settings)
             } else {
-                let activeIdx = transcript.map { $0.activeIndex ?? -1 } ?? (lyrics.activeLineIndex(at: effectivePosMs) ?? -1)
+                let activeIdx = transcript.map { $0.activeIndex ?? -1 } ?? (lyrics.liveActiveLineIndex(at: effectivePosMs) ?? -1)
                 let focusIdx = activeIdx >= 0 ? activeIdx : (lyrics.activeLineIndex(at: effectivePosMs) ?? 0)
                 let scrollAnchor = compact ? UnitPoint(x: 0.5, y: 0.12) : .center
                 ScrollViewReader { proxy in

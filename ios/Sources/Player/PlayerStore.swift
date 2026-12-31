@@ -1,4 +1,5 @@
 import AVFoundation
+import Combine
 import Foundation
 import SwiftUI
 import UIKit
@@ -17,6 +18,12 @@ final class MainNavigation: ObservableObject {
 
     func resetForPlatformChange() {
         visited = [selected]
+    }
+
+    func evictHiddenTabs() {
+        if visited.count > 1 {
+            visited = [selected]
+        }
     }
 }
 
@@ -42,7 +49,21 @@ final class PlayerStore: ObservableObject {
     @Published var loadingSearch: Bool = false
     @Published var loadingCollection: Bool = false
     @Published var error: String? = nil
-    @Published var statusMessage: String? = nil
+    private var statusMessageTask: Task<Void, Never>?
+    @Published var statusMessage: String? = nil {
+        didSet {
+            statusMessageTask?.cancel()
+            statusMessageTask = nil
+            guard let current = statusMessage, !current.isEmpty else { return }
+            statusMessageTask = Task { [weak self] in
+                try? await Task.sleep(for: .seconds(2.2))
+                guard !Task.isCancelled, let self, self.statusMessage == current else { return }
+                withAnimation(.easeOut(duration: 0.25)) {
+                    self.statusMessage = nil
+                }
+            }
+        }
+    }
 
     @Published var settings: AppSettings = AppSettings()
     @Published var artworkPalette: ArtworkPalette = ArtworkPalette.base(platform: .SPOTIFY, preset: .KAWARP)
@@ -108,6 +129,7 @@ final class PlayerStore: ObservableObject {
 
     @Published var collectionDetail: CollectionDetail? = nil
     @Published private(set) var personalPlaylistID: UUID?
+    @Published private(set) var likedSongsOpen: Bool = false
     @Published private(set) var podcastShow: SpotifyPodcastShow?
     private var podcastEpisodePlaylist: [SpotifyPodcastEpisode]?
     private var episodeMixedSelection: (rows: [PlaylistDraftItem], id: Int)?
@@ -161,6 +183,13 @@ final class PlayerStore: ObservableObject {
     private var lastSessionSave: TimeInterval = 0
     private var activeSeek: UUID?
     private static let playbackSessionKey = "playback_session_v1"
+    private static let playbackPositionKey = "playback_position_v1"
+    private struct PlaybackPositionSnapshot: Codable {
+        let trackId: String
+        let positionMs: Int64
+        let durationMs: Int64
+    }
+    private var memoryCancellables = Set<AnyCancellable>()
     @Published var qualityBadge: String = ""
     @Published var sourceLabel: String = ""
     @Published var activeAudio: ResolvedAudio? = nil
@@ -247,6 +276,7 @@ final class PlayerStore: ObservableObject {
     private var libraryAccountRevisions: [PlatformMode: UUID] = [:]
     private var libraryWrites = Set<LibraryEntryID>()
     private var playTask: Task<Void, Never>?
+    private var prefetchNextTask: Task<Void, Never>?
     private var prepareTask: Task<Void, Never>?
     private var tailScanTask: Task<Void, Never>?
     private var probeTask: Task<Void, Never>?
@@ -354,8 +384,31 @@ final class PlayerStore: ObservableObject {
             restorePlaybackSession()
         }
         wirePlayerCallbacks()
+        observeMemoryAndLifecycle()
         refreshDownloads()
         refreshAll()
+    }
+
+    private func observeMemoryAndLifecycle() {
+        let nc = NotificationCenter.default
+        nc.publisher(for: UIApplication.didReceiveMemoryWarningNotification)
+            .sink { [weak self] _ in
+                self?.navigation.evictHiddenTabs()
+                URLCache.shared.removeAllCachedResponses()
+                Task(priority: .utility) {
+                    await ArtworkLoader.shared.evictMemoryCache()
+                }
+            }
+            .store(in: &memoryCancellables)
+
+        nc.publisher(for: UIApplication.didEnterBackgroundNotification)
+            .sink { [weak self] _ in
+                self?.savePlaybackSession(force: false)
+                Task(priority: .utility) {
+                    await ArtworkLoader.shared.evictMemoryCache()
+                }
+            }
+            .store(in: &memoryCancellables)
     }
 
     private func restorePreferencesAndCaches() {
@@ -464,12 +517,20 @@ final class PlayerStore: ObservableObject {
         let track = saved.queue[saved.index]
         queue = saved.queue
         queueIndex = saved.index
+        var restoredPos = saved.positionMs
+        var restoredReportedDur = saved.durationMs
+        if let posData = defaults.data(forKey: Self.playbackPositionKey),
+           let posSnap = try? JSONDecoder().decode(PlaybackPositionSnapshot.self, from: posData),
+           posSnap.trackId == track.id {
+            restoredPos = posSnap.positionMs
+            if posSnap.durationMs > 0 { restoredReportedDur = posSnap.durationMs }
+        }
         let expectedDuration = Int64(track.effectiveDurationSec) * 1_000
         let restoredDuration = PlaybackDuration.resolve(
-            reportedMs: saved.durationMs,
+            reportedMs: restoredReportedDur,
             expectedMs: expectedDuration
         )
-        playbackClock.update(positionMs: PlaybackDuration.resumePosition(saved.positionMs, durationMs: restoredDuration), durationMs: restoredDuration)
+        playbackClock.update(positionMs: PlaybackDuration.resumePosition(restoredPos, durationMs: restoredDuration), durationMs: restoredDuration)
         pendingResumeMs = positionMs
         refreshArtworkPalette(track)
         lyricsLoading = true
@@ -508,15 +569,23 @@ final class PlayerStore: ObservableObject {
     }
 
     func savePlaybackSession(force: Bool = true) {
-        guard currentTrack != nil else { return }
+        guard let track = currentTrack else { return }
         let uptime = ProcessInfo.processInfo.systemUptime
         guard force || uptime - lastSessionSave >= 10 else { return }
         lastSessionSave = uptime
-        let snapshot = PlaybackSession(
-            queue: queue, index: queueIndex,
-            positionMs: positionMs, durationMs: durationMs
+        let posSnapshot = PlaybackPositionSnapshot(
+            trackId: track.id,
+            positionMs: positionMs,
+            durationMs: durationMs
         )
-        persistAsync(snapshot, forKey: Self.playbackSessionKey)
+        persistAsync(posSnapshot, forKey: Self.playbackPositionKey)
+        if force {
+            let snapshot = PlaybackSession(
+                queue: queue, index: queueIndex,
+                positionMs: positionMs, durationMs: durationMs
+            )
+            persistAsync(snapshot, forKey: Self.playbackSessionKey)
+        }
     }
 
     private func wirePlayerCallbacks() {
@@ -935,21 +1004,18 @@ final class PlayerStore: ObservableObject {
             return
         }
         artworkPalette = ArtworkPalette.base(platform: settings.dynamicColor ? trackPlatform : platform, preset: settings.themePreset)
-        let candidates = [source, track.youtubeThumbnailURL].compactMap { $0 }
-        paletteTask = Task {
-            var seen = Set<String>()
-            for candidate in candidates where seen.insert(candidate).inserted {
-                guard !Task.isCancelled else { return }
-                guard let url = URL(string: candidate),
-                      let (data, _) = try? await session.data(from: url),
-                      let image = UIImage(data: data),
-                      let extracted = ArtworkPalette.extract(from: image) else { continue }
-                if !Task.isCancelled && currentTrack?.id == track.id {
-                    playingArtworkPalette = extracted
-                    if settings.dynamicColor { artworkPalette = extracted }
-                }
-                return
-            }
+        let urls = ArtworkURL.candidates(primary: source, fallback: track.youtubeThumbnailURL)
+        guard !urls.isEmpty else { return }
+        let trackID = track.id
+        paletteTask = Task { [weak self] in
+            guard let image = await ArtworkLoader.shared.image(from: urls, maximumPixels: 160),
+                  !Task.isCancelled else { return }
+            let extracted = await Task.detached(priority: .utility) {
+                ArtworkPalette.extract(from: image)
+            }.value
+            guard let self, let extracted, !Task.isCancelled, self.currentTrack?.id == trackID else { return }
+            self.playingArtworkPalette = extracted
+            if self.settings.dynamicColor { self.artworkPalette = extracted }
         }
     }
 
@@ -975,6 +1041,7 @@ final class PlayerStore: ObservableObject {
         if searchResults != nil { searchResults = nil }
         if collectionDetail != nil { collectionDetail = nil }
         if personalPlaylistID != nil { personalPlaylistID = nil }
+        if likedSongsOpen { likedSongsOpen = false }
         if podcastShow != nil { podcastShow = nil }
         if podcastEpisode != nil { podcastEpisode = nil }
         if error != nil { error = nil }
@@ -994,6 +1061,7 @@ final class PlayerStore: ObservableObject {
         navigation.select(newTab)
         if collectionDetail != nil { collectionDetail = nil }
         if personalPlaylistID != nil { personalPlaylistID = nil }
+        if likedSongsOpen { likedSongsOpen = false }
         if podcastShow != nil { podcastShow = nil }
         if podcastEpisode != nil { podcastEpisode = nil }
         if loadingCollection { loadingCollection = false }
@@ -1375,7 +1443,7 @@ final class PlayerStore: ObservableObject {
     }
 
     func refreshLibraryArtists(onlyIfStale: Bool = false) async {
-        if onlyIfStale, let last = artistSyncTime[platform], Date().timeIntervalSince(last) < 60 { return }
+        if onlyIfStale, let last = artistSyncTime[platform], Date().timeIntervalSince(last) < 600 { return }
         await startArtistSync(on: platform)?.value
     }
 
@@ -1640,11 +1708,39 @@ final class PlayerStore: ObservableObject {
         return ok
     }
 
-    func resolvePreviewAudio(for track: TrackItem) async -> ResolvedAudio? {
-        if currentTrack?.id == track.id, let activeAudio {
-            return activeAudio
+    struct FastPreviewStream {
+        let url: URL
+        let headers: [String: String]
+        let isShortPreview: Bool
+        let durationSec: Int
+    }
+
+    /// Resolves a lightweight preview stream for the fullscreen Artist Preview Feed:
+    /// 1. Spotify 30s MP3 chorus preview (~300 KB, ~150ms load, zero seek needed).
+    /// 2. Lightweight YouTube Music AAC 128k stream (skips heavy 30-50 MB FLAC probing).
+    func resolveFastPreview(for track: TrackItem) async -> FastPreviewStream? {
+        if track.isSpotify, let mp3 = await spotify.trackPreviewURL(trackId: track.spotifyTrackId) {
+            return FastPreviewStream(url: mp3, headers: [:], isShortPreview: true, durationSec: 30)
         }
-        return (try? await resolver.resolve(track: track, settings: settings))?.selected
+        if let resolved = (try? await resolver.resolve(track: track, settings: settings, preferredSource: .YOUTUBE))?.selected,
+           let url = URL(string: resolved.url) {
+            return FastPreviewStream(
+                url: url,
+                headers: resolved.httpHeaders,
+                isShortPreview: false,
+                durationSec: max(track.effectiveDurationSec, Int(resolved.durationMs / 1000))
+            )
+        }
+        if let fallback = (try? await resolver.resolve(track: track, settings: settings))?.selected,
+           let url = URL(string: fallback.url) {
+            return FastPreviewStream(
+                url: url,
+                headers: fallback.httpHeaders,
+                isShortPreview: false,
+                durationSec: max(track.effectiveDurationSec, Int(fallback.durationMs / 1000))
+            )
+        }
+        return nil
     }
 
     func pauseMainPlaybackForPreview() -> Bool {
@@ -1656,6 +1752,11 @@ final class PlayerStore: ObservableObject {
     func openPersonalPlaylist(_ id: UUID) {
         closeCollection()
         personalPlaylistID = id
+    }
+
+    func openLikedSongs() {
+        closeCollection()
+        likedSongsOpen = true
     }
 
     func openPodcastShow(_ show: SpotifyPodcastShow) {
@@ -1801,6 +1902,7 @@ final class PlayerStore: ObservableObject {
         collectionTask?.cancel()
         collectionDetail = nil
         personalPlaylistID = nil
+        likedSongsOpen = false
         podcastShow = nil
         podcastEpisode = nil
         loadingCollection = false
@@ -1892,18 +1994,10 @@ final class PlayerStore: ObservableObject {
             return
         }
 
-        if mode == .SPOTIFY {
-            let localTerms = matchingSpotifyHistoryTerms(for: trimmed)
-            // Keep existing suggestions/hits visible while typing next character to avoid flicker;
-            // only seed local history terms when list is currently empty or query was shortened.
-            if !suggest.hasAnyContent {
-                suggest = SuggestResponse(suggestions: localTerms)
-            } else if !localTerms.isEmpty {
-                var updated = suggest
-                updated.suggestions = mergedSpotifySuggestions(suggest, query: trimmed).suggestions
-                suggest = updated
-            }
-        }
+        // Do not render a partial history-only list before the remote response arrives:
+        // keep previous results steady while typing, and render history + remote suggestions
+        // + songs/artists/podcasts together in a single atomic update.
+        let isFirstFetch = !suggest.hasAnyContent
         loadingSuggestions = true
 
         suggestTask = Task {
@@ -1917,7 +2011,9 @@ final class PlayerStore: ObservableObject {
                 suggest = mergedSpotifySuggestions(cached, query: trimmed)
                 return
             }
-            try? await Task.sleep(for: .milliseconds(mode == .SPOTIFY ? 180 : 180))
+            if !isFirstFetch {
+                try? await Task.sleep(for: .milliseconds(60))
+            }
             guard !Task.isCancelled, !searchSubmitted else { return }
             do {
                 let res = mode == .YOUTUBE
@@ -1928,12 +2024,19 @@ final class PlayerStore: ObservableObject {
                 }
             } catch {
                 if error is CancellationError || Task.isCancelled || searchSubmitted { return }
-                if SpotifyRequestCooldown.deadline(for: error) != nil {
-                    usingLocalSearch = true
-                    let local = localSpotifyResults(trimmed)
-                    let localHits = local.spotifyTop ?? local.tracks.prefix(6).map(SpotifySearchHit.song)
-                    suggest = mergedSpotifySuggestions(SuggestResponse(spotifyHits: localHits), query: trimmed)
-                    return
+                if mode == .SPOTIFY {
+                    if SpotifyRequestCooldown.deadline(for: error) != nil {
+                        usingLocalSearch = true
+                        let local = localSpotifyResults(trimmed)
+                        let localHits = local.spotifyTop ?? local.tracks.prefix(6).map(SpotifySearchHit.song)
+                        suggest = mergedSpotifySuggestions(SuggestResponse(spotifyHits: localHits), query: trimmed)
+                        return
+                    }
+                    let localTerms = matchingSpotifyHistoryTerms(for: trimmed)
+                    if !localTerms.isEmpty && !suggest.hasAnyContent {
+                        suggest = SuggestResponse(suggestions: localTerms)
+                        return
+                    }
                 }
                 if platform == mode && searchQuery == q && !suggest.hasAnyContent {
                     self.searchError = error.localizedDescription
@@ -2278,6 +2381,7 @@ final class PlayerStore: ObservableObject {
 
     private func recoverPlayback(after failedSource: AudioSourceId?, message: String) {
         guard let track = currentTrack else { return }
+        resolver.invalidateCache(for: track.id)
         let resumeAt = max(positionMs, recoveryPositionMs ?? 0)
         let youtubeOnly = track.requiresExactYouTubeVideo || settings.qualityMode == .YTM_ONLY
         if let failedSource,
@@ -2315,6 +2419,7 @@ final class PlayerStore: ObservableObject {
         let mySeq = activePlaySeq
 
         playTask?.cancel()
+        prefetchNextTask?.cancel()
         probeTask?.cancel()
         translateTask?.cancel()
         cancelMixState()
@@ -2431,6 +2536,9 @@ final class PlayerStore: ObservableObject {
                         guard let self, self.activePlaySeq == bgSeq else { return }
                         self.endResolveBackgroundTask()
                     }
+                    // Pre-resolve the next track's stream URL (metadata only, no audio bytes downloaded)
+                    // 3s after playback starts so pressing Next or AutoMix starts almost instantly.
+                    self.scheduleNextTrackUrlPrefetch(seq: mySeq)
                 } else {
                     endResolveBackgroundTask()
                     recoverPlayback(after: stream.sourceId, message: "URL luồng âm thanh không hợp lệ.")
@@ -2443,6 +2551,19 @@ final class PlayerStore: ObservableObject {
                     recoverPlayback(after: retry?.preferredSource, message: error.localizedDescription)
                 }
             }
+        }
+    }
+
+    private func scheduleNextTrackUrlPrefetch(seq: UInt64) {
+        prefetchNextTask?.cancel()
+        prefetchNextTask = Task(priority: .utility) { [weak self] in
+            try? await Task.sleep(for: .seconds(3))
+            guard !Task.isCancelled, let self, self.activePlaySeq == seq else { return }
+            let nextIdx = self.queueIndex + 1
+            guard self.queue.indices.contains(nextIdx) else { return }
+            let nextTrack = self.queue[nextIdx]
+            let currentSettings = self.settings
+            await self.resolver.prefetch(track: nextTrack, settings: currentSettings)
         }
     }
 
@@ -2728,6 +2849,7 @@ final class PlayerStore: ObservableObject {
         playbackRecovery = PlaybackRecovery()
         recoveryPositionMs = nil
         playTask?.cancel()
+        prefetchNextTask?.cancel()
         probeTask?.cancel()
         paletteTask?.cancel()
         translateTask?.cancel()
@@ -2763,6 +2885,7 @@ final class PlayerStore: ObservableObject {
         abLoopEndMs = nil
         refreshArtworkPalette(nil)
         defaults.removeObject(forKey: Self.playbackSessionKey)
+        defaults.removeObject(forKey: Self.playbackPositionKey)
     }
 
     func preservePlaybackDuringLyricsTransition() {
@@ -2794,6 +2917,7 @@ final class PlayerStore: ObservableObject {
         } else {
             closePodcastPlayer()
             playbackError = nil
+            isPlaying = true
             playerEngine.play()
         }
     }

@@ -1658,7 +1658,7 @@ pub fn from_spotify_lyrics(synced: bool, raw_lines: &[(i32, i32, String)], song_
     if synced {
         let mut timed = Vec::with_capacity(cleaned.len() + 4);
         if let Some((first_start, _, _)) = cleaned.first()
-            && *first_start >= 3500
+            && *first_start >= 3000
         {
             timed.push(Line { start: 0, dur: *first_start, instrumental: true, ..Default::default() });
         }
@@ -1670,7 +1670,7 @@ pub fn from_spotify_lyrics(synced: bool, raw_lines: &[(i32, i32, String)], song_
             } else if let Some(ns) = next_start.filter(|ns| *ns > start) {
                 ns
             } else if song_ms > start {
-                song_ms
+                song_ms.min(start + 5500)
             } else {
                 start + 3600
             };
@@ -1681,10 +1681,18 @@ pub fn from_spotify_lyrics(synced: bool, raw_lines: &[(i32, i32, String)], song_
                 ..Default::default()
             });
             if let Some(ns) = next_start
-                && ns - effective_end > 5000
+                && ns - effective_end >= 4000
             {
                 timed.push(Line { start: effective_end, dur: ns - effective_end, instrumental: true, ..Default::default() });
             }
+        }
+        if let Some(last) = timed.last()
+            && !last.instrumental
+            && song_ms > 0
+            && song_ms - (last.start + last.dur) >= 3500
+        {
+            let outro_start = last.start + last.dur;
+            timed.push(Line { start: outro_start, dur: song_ms - outro_start, instrumental: true, ..Default::default() });
         }
         if let Some(l) = Lyrics::new(Provider::SpotifySynced, timed, None, vec![]) {
             return vec![l];
@@ -1901,9 +1909,9 @@ pub fn apply_vocal_pacing(mut lines: Vec<Line>, song_dur_ms: i32) -> Vec<Line> {
         };
         vocal[i].dur = (end - start).max(0);
     }
-    let mut out = Vec::with_capacity(vocal.len() + 2);
+    let mut out = Vec::with_capacity(vocal.len() + 3);
     if let Some(first) = vocal.first()
-        && first.start >= 3500
+        && first.start >= 3000
     {
         out.push(Line { start: 0, dur: first.start, instrumental: true, ..Default::default() });
     }
@@ -1911,10 +1919,18 @@ pub fn apply_vocal_pacing(mut lines: Vec<Line>, song_dur_ms: i32) -> Vec<Line> {
         let cur_end = vocal[i].start + vocal[i].dur;
         out.push(vocal[i].clone());
         if let Some(next) = vocal.get(i + 1)
-            && next.start - cur_end > 5000
+            && next.start - cur_end >= 4000
         {
             out.push(Line { start: cur_end, dur: next.start - cur_end, instrumental: true, ..Default::default() });
         }
+    }
+    if let Some(last) = vocal.last()
+        && !last.instrumental
+        && song_dur_ms > 0
+        && song_dur_ms - (last.start + last.dur) >= 3500
+    {
+        let outro_start = last.start + last.dur;
+        out.push(Line { start: outro_start, dur: song_dur_ms - outro_start, instrumental: true, ..Default::default() });
     }
     out
 }
@@ -3668,7 +3684,7 @@ Two");
         assert_eq!(synced.len(), 1);
         assert_eq!(synced[0].provider, Provider::SpotifySynced);
         assert_eq!(synced[0].sync, Sync::Line);
-        assert_eq!(synced[0].lines.iter().filter(|l| l.instrumental).count(), 2);
+        assert_eq!(synced[0].lines.iter().filter(|l| l.instrumental).count(), 3); // intro + interlude + outro
         assert_eq!(synced[0].lines.iter().filter(|l| !l.instrumental).count(), 2);
 
         let plain = from_spotify_lyrics(false, &lines, 20_000);

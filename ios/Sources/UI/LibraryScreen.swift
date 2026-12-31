@@ -443,11 +443,12 @@ struct LibraryScreen: View {
                 dismissActions { beginPlaylistCreation(on: mode) }
             }
             PlaylistActionRow(title: "Thêm nghệ sĩ", icon: "person.badge.plus") {
-                dismissActions { choosingArtists = true }
+                let mode = store.platform
+                dismissActions { beginArtistSelection(on: mode) }
             }
             if store.platform == .SPOTIFY {
                 PlaylistActionRow(title: "Thêm podcast", icon: "microphone") {
-                    dismissActions { choosingPodcasts = true }
+                    dismissActions { beginPodcastSelection() }
                 }
             }
             PlaylistActionRow(title: "Nhập playlist", icon: "square.and.arrow.down") {
@@ -517,17 +518,21 @@ struct LibraryScreen: View {
 
         if filter != .playlists && (!isSearchPage || !artists.isEmpty) {
             librarySectionTitle(Filter.artists.title)
-            if !isSearchPage { artistSyncStatus }
+            if !isSearchPage { artistSyncStatus(isEmpty: artists.isEmpty) }
             if !artists.isEmpty { rows(artists) }
             if !isSearchPage { addArtistRow }
         }
 
         if filter != .artists && (!isSearchPage || !playlists.isEmpty) {
             librarySectionTitle(Filter.playlists.title)
+            if !isSearchPage {
+                likedSongsRow
+            }
             if !playlists.isEmpty {
                 rows(playlists)
-            } else if !isSearchPage {
-                LibraryAddRow(title: "Tạo playlist đầu tiên") {
+            }
+            if !isSearchPage {
+                LibraryAddRow(title: playlists.isEmpty ? "Tạo playlist đầu tiên" : "Thêm danh sách phát") {
                     beginPlaylistCreation(on: store.platform)
                 }
                 .padding(.horizontal, 16)
@@ -539,7 +544,7 @@ struct LibraryScreen: View {
         if !isSearchPage && filter == nil && store.platform == .SPOTIFY {
             librarySectionTitle(Filter.podcasts.title)
             LibraryFollowedPodcasts(podcasts: store.spotifyPodcasts, grid: gridLayout, open: store.openPodcastShow) {
-                choosingPodcasts = true
+                beginPodcastSelection()
             }
                 .padding(.horizontal, 16)
                 .padding(.vertical, 6)
@@ -552,6 +557,16 @@ struct LibraryScreen: View {
         else { store.openLogin(mode) }
     }
 
+    private func beginArtistSelection(on mode: PlatformMode) {
+        if store.isLibrarySignedIn(on: mode) { choosingArtists = true }
+        else { store.openLogin(mode) }
+    }
+
+    private func beginPodcastSelection() {
+        if store.isLibrarySignedIn(on: .SPOTIFY) { choosingPodcasts = true }
+        else { store.openLogin(.SPOTIFY) }
+    }
+
     private func librarySectionTitle(_ title: String) -> some View {
         SectionHeaderView(title: title)
             .accessibilityAddTraits(.isHeader)
@@ -559,13 +574,13 @@ struct LibraryScreen: View {
     }
 
     @ViewBuilder
-    private var artistSyncStatus: some View {
-        if store.syncingArtists {
+    private func artistSyncStatus(isEmpty: Bool) -> some View {
+        if store.syncingArtists && isEmpty {
             ProgressView("Đang đồng bộ nghệ sĩ…")
                 .padding(.horizontal, 16)
                 .padding(.vertical, 8)
                 .libraryListRow()
-        } else if store.artistSyncFailures.contains(store.platform) {
+        } else if store.artistSyncFailures.contains(store.platform) && isEmpty {
             VStack(alignment: .leading, spacing: 6) {
                 Text("Chưa đồng bộ được nghệ sĩ từ \(providerName(store.platform)).")
                     .font(.subheadline)
@@ -578,8 +593,45 @@ struct LibraryScreen: View {
         }
     }
 
+    private var likedSongsRow: some View {
+        let count = store.platform == .SPOTIFY ? store.spotifyLibrary.likedTracks.count : store.ytmLibrary.liked.count
+        return Button {
+            store.openLikedSongs()
+        } label: {
+            HStack(spacing: 14) {
+                LikedSongsHeartIcon(size: 56, cornerRadius: 8, heartSize: 22, filled: true)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Bài hát đã thích")
+                        .font(.headline)
+                        .foregroundStyle(.white)
+                        .lineLimit(1)
+                    HStack(spacing: 6) {
+                        Image(systemName: "pin.fill")
+                            .font(.caption)
+                            .rotationEffect(.degrees(42))
+                            .foregroundStyle(AppColors.spotifyGreen)
+                        Text("Danh sách phát · \(count) bài hát")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                }
+                Spacer(minLength: 0)
+                Image(systemName: "chevron.right")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .accessibilityHidden(true)
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 5)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .libraryListRow()
+    }
+
     private var addArtistRow: some View {
-        Button { choosingArtists = true } label: {
+        Button { beginArtistSelection(on: store.platform) } label: {
             HStack(spacing: 14) {
                 Image(systemName: "person.badge.plus")
                     .frame(width: 56, height: 56)

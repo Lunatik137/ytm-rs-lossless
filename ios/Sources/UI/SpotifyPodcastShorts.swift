@@ -622,7 +622,7 @@ private struct PodcastShortProgress: View {
     }
 }
 
-private struct PodcastShortVideo: View {
+struct PodcastShortVideo: View {
     let podcasts: SpotifyPodcastStore
     let episode: SpotifyPodcastEpisode
     @Binding var muted: Bool

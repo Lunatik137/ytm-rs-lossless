@@ -6,13 +6,64 @@ final class LosslessResolver {
     private let downloads: DownloadManager
     private let fastSession: URLSession
 
+    private struct CachedResolve {
+        let result: ResolveResult
+        let expiresAt: Date
+    }
+    private let cacheLock = NSLock()
+    private var resolveCache: [String: CachedResolve] = [:]
+
     init(ytm: YtmEngine, downloads: DownloadManager) {
         self.ytm = ytm
         self.downloads = downloads
         let cfg = URLSessionConfiguration.default
-        cfg.timeoutIntervalForRequest = 4.5
-        cfg.timeoutIntervalForResource = 6.0
+        cfg.timeoutIntervalForRequest = 3.5
+        cfg.timeoutIntervalForResource = 5.0
         self.fastSession = URLSession(configuration: cfg)
+    }
+
+    private func cacheKey(track: TrackItem, settings: AppSettings, preferredSource: AudioSourceId, includeExtensions: Bool) -> String {
+        "\(track.id)|\(preferredSource.rawValue)|\(settings.qualityMode.rawValue)|\(includeExtensions)|\(settings.preferredSourceOrder.map(\.rawValue).joined(separator: ","))"
+    }
+
+    private func cachedResult(for key: String) -> ResolveResult? {
+        cacheLock.lock()
+        defer { cacheLock.unlock() }
+        guard let entry = resolveCache[key] else { return nil }
+        if entry.expiresAt > Date() { return entry.result }
+        resolveCache.removeValue(forKey: key)
+        return nil
+    }
+
+    private func storeCachedResult(_ result: ResolveResult, for key: String) {
+        guard !result.selected.isLocal, !result.selected.url.isEmpty else { return }
+        let ttl: TimeInterval = result.selected.sourceId == .YOUTUBE ? 1500 : 900
+        cacheLock.lock()
+        defer { cacheLock.unlock() }
+        if resolveCache.count >= 40 {
+            let now = Date()
+            resolveCache = resolveCache.filter { $0.value.expiresAt > now }
+            if resolveCache.count >= 40, let oldest = resolveCache.min(by: { $0.value.expiresAt < $1.value.expiresAt })?.key {
+                resolveCache.removeValue(forKey: oldest)
+            }
+        }
+        resolveCache[key] = CachedResolve(result: result, expiresAt: Date().addingTimeInterval(ttl))
+    }
+
+    func invalidateCache(for trackId: String) {
+        let prefix = "\(trackId)|"
+        cacheLock.lock()
+        defer { cacheLock.unlock() }
+        for key in resolveCache.keys where key.hasPrefix(prefix) {
+            resolveCache.removeValue(forKey: key)
+        }
+    }
+
+    func prefetch(track: TrackItem, settings: AppSettings) async {
+        guard downloads.localFile(for: track) == nil else { return }
+        let key = cacheKey(track: track, settings: settings, preferredSource: .AUTO, includeExtensions: true)
+        guard cachedResult(for: key) == nil else { return }
+        _ = try? await resolve(track: track, settings: settings, preferredSource: .AUTO, includeExtensions: true)
     }
 
     func resolve(track: TrackItem, settings: AppSettings, preferredSource: AudioSourceId = .AUTO,
@@ -48,13 +99,21 @@ final class LosslessResolver {
             }
         }
 
+        // 1b. Fast in-memory URL cache check (~0ms)
+        let key = cacheKey(track: track, settings: settings, preferredSource: preferredSource, includeExtensions: includeExtensions)
+        if let hit = cachedResult(for: key) {
+            return ResolveResult(selected: hit.selected, candidates: hit.candidates, trace: hit.trace, totalMs: 0)
+        }
+
         // 2. Explicit pinned source
         if preferredSource != .AUTO {
             let pair = await probeSingleSource(track: track, sourceId: preferredSource)
             guard let audio = pair.0 else {
                 throw NSError(domain: "LosslessResolver", code: -2, userInfo: [NSLocalizedDescriptionKey: "Không tìm thấy luồng từ \(preferredSource.label): \(pair.1.outcome)"])
             }
-            return ResolveResult(selected: audio, candidates: [audio], trace: [pair.1], totalMs: elapsedMsSince(t0))
+            let res = ResolveResult(selected: audio, candidates: [audio], trace: [pair.1], totalMs: elapsedMsSince(t0))
+            storeCachedResult(res, for: key)
+            return res
         }
 
         if track.requiresExactYouTubeVideo || settings.qualityMode == .YTM_ONLY {
@@ -62,95 +121,112 @@ final class LosslessResolver {
             guard let yt = ytPair.0 else {
                 throw NSError(domain: "LosslessResolver", code: -3, userInfo: [NSLocalizedDescriptionKey: ytPair.1.outcome])
             }
-            return ResolveResult(selected: yt, candidates: [yt], trace: [ytPair.1], totalMs: elapsedMsSince(t0))
-        }
-
-        if includeExtensions {
-            let extensionPair = await probeSingleSource(track: track, sourceId: .MYSPOTI, losslessOnly: true)
-            try Task.checkCancellation()
-            if let audio = extensionPair.0 {
-                return ResolveResult(selected: audio, candidates: [audio], trace: [extensionPair.1],
-                                     totalMs: elapsedMsSince(t0))
-            }
+            let res = ResolveResult(selected: yt, candidates: [yt], trace: [ytPair.1], totalMs: elapsedMsSince(t0))
+            storeCachedResult(res, for: key)
+            return res
         }
 
         if !settings.preferredSourceOrder.isEmpty {
-            let result = await probeAllSources(track: track, settings: settings, includeExtensions: false)
+            let result = await probeAllSources(track: track, settings: settings, includeExtensions: includeExtensions)
             guard let selected = result.candidates.first else {
                 throw URLError(.resourceUnavailable)
             }
-            return ResolveResult(selected: selected, candidates: result.candidates,
-                                 trace: result.trace, totalMs: elapsedMsSince(t0))
+            let res = ResolveResult(selected: selected, candidates: result.candidates,
+                                    trace: result.trace, totalMs: elapsedMsSince(t0))
+            storeCachedResult(res, for: key)
+            return res
         }
 
-        // 3. Parallel tiered race matching Android/PC
-        let qobuzTask = settings.sourceQobuzHiRes ? Task { await self.probeSingleSource(track: track, sourceId: .QOBUZ_HIRES) } : nil
-        let monoTask = settings.sourceMonochrome ? Task { await self.probeSingleSource(track: track, sourceId: .MONOCHROME) } : nil
-        let neteaseTask = settings.sourceNetease ? Task { await self.probeSingleSource(track: track, sourceId: .NETEASE) } : nil
-        let qqTask = settings.sourceQqMusic ? Task { await self.probeSingleSource(track: track, sourceId: .QQ_MUSIC) } : nil
-        let saavnTask = settings.sourceJiosaavn ? Task { await self.probeSingleSource(track: track, sourceId: .JIOSAAVN) } : nil
-        let ytmTask = Task { await self.probeSingleSource(track: track, sourceId: .YOUTUBE) }
+        // 3. True parallel first-lossless-wins race (including MySpoti/NCT in parallel — no sequential head-of-line stall)
+        let raceSpecs: [(AudioSourceId, Double, Bool)] = {
+            var list: [(AudioSourceId, Double, Bool)] = []
+            if includeExtensions { list.append((.MYSPOTI, 2.8, true)) }
+            if settings.sourceQobuzHiRes { list.append((.QOBUZ_HIRES, 3.0, false)) }
+            if settings.sourceMonochrome { list.append((.MONOCHROME, 2.8, false)) }
+            if settings.sourceNetease { list.append((.NETEASE, 2.2, false)) }
+            if settings.sourceQqMusic { list.append((.QQ_MUSIC, 2.2, false)) }
+            if settings.sourceJiosaavn { list.append((.JIOSAAVN, 2.0, false)) }
+            list.append((.YOUTUBE, 5.5, false))
+            return list
+        }()
+
+        let losslessSources: Set<AudioSourceId> = [.MYSPOTI, .QOBUZ_HIRES, .MONOCHROME, .NETEASE, .QQ_MUSIC]
+        var pendingLossless = Set(raceSpecs.map(\.0).filter { losslessSources.contains($0) })
+        let qobuzEnabled = pendingLossless.contains(.QOBUZ_HIRES)
 
         var collected: [ResolvedAudio] = []
         var trace: [ResolveTraceEntry] = []
+        var qobuzFinished = !qobuzEnabled
+        var firstLosslessAt: Date? = nil
+        var ytAudioFallback: ResolvedAudio? = nil
+        var ytOutcome: String = "Không tìm thấy nguồn phát"
 
-        func record(_ pair: (ResolvedAudio?, ResolveTraceEntry)?) {
-            guard let pair = pair else { return }
-            trace.append(pair.1)
-            if let audio = pair.0 { collected.append(audio) }
-        }
-
-        // Fast path: return immediately only when Qobuz Hi-Res resolves verified 24-bit FLAC
-        if let qTask = qobuzTask {
-            let qRes = await awaitWithTimeout(seconds: 4.5, task: qTask)
-                ?? (nil, ResolveTraceEntry(sourceId: .QOBUZ_HIRES, sourceName: "Qobuz Hi-Res", elapsedMs: 4500, matched: false, outcome: "Quá thời gian chờ"))
-            record(qRes)
-            if let qAudio = qRes.0, qAudio.lossless, (qAudio.bitDepth ?? 16) >= 24 {
-                [monoTask, neteaseTask, qqTask, saavnTask, ytmTask].compactMap { $0 }.forEach { $0.cancel() }
-                return ResolveResult(selected: qAudio, candidates: collected, trace: trace, totalMs: elapsedMsSince(t0))
+        let racedResult: ResolveResult? = await withTaskGroup(of: (AudioSourceId, ResolvedAudio?, ResolveTraceEntry).self) { group in
+            for (sid, timeoutSec, losslessOnly) in raceSpecs {
+                group.addTask {
+                    let inner = Task { await self.probeSingleSource(track: track, sourceId: sid, losslessOnly: losslessOnly) }
+                    let pair = await self.awaitWithTimeout(seconds: timeoutSec, task: inner)
+                        ?? (nil, ResolveTraceEntry(sourceId: sid, sourceName: sid.label, elapsedMs: Int64(timeoutSec * 1000), matched: false, outcome: "Quá thời gian chờ"))
+                    return (sid, pair.0, pair.1)
+                }
             }
+
+            while let (sid, audio, entry) = await group.next() {
+                trace.append(entry)
+                if sid == .QOBUZ_HIRES { qobuzFinished = true }
+                pendingLossless.remove(sid)
+                if sid == .YOUTUBE {
+                    ytAudioFallback = audio
+                    ytOutcome = entry.outcome
+                }
+                if let audio {
+                    collected.append(audio)
+                    if audio.lossless && firstLosslessAt == nil {
+                        firstLosslessAt = Date()
+                    }
+                    // Instant return on 24-bit Hi-Res or NCT Lossless
+                    if audio.lossless && ((audio.bitDepth ?? 16) >= 24 || audio.sourceId == .NCT || audio.sourceId == .MYSPOTI) {
+                        group.cancelAll()
+                        return ResolveResult(selected: audio, candidates: collected, trace: trace, totalMs: elapsedMsSince(t0))
+                    }
+                }
+                // Return immediately once any FLAC is ready AND either Qobuz already finished
+                // or we already waited >= 0.7s after the first FLAC arrived.
+                if let bestFlac = pickBestLossless(from: collected),
+                   qobuzFinished || (firstLosslessAt.map { Date().timeIntervalSince($0) >= 0.7 } ?? false) {
+                    group.cancelAll()
+                    return ResolveResult(selected: bestFlac, candidates: collected, trace: trace, totalMs: elapsedMsSince(t0))
+                }
+                // All lossless sources finished with no FLAC: return HQ or YouTube immediately if ready
+                if pendingLossless.isEmpty {
+                    if let bestHq = pickBestHq(from: collected) {
+                        group.cancelAll()
+                        return ResolveResult(selected: bestHq, candidates: collected, trace: trace, totalMs: elapsedMsSince(t0))
+                    }
+                    if let yt = ytAudioFallback {
+                        group.cancelAll()
+                        return ResolveResult(selected: yt, candidates: collected, trace: trace, totalMs: elapsedMsSince(t0))
+                    }
+                }
+            }
+            return nil
         }
 
-        if let mTask = monoTask {
-            let mRes = await awaitWithTimeout(seconds: 4.0, task: mTask)
-                ?? (nil, ResolveTraceEntry(sourceId: .MONOCHROME, sourceName: "Monochrome", elapsedMs: 4000, matched: false, outcome: "Quá thời gian chờ"))
-            record(mRes)
+        if let racedResult {
+            storeCachedResult(racedResult, for: key)
+            return racedResult
         }
 
-        if let nTask = neteaseTask {
-            let nRes = await awaitWithTimeout(seconds: 3.8, task: nTask)
-                ?? (nil, ResolveTraceEntry(sourceId: .NETEASE, sourceName: "NetEase", elapsedMs: 3800, matched: false, outcome: "Quá thời gian chờ"))
-            record(nRes)
+        let finalAudio = pickBestLossless(from: collected)
+            ?? pickBestHq(from: collected)
+            ?? ytAudioFallback
+            ?? collected.first
+        guard let selected = finalAudio else {
+            throw NSError(domain: "LosslessResolver", code: -4, userInfo: [NSLocalizedDescriptionKey: ytOutcome])
         }
-
-        if let qmTask = qqTask {
-            let qmRes = await awaitWithTimeout(seconds: 3.8, task: qmTask)
-                ?? (nil, ResolveTraceEntry(sourceId: .QQ_MUSIC, sourceName: "QQ Music", elapsedMs: 3800, matched: false, outcome: "Quá thời gian chờ"))
-            record(qmRes)
-        }
-
-        if let bestLossless = pickBestLossless(from: collected) {
-            [saavnTask, ytmTask].compactMap { $0 }.forEach { $0.cancel() }
-            return ResolveResult(selected: bestLossless, candidates: collected, trace: trace, totalMs: elapsedMsSince(t0))
-        }
-
-        if let sTask = saavnTask {
-            let sRes = await awaitWithTimeout(seconds: 3.5, task: sTask)
-                ?? (nil, ResolveTraceEntry(sourceId: .JIOSAAVN, sourceName: "JioSaavn", elapsedMs: 3500, matched: false, outcome: "Quá thời gian chờ"))
-            record(sRes)
-        }
-
-        if let bestHq = pickBestHq(from: collected) {
-            ytmTask.cancel()
-            return ResolveResult(selected: bestHq, candidates: collected, trace: trace, totalMs: elapsedMsSince(t0))
-        }
-
-        let ytRes = await ytmTask.value
-        record(ytRes)
-        guard let ytAudio = ytRes.0 ?? collected.first else {
-            throw NSError(domain: "LosslessResolver", code: -4, userInfo: [NSLocalizedDescriptionKey: ytRes.1.outcome])
-        }
-        return ResolveResult(selected: ytAudio, candidates: collected, trace: trace, totalMs: elapsedMsSince(t0))
+        let res = ResolveResult(selected: selected, candidates: collected, trace: trace, totalMs: elapsedMsSince(t0))
+        storeCachedResult(res, for: key)
+        return res
     }
 
     private func sourceTierPriority(_ id: AudioSourceId) -> Int {
@@ -306,16 +382,20 @@ final class LosslessResolver {
         } else if allArtists.count > 1, !bareTitle.isEmpty {
             appendUnique("\(bareTitle) \(allArtists[1])")
         }
-        let distinctiveTitle = bareTitle.split(whereSeparator: \.isWhitespace).count >= 3
+        let bareWordCount = bareTitle.split(whereSeparator: \.isWhitespace).count
+        let distinctiveTitle = bareWordCount >= 3
             || LosslessMatching.norm(bareTitle).count >= 10
+            || (bareWordCount >= 2 && LosslessMatching.norm(bareTitle).count >= 6)
         if distinctiveTitle { appendUnique(bareTitle) }
         if searchQueries.isEmpty { appendUnique(track.title) }
 
         let expectedMs = Int64(track.effectiveDurationSec) * 1000
         var bestFallbackOverall: (cand: TrackItem, score: Double)? = nil
         var bestFullVersionOverall: (cand: TrackItem, score: Double)? = nil
+        var bestEditionRescueOverall: (cand: TrackItem, score: Double)? = nil
         for query in searchQueries.prefix(4) {
             guard let res = try? await ytm.search(query) else { continue }
+            let songIds = Set(res.tracks.map(\.id))
             let pool = res.tracks + res.videos
             guard !pool.isEmpty else { continue }
             let nonInflated = pool.filter { candidate in
@@ -368,6 +448,16 @@ final class LosslessResolver {
                 if s > 0, bestFullVersionOverall == nil || s > bestFullVersionOverall!.score {
                     bestFullVersionOverall = (cand, s)
                 }
+                let s4 = LosslessMatching.scoreYouTubeEditionRescue(
+                    target: track,
+                    candTitle: cand.title,
+                    candArtist: cand.artist,
+                    candDurSec: cand.effectiveDurationSec,
+                    isSong: songIds.contains(cand.id)
+                )
+                if s4 > 0, bestEditionRescueOverall == nil || s4 > bestEditionRescueOverall!.score {
+                    bestEditionRescueOverall = (cand, s4)
+                }
             }
         }
         if let bestFallbackOverall {
@@ -375,6 +465,9 @@ final class LosslessResolver {
         }
         if let bestFullVersionOverall {
             return bestFullVersionOverall.cand.id
+        }
+        if let bestEditionRescueOverall {
+            return bestEditionRescueOverall.cand.id
         }
         throw NSError(domain: "LosslessResolver", code: -5, userInfo: [NSLocalizedDescriptionKey: "Không tìm thấy bản ghi khớp trên YouTube Music: '\(track.title)'"])
     }
@@ -1351,6 +1444,74 @@ enum LosslessMatching {
             return max(0.30, (artistMatches ? 0.40 : 0.36) - diffPenalty)
         }
         return 0.0
+    }
+
+    /// Tier 4 verified rescue (only used when Tiers 1-3 find zero candidates):
+    /// Allows official/labeled edition or remix differences (e.g. Spotify "Uỳnh Uỵch" by "Jamie Choi, WDM"
+    /// matching YTM "Uỳnh Uỵch (Tachi Remix)" by "Jamie Choi và WDM") and short 1-2 word titles,
+    /// while strictly requiring a core-title match and blocking karaoke/cover/parody/nonstop mixes.
+    static func scoreYouTubeEditionRescue(
+        target: TrackItem,
+        candTitle: String,
+        candArtist: String,
+        candDurSec: Int,
+        isSong: Bool
+    ) -> Double {
+        let normCandDur = normalizeDurationSec(candDurSec)
+        if normCandDur > 0 && (normCandDur < 45 || normCandDur > 420) { return 0.0 }
+
+        let targetLower = norm(target.title)
+        let candLower = norm(candTitle)
+        let paddedCandRaw = " \(candLower) "
+        let paddedTargetRaw = " \(targetLower) "
+        let blockedTags = [
+            "karaoke", "instrumental", "beat", "cover", "parody", "nightcore", "8d",
+            "nonstop", "mashup", "megamix", "lien khuc", "tuyen tap", "1 hour", "1 gio",
+            "reaction", "piano", "guitar", "violin", "sped up", "speed up", "slowed"
+        ]
+        for tag in blockedTags {
+            if paddedCandRaw.contains(" \(tag) ") && !paddedTargetRaw.contains(" \(tag) ") {
+                return 0.0
+            }
+        }
+
+        let cleanedTarget = stripFeaturing(cleanTitle(target.title))
+        var coreBase = cleanedTarget
+        if let dash = coreBase.range(of: " - ") { coreBase = String(coreBase[..<dash.lowerBound]) }
+        if let paren = coreBase.range(of: " (") { coreBase = String(coreBase[..<paren.lowerBound]) }
+        let tCore = norm(coreBase)
+        guard tCore.count >= 3 else { return 0.0 }
+
+        let cleanedCand = stripFeaturing(cleanTitle(candTitle))
+        let tCandFull = norm(cleanedCand)
+        let paddedCand = " \(tCandFull) "
+        guard tCandFull == tCore || paddedCand.contains(" \(tCore) ") else { return 0.0 }
+
+        var targetArtists = splitArtists(target.artist).map { norm(stripTopicSuffix($0)) }.filter { !$0.isEmpty }
+        let featArtist = norm(extractFeaturedArtist(target.title))
+        if !featArtist.isEmpty && !targetArtists.contains(featArtist) {
+            targetArtists.append(featArtist)
+        }
+        let credits = splitArtists(candArtist).map { norm(stripTopicSuffix($0)) }
+        let artistMatches = targetArtists.contains { ta in
+            let compact = ta.replacingOccurrences(of: " ", with: "")
+            if credits.contains(where: { $0 == ta || (compact.count >= 4 && $0.replacingOccurrences(of: " ", with: "") == compact) }) {
+                return true
+            }
+            return paddedCand.contains(" \(ta) ")
+        }
+
+        let coreWords = tCore.split(separator: " ")
+        if !artistMatches && !(coreWords.count >= 2 && tCore.count >= 7) {
+            return 0.0
+        }
+
+        let targetDur = target.effectiveDurationSec
+        let diffPenalty = (targetDur > 0 && normCandDur > 0)
+            ? min(0.08, Double(abs(targetDur - normCandDur)) * 0.0006)
+            : 0.02
+        let base = artistMatches ? (isSong ? 0.46 : 0.40) : (isSong ? 0.28 : 0.24)
+        return max(0.18, base - diffPenalty)
     }
 
     static func recordingTitle(_ raw: String, primaryArtist: String) -> String {

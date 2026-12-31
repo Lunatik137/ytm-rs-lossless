@@ -494,15 +494,17 @@ final class CoreLogicTests: XCTestCase {
     func testLyricsParserLrcYrcAndTtml() {
         let lrc = "[00:12.50]Hello\n[00:16.00]World"
         let lrcLines = LyricsParser.finalizeLines(LyricsParser.parseLrc(lrc), songDurMs: 30_000)
-        XCTAssertEqual(lrcLines.count, 3) // intro + 2 lines
+        XCTAssertEqual(lrcLines.count, 4) // intro + 2 lines + outro
         XCTAssertTrue(lrcLines[0].instrumental)
         XCTAssertEqual(lrcLines[1].text, "Hello")
+        XCTAssertTrue(lrcLines[3].instrumental)
 
         let yrc = "[1000,2000](1000,500,0)Hi (1500,1500,0)there"
         let yrcLines = LyricsParser.parseYrc(yrc, songDurMs: 10_000)
-        XCTAssertEqual(yrcLines.count, 1)
+        XCTAssertEqual(yrcLines.count, 2) // 1 vocal line + outro
         XCTAssertEqual(yrcLines[0].words.count, 2)
         XCTAssertEqual(yrcLines[0].words[0].text, "Hi ")
+        XCTAssertTrue(yrcLines[1].instrumental)
 
         let ttml = """
         <p begin="1.0s" end="4.0s" ttm:agent="v2">
@@ -511,9 +513,10 @@ final class CoreLogicTests: XCTestCase {
         </p>
         """
         let ttmlLines = LyricsParser.parseTtml(ttml, songDurMs: 10_000)
-        XCTAssertEqual(ttmlLines.count, 1)
+        XCTAssertEqual(ttmlLines.count, 2) // 1 vocal line + outro
         XCTAssertEqual(ttmlLines[0].agent, "v2")
         XCTAssertEqual(ttmlLines[0].words.count, 2)
+        XCTAssertTrue(ttmlLines[1].instrumental)
 
         let plainLines = LyricsParser.synthesizePlainLines("Dòng một\nDòng hai\n\nDòng ba\nNguồn: LyricFind", songDurMs: 180_000)
         XCTAssertEqual(plainLines.filter { !$0.instrumental }.count, 3)
@@ -522,11 +525,12 @@ final class CoreLogicTests: XCTestCase {
         let plainNct = LyricsParser.decodeNctLrc(Data("[00:05.00]Xin chào\n[00:09.00]Thế giới".utf8))
         XCTAssertEqual(LyricsParser.parseLrc(plainNct ?? "").count, 2)
 
-        // LRC pacing: long instrumental gaps insert an instrumental break and cap word sweep duration.
+        // LRC pacing: long instrumental gaps insert mid-song and trailing outro instrumental breaks and cap word sweep duration.
         let gappedLrc = "[00:02.00]Sabe quebrar ficar por lá\n[00:22.00]Ou se eu não dissesse"
         let gappedLines = LyricsParser.finalizeLines(LyricsParser.parseLrc(gappedLrc), songDurMs: 120_000)
-        XCTAssertEqual(gappedLines.count, 3) // line1 + instrumental + line2
+        XCTAssertEqual(gappedLines.count, 4) // line1 + mid instrumental + line2 + outro instrumental
         XCTAssertTrue(gappedLines[1].instrumental)
+        XCTAssertTrue(gappedLines[3].instrumental)
         XCTAssertLessThanOrEqual(gappedLines[0].endMs - gappedLines[0].startMs, 6_200)
         XCTAssertLessThanOrEqual(gappedLines[2].endMs - gappedLines[2].startMs, 6_200)
     }

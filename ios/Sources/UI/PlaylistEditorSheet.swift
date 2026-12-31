@@ -44,84 +44,154 @@ struct PlaylistEditorSheet: View {
     let track: TrackItem
     let onClose: () -> Void
 
+    @Environment(\.dismiss) private var dismiss
+    @State private var height: PresentationDetent = .medium
     @State private var selected = Set<UUID>()
+    @State private var liked: Bool
     @State private var remotePlaylists: [CardItem] = []
-    @State private var addedRemote = Set<String>()
+    @State private var pendingRemote = Set<String>()
     @State private var creating = false
     @State private var loading = false
     @State private var saving = false
     @State private var error: String?
 
+    init(store: PlayerStore, library: PersonalLibrary, track: TrackItem, onClose: @escaping () -> Void) {
+        self.store = store
+        self.library = library
+        self.track = track
+        self.onClose = onClose
+        _liked = State(initialValue: store.isLiked(track))
+        _selected = State(initialValue: Set(library.playlists.filter { $0.contains(track) }.map(\.id)))
+    }
+
     private var mode: PlatformMode { track.libraryPlatform }
 
     var body: some View {
-        let visiblePlaylists = remotePlaylists.filter { !library.isHidden(.providerPlaylist($0, on: mode)) }
-        return NavigationStack {
-            List {
-                Section {
-                    Button {
-                        if store.isLibrarySignedIn(on: mode) { creating = true }
-                        else {
-                            onClose()
-                            store.openLogin(mode)
-                        }
-                    } label: {
-                        Label("Danh sách phát mới", systemImage: "plus.rectangle")
-                            .font(.headline)
+        let visibleRemote = remotePlaylists.filter { !library.isHidden(.providerPlaylist($0, on: mode)) }
+        let likedCount = mode == .SPOTIFY ? store.spotifyLibrary.likedTracks.count : store.ytmLibrary.liked.count
+        return VStack(spacing: 0) {
+            HStack {
+                Button("Hủy") { closeSheet() }
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.white)
+                    .frame(minHeight: 44)
+                Spacer()
+                Button("Danh sách phát mới") {
+                    if store.isLibrarySignedIn(on: mode) {
+                        creating = true
+                    } else {
+                        closeSheet()
+                        store.openLogin(mode)
                     }
-                    .disabled(saving)
+                }
+                .font(.subheadline.bold())
+                .foregroundStyle(AppColors.spotifyGreen)
+                .frame(minHeight: 44)
+            }
+            .padding(.horizontal, 18)
+
+            HStack {
+                Text("Lưu vào")
+                    .font(.title3.bold())
+                    .accessibilityAddTraits(.isHeader)
+                Spacer()
+            }
+            .padding(.horizontal, 18)
+            .padding(.top, 4)
+            .padding(.bottom, 10)
+
+            Divider().opacity(0.18)
+
+            ScrollView {
+                LazyVStack(spacing: 0) {
+                    destinationRow(
+                        title: "Bài hát đã thích",
+                        subtitle: "\(likedCount) bài hát",
+                        badge: "Mặc định",
+                        checked: liked
+                    ) {
+                        LikedSongsHeartIcon(size: 48, cornerRadius: 6, heartSize: 20, filled: true)
+                    } action: {
+                        liked.toggle()
+                    }
+
                     ForEach(library.playlists) { playlist in
-                        Button {
+                        destinationRow(
+                            title: playlist.title,
+                            subtitle: playlist.tracks.isEmpty && playlist.episodes.isEmpty ? "Trống" : playlist.itemSummary,
+                            badge: nil,
+                            checked: selected.contains(playlist.id)
+                        ) {
+                            PlaylistCover(playlist: playlist, size: 48, platform: mode)
+                        } action: {
                             if selected.remove(playlist.id) == nil { selected.insert(playlist.id) }
-                        } label: {
-                            HStack(spacing: 12) {
-                                PlaylistCover(playlist: playlist, size: 44, platform: mode)
-                                VStack(alignment: .leading) {
-                                    Text(playlist.title).foregroundStyle(.primary)
-                                    Text(playlist.itemSummary).font(.caption).foregroundStyle(.secondary)
-                                }
-                                Spacer()
-                                Image(systemName: selected.contains(playlist.id) ? "checkmark.circle.fill" : "plus.circle")
-                                    .accessibilityHidden(true)
-                            }
-                        }
-                        .accessibilityAddTraits(selected.contains(playlist.id) ? .isSelected : [])
-                    }
-                } header: {
-                    Text(track.title).textCase(nil)
-                }
-                if loading || !visiblePlaylists.isEmpty {
-                    Section(mode == .SPOTIFY ? "Playlist Spotify" : "Playlist YouTube Music") {
-                        if loading { ProgressView() }
-                        ForEach(visiblePlaylists, id: \.uniqueKey) { playlist in
-                            Button { addRemote(playlist) } label: {
-                                HStack {
-                                    Text(playlist.title).foregroundStyle(.primary)
-                                    Spacer()
-                                    Image(systemName: addedRemote.contains(playlist.id) ? "checkmark" : "plus")
-                                }
-                            }
-                            .disabled(saving || addedRemote.contains(playlist.id))
                         }
                     }
+
+                    ForEach(visibleRemote, id: \.uniqueKey) { playlist in
+                        let checked = pendingRemote.contains(playlist.id)
+                        destinationRow(
+                            title: playlist.title,
+                            subtitle: playlist.subtitle.isEmpty ? "Danh sách phát" : playlist.subtitle,
+                            badge: nil,
+                            checked: checked
+                        ) {
+                            if let thumb = playlist.thumb, !thumb.isEmpty {
+                                AsyncArtworkView(urlString: thumb, cornerRadius: 6)
+                                    .frame(width: 48, height: 48)
+                            } else {
+                                Image(systemName: "music.note")
+                                    .font(.title3)
+                                    .foregroundStyle(.secondary)
+                                    .frame(width: 48, height: 48)
+                                    .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                            }
+                        } action: {
+                            if pendingRemote.remove(playlist.id) == nil { pendingRemote.insert(playlist.id) }
+                        }
+                    }
+
+                    if loading {
+                        ProgressView().padding(.vertical, 16)
+                    }
                 }
+                .padding(.top, 6)
+                .padding(.bottom, 16)
             }
-            .scrollContentBackground(.hidden)
-            .navigationTitle("Lưu vào playlist")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("Hủy", action: onClose).disabled(saving) }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("Xong") { save() }.disabled(saving)
+
+            Button(action: save) {
+                Group {
+                    if saving {
+                        ProgressView().tint(.black)
+                    } else {
+                        Text("Xong")
+                            .font(.headline.bold())
+                            .foregroundStyle(.black)
+                    }
                 }
+                .padding(.horizontal, 32)
+                .frame(minHeight: 48)
+                .background(AppColors.spotifyGreen, in: Capsule())
             }
+            .buttonStyle(.plain)
+            .padding(.vertical, 14)
         }
-        .tint(store.accentColor)
+        .padding(.top, 14)
+        .foregroundStyle(.white)
+        .buttonStyle(.plain)
+        .disabled(saving)
+        .background(Color(hex: 0x1A1B1E).ignoresSafeArea())
+        .appSheetBackground()
+        .preferredColorScheme(.dark)
+        .presentationDetents([.medium, .large], selection: $height)
+        .presentationDragIndicator(.visible)
+        .interactiveDismissDisabled(saving)
         .sheet(isPresented: $creating) {
             PlaylistCreationSheet(suggestedTitle: PlaylistCreationSheet.nextTitle(from: remotePlaylists.map(\.title))) { title in
                 let playlist = try await store.createPlaylist(title: title, on: mode)
                 remotePlaylists.insert(playlist, at: 0)
-                await saveRemoteItem(to: playlist)
+                pendingRemote.insert(playlist.id)
+                height = .large
             }
         }
         .libraryError($error)
@@ -134,89 +204,141 @@ struct PlaylistEditorSheet: View {
         }
     }
 
+    private func closeSheet() {
+        onClose()
+        dismiss()
+    }
+
+    private func destinationRow<Cover: View>(
+        title: String,
+        subtitle: String,
+        badge: String?,
+        checked: Bool,
+        @ViewBuilder cover: () -> Cover,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack(spacing: 14) {
+                cover().accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 3) {
+                    if let badge {
+                        Text(badge)
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.secondary)
+                    }
+                    Text(title)
+                        .font(.body.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .lineLimit(1)
+                    if !subtitle.isEmpty {
+                        Text(subtitle)
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                }
+                Spacer(minLength: 8)
+                Image(systemName: checked ? "checkmark.circle.fill" : "plus.circle")
+                    .font(.system(size: 24, weight: .regular))
+                    .foregroundStyle(checked ? AppColors.spotifyGreen : Color.white.opacity(0.68))
+                    .accessibilityHidden(true)
+            }
+            .padding(.horizontal, 18)
+            .padding(.vertical, 10)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(checked ? .isSelected : [])
+    }
+
     private func save() {
+        guard !saving else { return }
         saving = true
         Task {
             defer { saving = false }
             do {
+                if liked != store.isLiked(track) {
+                    store.toggleLike(track)
+                }
                 try library.setMembership(for: track, selected: selected)
-                onClose()
+                for playlist in remotePlaylists where pendingRemote.contains(playlist.id) {
+                    try await store.addToPlaylist(playlist, track: track)
+                    pendingRemote.remove(playlist.id)
+                }
+                closeSheet()
             } catch {
                 self.error = error.localizedDescription
             }
         }
     }
-
-    private func addRemote(_ playlist: CardItem) {
-        Task {
-            await saveRemoteItem(to: playlist)
-        }
-    }
-
-    private func saveRemoteItem(to playlist: CardItem) async {
-        guard !saving else { return }
-        saving = true
-        defer { saving = false }
-        do {
-            try await store.addToPlaylist(playlist, track: track)
-            addedRemote.insert(playlist.id)
-        } catch is CancellationError {
-            return
-        } catch {
-            self.error = error.localizedDescription
-        }
-    }
 }
 
-struct PlaylistTray<Content: View>: View {
-    let close: () -> Void
-    @ViewBuilder let content: () -> Content
-    @State private var expanded = false
-    @GestureState private var drag: CGFloat = 0
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+/// Renders a 1-to-4 image collage for playlists without a custom cover:
+/// 0 -> music note placeholder, 1 -> single cover, 2 -> 2-column split,
+/// 3 -> 2 top + 1 bottom, 4+ -> 2x2 grid (like Spotify).
+struct PlaylistCollageCover: View {
+    let urls: [String]
+    let fallbackURL: String?
+    let size: CGFloat
+    let cornerRadius: CGFloat
+    let tint: Color
 
-    var body: some View {
-        GeometryReader { geometry in
-            let height = geometry.size.height
-            let compact = min(height * 0.74, max(275, height * 0.42))
-            let full = height * 0.92
-            let resting = expanded ? full : compact
-            ZStack(alignment: .bottom) {
-                Button { if !expanded { close() } } label: { Color.black.opacity(0.48).ignoresSafeArea() }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Đóng danh sách phát")
-                    .accessibilityHidden(expanded)
-                VStack(spacing: 0) {
-                    Button(action: toggleSize) {
-                        Capsule().fill(.secondary).frame(width: 36, height: 5)
-                            .frame(maxWidth: .infinity, minHeight: 32)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel(expanded ? "Thu gọn danh sách phát" : "Mở rộng danh sách phát")
-                    .gesture(DragGesture(minimumDistance: 8).updating($drag) { value, state, _ in
-                        state = value.translation.height
-                    }.onEnded { value in
-                        if value.predictedEndTranslation.height < -55 && !expanded {
-                            toggleSize()
-                        } else if value.predictedEndTranslation.height > 55 {
-                            if expanded { toggleSize() } else { close() }
-                        }
-                    })
-                    content()
-                }
-                .frame(height: max(1, min(full, resting - drag)))
-                .playerGlass(cornerRadius: 28, solid: Color(hex: 0x1B1D23))
-                .clipShape(RoundedRectangle(cornerRadius: 28))
-                .padding(.horizontal, 8)
-                .accessibilityAddTraits(.isModal)
-                .accessibilityAction(.escape) { close() }
-            }
+    private var distinctURLs: [String] {
+        var seen = Set<String>()
+        var out: [String] = []
+        for raw in urls {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, seen.insert(trimmed).inserted else { continue }
+            out.append(trimmed)
+            if out.count == 4 { break }
         }
+        return out
     }
 
-    private func toggleSize() {
-        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.22)) { expanded.toggle() }
+    var body: some View {
+        let items = distinctURLs
+        Group {
+            if items.isEmpty {
+                AsyncArtworkView(urlString: nil, cornerRadius: 0, fallbackURLString: fallbackURL, fallbackTint: tint)
+            } else if items.count == 1 {
+                AsyncArtworkView(urlString: items[0], cornerRadius: 0, fallbackURLString: fallbackURL, fallbackTint: tint)
+            } else if items.count == 2 {
+                HStack(spacing: 0) {
+                    AsyncArtworkView(urlString: items[0], cornerRadius: 0, fallbackTint: tint)
+                        .frame(width: size / 2, height: size)
+                    AsyncArtworkView(urlString: items[1], cornerRadius: 0, fallbackTint: tint)
+                        .frame(width: size / 2, height: size)
+                }
+            } else if items.count == 3 {
+                VStack(spacing: 0) {
+                    HStack(spacing: 0) {
+                        AsyncArtworkView(urlString: items[0], cornerRadius: 0, fallbackTint: tint)
+                            .frame(width: size / 2, height: size / 2)
+                        AsyncArtworkView(urlString: items[1], cornerRadius: 0, fallbackTint: tint)
+                            .frame(width: size / 2, height: size / 2)
+                    }
+                    AsyncArtworkView(urlString: items[2], cornerRadius: 0, fallbackTint: tint)
+                        .frame(width: size, height: size / 2)
+                }
+            } else {
+                VStack(spacing: 0) {
+                    HStack(spacing: 0) {
+                        AsyncArtworkView(urlString: items[0], cornerRadius: 0, fallbackTint: tint)
+                            .frame(width: size / 2, height: size / 2)
+                        AsyncArtworkView(urlString: items[1], cornerRadius: 0, fallbackTint: tint)
+                            .frame(width: size / 2, height: size / 2)
+                    }
+                    HStack(spacing: 0) {
+                        AsyncArtworkView(urlString: items[2], cornerRadius: 0, fallbackTint: tint)
+                            .frame(width: size / 2, height: size / 2)
+                        AsyncArtworkView(urlString: items[3], cornerRadius: 0, fallbackTint: tint)
+                            .frame(width: size / 2, height: size / 2)
+                    }
+                }
+            }
+        }
+        .frame(width: size, height: size)
+        .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
     }
 }
 
@@ -225,19 +347,32 @@ struct PlaylistCover: View {
     let size: CGFloat
     let platform: PlatformMode
 
+    private var collageURLs: [String] {
+        let trackArts = playlist.tracks.compactMap { $0.artworkURL ?? $0.youtubeThumbnailURL }
+        let episodeArts = playlist.episodes.compactMap { $0.artwork ?? $0.show?.artwork }
+        return trackArts + episodeArts
+    }
+
     var body: some View {
+        let radius: CGFloat = size >= 100 ? 14 : 10
         Group {
             if let data = playlist.cover, let image = UIImage(data: data) {
-                Image(uiImage: image).resizable().scaledToFill()
+                Image(uiImage: image)
+                    .resizable()
+                    .scaledToFill()
+                    .frame(width: size, height: size)
+                    .clipShape(RoundedRectangle(cornerRadius: radius, style: .continuous))
             } else {
                 let source = playlist.artworkSource
-                AsyncArtworkView(urlString: source.url, cornerRadius: 0,
-                                 fallbackURLString: source.fallbackURL,
-                                 fallbackTint: AppColors.providerAccent(platform))
+                PlaylistCollageCover(
+                    urls: collageURLs,
+                    fallbackURL: source.fallbackURL,
+                    size: size,
+                    cornerRadius: radius,
+                    tint: AppColors.providerAccent(platform)
+                )
             }
         }
-        .frame(width: size, height: size)
-        .clipShape(RoundedRectangle(cornerRadius: size >= 100 ? 18 : 10))
         .accessibilityHidden(true)
     }
 }

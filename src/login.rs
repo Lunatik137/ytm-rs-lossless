@@ -208,6 +208,10 @@ pub(crate) fn store_id(profile_dir: &std::path::Path) -> [u8; 16] {
 }
 
 fn run(site: Site, profile_dir: PathBuf) -> anyhow::Result<Outcome> {
+    // Always start each sign-in window with a clean WebView profile so an accidental
+    // wrong Google/Apple/Facebook account selection never gets stuck in a loop.
+    forget(&profile_dir);
+
     let mut event_loop = EventLoopBuilder::<()>::with_user_event().build();
 
     let window = WindowBuilder::new()
@@ -218,7 +222,7 @@ fn run(site: Site, profile_dir: PathBuf) -> anyhow::Result<Outcome> {
     let proxy = event_loop.create_proxy();
     #[cfg(target_os = "macos")]
     let store = store_id(&profile_dir);
-    let mut context = WebContext::new(Some(profile_dir));
+    let mut context = WebContext::new(Some(profile_dir.clone()));
     let builder = WebViewBuilder::new_with_web_context(&mut context);
     #[cfg(target_os = "macos")]
     let builder = {
@@ -269,6 +273,10 @@ fn run(site: Site, profile_dir: PathBuf) -> anyhow::Result<Outcome> {
         }
     });
     drop(webview);
+    drop(context);
+    if !matches!(outcome, Outcome::Cookie(_)) {
+        forget(&profile_dir);
+    }
     Ok(outcome)
 }
 

@@ -756,6 +756,25 @@ private struct LoginWKWebView: UIViewRepresentable {
 
         func cookiesDidChange(in cookieStore: WKHTTPCookieStore) { readSession() }
 
+        func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction,
+                     decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+            readSession()
+            guard !delivered else {
+                decisionHandler(.cancel)
+                return
+            }
+            let scheme = navigationAction.request.url?.scheme?.lowercased() ?? ""
+            guard ["http", "https", "about", "blob", "data"].contains(scheme) else {
+                // Chặn mở app ngoài (spotify://, youtubemusic://, youtube://, itms-apps://, intent://...)
+                decisionHandler(.cancel)
+                return
+            }
+            // _WKNavigationActionPolicyAllowWithoutTryingAppLink (rawValue = 3):
+            // Cho phép tải trong WKWebView nhưng chặn iOS Universal Links tự đẩy sang app Spotify / YouTube Music.
+            let allowInWebViewOnly = WKNavigationActionPolicy(rawValue: WKNavigationActionPolicy.allow.rawValue + 2) ?? .allow
+            decisionHandler(allowInWebViewOnly)
+        }
+
         func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
             if !delivered { onStatus(true, nil) }
         }
@@ -783,7 +802,8 @@ private struct LoginWKWebView: UIViewRepresentable {
 
         func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,
                      for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
-            if navigationAction.targetFrame == nil, navigationAction.request.url?.scheme == "https" {
+            let scheme = navigationAction.request.url?.scheme?.lowercased() ?? ""
+            if navigationAction.targetFrame == nil, scheme == "https" || scheme == "http" {
                 webView.load(navigationAction.request)
             }
             return nil
@@ -791,7 +811,9 @@ private struct LoginWKWebView: UIViewRepresentable {
 
         private func report(_ error: Error) {
             let failure = error as NSError
-            guard !delivered, failure.domain != NSURLErrorDomain || failure.code != NSURLErrorCancelled else { return }
+            let ignoredCancel = (failure.domain == NSURLErrorDomain && failure.code == NSURLErrorCancelled)
+                || (failure.domain == "WebKitErrorDomain" && failure.code == 102)
+            guard !delivered, !ignoredCancel else { return }
             onStatus(false, "Không tải được trang đăng nhập. Vui lòng thử lại.")
         }
 

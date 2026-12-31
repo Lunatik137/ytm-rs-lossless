@@ -1794,6 +1794,93 @@ pub fn score_youtube_full_version_fallback(
     0.0
 }
 
+/// Tier 4 verified rescue (only used when Tiers 1-3 find zero candidates):
+/// Allows official/labeled edition or remix differences (e.g. Spotify "Uỳnh Uỵch" by "Jamie Choi, WDM"
+/// matching YTM "Uỳnh Uỵch (Tachi Remix)" by "Jamie Choi và WDM") and short 1-2 word titles,
+/// while strictly requiring a core-title match and blocking karaoke/cover/parody/nonstop mixes.
+pub fn score_youtube_edition_rescue(
+    target: &ExtTrackInput,
+    cand_title: &str,
+    cand_artist: &str,
+    cand_dur_sec: u64,
+    is_song: bool,
+) -> f64 {
+    let cand_dur = normalize_duration_sec(cand_dur_sec);
+    if cand_dur > 0 && !(45..=420).contains(&cand_dur) {
+        return 0.0;
+    }
+
+    let target_lower = norm(&target.title);
+    let cand_lower = norm(cand_title);
+    let padded_cand_raw = format!(" {cand_lower} ");
+    let padded_target_raw = format!(" {target_lower} ");
+    const BLOCKED_TAGS: &[&str] = &[
+        "karaoke", "instrumental", "beat", "cover", "parody", "nightcore", "8d",
+        "nonstop", "mashup", "megamix", "lien khuc", "tuyen tap", "1 hour", "1 gio",
+        "reaction", "piano", "guitar", "violin", "sped up", "speed up", "slowed",
+    ];
+    for tag in BLOCKED_TAGS {
+        let needle = format!(" {tag} ");
+        if padded_cand_raw.contains(&needle) && !padded_target_raw.contains(&needle) {
+            return 0.0;
+        }
+    }
+
+    let cleaned_target = strip_featuring(&clean_title(&target.title));
+    let core_base = cleaned_target.split_once(" - ").map_or(cleaned_target.as_str(), |(c, _)| c);
+    let t_core = norm(core_base.split_once(" (").map_or(core_base, |(c, _)| c));
+    if t_core.len() < 3 {
+        return 0.0;
+    }
+
+    let t_cand_full = norm(&strip_featuring(&clean_title(cand_title)));
+    let padded_cand = format!(" {t_cand_full} ");
+    if t_cand_full != t_core && !padded_cand.contains(&format!(" {t_core} ")) {
+        return 0.0;
+    }
+
+    let mut target_artists: Vec<String> = Vec::new();
+    for a in &target.artists {
+        for sp in split_all_artists(a) {
+            if !target_artists.contains(&sp) {
+                target_artists.push(sp);
+            }
+        }
+    }
+    for sp in split_all_artists(&target.artist) {
+        if !target_artists.contains(&sp) {
+            target_artists.push(sp);
+        }
+    }
+    let cand_credits = split_all_artists(cand_artist);
+    let artist_matches = target_artists.iter().any(|ta| {
+        let compact: String = ta.chars().filter(|c| !c.is_whitespace()).collect();
+        cand_credits.iter().any(|cc| {
+            cc == ta || (compact.len() >= 4 && cc.chars().filter(|c| !c.is_whitespace()).collect::<String>() == compact)
+        }) || padded_cand.contains(&format!(" {ta} "))
+    });
+
+    let core_words = t_core.split_whitespace().count();
+    if !artist_matches && !(core_words >= 2 && t_core.len() >= 7) {
+        return 0.0;
+    }
+
+    let target_dur = target.duration_ms.unwrap_or(0) / 1000;
+    let diff_penalty = if target_dur > 0 && cand_dur > 0 {
+        (target_dur.abs_diff(cand_dur) as f64 * 0.0006).min(0.08)
+    } else {
+        0.02
+    };
+    let base = if artist_matches {
+        if is_song { 0.46 } else { 0.40 }
+    } else if is_song {
+        0.28
+    } else {
+        0.24
+    };
+    (base - diff_penalty).max(0.18)
+}
+
 fn recording_code(value: &str) -> Option<String> {
     let compact: String = value.chars().filter(|c| !c.is_whitespace() && *c != '-').collect();
     let bytes = compact.as_bytes();

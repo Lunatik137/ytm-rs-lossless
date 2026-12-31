@@ -964,6 +964,10 @@ struct CollectionDetailView: View {
     @State private var episodeToRemove: SpotifyPodcastEpisode?
     @State private var playlistToRemove: PlayerStore.PlaylistRemoval?
     @State private var playlistError: String?
+    @State private var showingPreview = false
+    @State private var showingAddPicker = false
+    @State private var confirmingDownload = false
+    @State private var albumPalette: ArtworkPalette?
 
     var body: some View {
         Group {
@@ -989,7 +993,49 @@ struct CollectionDetailView: View {
         }
         .sheet(isPresented: $editingPlaylist) { playlistEditor(coverOnly: false) }
         .fullScreenCover(isPresented: $editingCover) { playlistEditor(coverOnly: true) }
-        .onChange(of: detail.id) { _ in customCover = nil }
+        .fullScreenCover(isPresented: $showingPreview) {
+            let previewItems = PlaylistDraftItem.items(
+                tracks: detail.tracks,
+                episodes: detail.playlistEpisodes ?? [],
+                order: detail.playlistOrder
+            )
+            PlaylistTrackPreviewFeedView(store: store, title: detail.title, items: previewItems)
+        }
+        .sheet(isPresented: $showingAddPicker) {
+            NavigationStack {
+                ScrollView {
+                    PlaylistAddSection(
+                        store: store,
+                        mode: detail.platform,
+                        tracks: detail.tracks,
+                        episodes: detail.playlistEpisodes ?? [],
+                        refresh: refresh,
+                        addTrack: { track in
+                            try await store.addToPlaylist(detail.playlistCard, track: track)
+                            refresh += 1
+                        },
+                        addEpisode: { episode in
+                            try await store.addToPlaylist(detail.playlistCard, episode: episode)
+                            refresh += 1
+                        }
+                    )
+                    .padding(.top, 12)
+                }
+                .background(playlistDetailSurface.ignoresSafeArea())
+                .navigationTitle("Thêm vào danh sách phát")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button("Xong") { showingAddPicker = false }
+                    }
+                }
+            }
+            .preferredColorScheme(.dark)
+        }
+        .onChange(of: detail.id) { _ in
+            customCover = nil
+            albumPalette = nil
+        }
         .task(id: store.spotifyPodcasts.sessionID) {
             guard detail.kind == "playlist", detail.platform == .SPOTIFY else { return }
             await store.resolveSpotifyUser()
@@ -1038,6 +1084,15 @@ struct CollectionDetailView: View {
             }
         }
         .libraryError($playlistError)
+        .appDialog(
+            "Tải xuống danh sách?",
+            message: "Tải \(detail.tracks.count) bài hát trong “\(detail.title)” về máy để nghe ngoại tuyến?",
+            isPresented: $confirmingDownload,
+            confirmTitle: "Tải xuống",
+            cancelTitle: "Hủy"
+        ) {
+            for t in detail.tracks { store.downloadTrack(t) }
+        }
     }
 
     private var canManagePlaylist: Bool {
@@ -1055,11 +1110,15 @@ struct CollectionDetailView: View {
         let rows = mixed ? PlaylistDraftItem.items(tracks: detail.tracks, episodes: episodes, order: detail.playlistOrder) : []
         let service = detail.platform == .SPOTIFY ? "Spotify" : "YouTube Music"
         let subtitle = detail.subtitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        let firstArt = detail.tracks.first?.artworkURL ?? episodes.first?.artwork
+        let firstFallback = detail.tracks.first?.youtubeThumbnailURL ?? episodes.first?.show?.artwork
+        let collageArts = detail.tracks.compactMap { $0.artworkURL ?? $0.youtubeThumbnailURL }
+            + episodes.compactMap { $0.artwork ?? $0.show?.artwork }
         return PlaylistDetailPage(title: detail.title, subtitle: subtitle.isEmpty ? service : subtitle,
                                   description: detail.playlistDescription ?? "", tracks: detail.tracks, loading: store.loadingCollection,
                                   tracksUnavailable: store.error != nil,
                                   episodesCount: detail.playlistEpisodes?.count ?? 0,
-                                  source: PlaylistArtworkSource(cover: customCover, url: detail.thumb),
+                                  source: PlaylistArtworkSource(cover: customCover, url: detail.thumb ?? firstArt, fallbackURL: firstFallback),
                                   onBack: store.closeCollection, onRefresh: {
                 guard !store.loadingCollection, !writingPlaylist else { return }
                 do { try await store.refreshPlaylist(detail) }
@@ -1070,23 +1129,59 @@ struct CollectionDetailView: View {
                onCover: canManagePlaylist && detail.platform == .SPOTIFY ? { editingCover = true } : nil) { size in
             if let customCover, let image = UIImage(data: customCover) {
                 Image(uiImage: image).resizable().scaledToFill().frame(width: size, height: size).clipped()
-            } else {
-                AsyncArtworkView(urlString: detail.thumb, cornerRadius: 16, fallbackTint: AppColors.providerAccent(detail.platform))
+            } else if let remoteThumb = detail.thumb, !remoteThumb.isEmpty {
+                AsyncArtworkView(urlString: remoteThumb, cornerRadius: 0, fallbackTint: AppColors.providerAccent(detail.platform))
                     .frame(width: size, height: size)
+            } else {
+                PlaylistCollageCover(
+                    urls: collageArts,
+                    fallbackURL: firstFallback,
+                    size: size,
+                    cornerRadius: 0,
+                    tint: AppColors.providerAccent(detail.platform)
+                )
             }
         } controls: {
-            VStack(spacing: 10) {
-                HStack {
+            VStack(alignment: .leading, spacing: 14) {
+                HStack(spacing: 14) {
+                    if !detail.tracks.isEmpty || !(detail.playlistEpisodes ?? []).isEmpty {
+                        PlaylistPreviewButton(
+                            artworkURL: detail.thumb ?? detail.tracks.first?.artworkURL ?? detail.playlistEpisodes?.first?.artwork,
+                            fallbackURL: detail.tracks.first?.youtubeThumbnailURL ?? detail.playlistEpisodes?.first?.show?.artwork
+                        ) {
+                            showingPreview = true
+                        }
+                    }
+                    Button {
+                        confirmingDownload = true
+                    } label: {
+                        Image(systemName: "arrow.down.circle")
+                            .font(.system(size: 22))
+                            .foregroundStyle(Color.white.opacity(detail.tracks.isEmpty ? 0.35 : 0.80))
+                            .frame(width: 34, height: 44)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(detail.tracks.isEmpty)
+                    .accessibilityLabel("Tải xuống danh sách")
+
                     if let link = detail.playlistShareURL, detail.platform == .SPOTIFY {
                         SpotifyShareButton(url: link) {
                             Image(systemName: "square.and.arrow.up")
-                                .frame(width: 44, height: 44)
-                                .playerGlass(cornerRadius: 15, interactive: true)
+                                .font(.system(size: 20))
+                                .foregroundStyle(Color.white.opacity(0.80))
+                                .frame(width: 34, height: 44)
                         }
                         .disabled(store.loadingCollection)
                     } else if detail.playlistShareURL != nil {
-                        PlaylistIconButton(icon: "square.and.arrow.up", title: "Chia sẻ playlist") { sharing = true }
-                            .disabled(store.loadingCollection)
+                        Button { sharing = true } label: {
+                            Image(systemName: "square.and.arrow.up")
+                                .font(.system(size: 20))
+                                .foregroundStyle(Color.white.opacity(0.80))
+                                .frame(width: 34, height: 44)
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(store.loadingCollection)
+                        .accessibilityLabel("Chia sẻ playlist")
                     }
                     if canUsePlaylist {
                         Menu {
@@ -1094,7 +1189,26 @@ struct CollectionDetailView: View {
                                 Button {
                                     editingPlaylist = true
                                 } label: {
-                                    Label("Tên và mô tả", systemImage: "pencil")
+                                    Label("Tên và thông tin chi tiết", systemImage: "pencil")
+                                }
+                                Button {
+                                    itemDraft = detail
+                                } label: {
+                                    Label("Chỉnh sửa danh sách phát", systemImage: "line.3.horizontal")
+                                }
+                            }
+                            if detail.platform == .SPOTIFY && !canManagePlaylist {
+                                Button {
+                                    writePlaylist {
+                                        if isInLibrary {
+                                            playlistToRemove = try await store.preparePlaylistRemoval(detail.playlistCard, on: .SPOTIFY)
+                                        } else {
+                                            try await store.saveSpotifyPlaylist(detail.playlistCard)
+                                        }
+                                    }
+                                } label: {
+                                    Label(isInLibrary ? "Bỏ khỏi thư viện" : "Lưu vào thư viện",
+                                          systemImage: isInLibrary ? "checkmark.circle.fill" : "plus.circle")
                                 }
                             }
                             if detail.platform == .SPOTIFY, let link = detail.playlistShareURL {
@@ -1115,47 +1229,55 @@ struct CollectionDetailView: View {
                             }
                         } label: {
                             Image(systemName: "ellipsis")
-                                .frame(width: 44, height: 44)
-                                .playerGlass(cornerRadius: 15, interactive: true)
+                                .font(.system(size: 20))
+                                .foregroundStyle(Color.white.opacity(0.80))
+                                .frame(width: 34, height: 44)
                         }
                         .accessibilityLabel("Tùy chọn playlist")
                         .disabled(writingPlaylist)
                     }
-                    Spacer()
-                    if canManagePlaylist {
-                        PlaylistEditButton(expanded: $editExpanded)
-                            .disabled(writingPlaylist)
-                    }
-                    if detail.platform == .SPOTIFY && canUsePlaylist && !canManagePlaylist {
-                        PlaylistIconButton(icon: isInLibrary ? "checkmark.circle.fill" : "plus.circle",
-                                           title: isInLibrary ? "Bỏ khỏi thư viện" : "Lưu vào thư viện") {
-                            writePlaylist {
-                                if isInLibrary {
-                                    playlistToRemove = try await store.preparePlaylistRemoval(detail.playlistCard, on: .SPOTIFY)
-                                } else {
-                                    try await store.saveSpotifyPlaylist(detail.playlistCard)
-                                }
+                    Spacer(minLength: 4)
+                    if !detail.tracks.isEmpty {
+                        PlaylistPrimaryPlaybackControls(store: store, tracks: detail.tracks) {
+                            if mixed {
+                                store.playMixedPlaylist(rows)
+                            } else {
+                                let list = store.shuffleEnabled ? detail.tracks.shuffled() : detail.tracks
+                                store.playQueue(list, startIndex: 0)
                             }
                         }
-                        .disabled(writingPlaylist)
-                    }
-                    if !detail.tracks.isEmpty {
-                        PlaylistIconButton(icon: "play.fill", title: "Phát playlist") {
-                            if mixed { store.playMixedPlaylist(rows) }
-                            else { store.playQueue(detail.tracks) }
-                        }
                     } else if let episodes = detail.playlistEpisodes, let first = episodes.first {
-                        PlaylistIconButton(icon: "play.fill", title: "Phát playlist") {
+                        Button {
                             store.playPodcast(first, playlist: episodes)
+                        } label: {
+                            Image(systemName: "play.fill")
+                                .font(.system(size: 21, weight: .bold))
+                                .foregroundStyle(.black)
+                                .offset(x: 1.5)
+                                .frame(width: 52, height: 52)
+                                .background(AppColors.spotifyGreen, in: Circle())
                         }
+                        .buttonStyle(.plain)
                     }
                 }
-                if editExpanded && canManagePlaylist {
-                    PlaylistEditChoices(expanded: $editExpanded, profile: { editingPlaylist = true },
-                                        contents: { itemDraft = detail })
+
+                if canManagePlaylist {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 10) {
+                            PlaylistPillActionButton(icon: "plus", title: "Thêm") {
+                                showingAddPicker = true
+                            }
+                            PlaylistPillActionButton(icon: "line.3.horizontal", title: "Chỉnh sửa") {
+                                itemDraft = detail
+                            }
+                            PlaylistPillActionButton(icon: "pencil", title: "Tên và thông tin chi tiết") {
+                                editingPlaylist = true
+                            }
+                        }
+                    }
+                    .disabled(writingPlaylist)
                 }
             }
-            .animation(.easeInOut(duration: 0.18), value: editExpanded)
         } content: {
             if store.loadingCollection && detail.tracks.isEmpty {
                 ProgressView().frame(maxWidth: .infinity)
@@ -1321,7 +1443,41 @@ struct CollectionDetailView: View {
                 .padding(.bottom, 12)
             }
         }
-        .background(Color(hex: 0x090A0F))
+        .background {
+            GeometryReader { bounds in
+                ZStack(alignment: .top) {
+                    Color(hex: 0x090A0F)
+                    LinearGradient(
+                        stops: [
+                            .init(color: (albumPalette?.primary ?? Color(hex: 0x1E222B)).opacity(0.90), location: 0.0),
+                            .init(color: (albumPalette?.secondary ?? Color(hex: 0x13161E)).opacity(0.68), location: 0.34),
+                            .init(color: Color(hex: 0x090A0F), location: 0.68),
+                            .init(color: Color(hex: 0x090A0F), location: 1.0)
+                        ],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                    .frame(height: max(540, bounds.size.height * 0.72))
+                }
+            }
+            .ignoresSafeArea()
+            .allowsHitTesting(false)
+        }
+        .task(id: detail.thumb ?? detail.tracks.first?.artworkURL ?? detail.id) {
+            let primary = detail.thumb ?? detail.tracks.first?.artworkURL
+            let fallback = detail.tracks.first?.youtubeThumbnailURL
+            let urls = ArtworkURL.candidates(primary: primary, fallback: fallback)
+            guard !urls.isEmpty else { return }
+            guard let image = await ArtworkLoader.shared.image(from: urls, maximumPixels: 160),
+                  !Task.isCancelled else { return }
+            let extracted = await Task.detached(priority: .utility) {
+                ArtworkPalette.extract(from: image)
+            }.value
+            guard !Task.isCancelled, let extracted else { return }
+            withAnimation(.easeInOut(duration: 0.28)) {
+                albumPalette = extracted
+            }
+        }
     }
 }
 

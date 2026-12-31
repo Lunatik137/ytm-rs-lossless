@@ -492,6 +492,17 @@ struct LyricsResponse: Codable, Hashable {
         lines.lastIndex { $0.startMs <= positionMs }
     }
 
+    /// Returns the currently singing line index, or `nil` once a vocal line has finished (`endMs + 650ms`)
+    /// during an instrumental gap/outro so the UI never stays stuck lit on a finished lyric line.
+    func liveActiveLineIndex(at positionMs: Int64) -> Int? {
+        guard let idx = activeLineIndex(at: positionMs) else { return nil }
+        let line = lines[idx]
+        if !line.instrumental && line.endMs > line.startMs && positionMs > line.endMs + 650 {
+            return nil
+        }
+        return idx
+    }
+
     var plainPreviewLines: [String] {
         let plainLines = (plain ?? "").split(whereSeparator: \.isNewline)
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
