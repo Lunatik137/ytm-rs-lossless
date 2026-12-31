@@ -258,7 +258,7 @@ struct PlaylistEditorSheet: View {
             defer { saving = false }
             do {
                 if liked != store.isLiked(track) {
-                    store.toggleLike(track)
+                    store.toggleLocalLike(track)
                 }
                 try library.setMembership(for: track, selected: selected)
                 for playlist in remotePlaylists where pendingRemote.contains(playlist.id) {

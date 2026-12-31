@@ -1078,7 +1078,7 @@ struct TrackActionsSheet: View {
                 dismiss()
             }
             Button {
-                store.toggleLike(track)
+                store.toggleLocalLike(track)
                 dismiss()
             } label: {
                 let liked = store.isLiked(track)

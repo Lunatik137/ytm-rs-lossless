@@ -72,7 +72,7 @@ struct PlaylistPreviewButton: View {
                     .frame(width: 4, height: 32)
                     .offset(x: 4.5)
 
-                AsyncArtworkView(urlString: artworkURL, cornerRadius: 6, fallbackURLString: fallbackURL, fallbackIcon: "music.note")
+                AsyncArtworkView(urlString: artworkURL, cornerRadius: 6, fallbackIcon: "music.note", fallbackURLString: fallbackURL)
                     .frame(width: 32, height: 42)
                     .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
                     .overlay {
@@ -331,7 +331,7 @@ struct LikedSongsView: View {
                             LazyVStack(spacing: 4) {
                                 LibraryTrackRows(store: store, tracks: tracks, onInfo: { details = $0 },
                                                  onRemoveFromPlaylist: { track in
-                                    store.toggleLike(track)
+                                    store.toggleLocalLike(track)
                                 })
                             }
                         }
@@ -357,7 +357,7 @@ struct LikedSongsView: View {
                         episodes: [],
                         refresh: refresh,
                         addTrack: { track in
-                            if !store.isLiked(track) { store.toggleLike(track) }
+                            if !store.isLiked(track) { store.toggleLocalLike(track) }
                         },
                         addEpisode: { _ in }
                     )

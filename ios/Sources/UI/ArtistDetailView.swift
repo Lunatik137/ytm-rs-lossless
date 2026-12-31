@@ -426,7 +426,7 @@ struct ArtistDetailView: View {
                         .accessibilityLabel(downloaded ? "Đã tải xuống" : "Tải bài hát")
 
                         Button {
-                            activeOptionsTrack = track
+                            store.detailTrack = track
                         } label: {
                             Image(systemName: "ellipsis")
                                 .font(.system(size: 16))
@@ -1371,7 +1371,7 @@ struct PlaylistTrackPreviewFeedView: View {
                 isCurrent: isCurrent,
                 safeTop: safeTop,
                 safeBottom: safeBottom,
-                isSaved: store.library(on: track.libraryPlatform).contains(track) || store.isLiked(track),
+                isSaved: store.library(on: track.libraryPlatform).playlists.contains(where: { $0.contains(track) }) || store.isLiked(track),
                 onToggleSave: { activeSaveTrack = track },
                 onMore: { activeOptionsTrack = track },
                 onPlayFull: {
@@ -2077,7 +2077,7 @@ private struct ArtistTrackPreviewFeedView: View {
                         }
                         .buttonStyle(.plain)
 
-                        let saved = store.library(on: track.libraryPlatform).contains(track) || store.isLiked(track)
+                        let saved = store.library(on: track.libraryPlatform).playlists.contains(where: { $0.contains(track) }) || store.isLiked(track)
                         Button {
                             activeSaveTrack = track
                         } label: {
