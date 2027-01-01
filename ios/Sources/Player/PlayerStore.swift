@@ -125,6 +125,8 @@ final class PlayerStore: ObservableObject {
     @Published var showingSpotifyHistory = false
     private(set) var spotifyPlayDates: [String: Date] = [:]
     @Published private(set) var recentlyPlayedSpotifyTracks: [TrackItem] = []
+    let listeningActivity = ListeningActivityStore()
+    private var lastActivityTickAt: Date?
     @Published private(set) var discoveryVideos: [TrackItem] = []
 
     @Published var collectionDetail: CollectionDetail? = nil
@@ -604,6 +606,8 @@ final class PlayerStore: ObservableObject {
             if self.isBuffering != buffering { self.isBuffering = buffering }
             if playing, !buffering, let track = self.currentTrack, track.id != self.lastRecordedListeningTrackID {
                 self.lastRecordedListeningTrackID = track.id
+                self.lastActivityTickAt = .now
+                self.recordUnifiedTrackStart(track)
                 if track.isSpotify {
                     let history = [track] + self.recentlyPlayedSpotifyTracks.filter { $0.libraryKey != track.libraryKey }
                     self.recentlyPlayedSpotifyTracks = Array(history.prefix(36))
@@ -624,6 +628,20 @@ final class PlayerStore: ObservableObject {
                         self.defaults.set(self.recentlyPlayedYouTubeArtists, forKey: "ytm_recently_played_artists")
                     }
                 }
+            }
+            if playing, !buffering, let track = self.currentTrack {
+                let now = Date()
+                if let prev = self.lastActivityTickAt {
+                    let delta = Int(now.timeIntervalSince(prev))
+                    if delta >= 5 {
+                        self.lastActivityTickAt = now
+                        self.listeningActivity.accumulateListeningSeconds(min(delta, 15), forTrackId: track.id)
+                    }
+                } else {
+                    self.lastActivityTickAt = now
+                }
+            } else {
+                self.lastActivityTickAt = nil
             }
 
             let fallbackDur = Int64(self.currentTrack?.effectiveDurationSec ?? 0) * 1000
@@ -1283,6 +1301,49 @@ final class PlayerStore: ObservableObject {
         spotifyPodcasts.clearListeningHistory()
     }
 
+    private func recordUnifiedTrackStart(_ track: TrackItem) {
+        if let detail = collectionDetail {
+            let kindLower = detail.kind.lowercased()
+            let ctxType: ListeningContextType
+            if kindLower.contains("playlist") { ctxType = .playlist }
+            else if kindLower.contains("album") { ctxType = .album }
+            else if kindLower.contains("artist") { ctxType = .artist }
+            else if kindLower.contains("radio") { ctxType = .radio }
+            else { ctxType = .single }
+            listeningActivity.recordTrackStarted(
+                track,
+                contextType: ctxType,
+                contextId: detail.id,
+                contextTitle: detail.title,
+                contextArtwork: detail.thumb
+            )
+            return
+        }
+        if likedSongsOpen {
+            listeningActivity.recordTrackStarted(
+                track,
+                contextType: .liked,
+                contextTitle: "Bài hát đã thích",
+                contextArtwork: track.thumb
+            )
+            return
+        }
+        listeningActivity.recordTrackStarted(track)
+    }
+
+    func syncUnifiedListeningActivity(force: Bool = false) async {
+        if !force, let last = listeningActivity.lastRemoteSync, Date().timeIntervalSince(last) < 120 {
+            return
+        }
+        listeningActivity.setSyncing(true)
+        defer { listeningActivity.setSyncing(false) }
+
+        async let spEvents: [ListeningEvent] = spotifySignedIn ? spotify.fetchRecentlyPlayedEvents() : []
+        async let ytEvents: [ListeningEvent] = ytmSignedIn ? ytm.fetchHistoryEvents() : []
+        let (sp, yt) = await (spEvents, ytEvents)
+        listeningActivity.mergeRemoteEvents(sp + yt)
+    }
+
     func selectYtmMood(_ mood: String) {
         guard selectedYtmMood != mood else { return }
         selectedYtmMood = mood
@@ -1873,6 +1934,7 @@ final class PlayerStore: ObservableObject {
 
     // Queue navigation must keep the existing history, ordering and pagination.
     func replacePodcastEpisode(_ episode: SpotifyPodcastEpisode, audioOnly: Bool) {
+        listeningActivity.recordPodcastPlayed(episode)
         if hasPodcastPlayer {
             playerEngine.pausePodcast()
             playerEngine.disconnectPodcastRemote()
@@ -2260,6 +2322,7 @@ final class PlayerStore: ObservableObject {
             localUnlikedIds.remove(track.id)
             local.insert(track, at: 0)
             updated.insert(track, at: 0)
+            listeningActivity.recordLibraryAction(.liked, track: track)
         } else {
             localUnlikedIds.formUnion(matching.map(\.id))
             localUnlikedIds.insert(track.id)

@@ -980,6 +980,56 @@ final class SpotifyEngine {
             .filter { seen.insert($0.libraryKey).inserted }
     }
 
+    func fetchRecentlyPlayedEvents() async -> [ListeningEvent] {
+        guard let account = spDc, isSignedIn,
+              let url = URL(string: "https://api.spotify.com/v1/me/player/recently-played?limit=50"),
+              let data = try? await webApiRequest(url, forAccount: account), spDc == account,
+              let response = JsonSafe.parseObject(data) else { return [] }
+
+        let isoFrac = ISO8601DateFormatter()
+        isoFrac.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let isoBasic = ISO8601DateFormatter()
+        isoBasic.formatOptions = [.withInternetDateTime]
+
+        return JsonSafe.dictArray(response["items"]).compactMap { item -> ListeningEvent? in
+            guard let track = parseRestTrack(JsonSafe.dict(item["track"])) else { return nil }
+            let playedAtStr = JsonSafe.string(item["played_at"])
+            let playedAt = isoFrac.date(from: playedAtStr) ?? isoBasic.date(from: playedAtStr) ?? Date()
+            let ctx = JsonSafe.dict(item["context"])
+            let ctxTypeRaw = JsonSafe.string(ctx?["type"]).lowercased()
+            let ctxUri = JsonSafe.string(ctx?["uri"])
+            let contextType: ListeningContextType
+            switch ctxTypeRaw {
+            case "playlist": contextType = .playlist
+            case "album": contextType = .album
+            case "artist": contextType = .artist
+            default: contextType = .single
+            }
+            let dur = max(0, track.effectiveDurationSec)
+            return ListeningEvent(
+                id: "sp:\(Int(playedAt.timeIntervalSince1970)):\(track.id)",
+                platform: .SPOTIFY,
+                mediaType: .track,
+                actionType: .played,
+                itemId: track.id,
+                title: track.title,
+                artist: track.artist,
+                artistId: track.artistId,
+                artworkUrl: track.thumb,
+                durationSec: dur,
+                listenedSec: dur > 0 ? dur : 180,
+                remainingSec: nil,
+                contextType: contextType,
+                contextId: ctxUri.isEmpty ? nil : ctxUri,
+                contextTitle: contextType == .artist ? track.artist : nil,
+                contextArtwork: track.thumb,
+                timestamp: playedAt,
+                isRemoteImport: true,
+                track: track
+            )
+        }
+    }
+
     func suggestions(_ query: String) async throws -> SuggestResponse {
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !q.isEmpty else { return SuggestResponse() }

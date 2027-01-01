@@ -17,8 +17,8 @@ private let SETTINGS_CATEGORIES: [SettingsCategory] = {
         SettingsCategory(id: "lyrics", group: "Nghe nhạc", title: "Lời bài hát (Karaoke)", subtitle: "Cỡ chữ, word-sync, glow, mờ chiều sâu, độ trễ, dịch tự động", keywords: "lyrics karaoke glow blur wave translation offset font", systemIcon: "text.bubble.fill"),
         SettingsCategory(id: "themes", group: "Giao diện", title: "Chủ đề & Đổi màu động", subtitle: "Đổi màu theo ảnh bìa, nền Mesh Kawarp, 6 preset", keywords: "theme color dynamic kawarp amoled mesh", systemIcon: "paintpalette.fill"),
         SettingsCategory(id: "appearance", group: "Giao diện", title: "Hiển thị & Biểu tượng", subtitle: "Badge chất lượng, giữ sáng màn hình, icon Warp", keywords: "appearance keep screen icon warp badge", systemIcon: "slider.horizontal.3"),
-        SettingsCategory(id: "accounts", group: "Tài khoản & Nguồn", title: "Tài khoản & Nguồn nhạc", subtitle: "Google YT Music, Spotify, Qobuz 24-bit, Monochrome, NetEase", keywords: "account login google spotify qobuz monochrome netease jiosaavn", systemIcon: "person.crop.circle.fill"),
-        SettingsCategory(id: "myspoti", group: "Tài khoản & Nguồn", title: "Kho MySpoti", subtitle: "NCT Flow, thêm kho và quản lý tiện ích nguồn phát", keywords: "myspoti extension plugin repo nct nhaccuatui lossless", systemIcon: "puzzlepiece.extension"),
+        SettingsCategory(id: "accounts", group: "Nguồn nhạc", title: "Nguồn nhạc", subtitle: "Qobuz 24-bit, Monochrome, NetEase, QQ Music, JioSaavn", keywords: "source lossless qobuz monochrome netease qq jiosaavn", systemIcon: "antenna.radiowaves.left.and.right"),
+        SettingsCategory(id: "myspoti", group: "Nguồn nhạc", title: "Kho MySpoti", subtitle: "NCT Flow, thêm kho và quản lý tiện ích nguồn phát", keywords: "myspoti extension plugin repo nct nhaccuatui lossless", systemIcon: "puzzlepiece.extension"),
         SettingsCategory(id: "app", group: "Ứng dụng", title: "Tải xuống, Bộ nhớ & Thông tin", subtitle: "Nhạc offline, xoá cache, lịch sử, phiên bản 0.4.6", keywords: "downloads storage cache history clear about version", systemIcon: "internaldrive.fill")
     ]
 #if DEBUG
@@ -67,7 +67,7 @@ struct SettingsScreen: View {
                     || $0.subtitle.lowercased().contains(q)
                     || $0.keywords.lowercased().contains(q)
             }
-            let baseGroups = ["Nghe nhạc", "Giao diện", "Tài khoản & Nguồn", "Ứng dụng"]
+            let baseGroups = ["Nghe nhạc", "Giao diện", "Nguồn nhạc", "Ứng dụng"]
 #if DEBUG
             let groups = baseGroups + ["Debug"]
 #else
@@ -157,10 +157,6 @@ private struct SettingsDetailView: View {
     let section: String
     @ObservedObject var store: PlayerStore
     @State private var showSourceOrder = false
-    @State private var nctConnected = false
-    @State private var showNct = false
-    @State private var nctBusy = false
-    @State private var nctError = false
 
     var body: some View {
         let s = store.settings
@@ -425,46 +421,6 @@ private struct SettingsDetailView: View {
                         }
 
                     case "accounts":
-                        sectionLabel("Tài khoản đồng bộ (Không bắt buộc)")
-                        accountTile(
-                            name: "YouTube Music",
-                            subtitle: store.ytmSignedIn ? "Đã đăng nhập — đồng bộ Trang chủ & Thư viện" : "Đang dùng chế độ Khách (vẫn nghe nhạc bình thường)",
-                            signedIn: store.ytmSignedIn,
-                            accent: AppColors.ytmAccent,
-                            onSignIn: { store.openLogin(.YOUTUBE) },
-                            onSignOut: { store.signOutGoogle() }
-                        )
-                        accountTile(
-                            name: "Spotify",
-                            subtitle: store.spotifySignedIn ? "Đã đăng nhập · Đồng bộ playlist Spotify" : "Đang dùng chế độ Khách (vẫn nghe nhạc bình thường)",
-                            signedIn: store.spotifySignedIn,
-                            accent: AppColors.spotifyGreen,
-                            onSignIn: { store.openLogin(.SPOTIFY) },
-                            onSignOut: { store.signOutSpotify() }
-                        )
-
-                        accountTile(
-                            name: "NCT Flow",
-                            subtitle: nctConnected ? "Đã đăng nhập · NhacCuaTui" : "Đăng nhập bằng tài khoản NhacCuaTui",
-                            signedIn: nctConnected,
-                            accent: Color(red: 0.95, green: 0.81, blue: 0.53),
-                            onSignIn: { nctError = false; showNct = true },
-                            onSignOut: {
-                                nctBusy = true
-                                Task {
-                                    defer { nctBusy = false }
-                                    do {
-                                        try await MySpoti.nctLogout()
-                                        nctConnected = false
-                                        nctError = false
-                                    } catch { nctError = true }
-                                }
-                            }
-                        )
-                        .disabled(nctBusy)
-                        .task { nctConnected = (try? await MySpoti.nctStatus()) ?? false }
-                        if nctError { Text("Không thể đăng xuất NCT Flow.").foregroundStyle(.red) }
-
                         sectionLabel("Nguồn phát Lossless / HQ")
                         toggleTile("Qobuz Hi-Res (24-bit / 96kHz FLAC)", "Nguồn Hi-Res khi NCT không có FLAC", isOn: s.sourceQobuzHiRes, accent: accent) { v in store.updateSettings { $0.sourceQobuzHiRes = v } }
                         toggleTile("Monochrome FLAC (24-bit / 16-bit)", "Nguồn Tidal FLAC ưu tiên tiếp theo", isOn: s.sourceMonochrome, accent: accent) { v in store.updateSettings { $0.sourceMonochrome = v } }
@@ -540,11 +496,6 @@ private struct SettingsDetailView: View {
                 .padding(.horizontal, 16)
                 .padding(.bottom, 12)
             }
-        }
-        .sheet(isPresented: $showNct) {
-            NctLoginSheet(connected: $nctConnected)
-                .presentationDetents([.fraction(0.74), .large])
-                .presentationDragIndicator(.visible)
         }
         .sheet(isPresented: $showSourceOrder) {
             NavigationStack {
@@ -626,26 +577,6 @@ private struct SettingsDetailView: View {
             )
         }
         .buttonStyle(.plain)
-    }
-
-    private func accountTile(name: String, subtitle: String, signedIn: Bool, accent: Color, onSignIn: @escaping () -> Void, onSignOut: @escaping () -> Void) -> some View {
-        HStack(spacing: 12) {
-            VStack(alignment: .leading, spacing: 3) {
-                Text(name).font(.system(size: 15, weight: .bold)).foregroundColor(.white)
-                Text(subtitle).font(.system(size: 12)).foregroundColor(AppColors.textSecondary)
-            }
-            Spacer()
-            Button(signedIn ? "Đăng xuất" : "Đăng nhập") {
-                if signedIn { onSignOut() } else { onSignIn() }
-            }
-            .font(.system(size: 13, weight: .bold))
-            .foregroundColor(signedIn ? .white : .black)
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
-            .background(Capsule().fill(signedIn ? Color.white.opacity(0.16) : accent))
-        }
-        .padding(14)
-        .playerGlass(cornerRadius: 14)
     }
 }
 
@@ -854,7 +785,7 @@ private struct LoginWKWebView: UIViewRepresentable {
     }
 }
 
-private struct NctLoginSheet: View {
+struct NctLoginSheet: View {
     @Environment(\.dismiss) private var dismiss
     @Binding var connected: Bool
     @State private var account = ""
@@ -975,5 +906,354 @@ private struct NctLoginSheet: View {
         .tint(gold).preferredColorScheme(.dark).interactiveDismissDisabled(busy)
         .background(LinearGradient(colors: [Color(red: 0.16, green: 0.135, blue: 0.12), Color(white: 0.07)],
             startPoint: .top, endPoint: .bottom).ignoresSafeArea())
+    }
+}
+
+private struct AccountLoginTarget: Identifiable {
+    let mode: PlatformMode
+    var id: String { mode.rawValue }
+}
+
+/// Full-screen Account Hub page (YouTube Music full-page layout + Spotify button styling + 3 brand login buttons)
+struct AccountHubView: View {
+    @ObservedObject var store: PlayerStore
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    @State private var loginTarget: AccountLoginTarget?
+    @State private var showNctLogin = false
+    @State private var nctConnected = false
+    @State private var nctBusy = false
+    @State private var nctError = false
+    @State private var showListeningStats = false
+    @State private var showUnifiedRecent = false
+    @State private var appeared = false
+
+    private var connectedCount: Int {
+        (store.spotifySignedIn ? 1 : 0)
+            + (store.ytmSignedIn ? 1 : 0)
+            + (nctConnected ? 1 : 0)
+    }
+
+    var body: some View {
+        let accent = store.platform == .SPOTIFY ? AppColors.spotifyGreen : AppColors.ytmAccent
+
+        VStack(spacing: 0) {
+            // YouTube Music style top bar: X close button + "Tài khoản"
+            HStack(spacing: 14) {
+                Button { dismiss() } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 19, weight: .semibold))
+                        .foregroundColor(.white)
+                        .frame(width: 40, height: 40)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Đóng")
+
+                Text("Tài khoản")
+                    .font(.system(size: 21, weight: .bold))
+                    .foregroundColor(.white)
+
+                Spacer()
+            }
+            .padding(.horizontal, 12)
+            .padding(.top, 8)
+            .padding(.bottom, 10)
+
+            ScrollView(showsIndicators: false) {
+                VStack(alignment: .leading, spacing: 18) {
+                    // Spotify-style profile summary card
+                    VStack(spacing: 0) {
+                        HStack(spacing: 14) {
+                            ZStack {
+                                Circle()
+                                    .fill(accent)
+                                    .frame(width: 50, height: 50)
+                                Image(systemName: "person.fill")
+                                    .font(.system(size: 22, weight: .bold))
+                                    .foregroundColor(store.platform == .SPOTIFY ? .black : .white)
+                            }
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text("Tài khoản của bạn")
+                                    .font(.system(size: 18, weight: .bold))
+                                    .foregroundColor(.white)
+                                Text("Đã kết nối \(connectedCount)/3 dịch vụ nhạc")
+                                    .font(.system(size: 13))
+                                    .foregroundColor(AppColors.textSecondary)
+                            }
+                            Spacer()
+                        }
+                        .padding(16)
+                    }
+                    .background(
+                        RoundedRectangle(cornerRadius: 16, style: .continuous)
+                            .fill(Color.white.opacity(0.08))
+                    )
+                    .opacity(appeared || reduceMotion ? 1 : 0)
+                    .offset(y: appeared || reduceMotion ? 0 : 10)
+                    .animation(reduceMotion ? nil : .spring(response: 0.34, dampingFraction: 0.86), value: appeared)
+
+                    // 3 Brand-styled service login / status buttons
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("Dịch vụ liên kết")
+                            .font(.system(size: 13, weight: .bold))
+                            .foregroundColor(AppColors.textSecondary)
+                            .padding(.leading, 4)
+
+                        serviceButton(
+                            name: "Spotify",
+                            loginTitle: "Đăng nhập Spotify",
+                            connectedSubtitle: "Đã đồng bộ thư viện & playlist",
+                            brandColor: AppColors.spotifyGreen,
+                            foregroundOnBrand: .black,
+                            signedIn: store.spotifySignedIn,
+                            logo: { PlatformLogoBadge(platform: .SPOTIFY, size: 32) },
+                            onSignIn: { loginTarget = AccountLoginTarget(mode: .SPOTIFY) },
+                            onSignOut: { store.signOutSpotify() }
+                        )
+
+                        serviceButton(
+                            name: "YouTube Music",
+                            loginTitle: "Đăng nhập YouTube Music",
+                            connectedSubtitle: "Đã đồng bộ Trang chủ & Thư viện",
+                            brandColor: AppColors.ytmAccent,
+                            foregroundOnBrand: .white,
+                            signedIn: store.ytmSignedIn,
+                            logo: { PlatformLogoBadge(platform: .YOUTUBE, size: 32) },
+                            onSignIn: { loginTarget = AccountLoginTarget(mode: .YOUTUBE) },
+                            onSignOut: { store.signOutGoogle() }
+                        )
+
+                        serviceButton(
+                            name: "NCT Flow",
+                            loginTitle: "Đăng nhập NCT",
+                            connectedSubtitle: "Đã đăng nhập · NhacCuaTui",
+                            brandColor: AppColors.nctGold,
+                            brandGradient: LinearGradient(
+                                colors: [AppColors.nctCream, AppColors.nctBronze],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            ),
+                            foregroundOnBrand: AppColors.nctInk,
+                            signedIn: nctConnected,
+                            busy: nctBusy,
+                            logo: { NctLogoBadge(size: 32) },
+                            onSignIn: {
+                                nctError = false
+                                showNctLogin = true
+                            },
+                            onSignOut: {
+                                nctBusy = true
+                                Task {
+                                    defer { nctBusy = false }
+                                    do {
+                                        try await MySpoti.nctLogout()
+                                        nctConnected = false
+                                        nctError = false
+                                    } catch {
+                                        nctError = true
+                                    }
+                                }
+                            }
+                        )
+
+                        if nctError {
+                            Text("Không thể đăng xuất NCT. Vui lòng thử lại.")
+                                .font(.system(size: 12.5))
+                                .foregroundColor(.red)
+                                .padding(.leading, 4)
+                        }
+                    }
+                    .opacity(appeared || reduceMotion ? 1 : 0)
+                    .offset(y: appeared || reduceMotion ? 0 : 12)
+                    .animation(reduceMotion ? nil : .spring(response: 0.38, dampingFraction: 0.86).delay(0.04), value: appeared)
+                    .animation(reduceMotion ? nil : .spring(response: 0.32, dampingFraction: 0.86), value: store.spotifySignedIn)
+                    .animation(reduceMotion ? nil : .spring(response: 0.32, dampingFraction: 0.86), value: store.ytmSignedIn)
+                    .animation(reduceMotion ? nil : .spring(response: 0.32, dampingFraction: 0.86), value: nctConnected)
+
+                    Divider()
+                        .overlay(Color.white.opacity(0.10))
+                        .padding(.vertical, 2)
+
+                    // Spotify-style menu rows (Số liệu hoạt động nghe & Gần đây)
+                    VStack(spacing: 4) {
+                        spotifyMenuRow(
+                            icon: "chart.line.uptrend.xyaxis",
+                            title: "Số liệu hoạt động nghe"
+                        ) {
+                            showListeningStats = true
+                        }
+
+                        spotifyMenuRow(
+                            icon: "clock.arrow.circlepath",
+                            title: "Gần đây"
+                        ) {
+                            showUnifiedRecent = true
+                        }
+                    }
+                    .opacity(appeared || reduceMotion ? 1 : 0)
+                    .offset(y: appeared || reduceMotion ? 0 : 14)
+                    .animation(reduceMotion ? nil : .spring(response: 0.40, dampingFraction: 0.88).delay(0.08), value: appeared)
+                }
+                .padding(.horizontal, 16)
+                .padding(.bottom, 32)
+            }
+        }
+        .background(Color(hex: 0x0E1014).ignoresSafeArea())
+        .preferredColorScheme(.dark)
+        .onAppear { appeared = true }
+        .task {
+            nctConnected = (try? await MySpoti.nctStatus()) ?? false
+            await store.syncUnifiedListeningActivity()
+        }
+        .fullScreenCover(isPresented: $showListeningStats) {
+            ListeningStatsView(store: store) {
+                showListeningStats = false
+                dismiss()
+            }
+        }
+        .fullScreenCover(isPresented: $showUnifiedRecent) {
+            UnifiedRecentActivityView(store: store)
+        }
+        .sheet(item: $loginTarget) { target in
+            LoginWebSheet(platform: target.mode) { token in
+                if target.mode == .SPOTIFY {
+                    store.onSpotifySignedIn(spDc: token)
+                } else {
+                    store.onGoogleSignedIn(cookie: token)
+                }
+                loginTarget = nil
+            }
+        }
+        .sheet(isPresented: $showNctLogin) {
+            NctLoginSheet(connected: $nctConnected)
+                .presentationDetents([.fraction(0.74), .large])
+                .presentationDragIndicator(.visible)
+        }
+    }
+
+    @ViewBuilder
+    private func serviceButton<Logo: View>(
+        name: String,
+        loginTitle: String,
+        connectedSubtitle: String,
+        brandColor: Color,
+        brandGradient: LinearGradient? = nil,
+        foregroundOnBrand: Color,
+        signedIn: Bool,
+        busy: Bool = false,
+        @ViewBuilder logo: () -> Logo,
+        onSignIn: @escaping () -> Void,
+        onSignOut: @escaping () -> Void
+    ) -> some View {
+        if signedIn {
+            HStack(spacing: 12) {
+                logo()
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 6) {
+                        Text(name)
+                            .font(.system(size: 15.5, weight: .bold))
+                            .foregroundColor(.white)
+                        Text("Đã kết nối")
+                            .font(.system(size: 10.5, weight: .bold))
+                            .foregroundColor(brandColor)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2)
+                            .background(Capsule().fill(brandColor.opacity(0.18)))
+                    }
+                    Text(connectedSubtitle)
+                        .font(.system(size: 12))
+                        .foregroundColor(AppColors.textSecondary)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 8)
+                Button(action: onSignOut) {
+                    Text(busy ? "…" : "Đăng xuất")
+                        .font(.system(size: 12.5, weight: .bold))
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 7)
+                        .background(Capsule().fill(Color.white.opacity(0.12)))
+                }
+                .buttonStyle(.plain)
+                .disabled(busy)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 12)
+            .background(
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .fill(brandColor.opacity(0.12))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 16, style: .continuous)
+                            .stroke(brandColor.opacity(0.35), lineWidth: 1)
+                    )
+            )
+        } else {
+            Button(action: onSignIn) {
+                HStack(spacing: 12) {
+                    logo()
+                        .overlay(
+                            Circle().stroke(Color.white.opacity(0.28), lineWidth: 1)
+                        )
+                    Text(loginTitle)
+                        .font(.system(size: 15.5, weight: .bold))
+                        .foregroundColor(foregroundOnBrand)
+                    Spacer()
+                    Image(systemName: "arrow.right")
+                        .font(.system(size: 14, weight: .bold))
+                        .foregroundColor(foregroundOnBrand.opacity(0.85))
+                }
+                .padding(.horizontal, 16)
+                .frame(minHeight: 54)
+                .background {
+                    if let brandGradient {
+                        Capsule(style: .continuous).fill(brandGradient)
+                    } else {
+                        Capsule(style: .continuous).fill(brandColor)
+                    }
+                }
+            }
+            .buttonStyle(TactileCardButtonStyle())
+            .disabled(busy)
+        }
+    }
+
+    private func spotifyMenuRow(
+        icon: String,
+        title: String,
+        badge: String? = nil,
+        trailingIcon: String? = nil,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack(spacing: 16) {
+                Image(systemName: icon)
+                    .font(.system(size: 20, weight: .regular))
+                    .foregroundColor(.white)
+                    .frame(width: 28, alignment: .center)
+                Text(title)
+                    .font(.system(size: 16, weight: .medium))
+                    .foregroundColor(.white)
+                Spacer()
+                if let badge {
+                    Text(badge)
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundColor(AppColors.textSecondary)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(Capsule().fill(Color.white.opacity(0.08)))
+                }
+                if let trailingIcon {
+                    Image(systemName: trailingIcon)
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundColor(AppColors.textSecondary)
+                }
+            }
+            .padding(.horizontal, 6)
+            .frame(minHeight: 52)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(TactileCardButtonStyle())
     }
 }

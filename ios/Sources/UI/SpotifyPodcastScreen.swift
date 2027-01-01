@@ -613,20 +613,21 @@ struct SpotifyPodcastEpisodeCard: View {
                 .accessibilityLabel("Phát tập")
             }
         }
-        .padding(inShow ? 8 : 14)
+        .padding(14)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background {
-            if !inShow {
-                Color.clear.playerGlass(cornerRadius: 19, tint: palette?.primary.opacity(0.55),
-                                        solid: palette?.secondary ?? Color(hex: 0x202832))
-            }
+            Color.clear.playerGlass(cornerRadius: 19, tint: palette?.primary.opacity(0.55),
+                                    solid: palette?.secondary ?? Color(hex: 0x202832))
         }
         .task(id: episode.artwork) {
-            guard !inShow else { return }
             let candidates = ArtworkURL.candidates(primary: episode.artwork, fallback: nil)
             let image = await ArtworkLoader.shared.image(from: candidates, maximumPixels: 128)
+            guard !Task.isCancelled, let image else { return }
+            let extracted = await Task.detached(priority: .utility) {
+                ArtworkPalette.extract(from: image)
+            }.value
             guard !Task.isCancelled else { return }
-            palette = image.flatMap { ArtworkPalette.extract(from: $0) }
+            palette = extracted
         }
     }
 

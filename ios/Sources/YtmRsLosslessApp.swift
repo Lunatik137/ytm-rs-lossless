@@ -380,7 +380,6 @@ struct RootView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .contentShape(Rectangle())
-        .clipped()
         .animation(pageAnimation, value: showsDetail)
         .animation(pageAnimation, value: store.podcastEpisode?.id)
     }

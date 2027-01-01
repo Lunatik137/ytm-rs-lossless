@@ -22,12 +22,14 @@ private struct SpotifyPodcastShowContent: View {
     @ObservedObject var podcasts: SpotifyPodcastStore
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.scenePhase) private var scenePhase
     @FocusState private var searching: Bool
     @State private var details: SpotifyPodcastShow?
     @State private var palette: ArtworkPalette?
     @State private var section: Section = .episodes
     @State private var query = ""
     @State private var episodes: [SpotifyPodcastEpisode] = []
+    @State private var focusedEpisodeID: String?
     @State private var nextOffset: Int? = 0
     @State private var loadingEpisodes = false
     @State private var pageRequest = 0
@@ -50,24 +52,30 @@ private struct SpotifyPodcastShowContent: View {
             .padding(.horizontal, 16)
             .padding(.vertical, 6)
 
-            ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
-                    showHeader
-                    showMetadata
-                    showActions
-                    sectionBar
-                    switch section {
-                    case .episodes: episodeList
-                    case .about: aboutContent
-                    case .similar: relatedContent
+            GeometryReader { viewport in
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 16) {
+                        showHeader
+                        showMetadata
+                        showActions
+                        sectionBar
+                        switch section {
+                        case .episodes: episodeList
+                        case .about: aboutContent
+                        case .similar: relatedContent
+                        }
                     }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 8)
+                    .frame(maxWidth: 720)
+                    .frame(maxWidth: .infinity)
                 }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 8)
-                .frame(maxWidth: 720)
-                .frame(maxWidth: .infinity)
+                .coordinateSpace(name: "showFeed")
+                .onPreferenceChange(ShowEpisodeFrames.self) { frames in
+                    updateFocusedEpisode(frames: frames, viewportHeight: viewport.size.height)
+                }
+                .scrollDismissesKeyboard(.interactively)
             }
-            .scrollDismissesKeyboard(.interactively)
         }
         .background(alignment: .top) {
             let base = Color(hex: 0x12171E)
@@ -116,6 +124,54 @@ private struct SpotifyPodcastShowContent: View {
         }
         .task(id: podcasts.sessionID) {
             if podcasts.followed == nil { await podcasts.refreshFollowing(force: false) }
+        }
+        .task(id: autoPreviewKey) {
+            guard section == .episodes,
+                  scenePhase == .active,
+                  !store.nowPlayingOpen,
+                  !store.hasPodcastPlayer,
+                  let targetID = focusedEpisodeID,
+                  let episode = filteredEpisodes.first(where: { $0.id == targetID }) else { return }
+            try? await Task.sleep(for: .milliseconds(350))
+            guard !Task.isCancelled,
+                  section == .episodes,
+                  scenePhase == .active,
+                  !store.nowPlayingOpen,
+                  !store.hasPodcastPlayer,
+                  focusedEpisodeID == targetID else { return }
+            if podcasts.previewID == episode.id { return }
+            if podcasts.previewID != nil {
+                podcasts.stopPreview()
+            }
+            podcasts.startSilentPreview(episode, allowVideo: true)
+        }
+        .onChange(of: section) { next in
+            if next != .episodes { podcasts.stopPreview() }
+        }
+        .onDisappear {
+            podcasts.stopPreview()
+        }
+    }
+
+    private var autoPreviewKey: String {
+        "\(section.rawValue)|\(focusedEpisodeID ?? "")|\(scenePhase == .active)|\(store.nowPlayingOpen)|\(store.hasPodcastPlayer)"
+    }
+
+    private func updateFocusedEpisode(frames: [String: CGRect], viewportHeight: CGFloat) {
+        guard section == .episodes, viewportHeight > 0 else { return }
+        let targetY = viewportHeight * 0.36
+        var bestID: String?
+        var bestScore = CGFloat.greatestFiniteMagnitude
+        for (id, rect) in frames {
+            guard rect.maxY > 40 && rect.minY < viewportHeight - 40 else { continue }
+            let dist = abs(rect.midY - targetY)
+            if dist < bestScore {
+                bestScore = dist
+                bestID = id
+            }
+        }
+        if bestID != focusedEpisodeID {
+            focusedEpisodeID = bestID
         }
     }
 
@@ -281,16 +337,21 @@ private struct SpotifyPodcastShowContent: View {
             Text(episodes.isEmpty ? "Chương trình chưa có tập nào." : "Không tìm thấy trong các tập đã tải.")
                 .foregroundStyle(.secondary)
         }
-        LazyVStack(spacing: 10) {
+        LazyVStack(spacing: 12) {
             ForEach(filteredEpisodes) { episode in
                 episodeCard(episode, inList: true)
+                    .background(GeometryReader { proxy in
+                        Color.clear.preference(
+                            key: ShowEpisodeFrames.self,
+                            value: [episode.id: proxy.frame(in: .named("showFeed"))]
+                        )
+                    })
                     .task {
                         guard !ascending, query.isEmpty, !episodeLoadFailed,
                               nextOffset != nil, !loadingEpisodes, episodes.count >= 5,
                               episode.id == episodes.dropLast(3).last?.id else { return }
                         pageRequest += 1
                     }
-                Divider()
             }
         }
         if loadingEpisodes {
@@ -383,5 +444,11 @@ private struct SpotifyPodcastShowContent: View {
             if !Task.isCancelled { episodeLoadFailed = true }
         }
     }
+}
 
+private struct ShowEpisodeFrames: PreferenceKey {
+    static var defaultValue: [String: CGRect] = [:]
+    static func reduce(value: inout [String: CGRect], nextValue: () -> [String: CGRect]) {
+        value.merge(nextValue(), uniquingKeysWith: { _, next in next })
+    }
 }

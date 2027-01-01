@@ -4,10 +4,12 @@ struct TopPlatformHeader: View {
     @ObservedObject var store: PlayerStore
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Namespace private var platformSelection
+    @State private var showingAccount = false
 
     var body: some View {
         let isSp = store.platform == .SPOTIFY
         let signedIn = isSp ? store.spotifySignedIn : store.ytmSignedIn
+        let anySignedIn = store.spotifySignedIn || store.ytmSignedIn
         let accent = isSp ? AppColors.spotifyGreen : AppColors.ytmAccent
 
         HStack(spacing: 8) {
@@ -36,7 +38,11 @@ struct TopPlatformHeader: View {
             Spacer(minLength: 0)
 
             Button {
-                store.openLogin(store.platform)
+                if anySignedIn {
+                    showingAccount = true
+                } else {
+                    store.openLogin(store.platform)
+                }
             } label: {
                 ZStack(alignment: .bottomTrailing) {
                     Image(systemName: signedIn ? "person.crop.circle.fill" : "person.crop.circle")
@@ -56,6 +62,9 @@ struct TopPlatformHeader: View {
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 8)
+        .fullScreenCover(isPresented: $showingAccount) {
+            AccountHubView(store: store)
+        }
     }
 
     private func platformTabButton(_ title: String, target: PlatformMode, active: Bool, color: Color) -> some View {

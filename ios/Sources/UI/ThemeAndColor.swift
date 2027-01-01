@@ -126,6 +126,10 @@ enum AppColors {
     static let spotifyBg = Color(hex: 0x0A0D0B)
     static let spotifySurface = Color(hex: 0x161E19)
     static let spotifyGreen = Color(hex: 0x1DB954)
+    static let nctGold = Color(hex: 0xF2CE86)
+    static let nctCream = Color(hex: 0xF9E8B9)
+    static let nctBronze = Color(hex: 0xBF9343)
+    static let nctInk = Color(hex: 0x1D1A17)
     static let textSecondary = Color(hex: 0xA8AEBC)
     static let textMuted = Color(hex: 0x6F7685)
     static let cardGlass = Color.white.opacity(0.06)
@@ -347,6 +351,45 @@ struct PlatformLogoBadge: View {
                     }
                 }
             }
+        }
+        .frame(width: size, height: size)
+    }
+}
+
+/// NhacCuaTui (NCT Flow) circular brand mark matching Android's luxury warm-gold NCT palette
+struct NctLogoBadge: View {
+    var size: CGFloat = 28
+
+    var body: some View {
+        ZStack {
+            Circle()
+                .fill(
+                    LinearGradient(
+                        colors: [Color(hex: 0x28221E), AppColors.nctInk],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    )
+                )
+            Circle()
+                .stroke(
+                    LinearGradient(
+                        colors: [AppColors.nctCream, AppColors.nctBronze],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    ),
+                    lineWidth: max(1.4, size * 0.06)
+                )
+                .padding(size * 0.05)
+            Text("NCT")
+                .font(.system(size: size * 0.31, weight: .black, design: .rounded))
+                .tracking(-0.4)
+                .foregroundStyle(
+                    LinearGradient(
+                        colors: [AppColors.nctCream, AppColors.nctGold],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                )
         }
         .frame(width: size, height: size)
     }

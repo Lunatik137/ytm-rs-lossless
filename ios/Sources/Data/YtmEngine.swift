@@ -462,6 +462,71 @@ final class YtmEngine {
         )
     }
 
+    func fetchHistoryEvents() async -> [ListeningEvent] {
+        guard let account = cookie, isSignedIn,
+              let root = try? await callWebRemix("browse", body: ["browseId": "FEmusic_history"], forAccount: account) else {
+            return []
+        }
+        var shelves: [ShelfItem] = []
+        collectShelves(root, into: &shelves)
+
+        let now = Date()
+        let cal = Calendar.current
+        var results: [ListeningEvent] = []
+
+        func bucketBaseDate(for title: String, shelfIndex: Int) -> Date {
+            let low = title.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: .current).lowercased()
+            if low.contains("hom nay") || low.contains("today") {
+                return now
+            }
+            if low.contains("hom qua") || low.contains("yesterday") {
+                return cal.date(byAdding: .day, value: -1, to: now) ?? now.addingTimeInterval(-86400)
+            }
+            if low.contains("tuan nay") || low.contains("this week") {
+                return cal.date(byAdding: .day, value: -2, to: now) ?? now.addingTimeInterval(-172800)
+            }
+            if low.contains("tuan truoc") || low.contains("last week") {
+                return cal.date(byAdding: .day, value: -8, to: now) ?? now.addingTimeInterval(-691200)
+            }
+            if low.contains("thang nay") || low.contains("this month") {
+                return cal.date(byAdding: .day, value: -12, to: now) ?? now.addingTimeInterval(-1036800)
+            }
+            return cal.date(byAdding: .day, value: -(shelfIndex * 3), to: now) ?? now
+        }
+
+        for (shelfIdx, shelf) in shelves.enumerated() {
+            let baseDate = bucketBaseDate(for: shelf.title, shelfIndex: shelfIdx)
+            let tracks = shelf.tracks.isEmpty ? shelf.cards.compactMap(\.track) : shelf.tracks
+            for (idx, track) in tracks.prefix(40).enumerated() {
+                guard !track.id.isEmpty, !track.title.isEmpty else { continue }
+                let ts = baseDate.addingTimeInterval(TimeInterval(-idx * 190))
+                let dur = max(0, track.effectiveDurationSec)
+                results.append(ListeningEvent(
+                    id: "yt:\(shelfIdx):\(idx):\(track.id)",
+                    platform: .YOUTUBE,
+                    mediaType: .track,
+                    actionType: .played,
+                    itemId: track.id,
+                    title: track.title,
+                    artist: track.artist,
+                    artistId: track.artistId,
+                    artworkUrl: track.thumb,
+                    durationSec: dur,
+                    listenedSec: dur > 0 ? dur : 180,
+                    remainingSec: nil,
+                    contextType: .single,
+                    contextId: nil,
+                    contextTitle: nil,
+                    contextArtwork: track.thumb,
+                    timestamp: ts,
+                    isRemoteImport: true,
+                    track: track
+                ))
+            }
+        }
+        return results
+    }
+
     func collection(browseId: String, kind: String, fallbackTitle: String, fallbackThumb: String?) async throws -> CollectionDetail {
         let root = try await callWebRemix("browse", body: ["browseId": browseId])
         var tracks: [TrackItem] = []
