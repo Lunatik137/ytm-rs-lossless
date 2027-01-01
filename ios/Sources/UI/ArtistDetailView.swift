@@ -990,7 +990,8 @@ private final class ArtistPreviewAudioController: ObservableObject {
     private var warmCache: [String: PreparedPreview] = [:]
     private var activeTrackId: String?
 
-    func playDirectAudioURL(_ url: URL?, id: String) {
+    func playPodcastPreview(for episode: SpotifyPodcastEpisode, podcasts: SpotifyPodcastStore) {
+        let id = "ep:\(episode.id)"
         if activeTrackId == id, player != nil { return }
         loadTask?.cancel()
         loadTask = nil
@@ -998,13 +999,25 @@ private final class ArtistPreviewAudioController: ObservableObject {
         player = nil
         activeTrackId = id
         isPlaying = false
-        guard let url else {
-            isLoading = false
+        if let direct = episode.previewURL {
+            let item = AVPlayerItem(url: direct)
+            item.preferredForwardBufferDuration = 2.0
+            startPrepared(PreparedPreview(item: item, isShortPreview: true, seekTargetSec: 0), trackId: id)
             return
         }
-        let item = AVPlayerItem(url: url)
-        item.preferredForwardBufferDuration = 2.0
-        startPrepared(PreparedPreview(item: item, isShortPreview: true, seekTargetSec: 0), trackId: id)
+        isLoading = true
+        loadTask = Task { [weak self] in
+            guard let self else { return }
+            let url = await podcasts.audioPreviewURL(for: episode)
+            guard !Task.isCancelled, self.activeTrackId == id else { return }
+            if let url {
+                let item = AVPlayerItem(url: url)
+                item.preferredForwardBufferDuration = 2.0
+                self.startPrepared(PreparedPreview(item: item, isShortPreview: true, seekTargetSec: 0), trackId: id)
+            } else {
+                self.isLoading = false
+            }
+        }
     }
 
     func playPreview(for track: TrackItem, store: PlayerStore, upcoming: [TrackItem]) {
@@ -1135,6 +1148,25 @@ struct PlaylistTrackPreviewFeedView: View {
     @State private var videoEmbedProgress: PodcastPlaybackProgress? = nil
     @State private var activeSaveTrack: TrackItem? = nil
     @State private var activeOptionsTrack: TrackItem? = nil
+    @State private var localToast: String? = nil
+    @State private var toastTask: Task<Void, Never>? = nil
+
+    private func showToast(_ text: String) {
+        toastTask?.cancel()
+        withAnimation(.easeOut(duration: 0.16)) { localToast = text }
+        toastTask = Task {
+            try? await Task.sleep(for: .seconds(1.2))
+            guard !Task.isCancelled else { return }
+            withAnimation(.easeOut(duration: 0.18)) { localToast = nil }
+        }
+    }
+
+    private func clearToast() {
+        toastTask?.cancel()
+        toastTask = nil
+        if localToast != nil { localToast = nil }
+        if store.statusMessage != nil { store.statusMessage = nil }
+    }
 
     private enum DragAxis {
         case vertical, horizontal
@@ -1216,9 +1248,10 @@ struct PlaylistTrackPreviewFeedView: View {
             .clipped()
             .contentShape(Rectangle())
             .gesture(
-                DragGesture(minimumDistance: 12)
+                DragGesture(minimumDistance: 12, coordinateSpace: .global)
                     .onChanged { value in
                         guard !isSettlingPage else { return }
+                        clearToast()
                         let tx = value.translation.width
                         let ty = value.translation.height
                         if dragAxis == nil {
@@ -1339,19 +1372,21 @@ struct PlaylistTrackPreviewFeedView: View {
             }
         }
         .onChange(of: currentIndex) { idx in
+            clearToast()
             prefetchColors(around: idx)
         }
         .overlay(alignment: .bottom) {
-            if let msg = store.statusMessage {
+            if let msg = localToast {
                 Text(msg)
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(.white)
                     .lineLimit(1)
                     .padding(.horizontal, 14)
                     .padding(.vertical, 8)
-                    .playerGlass(cornerRadius: 20)
+                    .background(Color.black.opacity(0.76), in: Capsule())
                     .padding(.bottom, 120)
-                    .transition(.opacity.combined(with: .move(edge: .bottom)))
+                    .allowsHitTesting(false)
+                    .transition(.opacity)
             }
         }
         .sheet(item: $activeOptionsTrack) { TrackActionsSheet(store: store, track: $0) }
@@ -1393,9 +1428,10 @@ struct PlaylistTrackPreviewFeedView: View {
                     dismiss()
                 },
                 onShare: {
-                    if let url = URL(string: track.isSpotify ? "https://open.spotify.com/track/\(track.spotifyTrackId)" : "https://music.youtube.com/watch?v=\(track.id)") {
-                        UIPasteboard.general.string = url.absoluteString
-                        store.statusMessage = "Đã sao chép liên kết bài hát"
+                    let link = track.isSpotify ? "https://open.spotify.com/track/\(track.spotifyTrackId)" : "https://music.youtube.com/watch?v=\(track.id)"
+                    showToast("Đã sao chép liên kết bài hát")
+                    DispatchQueue.global(qos: .userInitiated).async {
+                        UIPasteboard.general.string = link
                     }
                 }
             )
@@ -1411,8 +1447,11 @@ struct PlaylistTrackPreviewFeedView: View {
                         activePlayer: $videoPlayer,
                         embedProgress: $videoEmbedProgress,
                         playingAllowed: true,
+                        showsCaptions: false,
+                        allowTapToPause: false,
                         onEnd: { _ in }
                     )
+                    .allowsHitTesting(false)
                     .id(episode.id)
                 } else {
                     AsyncArtworkView(urlString: episode.videoArtwork ?? episode.artwork, cornerRadius: 0, fallbackIcon: "video")
@@ -1509,8 +1548,11 @@ struct PlaylistTrackPreviewFeedView: View {
                     dismiss()
                 },
                 onShare: {
-                    UIPasteboard.general.string = episode.url.absoluteString
-                    store.statusMessage = "Đã sao chép liên kết tập podcast"
+                    let link = episode.url.absoluteString
+                    showToast("Đã sao chép liên kết tập podcast")
+                    DispatchQueue.global(qos: .userInitiated).async {
+                        UIPasteboard.general.string = link
+                    }
                 }
             )
         }
@@ -1549,12 +1591,13 @@ struct PlaylistTrackPreviewFeedView: View {
             VStack(spacing: 0) {
                 Spacer(minLength: max(safeTop, 44) + 32)
 
+                let waveActive = isCurrent && dragOffsetY == 0 && dragOffsetX == 0 && audio.isPlaying && !audio.isMuted
                 HStack(spacing: 14) {
-                    PreviewWaveformView(active: isCurrent && audio.isPlaying && !audio.isMuted, mirrored: false)
+                    PreviewWaveformView(active: waveActive, mirrored: false)
                     AsyncArtworkView(urlString: artworkURL, cornerRadius: 12, fallbackURLString: fallbackURL)
                         .frame(width: 230, height: 230)
                         .shadow(color: .black.opacity(0.45), radius: 24, y: 12)
-                    PreviewWaveformView(active: isCurrent && audio.isPlaying && !audio.isMuted, mirrored: true)
+                    PreviewWaveformView(active: waveActive, mirrored: true)
                 }
 
                 Spacer(minLength: 24)
@@ -1644,7 +1687,7 @@ struct PlaylistTrackPreviewFeedView: View {
             } else {
                 videoPlayer?.pause()
                 videoPlayer = nil
-                audio.playDirectAudioURL(episode.previewURL, id: "ep:\(episode.id)")
+                audio.playPodcastPreview(for: episode, podcasts: store.spotifyPodcasts)
             }
         }
     }
@@ -1691,6 +1734,25 @@ private struct ArtistTrackPreviewFeedView: View {
     @State private var togglingFollow = false
     @State private var activeOptionsTrack: TrackItem? = nil
     @State private var activeSaveTrack: TrackItem? = nil
+    @State private var localToast: String? = nil
+    @State private var toastTask: Task<Void, Never>? = nil
+
+    private func showToast(_ text: String) {
+        toastTask?.cancel()
+        withAnimation(.easeOut(duration: 0.16)) { localToast = text }
+        toastTask = Task {
+            try? await Task.sleep(for: .seconds(1.2))
+            guard !Task.isCancelled else { return }
+            withAnimation(.easeOut(duration: 0.18)) { localToast = nil }
+        }
+    }
+
+    private func clearToast() {
+        toastTask?.cancel()
+        toastTask = nil
+        if localToast != nil { localToast = nil }
+        if store.statusMessage != nil { store.statusMessage = nil }
+    }
 
     private enum PreviewDragAxis {
         case vertical, horizontal
@@ -1755,9 +1817,10 @@ private struct ArtistTrackPreviewFeedView: View {
             .contentShape(Rectangle())
             .clipped()
             .simultaneousGesture(
-                DragGesture(minimumDistance: 12)
+                DragGesture(minimumDistance: 12, coordinateSpace: .global)
                     .onChanged { value in
                         guard !isSettlingPage else { return }
+                        clearToast()
                         let dx = value.translation.width
                         let dy = value.translation.height
                         if dragAxis == nil {
@@ -1844,22 +1907,27 @@ private struct ArtistTrackPreviewFeedView: View {
             startCurrentPreview()
         }
         .onDisappear {
+            clearToast()
             audio.stop()
             if wasMainPlaying && !store.isPlaying {
                 store.togglePlayPause()
             }
         }
+        .onChange(of: currentIndex) { _ in
+            clearToast()
+        }
         .overlay(alignment: .bottom) {
-            if let msg = store.statusMessage {
+            if let msg = localToast {
                 Text(msg)
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(.white)
                     .lineLimit(1)
                     .padding(.horizontal, 14)
                     .padding(.vertical, 8)
-                    .playerGlass(cornerRadius: 20)
+                    .background(Color.black.opacity(0.76), in: Capsule())
                     .padding(.bottom, 120)
-                    .transition(.opacity.combined(with: .move(edge: .bottom)))
+                    .allowsHitTesting(false)
+                    .transition(.opacity)
             }
         }
         .sheet(item: $activeOptionsTrack) { TrackActionsSheet(store: store, track: $0) }
@@ -1910,7 +1978,7 @@ private struct ArtistTrackPreviewFeedView: View {
             .filter { !$0.isEmpty }
         let extraCount = max(0, artists.count - 1)
         let tags = Self.hashtags(for: track, artistName: detail.title)
-        let waveActive = isCurrent && audio.isPlaying && !audio.isMuted
+        let waveActive = isCurrent && dragOffsetY == 0 && dragOffsetX == 0 && audio.isPlaying && !audio.isMuted
 
         ZStack {
             bgColor(for: index)
@@ -2007,6 +2075,8 @@ private struct ArtistTrackPreviewFeedView: View {
                                 togglingFollow = true
                                 let current = isFollowed
                                 isFollowed = !current
+                                let targetFollow = !current
+                                showToast(targetFollow ? "Đã theo dõi \(detail.title)" : "Đã bỏ theo dõi \(detail.title)")
                                 Task {
                                     let ok = await store.toggleFollowArtist(detail.id, currentlyFollowed: current)
                                     if !ok { isFollowed = current }
@@ -2027,8 +2097,11 @@ private struct ArtistTrackPreviewFeedView: View {
 
                         if let url = detail.artistShareURL {
                             Button {
-                                UIPasteboard.general.string = url.absoluteString
-                                store.statusMessage = "Đã sao chép liên kết nghệ sĩ"
+                                showToast("Đã sao chép liên kết nghệ sĩ")
+                                let link = url.absoluteString
+                                DispatchQueue.global(qos: .userInitiated).async {
+                                    UIPasteboard.general.string = link
+                                }
                             } label: {
                                 Image(systemName: "square.and.arrow.up")
                                     .font(.system(size: 19, weight: .medium))

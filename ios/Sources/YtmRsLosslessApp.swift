@@ -80,6 +80,19 @@ struct RootView: View {
                         } else {
                             withAnimation(playerAnimation) { playerTravel = 0 }
                         }
+                    }, onSwipeDismiss: {
+                        // Animate off-screen first using local @State only (zero PlayerStore re-render mid-flight),
+                        // then flip store.nowPlayingOpen = false once off-screen so there is zero frame hitch.
+                        let remaining = max(0.14, Double(1 - playerTravel) * 0.28)
+                        withAnimation(.easeOut(duration: remaining)) {
+                            playerTravel = 1
+                        }
+                        Task { @MainActor in
+                            try? await Task.sleep(nanoseconds: UInt64((remaining + 0.02) * 1_000_000_000))
+                            if playerTravel >= 0.99 && store.nowPlayingOpen {
+                                store.nowPlayingOpen = false
+                            }
+                        }
                     })
                     .clipShape(RoundedRectangle(cornerRadius: (!reduceMotion && playerTravel > 0.005) ? 22 : 0, style: .continuous))
                     .offset(y: reduceMotion ? 0 : playerTravel * height)

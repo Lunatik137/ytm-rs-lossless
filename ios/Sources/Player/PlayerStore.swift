@@ -56,9 +56,9 @@ final class PlayerStore: ObservableObject {
             statusMessageTask = nil
             guard let current = statusMessage, !current.isEmpty else { return }
             statusMessageTask = Task { [weak self] in
-                try? await Task.sleep(for: .seconds(2.2))
+                try? await Task.sleep(for: .seconds(1.3))
                 guard !Task.isCancelled, let self, self.statusMessage == current else { return }
-                withAnimation(.easeOut(duration: 0.25)) {
+                withAnimation(.easeOut(duration: 0.2)) {
                     self.statusMessage = nil
                 }
             }

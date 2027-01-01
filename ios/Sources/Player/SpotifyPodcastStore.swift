@@ -539,6 +539,16 @@ final class SpotifyPodcastStore: ObservableObject {
         return url
     }
 
+    func audioPreviewURL(for episode: SpotifyPodcastEpisode) async -> URL? {
+        if let cached = refreshedPreviews[episode.id]?.previewURL { return cached }
+        if let existing = episode.previewURL { return existing }
+        if let refreshed = try? await engine.podcastPreview(episode), let url = refreshed.previewURL {
+            refreshedPreviews[episode.id] = refreshed
+            return url
+        }
+        return nil
+    }
+
     private func loadSpotifyTranscript(for episode: SpotifyPodcastEpisode, audit: Bool = false, refresh: Bool = false) async throws -> [PodcastPreviewCue] {
         if !audit, !refresh, apiTranscripts.contains(episode.id), let cached = transcriptCache[episode.id] {
             transcriptOrder.removeAll { $0 == episode.id }

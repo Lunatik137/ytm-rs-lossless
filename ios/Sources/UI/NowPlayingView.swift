@@ -4,6 +4,7 @@ import UIKit
 struct NowPlayingView: View {
     @ObservedObject var store: PlayerStore
     let onDismissDrag: (CGFloat?) -> Void
+    var onSwipeDismiss: (() -> Void)? = nil
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Namespace private var navigationSelection
     @State private var innerTab: NowPlayingInnerTab = .PLAYER
@@ -192,7 +193,11 @@ struct NowPlayingView: View {
                 let drag = swipe.translation
                 if surfaceSwipeMode == .dismiss {
                     if PlayerSurfaceSwipe.shouldDismiss(distance: drag.height, projected: swipe.predictedEndTranslation.height) {
-                        store.nowPlayingOpen = false
+                        if let onSwipeDismiss {
+                            onSwipeDismiss()
+                        } else {
+                            store.nowPlayingOpen = false
+                        }
                     } else {
                         onDismissDrag(nil)
                     }

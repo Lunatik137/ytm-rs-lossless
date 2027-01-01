@@ -629,6 +629,8 @@ struct PodcastShortVideo: View {
     @Binding var activePlayer: AVPlayer?
     @Binding var embedProgress: PodcastPlaybackProgress?
     let playingAllowed: Bool
+    var showsCaptions: Bool = true
+    var allowTapToPause: Bool = true
     let onEnd: (PodcastPlaybackProgress) -> Void
 
     @State private var player = AVPlayer()
@@ -706,7 +708,7 @@ struct PodcastShortVideo: View {
             }
         }
         .overlay {
-            if item != nil || useVideoEmbed {
+            if allowTapToPause && (item != nil || useVideoEmbed) {
                 let resume = useVideoEmbed ? (embedProgress?.paused ?? true) : paused || finished
                 Button {
                     guard playbackPermitted else { return }
@@ -744,7 +746,7 @@ struct PodcastShortVideo: View {
             }
         }
         .overlay(alignment: .bottom) {
-            if playingAllowed && !embedControls.intermission {
+            if showsCaptions && playingAllowed && !embedControls.intermission {
                 TimelineView(.periodic(from: .now, by: 0.15)) { _ in
                     let time = useVideoEmbed ? Double(embedProgress?.positionMs ?? 0) / 1000 : podcastSeconds(player.currentTime())
                     PodcastCaptionOverlay(text: caption.isEmpty ? PodcastPreviewCue.text(at: time, in: lines) : caption)
@@ -755,7 +757,7 @@ struct PodcastShortVideo: View {
         }
         .task(id: captionID) {
             lines = []
-            guard playingAllowed, useVideoEmbed || item != nil else { return }
+            guard showsCaptions, playingAllowed, useVideoEmbed || item != nil else { return }
             let asset = item?.asset as? AVURLAsset
             if !useVideoEmbed && asset == nil { return }
             let result = await podcasts.fetchTranscript(for: episode, playingPreview: useVideoEmbed ? nil : asset?.url, asset: asset) { partial in
