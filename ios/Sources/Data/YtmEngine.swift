@@ -501,6 +501,7 @@ final class YtmEngine {
                 guard !track.id.isEmpty, !track.title.isEmpty else { continue }
                 let ts = baseDate.addingTimeInterval(TimeInterval(-idx * 190))
                 let dur = max(0, track.effectiveDurationSec)
+                let art = track.thumb ?? ""
                 results.append(ListeningEvent(
                     id: "yt:\(shelfIdx):\(idx):\(track.id)",
                     platform: .YOUTUBE,
@@ -509,15 +510,15 @@ final class YtmEngine {
                     itemId: track.id,
                     title: track.title,
                     artist: track.artist,
-                    artistId: track.artistId,
-                    artworkUrl: track.thumb,
+                    artistId: nil,
+                    artworkUrl: art,
                     durationSec: dur,
                     listenedSec: dur > 0 ? dur : 180,
                     remainingSec: nil,
                     contextType: .single,
                     contextId: nil,
                     contextTitle: nil,
-                    contextArtwork: track.thumb,
+                    contextArtwork: art,
                     timestamp: ts,
                     isRemoteImport: true,
                     track: track

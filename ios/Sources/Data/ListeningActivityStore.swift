@@ -283,8 +283,8 @@ final class ListeningActivityStore: ObservableObject {
             itemId: track.id,
             title: track.title,
             artist: track.artist,
-            artistId: track.artistId,
-            artworkUrl: track.thumb,
+            artistId: nil,
+            artworkUrl: track.thumb ?? "",
             durationSec: dur,
             listenedSec: 1,
             remainingSec: nil,
@@ -327,6 +327,9 @@ final class ListeningActivityStore: ObservableObject {
             return
         }
 
+        let showTitle = episode.show?.title ?? "Podcast"
+        let showId = episode.show?.id
+        let art = episode.artwork ?? episode.show?.artwork ?? ""
         let event = ListeningEvent(
             id: "pod:\(Int(now.timeIntervalSince1970)):\(UUID().uuidString.prefix(8))",
             platform: .SPOTIFY,
@@ -334,16 +337,16 @@ final class ListeningActivityStore: ObservableObject {
             actionType: .played,
             itemId: episode.id,
             title: episode.title,
-            artist: episode.showName,
-            artistId: episode.showID,
-            artworkUrl: episode.artworkURL,
+            artist: showTitle,
+            artistId: showId,
+            artworkUrl: art,
             durationSec: dur,
             listenedSec: 30,
             remainingSec: remainingSec ?? (dur > 0 ? dur : nil),
             contextType: .single,
-            contextId: episode.showID,
-            contextTitle: episode.showName,
-            contextArtwork: episode.artworkURL,
+            contextId: showId,
+            contextTitle: showTitle,
+            contextArtwork: art,
             timestamp: now,
             isRemoteImport: false,
             track: nil
@@ -367,8 +370,8 @@ final class ListeningActivityStore: ObservableObject {
             itemId: track.id,
             title: track.title,
             artist: track.artist,
-            artistId: track.artistId,
-            artworkUrl: track.thumb,
+            artistId: nil,
+            artworkUrl: track.thumb ?? "",
             durationSec: max(0, track.effectiveDurationSec),
             listenedSec: 0,
             remainingSec: nil,

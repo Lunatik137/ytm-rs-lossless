@@ -994,10 +994,10 @@ final class SpotifyEngine {
         return JsonSafe.dictArray(response["items"]).compactMap { item -> ListeningEvent? in
             guard let track = parseRestTrack(JsonSafe.dict(item["track"])) else { return nil }
             let playedAtStr = JsonSafe.string(item["played_at"])
-            let playedAt = isoFrac.date(from: playedAtStr) ?? isoBasic.date(from: playedAtStr) ?? Date()
+            let playedAt = playedAtStr.flatMap { isoFrac.date(from: $0) ?? isoBasic.date(from: $0) } ?? Date()
             let ctx = JsonSafe.dict(item["context"])
-            let ctxTypeRaw = JsonSafe.string(ctx?["type"]).lowercased()
-            let ctxUri = JsonSafe.string(ctx?["uri"])
+            let ctxTypeRaw = (JsonSafe.string(ctx?["type"]) ?? "").lowercased()
+            let ctxUri = JsonSafe.string(ctx?["uri"]) ?? ""
             let contextType: ListeningContextType
             switch ctxTypeRaw {
             case "playlist": contextType = .playlist
@@ -1006,6 +1006,7 @@ final class SpotifyEngine {
             default: contextType = .single
             }
             let dur = max(0, track.effectiveDurationSec)
+            let art = track.thumb ?? ""
             return ListeningEvent(
                 id: "sp:\(Int(playedAt.timeIntervalSince1970)):\(track.id)",
                 platform: .SPOTIFY,
@@ -1014,15 +1015,15 @@ final class SpotifyEngine {
                 itemId: track.id,
                 title: track.title,
                 artist: track.artist,
-                artistId: track.artistId,
-                artworkUrl: track.thumb,
+                artistId: nil,
+                artworkUrl: art,
                 durationSec: dur,
                 listenedSec: dur > 0 ? dur : 180,
                 remainingSec: nil,
                 contextType: contextType,
                 contextId: ctxUri.isEmpty ? nil : ctxUri,
                 contextTitle: contextType == .artist ? track.artist : nil,
-                contextArtwork: track.thumb,
+                contextArtwork: art,
                 timestamp: playedAt,
                 isRemoteImport: true,
                 track: track
