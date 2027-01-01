@@ -17,6 +17,8 @@ final class AudioPlayerEngine {
     private var podcastID: String?
     private var lifecycle = Set<AnyCancellable>()
     private var lastBackgroundTickUptime: TimeInterval = 0
+    private var lastIdleTickUptime: TimeInterval = 0
+    var highPrecisionTicks: Bool = false
     private var inBackground = UIApplication.shared.applicationState != .active
     private var audioSessionActive = false
     private var nowPlayingInfo: [String: Any]? {
@@ -846,6 +848,10 @@ final class AudioPlayerEngine {
                     let now = ProcessInfo.processInfo.systemUptime
                     guard now - self.lastBackgroundTickUptime >= 1.0 else { return }
                     self.lastBackgroundTickUptime = now
+                } else if !self.highPrecisionTicks && self.mixingToken == nil {
+                    let now = ProcessInfo.processInfo.systemUptime
+                    guard now - self.lastIdleTickUptime >= 0.25 else { return }
+                    self.lastIdleTickUptime = now
                 }
                 let posSec = CMTimeGetSeconds(owner.currentTime())
                 let posMs = (posSec.isFinite && posSec >= 0) ? Int64(posSec * 1000.0) : 0

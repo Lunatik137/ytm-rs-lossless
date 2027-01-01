@@ -50,21 +50,22 @@ final class PlaybackClock: ObservableObject {
 struct PlaybackTimeView<Content: View>: View {
     let clock: PlaybackClock
     let active: Bool
+    let minStepMs: Int64
     let content: (PlaybackTime) -> Content
     @Environment(\.scenePhase) private var scenePhase
     @State private var time: PlaybackTime
 
-    init(clock: PlaybackClock, active: Bool, @ViewBuilder content: @escaping (PlaybackTime) -> Content) {
+    init(clock: PlaybackClock, active: Bool, minStepMs: Int64 = 0, @ViewBuilder content: @escaping (PlaybackTime) -> Content) {
         self.clock = clock
         self.active = active
+        self.minStepMs = minStepMs
         self.content = content
         _time = State(initialValue: clock.time)
     }
 
     var body: some View {
         let running = active && scenePhase == .active
-        let snapshot = time
-        return content(running && snapshot != clock.time ? clock.time : snapshot)
+        return content(time)
             .task(id: running) {
                 guard running else { return }
                 let initial = clock.time
@@ -72,7 +73,13 @@ struct PlaybackTimeView<Content: View>: View {
                 for await _ in clock.$time.values {
                     guard !Task.isCancelled else { return }
                     let latest = clock.time
-                    if time != latest { time = latest }
+                    guard time != latest else { continue }
+                    if minStepMs <= 0
+                        || latest.durationMs != time.durationMs
+                        || latest.positionMs < time.positionMs
+                        || abs(latest.positionMs - time.positionMs) >= minStepMs {
+                        time = latest
+                    }
                 }
             }
     }

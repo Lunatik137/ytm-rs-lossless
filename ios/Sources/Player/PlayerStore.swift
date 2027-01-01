@@ -234,7 +234,11 @@ final class PlayerStore: ObservableObject {
         resolveBgTask = .invalid
         UIApplication.shared.endBackgroundTask(id)
     }
-    @Published var nowPlayingOpen: Bool = false
+    @Published var nowPlayingOpen: Bool = false {
+        didSet {
+            playerEngine.highPrecisionTicks = nowPlayingOpen
+        }
+    }
     @Published var sourceSheetOpen: Bool = false
     @Published var detailTrack: TrackItem? = nil
     @Published var settingsSection: String? = nil
@@ -387,6 +391,11 @@ final class PlayerStore: ObservableObject {
         observeMemoryAndLifecycle()
         refreshDownloads()
         refreshAll()
+        Task(priority: .utility) { [weak self] in
+            try? await Task.sleep(for: .seconds(2))
+            guard !Task.isCancelled, let self else { return }
+            self.loadBrowseIfNeeded()
+        }
     }
 
     private func observeMemoryAndLifecycle() {
@@ -1066,11 +1075,17 @@ final class PlayerStore: ObservableObject {
         if podcastEpisode != nil { podcastEpisode = nil }
         if loadingCollection { loadingCollection = false }
         if error != nil { error = nil }
-        switch newTab {
-        case .HOME, .SEARCH: loadHomeIfNeeded()
-        case .GENRES: loadBrowseIfNeeded()
-        case .LIBRARY: loadLibraryIfNeeded()
-        case .SETTINGS: break
+        // Defer tab data hydration until after the 160ms tab-switch transition completes
+        // so loading flags never trigger a second layout pass mid-animation.
+        Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(180))
+            guard let self, self.navigation.selected == newTab else { return }
+            switch newTab {
+            case .HOME, .SEARCH: self.loadHomeIfNeeded()
+            case .GENRES: self.loadBrowseIfNeeded()
+            case .LIBRARY: self.loadLibraryIfNeeded()
+            case .SETTINGS: break
+            }
         }
     }
 

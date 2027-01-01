@@ -81,6 +81,7 @@ struct RootView: View {
                             withAnimation(playerAnimation) { playerTravel = 0 }
                         }
                     })
+                    .clipShape(RoundedRectangle(cornerRadius: (!reduceMotion && playerTravel > 0.005) ? 22 : 0, style: .continuous))
                     .offset(y: reduceMotion ? 0 : playerTravel * height)
                     .opacity(reduceMotion ? 1 - Double(playerTravel) : 1)
                     .allowsHitTesting(store.nowPlayingOpen && miniAxis == nil)
@@ -202,20 +203,19 @@ struct RootView: View {
     private func mainInterface(playerHeight: CGFloat) -> some View {
         VStack(spacing: 0) {
             VStack(spacing: 0) {
-                VStack(spacing: 0) {
-                    if !showsArtworkDetail && (navigation.selected != .SEARCH || !store.searchActive) {
-                        TopPlatformHeader(store: store)
-                            .transition(.opacity)
-                    }
+                if !showsArtworkDetail && (navigation.selected != .SEARCH || !store.searchActive) {
+                    TopPlatformHeader(store: store)
+                        .transition(.opacity)
                 }
-                .animation(pageAnimation, value: store.searchActive)
-                .animation(pageAnimation, value: showsArtworkDetail)
-                screenContent
             }
-            .opacity(hasAppeared || reduceMotion ? 1 : 0)
-            .offset(y: hasAppeared || reduceMotion ? 0 : 12)
-            .contentShape(Rectangle())
-            .clipped()
+            .animation(pageAnimation, value: store.searchActive)
+            .animation(pageAnimation, value: showsArtworkDetail)
+            screenContent
+        }
+        .opacity(hasAppeared || reduceMotion ? 1 : 0)
+        .offset(y: hasAppeared || reduceMotion ? 0 : 12)
+        .contentShape(Rectangle())
+        .safeAreaInset(edge: .bottom, spacing: 0) {
             if !keyboardVisible {
                 bottomControls(accent: store.accentColor, playerHeight: playerHeight)
                     .transition(.identity)
@@ -254,7 +254,7 @@ struct RootView: View {
                 } else {
                     KawarpMeshBackground(
                         palette: store.artworkPalette,
-                        animate: store.settings.kawarpMesh && !reduceMotion,
+                        animate: store.settings.kawarpMesh && !store.settings.liquidGlass && !reduceMotion,
                         isVisible: !store.nowPlayingOpen || playerTravel > 0
                     )
                 }
@@ -313,8 +313,7 @@ struct RootView: View {
                             .environment(\.mainTabVisible, selected)
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
                             .opacity(selected ? 1 : 0)
-                            .offset(x: (reduceMotion || selected) ? 0 : (tabIdx < selectedIdx ? -14 : 14))
-                            .scaleEffect((reduceMotion || selected) ? 1.0 : 0.985)
+                            .offset(x: (reduceMotion || selected) ? 0 : (tabIdx < selectedIdx ? -8 : 8))
                             .allowsHitTesting(selected)
                             .accessibilityHidden(!selected)
                             .zIndex(selected ? 1 : 0)
@@ -322,7 +321,7 @@ struct RootView: View {
                     }
                 }
             }
-            .animation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.90), value: navigation.selected)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: navigation.selected)
             .allowsHitTesting(!showsDetail)
             .accessibilityHidden(showsDetail)
 
@@ -443,6 +442,7 @@ struct RootView: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .highPriorityGesture(miniPlayerSwipe(height: height))
                 .accessibilityLabel("\(track.title), \(track.artist)")
                 .accessibilityHint("Mở trình phát")
 
@@ -467,7 +467,7 @@ struct RootView: View {
             .padding(.horizontal, 10)
             .padding(.vertical, 8)
 
-            PlaybackTimeView(clock: store.playbackClock, active: !store.nowPlayingOpen || playerTravel > 0) { time in
+            PlaybackTimeView(clock: store.playbackClock, active: !store.nowPlayingOpen || playerTravel > 0, minStepMs: 500) { time in
                 MiniPlayerProgress(fraction: Double(time.positionMs) / Double(max(time.durationMs, 1)), accent: accent)
             }
         }
@@ -475,13 +475,11 @@ struct RootView: View {
         .modifier(MiniPlayerSurface(glassEnabled: store.settings.liquidGlass, palette: palette))
         .offset(y: reduceMotion ? 0 : miniVerticalOffset)
         .animation(pageAnimation, value: palette)
-        .contentShape(Rectangle())
-        .gesture(miniPlayerSwipe(height: height))
         .accessibilityAction(named: Text("Dừng phát")) { store.stopPlayback() }
     }
 
     private func miniPlayerSwipe(height: CGFloat) -> some Gesture {
-        DragGesture(minimumDistance: 20, coordinateSpace: .named("playerPresentation"))
+        DragGesture(minimumDistance: 12, coordinateSpace: .named("playerPresentation"))
             .updating($miniGestureActive) { _, active, _ in active = true }
             .onChanged { swipe in
                 let drag = swipe.translation

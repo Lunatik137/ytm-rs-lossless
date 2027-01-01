@@ -1174,30 +1174,40 @@ struct PlaylistTrackPreviewFeedView: View {
         return cardColors[itemKey(for: index)] ?? Self.fallbackColors[index % Self.fallbackColors.count]
     }
 
+    private var windowSafeArea: UIEdgeInsets {
+        UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .flatMap(\.windows)
+            .first(where: \.isKeyWindow)?
+            .safeAreaInsets ?? UIEdgeInsets(top: 54, left: 0, bottom: 34, right: 0)
+    }
+
     var body: some View {
         GeometryReader { geo in
             let pageH = max(geo.size.height, 1)
             let pageW = max(geo.size.width, 1)
+            let safeTop = max(geo.safeAreaInsets.top, windowSafeArea.top)
+            let safeBottom = max(geo.safeAreaInsets.bottom, windowSafeArea.bottom)
             ZStack {
                 Color.black.ignoresSafeArea()
 
                 if dragOffsetY > 0, items.indices.contains(currentIndex - 1) {
                     previewPage(for: items[currentIndex - 1], index: currentIndex - 1, isCurrent: false,
-                                safeTop: geo.safeAreaInsets.top, safeBottom: geo.safeAreaInsets.bottom)
+                                safeTop: safeTop, safeBottom: safeBottom)
                         .frame(width: pageW, height: pageH)
                         .offset(y: -pageH + dragOffsetY)
                 }
 
                 if items.indices.contains(currentIndex) {
                     previewPage(for: items[currentIndex], index: currentIndex, isCurrent: true,
-                                safeTop: geo.safeAreaInsets.top, safeBottom: geo.safeAreaInsets.bottom)
+                                safeTop: safeTop, safeBottom: safeBottom)
                         .frame(width: pageW, height: pageH)
                         .offset(x: dragOffsetX, y: dragOffsetY)
                 }
 
                 if dragOffsetY < 0, items.indices.contains(currentIndex + 1) {
                     previewPage(for: items[currentIndex + 1], index: currentIndex + 1, isCurrent: false,
-                                safeTop: geo.safeAreaInsets.top, safeBottom: geo.safeAreaInsets.bottom)
+                                safeTop: safeTop, safeBottom: safeBottom)
                         .frame(width: pageW, height: pageH)
                         .offset(y: pageH + dragOffsetY)
                 }
@@ -1309,7 +1319,7 @@ struct PlaylistTrackPreviewFeedView: View {
                     .buttonStyle(.plain)
                 }
                 .padding(.horizontal, 12)
-                .padding(.top, max(geo.safeAreaInsets.top, 12))
+                .padding(.top, safeTop + 6)
             }
         }
         .ignoresSafeArea()
@@ -1703,30 +1713,40 @@ private struct ArtistTrackPreviewFeedView: View {
         return cardColors[track.id] ?? Self.fallbackColors[index % Self.fallbackColors.count]
     }
 
+    private var windowSafeArea: UIEdgeInsets {
+        UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .flatMap(\.windows)
+            .first(where: \.isKeyWindow)?
+            .safeAreaInsets ?? UIEdgeInsets(top: 54, left: 0, bottom: 34, right: 0)
+    }
+
     var body: some View {
         GeometryReader { geo in
             let pageH = max(geo.size.height, 1)
             let pageW = max(geo.size.width, 1)
+            let safeTop = max(geo.safeAreaInsets.top, windowSafeArea.top)
+            let safeBottom = max(geo.safeAreaInsets.bottom, windowSafeArea.bottom)
             ZStack {
                 Color.black.ignoresSafeArea()
 
                 // Previous card (visible only while dragging down)
                 if dragOffsetY > 0, tracks.indices.contains(currentIndex - 1) {
-                    fullBleedCard(for: tracks[currentIndex - 1], index: currentIndex - 1, isCurrent: false, safeTop: geo.safeAreaInsets.top, safeBottom: geo.safeAreaInsets.bottom)
+                    fullBleedCard(for: tracks[currentIndex - 1], index: currentIndex - 1, isCurrent: false, safeTop: safeTop, safeBottom: safeBottom)
                         .frame(width: pageW, height: pageH)
                         .offset(y: -pageH + dragOffsetY)
                 }
 
                 // Current card
                 if tracks.indices.contains(currentIndex) {
-                    fullBleedCard(for: tracks[currentIndex], index: currentIndex, isCurrent: true, safeTop: geo.safeAreaInsets.top, safeBottom: geo.safeAreaInsets.bottom)
+                    fullBleedCard(for: tracks[currentIndex], index: currentIndex, isCurrent: true, safeTop: safeTop, safeBottom: safeBottom)
                         .frame(width: pageW, height: pageH)
                         .offset(x: dragOffsetX, y: dragOffsetY)
                 }
 
                 // Next card (visible only while dragging up)
                 if dragOffsetY < 0, tracks.indices.contains(currentIndex + 1) {
-                    fullBleedCard(for: tracks[currentIndex + 1], index: currentIndex + 1, isCurrent: false, safeTop: geo.safeAreaInsets.top, safeBottom: geo.safeAreaInsets.bottom)
+                    fullBleedCard(for: tracks[currentIndex + 1], index: currentIndex + 1, isCurrent: false, safeTop: safeTop, safeBottom: safeBottom)
                         .frame(width: pageW, height: pageH)
                         .offset(y: pageH + dragOffsetY)
                 }

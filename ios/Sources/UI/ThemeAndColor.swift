@@ -239,6 +239,7 @@ struct KawarpMeshBackground: View {
         ZStack {
             palette.darkBase.ignoresSafeArea()
             KawarpGlow(palette: palette, vivid: animate, moving: moving)
+                .drawingGroup()
                 .id(moving)
                 .transition(.identity)
                 .ignoresSafeArea()
