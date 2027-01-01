@@ -62,6 +62,10 @@ struct PlaylistEditorSheet: View {
         self.onClose = onClose
         _liked = State(initialValue: store.isLiked(track))
         _selected = State(initialValue: Set(library.playlists.filter { $0.contains(track) }.map(\.id)))
+        let initialRemote = store.isLibrarySignedIn(on: track.libraryPlatform)
+            ? store.cachedEditablePlaylists(on: track.libraryPlatform)
+            : []
+        _remotePlaylists = State(initialValue: initialRemote)
     }
 
     private var mode: PlatformMode { track.libraryPlatform }
@@ -198,8 +202,11 @@ struct PlaylistEditorSheet: View {
         .task {
             selected = Set(library.playlists.filter { $0.contains(track) }.map(\.id))
             guard store.isLibrarySignedIn(on: mode) else { return }
-            loading = true
-            remotePlaylists = await store.editablePlaylists(on: mode)
+            loading = remotePlaylists.isEmpty
+            let fetched = await store.editablePlaylists(on: mode)
+            if !fetched.isEmpty {
+                remotePlaylists = fetched
+            }
             loading = false
         }
     }

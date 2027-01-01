@@ -77,31 +77,31 @@ extension View {
             }
         }
         .background {
+            // Spotify-style high-contrast dark gradient scrim so icons & labels stay razor-sharp over bright covers
             ZStack {
                 LinearGradient(
                     stops: [
                         .init(color: base.opacity(0), location: 0),
-                        .init(color: base.opacity(0.76), location: 0.47),
+                        .init(color: base.opacity(0.65), location: 0.35),
+                        .init(color: base.opacity(0.94), location: 0.72),
                         .init(color: base, location: 1)
                     ],
                     startPoint: .top,
                     endPoint: .bottom
                 )
-                if #available(iOS 26, *), glassEnabled {
-                    // Keep the edge of the glass outside the visible dock.
-                    Color.clear
-                        .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 22))
-                        .padding(-26)
-                        .mask {
-                            LinearGradient(
-                                colors: [.clear, .black.opacity(0.65)],
-                                startPoint: .top,
-                                endPoint: .bottom
-                            )
-                        }
-                }
+                LinearGradient(
+                    stops: [
+                        .init(color: Color.black.opacity(0), location: 0),
+                        .init(color: Color.black.opacity(0.55), location: 0.28),
+                        .init(color: Color.black.opacity(0.86), location: 0.56),
+                        .init(color: Color.black.opacity(0.96), location: 0.80),
+                        .init(color: Color.black.opacity(0.99), location: 1)
+                    ],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
             }
-            .padding(.top, -24)
+            .padding(.top, -42)
             .ignoresSafeArea(.container, edges: [.horizontal, .bottom])
             .allowsHitTesting(false)
         }

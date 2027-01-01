@@ -2139,18 +2139,12 @@ impl View {
                 })
                 .collect()
         });
-        if !lyrics.songwriters.is_empty() || lyrics.unison.is_some() {
-            let names = &lyrics.songwriters;
-            let text = match names.len() {
-                0 => String::new(),
-                1 => crate::tr!("player-lyrics-written-by", name = names[0].as_str()),
-                n => crate::tr!("player-lyrics-written-by-several", names = names[..n - 1].join(", "), last = names[n - 1].as_str()),
-            };
+        if let Some(unison) = lyrics.unison.as_ref() {
+            let text = String::new();
             let font = theme::weighted(cfg.credits_weight, (cfg.size * 0.4).max(12.0));
             let wrap = width - cfg.size * 0.5;
             let h = ui.ctx().fonts_mut(|fv| {
-                let writers = if text.is_empty() { 0.0 } else { deco_galley(fv, text.clone(), font.clone(), wrap, Align::Left).size().y };
-                writers + lyrics.unison.as_ref().map_or(0.0, |c| credit_gap(&text, &font) + unison_credit(fv, c, &font, wrap, Align::Left).1)
+                credit_gap(&text, &font) + unison_credit(fv, unison, &font, wrap, Align::Left).1
             }) + cfg.credits_margin;
             blocks.push(Block {
                 line: None,

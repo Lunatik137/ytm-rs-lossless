@@ -429,6 +429,10 @@ impl UnisonCredit {
 
 impl Lyrics {
     pub fn new(provider: Provider, lines: Vec<Line>, language: Option<String>, songwriters: Vec<String>) -> Option<Self> {
+        let lines: Vec<Line> = lines
+            .into_iter()
+            .filter(|l| l.instrumental || !is_credit_line(&l.text))
+            .collect();
         if lines.is_empty() {
             return None;
         }
@@ -2347,11 +2351,27 @@ fn insert_instrumentals(mut lines: Vec<Line>, song_ms: i32) -> Vec<Line> {
     out
 }
 
-// Credit lines ("作词 : …", "Written by: …") that some providers put in the lyrics.
-const WRITER_TAGS: &[&str] = &["词", "詞", "作词", "作詞", "曲", "作曲", "词曲", "詞曲", "作词作曲", "作詞作曲", "writtenby", "lyricsby", "composedby", "lyricist", "composer"];
+// Credit lines ("作词 : …", "Written by: …", "Written by …", "Sáng tác: …") that some providers put in the lyrics.
+const WRITER_TAGS: &[&str] = &[
+    "词", "詞", "作词", "作詞", "曲", "作曲", "词曲", "詞曲", "作词作曲", "作詞作曲",
+    "작사", "작곡", "편곡",
+    "writtenby", "lyricsby", "composedby", "wordsby", "musicby", "lyricist", "composer",
+    "songwriter", "songwriters", "writer", "writers", "author",
+    "sángtác", "sangtac", "tácgiả", "tacgia", "lời", "loi", "lờibàihát", "loibaihat",
+    "lờiviệt", "loiviet", "nhạc", "nhac", "nhạcsĩ", "nhacsi", "nhạcvàlời", "nhacvaloi", "nhạc&lời", "nhac&loi",
+];
 const CREDIT_TAGS: &[&str] = &[
     "编曲", "編曲", "和声", "和聲", "混音", "吉他", "制作人", "製作人", "演唱", "原唱", "翻唱", "后期", "後期", "和音", "录音", "錄音", "策划", "策劃", "伴奏", "美工", "海报", "海報", "旁白", "producedby",
-    "arrangedby", "mixing", "mastering", "vocal", "vocals", "guitar", "bass", "drums", "producer", "arranger",
+    "arrangedby", "performedby", "mixing", "mastering", "vocal", "vocals", "guitar", "bass", "drums", "producer", "arranger", "singer", "artist",
+    "casĩ", "casi", "trìnhbày", "trinhbay", "thểhiện", "thehien", "biểudiễn", "bieudien",
+    "hòaâm", "hoàâm", "hoaam", "phốikhí", "phoikhi", "hòaâmphốikhí", "hoaamphoikhi", "thuâm", "thuam", "sảnxuất", "sanxuat",
+];
+const CREDIT_PREFIXES_NO_COLON: &[&str] = &[
+    "written by ", "lyrics by ", "composed by ", "produced by ", "arranged by ",
+    "music by ", "words by ", "performed by ", "music & lyrics by ", "music and lyrics by ",
+    "words & music by ", "words and music by ", "songwriter ", "songwriters ",
+    "sáng tác bởi ", "sáng tác ", "tác giả ", "nhạc và lời ", "nhạc & lời ",
+    "trình bày bởi ", "trình bày ", "thể hiện ", "hòa âm phối khí ", "hoà âm phối khí ",
 ];
 const CREDIT_SUFFIXES: &[char] = &['词', '詞', '曲', '声', '聲', '音'];
 
@@ -2390,9 +2410,17 @@ fn split_label(t: &str) -> Option<(&str, &str)> {
     (!name.is_empty() && !rest.is_empty()).then_some((name, rest))
 }
 
-/// `yt`: a "Label: names" credit line rather than a lyric.
+/// `yt`: a "Label: names" or "Written by ..." credit line rather than a lyric.
 fn is_credit_line(t: &str) -> bool {
-    split_label(t.trim()).is_some_and(|(name, _)| is_credit_label(name))
+    let trimmed = t.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if split_label(trimmed).is_some_and(|(name, _)| is_credit_label(name)) {
+        return true;
+    }
+    let lower = trimmed.to_lowercase();
+    CREDIT_PREFIXES_NO_COLON.iter().any(|p| lower.starts_with(p) && lower.len() > p.len())
 }
 
 fn split_names(t: &str) -> Vec<String> {

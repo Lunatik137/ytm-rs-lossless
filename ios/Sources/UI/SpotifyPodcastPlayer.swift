@@ -652,6 +652,15 @@ struct PodcastPlaybackLayout<Media: View, Transport: View>: View {
             showEmbedControls = false
             if isAudio { videoFullscreen = false }
         }
+        .onChange(of: videoFullscreen) { full in
+            PodcastOrientationController.setLandscape(full)
+        }
+        .onDisappear {
+            if videoFullscreen {
+                videoFullscreen = false
+                PodcastOrientationController.setLandscape(false)
+            }
+        }
     }
 
     private var visibleTab: PodcastPlaybackTab { minimized || videoFullscreen ? .player : selectedTab }
@@ -916,54 +925,59 @@ struct PodcastPlaybackLayout<Media: View, Transport: View>: View {
                         PodcastCaptionOverlay(text: caption)
                     }
                 }
-                .padding(.horizontal, 12)
-                .padding(.bottom, visible ? 54 : 10)
+                .padding(.horizontal, videoFullscreen ? 32 : 12)
+                .padding(.bottom, visible ? (videoFullscreen ? 96 : 54) : 14)
                 .allowsHitTesting(false)
             }
 
             if visible {
-                VStack {
-                    HStack(spacing: 4) {
+                if videoFullscreen {
+                    landscapeFullscreenOverlay
+                        .transition(.opacity)
+                } else {
+                    VStack {
+                        HStack(spacing: 4) {
+                            Spacer()
+                            Button {
+                                revealTools()
+                                subtitlesEnabled.toggle()
+                            } label: {
+                                videoIcon(subtitlesEnabled ? "captions.bubble.fill" : "captions.bubble")
+                            }
+                            .accessibilityLabel(subtitlesEnabled ? "Tắt phụ đề" : "Bật phụ đề")
+                            Button {
+                                revealTools()
+                                showingVideoSettings = true
+                            } label: {
+                                videoIcon("gearshape")
+                            }
+                            .accessibilityLabel("Cài đặt video")
+                            if let enterPiP, AVPictureInPictureController.isPictureInPictureSupported() {
+                                Button { revealTools(); enterPiP() } label: { videoIcon("pip.enter") }
+                                    .accessibilityLabel("Hình trong hình")
+                            }
+                        }
                         Spacer()
-                        Button {
-                            revealTools()
-                            subtitlesEnabled.toggle()
-                        } label: {
-                            videoIcon(subtitlesEnabled ? "captions.bubble.fill" : "captions.bubble")
-                        }
-                        .accessibilityLabel(subtitlesEnabled ? "Tắt phụ đề" : "Bật phụ đề")
-                        Button {
-                            revealTools()
-                            showingVideoSettings = true
-                        } label: {
-                            videoIcon("gearshape")
-                        }
-                        .accessibilityLabel("Cài đặt video")
-                        if let enterPiP, AVPictureInPictureController.isPictureInPictureSupported() {
-                            Button { revealTools(); enterPiP() } label: { videoIcon("pip.enter") }
-                                .accessibilityLabel("Hình trong hình")
+                        HStack(spacing: 4) {
+                            Spacer()
+                            Button { revealTools(); muted.toggle() } label: {
+                                videoIcon(muted ? "speaker.slash.fill" : "speaker.wave.2.fill")
+                            }
+                            .accessibilityLabel(muted ? "Bật tiếng video" : "Tắt tiếng video")
+                            Button {
+                                revealTools()
+                                withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.22)) { videoFullscreen.toggle() }
+                            } label: {
+                                videoIcon("arrow.up.left.and.arrow.down.right")
+                            }
+                            .accessibilityLabel("Phóng to video")
                         }
                     }
-                    Spacer()
-                    HStack(spacing: 4) {
-                        Spacer()
-                        Button { revealTools(); muted.toggle() } label: {
-                            videoIcon(muted ? "speaker.slash.fill" : "speaker.wave.2.fill")
-                        }
-                        .accessibilityLabel(muted ? "Bật tiếng video" : "Tắt tiếng video")
-                        Button {
-                            revealTools()
-                            withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.22)) { videoFullscreen.toggle() }
-                        } label: {
-                            videoIcon(videoFullscreen ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
-                        }
-                        .accessibilityLabel(videoFullscreen ? "Thu nhỏ video" : "Phóng to video")
-                    }
+                    .padding(.trailing, 8)
+                    .padding(.top, 6)
+                    .padding(.bottom, 6)
+                    .transition(.opacity)
                 }
-                .padding(.trailing, 8)
-                .padding(.top, 6)
-                .padding(.bottom, videoFullscreen ? 24 : 6)
-                .transition(.opacity)
             }
         }
         .onDisappear {
@@ -1032,6 +1046,158 @@ struct PodcastPlaybackLayout<Media: View, Transport: View>: View {
             .background(.black.opacity(0.68), in: Circle())
             .frame(width: 44, height: 44)
             .contentShape(Rectangle())
+    }
+
+    private var landscapeFullscreenOverlay: some View {
+        let showTitle = episode.show?.title ?? "Podcast"
+        return ZStack {
+            Color.black.opacity(0.36)
+                .ignoresSafeArea()
+                .allowsHitTesting(false)
+
+            VStack(spacing: 0) {
+                // Top bar: Show title + existing video toolbar icons
+                HStack(spacing: 8) {
+                    Text(showTitle)
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .lineLimit(1)
+                    Spacer()
+                    HStack(spacing: 4) {
+                        Button {
+                            revealTools()
+                            subtitlesEnabled.toggle()
+                        } label: {
+                            videoIcon(subtitlesEnabled ? "captions.bubble.fill" : "captions.bubble")
+                        }
+                        .accessibilityLabel(subtitlesEnabled ? "Tắt phụ đề" : "Bật phụ đề")
+
+                        Button {
+                            revealTools()
+                            showingVideoSettings = true
+                        } label: {
+                            videoIcon("gearshape")
+                        }
+                        .accessibilityLabel("Cài đặt video")
+
+                        if let enterPiP, AVPictureInPictureController.isPictureInPictureSupported() {
+                            Button { revealTools(); enterPiP() } label: { videoIcon("pip.enter") }
+                                .accessibilityLabel("Hình trong hình")
+                        }
+
+                        Button { revealTools(); muted.toggle() } label: {
+                            videoIcon(muted ? "speaker.slash.fill" : "speaker.wave.2.fill")
+                        }
+                        .accessibilityLabel(muted ? "Bật tiếng video" : "Tắt tiếng video")
+                    }
+                }
+                .padding(.top, 12)
+
+                Spacer()
+
+                // Center transport controls: -15s, Play/Pause, +15s
+                TimelineView(.periodic(from: .now, by: 0.35)) { _ in
+                    let snapshot = playback()
+                    HStack(spacing: 56) {
+                        Button {
+                            revealTools()
+                            seek(max(0, snapshot.position - 15))
+                        } label: {
+                            Image(systemName: "gobackward.15")
+                                .font(.system(size: 32, weight: .medium))
+                                .foregroundStyle(.white)
+                                .frame(width: 56, height: 56)
+                                .contentShape(Rectangle())
+                        }
+                        .disabled(!snapshot.ready)
+                        .accessibilityLabel("Lùi 15 giây")
+
+                        Button {
+                            revealTools()
+                            togglePlayback()
+                        } label: {
+                            Image(systemName: snapshot.playing ? "pause.fill" : "play.fill")
+                                .font(.system(size: 44, weight: .bold))
+                                .foregroundStyle(.white)
+                                .frame(width: 68, height: 68)
+                                .contentShape(Rectangle())
+                        }
+                        .disabled(!snapshot.ready)
+                        .accessibilityLabel(snapshot.playing ? "Tạm dừng" : "Phát")
+
+                        Button {
+                            revealTools()
+                            let target = snapshot.duration > 0
+                                ? min(snapshot.duration, snapshot.position + 15)
+                                : snapshot.position + 15
+                            seek(target)
+                        } label: {
+                            Image(systemName: "goforward.15")
+                                .font(.system(size: 32, weight: .medium))
+                                .foregroundStyle(.white)
+                                .frame(width: 56, height: 56)
+                                .contentShape(Rectangle())
+                        }
+                        .disabled(!snapshot.ready)
+                        .accessibilityLabel("Tiến 15 giây")
+                    }
+                }
+
+                Spacer()
+
+                // Bottom bar: Episode title • Show name + exit fullscreen + scrubber
+                VStack(spacing: 6) {
+                    HStack(alignment: .center, spacing: 10) {
+                        (
+                            Text(episode.title)
+                                .font(.system(size: 15, weight: .bold))
+                                .foregroundColor(.white)
+                            + Text(" • \(showTitle)")
+                                .font(.system(size: 14, weight: .regular))
+                                .foregroundColor(.white.opacity(0.82))
+                        )
+                        .lineLimit(1)
+                        Spacer()
+                        Button {
+                            revealTools()
+                            withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.22)) {
+                                videoFullscreen = false
+                            }
+                        } label: {
+                            videoIcon("arrow.down.right.and.arrow.up.left")
+                        }
+                        .accessibilityLabel("Thu nhỏ video")
+                    }
+
+                    TimelineView(.periodic(from: .now, by: 0.35)) { _ in
+                        let snapshot = playback()
+                        let dur = max(snapshot.duration, 1)
+                        let pos = min(max(snapshot.position, 0), dur)
+                        VStack(spacing: 2) {
+                            Slider(value: Binding(
+                                get: { pos },
+                                set: { newVal in
+                                    revealTools()
+                                    seek(min(max(newVal, 0), dur))
+                                }
+                            ), in: 0...dur)
+                            .tint(.white)
+                            .disabled(!snapshot.ready || snapshot.duration <= 0)
+
+                            HStack {
+                                Text(podcastTime(pos))
+                                Spacer()
+                                Text("-\(podcastTime(max(0, snapshot.duration - pos)))")
+                            }
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.white.opacity(0.82))
+                        }
+                    }
+                }
+                .padding(.bottom, 12)
+            }
+            .padding(.horizontal, 28)
+        }
     }
 
     private var tabs: some View {
@@ -1488,4 +1654,21 @@ private struct PodcastRoutePicker: UIViewRepresentable {
     }
 
     func updateUIView(_ uiView: AVRoutePickerView, context: Context) {}
+}
+
+@MainActor
+private enum PodcastOrientationController {
+    static func setLandscape(_ landscape: Bool) {
+        let scenes = UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+        guard let windowScene = scenes.first(where: { $0.activationState == .foregroundActive }) ?? scenes.first else {
+            return
+        }
+        let target: UIInterfaceOrientationMask = landscape ? .landscapeRight : .portrait
+        let prefs = UIWindowScene.GeometryPreferences.iOS(interfaceOrientations: target)
+        windowScene.requestGeometryUpdate(prefs) { _ in }
+        for window in windowScene.windows {
+            window.rootViewController?.setNeedsUpdateOfSupportedInterfaceOrientations()
+        }
+    }
 }

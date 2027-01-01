@@ -24,7 +24,9 @@ final class LyricsEngine {
                 await LyricsCloudClient.shared.fetchCachedLyrics(key: "yt:\(videoID)", songDurMs: songDurMs)
             }), !cached.isEmpty {
                 let plain = cached.filter { !$0.instrumental }.map(\.text).joined(separator: "\n")
-                return LyricsResponse(lines: cached, plain: plain, source: "Cloud Lyrics", isWordSynced: cached.contains { !$0.words.isEmpty })
+                return LyricsParser.stripCreditLines(
+                    LyricsResponse(lines: cached, plain: plain, source: "Cloud Lyrics", isWordSynced: cached.contains { !$0.words.isEmpty })
+                )
             }
             let cap: (lines: [LyricLine], isManual: Bool) = await withTimeout(5.0) {
                 await self.ytm.videoCaptions(for: videoID, songDurMs: songDurMs)
@@ -32,7 +34,9 @@ final class LyricsEngine {
             if cap.lines.contains(where: { !$0.instrumental }) {
                 let plain = cap.lines.filter { !$0.instrumental }.map(\.text).joined(separator: "\n")
                 let src = cap.isManual ? "YouTube Captions Manual" : "YouTube Captions"
-                return LyricsResponse(lines: cap.lines, plain: plain, source: src, isWordSynced: false)
+                return LyricsParser.stripCreditLines(
+                    LyricsResponse(lines: cap.lines, plain: plain, source: src, isWordSynced: false)
+                )
             }
         }
 
@@ -170,7 +174,7 @@ final class LyricsEngine {
                 best.isSynthesizedPlain = true
             }
         }
-        return best
+        return LyricsParser.stripCreditLines(best)
     }
 
     /// Background forced-alignment: sends accurate human-written plain lyrics (`referenceLyrics`)
@@ -424,7 +428,9 @@ final class LyricsEngine {
             if cap.lines.contains(where: { !$0.instrumental }) {
                 let plain = cap.lines.filter { !$0.instrumental }.map(\.text).joined(separator: "\n")
                 let src = cap.isManual ? "YouTube Captions Manual" : "YouTube Captions"
-                return LyricsResponse(lines: cap.lines, plain: plain, source: src, isWordSynced: false)
+                return LyricsParser.stripCreditLines(
+                    LyricsResponse(lines: cap.lines, plain: plain, source: src, isWordSynced: false)
+                )
             }
             return nil
         }
@@ -1467,5 +1473,65 @@ enum LyricsParser {
         default:
             return nil
         }
+    }
+
+    // MARK: - Strip author / songwriter / credit lines from lyrics
+
+    private static let creditTags: Set<String> = [
+        "词", "詞", "作词", "作詞", "曲", "作曲", "词曲", "詞曲", "作词作曲", "作詞作曲",
+        "编曲", "編曲", "和声", "和聲", "混音", "吉他", "制作人", "製作人", "演唱", "原唱", "翻唱",
+        "后期", "後期", "和音", "录音", "錄音", "策划", "策劃", "伴奏", "美工", "海报", "海報", "旁白",
+        "작사", "작곡", "편곡",
+        "writtenby", "lyricsby", "composedby", "producedby", "arrangedby", "performedby",
+        "wordsby", "musicby", "lyricist", "composer", "songwriter", "songwriters",
+        "writer", "writers", "author", "producer", "arranger", "mixing", "mastering",
+        "vocal", "vocals", "guitar", "bass", "drums", "singer", "artist",
+        "sángtác", "sangtac", "tácgiả", "tacgia", "lời", "loi", "lờibàihát", "loibaihat",
+        "lờiviệt", "loiviet", "nhạc", "nhac", "nhạcsĩ", "nhacsi", "nhạcvàlời", "nhacvaloi", "nhạc&lời", "nhac&loi",
+        "casĩ", "casi", "trìnhbày", "trinhbay", "thểhiện", "thehien", "biểudiễn", "bieudien",
+        "hòaâm", "hoàâm", "hoaam", "phốikhí", "phoikhi", "hòaâmphốikhí", "hoaamphoikhi",
+        "thuâm", "thuam", "sảnxuất", "sanxuat",
+    ]
+
+    private static let creditPrefixesNoColon: [String] = [
+        "written by ", "lyrics by ", "composed by ", "produced by ", "arranged by ",
+        "music by ", "words by ", "performed by ", "music & lyrics by ", "music and lyrics by ",
+        "words & music by ", "words and music by ", "songwriter ", "songwriters ",
+        "sáng tác bởi ", "sáng tác ", "tác giả ", "nhạc và lời ", "nhạc & lời ",
+        "trình bày bởi ", "trình bày ", "thể hiện ", "hòa âm phối khí ", "hoà âm phối khí ",
+    ]
+
+    static func isCreditLine(_ raw: String) -> Bool {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+
+        // "Label: names" or "Label：names"
+        if let sepIdx = trimmed.firstIndex(where: { $0 == ":" || $0 == "：" }) {
+            let label = String(trimmed[..<sepIdx]).trimmingCharacters(in: .whitespacesAndNewlines)
+            let rest = String(trimmed[trimmed.index(after: sepIdx)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !label.isEmpty, !rest.isEmpty {
+                let compact = label.lowercased().components(separatedBy: .whitespacesAndNewlines).joined()
+                if creditTags.contains(compact) {
+                    return true
+                }
+            }
+        }
+
+        // Uncoloned credit prefixes (e.g. "Written by Le Nguyen Hoang Vuong & W/N")
+        let lower = trimmed.lowercased()
+        return creditPrefixesNoColon.contains { lower.hasPrefix($0) && lower.count > $0.count }
+    }
+
+    static func stripCreditLines(_ response: LyricsResponse) -> LyricsResponse {
+        var out = response
+        out.lines = out.lines.filter { $0.instrumental || !isCreditLine($0.text) }
+        if let plain = out.plain, !plain.isEmpty {
+            let cleanedPlain = plain
+                .components(separatedBy: .newlines)
+                .filter { !isCreditLine($0) }
+                .joined(separator: "\n")
+            out.plain = cleanedPlain.isEmpty ? nil : cleanedPlain
+        }
+        return out
     }
 }

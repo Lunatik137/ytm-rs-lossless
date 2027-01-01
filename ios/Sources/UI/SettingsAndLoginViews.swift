@@ -795,6 +795,7 @@ struct NctLoginSheet: View {
     private let gold = Color(red: 0.95, green: 0.81, blue: 0.53)
     @State private var phone = true
     @State private var consent = false
+    @State private var showRegister = false
     private let cream = Color(red: 0.98, green: 0.91, blue: 0.72)
     private let muted = Color(red: 0.8, green: 0.75, blue: 0.68)
     private let ink = Color(red: 0.11, green: 0.1, blue: 0.09)
@@ -889,8 +890,21 @@ struct NctLoginSheet: View {
                         .background(LinearGradient(colors: [cream, Color(red: 0.78, green: 0.6, blue: 0.25)],
                             startPoint: .topLeading, endPoint: .bottomTrailing), in: Capsule())
                 }.disabled(!valid).opacity(valid ? 1 : 0.62)
-                Link("Quên mật khẩu", destination: URL(string: "https://mid.nhaccuatui.com/quen-mat-khau")!)
-                    .font(.subheadline).foregroundStyle(muted).frame(maxWidth: .infinity, alignment: .trailing)
+                HStack {
+                    Button { showRegister = true } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "person.badge.plus")
+                                .font(.subheadline.weight(.semibold))
+                            Text("Đăng ký tài khoản NCT")
+                                .font(.subheadline.weight(.semibold))
+                        }
+                        .foregroundStyle(gold)
+                        .frame(minHeight: 36)
+                    }
+                    Spacer()
+                    Link("Quên mật khẩu", destination: URL(string: "https://mid.nhaccuatui.com/quen-mat-khau")!)
+                        .font(.subheadline).foregroundStyle(muted)
+                }
                 HStack(spacing: 10) {
                     Button { consent.toggle() } label: {
                         Image(systemName: consent ? "checkmark.circle.fill" : "circle")
@@ -906,6 +920,170 @@ struct NctLoginSheet: View {
         .tint(gold).preferredColorScheme(.dark).interactiveDismissDisabled(busy)
         .background(LinearGradient(colors: [Color(red: 0.16, green: 0.135, blue: 0.12), Color(white: 0.07)],
             startPoint: .top, endPoint: .bottom).ignoresSafeArea())
+        .sheet(isPresented: $showRegister) {
+            NctRegisterSheet()
+        }
+    }
+}
+
+/// In-app NhacCuaTui registration sheet styled with NCT's warm espresso-gold palette
+private struct NctRegisterSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @State private var loading = true
+    @State private var failure: String?
+    @State private var retry = 0
+
+    private let gold = Color(red: 0.95, green: 0.81, blue: 0.53)
+    private let registerURL = URL(string: "https://mid.nhaccuatui.com/dang-ky")!
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 10) {
+                Button { dismiss() } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .frame(width: 38, height: 38)
+                        .background(Color.white.opacity(0.08), in: Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Đóng")
+
+                NctLogoBadge(size: 26)
+
+                Text("Đăng ký tài khoản NCT")
+                    .font(.headline)
+                    .foregroundStyle(.white)
+                    .lineLimit(1)
+
+                Spacer()
+
+                if loading {
+                    ProgressView()
+                        .tint(gold)
+                        .accessibilityLabel("Đang tải trang đăng ký")
+                } else {
+                    Button {
+                        loading = true
+                        failure = nil
+                        retry += 1
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(gold)
+                            .frame(width: 38, height: 38)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Tải lại")
+                }
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+
+            if let failure {
+                ErrorBannerView(message: failure) {
+                    loading = true
+                    self.failure = nil
+                    retry += 1
+                }
+                .padding(.horizontal, 12)
+                .padding(.bottom, 6)
+            }
+
+            NctRegisterWKWebView(url: registerURL, retry: retry) { isLoading, err in
+                loading = isLoading
+                failure = err
+            }
+        }
+        .background(
+            LinearGradient(
+                colors: [Color(red: 0.16, green: 0.135, blue: 0.12), Color(white: 0.07)],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+            .ignoresSafeArea()
+        )
+        .preferredColorScheme(.dark)
+        .presentationDragIndicator(.visible)
+    }
+}
+
+private struct NctRegisterWKWebView: UIViewRepresentable {
+    let url: URL
+    let retry: Int
+    let onStatus: (Bool, String?) -> Void
+
+    func makeCoordinator() -> Coordinator { Coordinator(onStatus: onStatus) }
+
+    func makeUIView(context: Context) -> WKWebView {
+        let config = WKWebViewConfiguration()
+        let view = WKWebView(frame: .zero, configuration: config)
+        view.navigationDelegate = context.coordinator
+        view.uiDelegate = context.coordinator
+        view.isOpaque = false
+        view.backgroundColor = .clear
+        view.load(URLRequest(url: url, timeoutInterval: 20))
+        return view
+    }
+
+    func updateUIView(_ view: WKWebView, context: Context) {
+        guard context.coordinator.lastRetry != retry else { return }
+        context.coordinator.lastRetry = retry
+        view.load(URLRequest(url: url, timeoutInterval: 20))
+    }
+
+    @MainActor
+    final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate {
+        let onStatus: (Bool, String?) -> Void
+        var lastRetry = 0
+
+        init(onStatus: @escaping (Bool, String?) -> Void) {
+            self.onStatus = onStatus
+        }
+
+        func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction,
+                     decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+            let scheme = navigationAction.request.url?.scheme?.lowercased() ?? ""
+            guard ["http", "https", "about", "blob", "data"].contains(scheme) else {
+                decisionHandler(.cancel)
+                return
+            }
+            let allowInWebViewOnly = WKNavigationActionPolicy(rawValue: WKNavigationActionPolicy.allow.rawValue + 2) ?? .allow
+            decisionHandler(allowInWebViewOnly)
+        }
+
+        func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+            onStatus(true, nil)
+        }
+
+        func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+            onStatus(false, nil)
+        }
+
+        func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+            report(error)
+        }
+
+        func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+            report(error)
+        }
+
+        func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,
+                     for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
+            let scheme = navigationAction.request.url?.scheme?.lowercased() ?? ""
+            if navigationAction.targetFrame == nil, scheme == "https" || scheme == "http" {
+                webView.load(navigationAction.request)
+            }
+            return nil
+        }
+
+        private func report(_ error: Error) {
+            let failure = error as NSError
+            let ignored = (failure.domain == NSURLErrorDomain && failure.code == NSURLErrorCancelled)
+                || (failure.domain == "WebKitErrorDomain" && failure.code == 102)
+            guard !ignored else { return }
+            onStatus(false, "Không tải được trang đăng ký NCT. Vui lòng thử lại.")
+        }
     }
 }
 

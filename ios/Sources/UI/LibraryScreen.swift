@@ -237,13 +237,7 @@ struct LibraryScreen: View {
         return ScrollView {
             VStack(alignment: .leading, spacing: 0) {
                 libraryLoadWarning
-                librarySections(entries) { section in
-                    LibraryCards(grid: true) {
-                        ForEach(section, content: entryTile)
-                    }
-                    .padding(.horizontal, 16)
-                    .padding(.bottom, 6)
-                }
+                librarySections(entries, grid: true)
             }
         }
     }
@@ -496,9 +490,7 @@ struct LibraryScreen: View {
         let entries = visibleEntries
         let tracks = term.isEmpty ? [] : matchingTracks(in: providerDownloads + library.playlists.flatMap(\.tracks))
 
-        librarySections(entries) { section in
-            ForEach(section, content: entryRow)
-        }
+        librarySections(entries, grid: false)
 
         if !tracks.isEmpty {
             SectionHeaderView(title: "Bài hát").libraryListRow()
@@ -512,32 +504,51 @@ struct LibraryScreen: View {
     }
 
     @ViewBuilder
-    private func librarySections<Rows: View>(_ entries: [Entry], @ViewBuilder rows: ([Entry]) -> Rows) -> some View {
+    private func librarySections(_ entries: [Entry], grid: Bool) -> some View {
         let artists = entries.filter(\.isArtist)
         let playlists = entries.filter { !$0.isArtist }
 
         if filter != .playlists && (!isSearchPage || !artists.isEmpty) {
             librarySectionTitle(Filter.artists.title)
             if !isSearchPage { artistSyncStatus(isEmpty: artists.isEmpty) }
-            if !artists.isEmpty { rows(artists) }
-            if !isSearchPage { addArtistRow }
+            if grid {
+                LibraryCards(grid: true) {
+                    ForEach(artists, content: entryTile)
+                    if !isSearchPage { addArtistTile }
+                }
+                .padding(.horizontal, 16)
+                .padding(.bottom, 6)
+            } else {
+                if !artists.isEmpty { ForEach(artists, content: entryRow) }
+                if !isSearchPage { addArtistRow }
+            }
         }
 
         if filter != .artists && (!isSearchPage || !playlists.isEmpty) {
             librarySectionTitle(Filter.playlists.title)
-            if !isSearchPage {
-                likedSongsRow
-            }
-            if !playlists.isEmpty {
-                rows(playlists)
-            }
-            if !isSearchPage {
-                LibraryAddRow(title: playlists.isEmpty ? "Tạo playlist đầu tiên" : "Thêm danh sách phát") {
-                    beginPlaylistCreation(on: store.platform)
+            if grid {
+                LibraryCards(grid: true) {
+                    if !isSearchPage { likedSongsTile }
+                    ForEach(playlists, content: entryTile)
+                    if !isSearchPage { addPlaylistTile(empty: playlists.isEmpty) }
                 }
                 .padding(.horizontal, 16)
-                .padding(.vertical, 6)
-                .libraryListRow()
+                .padding(.bottom, 6)
+            } else {
+                if !isSearchPage {
+                    likedSongsRow
+                }
+                if !playlists.isEmpty {
+                    ForEach(playlists, content: entryRow)
+                }
+                if !isSearchPage {
+                    LibraryAddRow(title: playlists.isEmpty ? "Tạo playlist đầu tiên" : "Thêm danh sách phát") {
+                        beginPlaylistCreation(on: store.platform)
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 6)
+                    .libraryListRow()
+                }
             }
         }
 
@@ -628,6 +639,70 @@ struct LibraryScreen: View {
         }
         .buttonStyle(.plain)
         .libraryListRow()
+    }
+
+    private var likedSongsTile: some View {
+        let count = store.platform == .SPOTIFY ? store.spotifyLibrary.likedTracks.count : store.ytmLibrary.liked.count
+        return Button {
+            store.openLikedSongs()
+        } label: {
+            LibraryItemLabel(
+                grid: true,
+                title: "Bài hát đã thích",
+                subtitle: "Danh sách phát · \(count) bài hát",
+                pinColor: AppColors.spotifyGreen
+            ) { width in
+                LikedSongsHeartIcon(size: width, cornerRadius: 10, heartSize: width * 0.38, filled: true)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private var addArtistTile: some View {
+        Button { beginArtistSelection(on: store.platform) } label: {
+            VStack(alignment: .leading, spacing: 8) {
+                Color.clear.aspectRatio(1, contentMode: .fit).overlay {
+                    Circle()
+                        .fill(Color.white.opacity(0.08))
+                        .overlay(
+                            Image(systemName: "person.badge.plus")
+                                .font(.title2.weight(.semibold))
+                                .foregroundStyle(.white)
+                        )
+                }
+                Text("Thêm nghệ sĩ")
+                    .font(.headline)
+                    .foregroundStyle(.white)
+                    .lineLimit(2)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func addPlaylistTile(empty: Bool) -> some View {
+        Button { beginPlaylistCreation(on: store.platform) } label: {
+            VStack(alignment: .leading, spacing: 8) {
+                Color.clear.aspectRatio(1, contentMode: .fit).overlay {
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(Color.white.opacity(0.08))
+                        .overlay(
+                            Image(systemName: "plus")
+                                .font(.title2.weight(.semibold))
+                                .foregroundStyle(.white)
+                        )
+                }
+                Text(empty ? "Tạo playlist đầu tiên" : "Thêm danh sách phát")
+                    .font(.headline)
+                    .foregroundStyle(.white)
+                    .lineLimit(2)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
     }
 
     private var addArtistRow: some View {

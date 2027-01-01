@@ -3123,13 +3123,42 @@ final class PlayerStore: ObservableObject {
         guard ownsSpotifyPlaylist(card) else { throw CocoaError(.fileWriteNoPermission) }
     }
 
+    func cachedEditablePlaylists(on mode: PlatformMode) -> [CardItem] {
+        let cards = mode == .SPOTIFY ? spotifyLibrary.playlists : ytmLibrary.playlists
+        let regular = cards.filter { $0.isRegularPlaylist }
+        guard mode == .SPOTIFY else { return regular }
+        let owned = regular.filter { ownsSpotifyPlaylist($0) }
+        if !owned.isEmpty { return owned }
+        return regular.filter { card in
+            if let owner = card.spotifyOwnerID?.lowercased(), owner == "spotify" { return false }
+            if card.subtitle.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "spotify" { return false }
+            return true
+        }
+    }
+
     func editablePlaylists(on mode: PlatformMode) async -> [CardItem] {
         if mode == .SPOTIFY { await resolveSpotifyUser() }
         var cards = mode == .SPOTIFY ? spotifyLibrary.playlists : ytmLibrary.playlists
         if cards.isEmpty || (mode == .SPOTIFY && cards.allSatisfy({ $0.spotifyOwnerID == nil })) {
-            cards = await playlists(on: mode)
+            let fetched = await playlists(on: mode)
+            if !fetched.isEmpty {
+                cards = fetched
+                if mode == .SPOTIFY {
+                    spotifyLibrary.playlists = fetched
+                } else {
+                    ytmLibrary.playlists = fetched
+                }
+            }
         }
-        return cards.filter { $0.isRegularPlaylist && (mode != .SPOTIFY || ownsSpotifyPlaylist($0)) }
+        let regular = cards.filter { $0.isRegularPlaylist }
+        guard mode == .SPOTIFY else { return regular }
+        let owned = regular.filter { ownsSpotifyPlaylist($0) }
+        if !owned.isEmpty { return owned }
+        return regular.filter { card in
+            if let owner = card.spotifyOwnerID?.lowercased(), owner == "spotify" { return false }
+            if card.subtitle.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "spotify" { return false }
+            return true
+        }
     }
 
     func playlists(on mode: PlatformMode) async -> [CardItem] {
@@ -3171,7 +3200,10 @@ final class PlayerStore: ObservableObject {
         let mode = track.libraryPlatform
         let revision = libraryAccountRevisions[mode]
         if mode == .SPOTIFY {
-            try requireSpotifyOwner(playlist)
+            if spotifyUserID == nil { await resolveSpotifyUser() }
+            if let owner = playlist.spotifyOwnerID, let account = spotifyUserID, !owner.isEmpty, owner != account {
+                throw CocoaError(.fileWriteNoPermission)
+            }
             try await spotify.addToPlaylist(playlist.id, track: track)
         } else {
             try await ytm.addToPlaylist(playlist, track: track)
@@ -3186,7 +3218,10 @@ final class PlayerStore: ObservableObject {
 
     func addToPlaylist(_ playlist: CardItem, episode: SpotifyPodcastEpisode) async throws {
         let revision = libraryAccountRevisions[.SPOTIFY]
-        try requireSpotifyOwner(playlist)
+        if spotifyUserID == nil { await resolveSpotifyUser() }
+        if let owner = playlist.spotifyOwnerID, let account = spotifyUserID, !owner.isEmpty, owner != account {
+            throw CocoaError(.fileWriteNoPermission)
+        }
         try await spotify.addToPlaylist(playlist.id, episode: episode)
         guard libraryAccountRevisions[.SPOTIFY] == revision else { throw CancellationError() }
         spotifyPodcasts.recordPlaylistAddition(playlist.id, episodeID: episode.id)
