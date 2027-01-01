@@ -519,6 +519,14 @@ final class PlayerStore: ObservableObject {
             likedTracks: mergedSpLiked,
             playlists: cachedSpLib.playlists
         )
+        if let data = defaults.data(forKey: "cache_sp_artists"),
+           let artists = try? JSONDecoder().decode([SavedArtist].self, from: data), !artists.isEmpty {
+            providerArtists[.SPOTIFY] = artists
+        }
+        if let data = defaults.data(forKey: "cache_ytm_artists"),
+           let artists = try? JSONDecoder().decode([SavedArtist].self, from: data), !artists.isEmpty {
+            providerArtists[.YOUTUBE] = artists
+        }
     }
 
     private func restorePlaybackSession() {
@@ -1406,6 +1414,8 @@ final class PlayerStore: ObservableObject {
         defaults.removeObject(forKey: "cache_ytm_genres_vi")
         defaults.removeObject(forKey: "cache_ytm_lib")
         defaults.removeObject(forKey: "cache_sp_lib")
+        defaults.removeObject(forKey: "cache_ytm_artists")
+        defaults.removeObject(forKey: "cache_sp_artists")
         spotifyBrowseUpdatedAt = nil
         spotifyBrowsePageCache.removeAll()
         ytmBrowseUpdatedAt = nil
@@ -1523,6 +1533,10 @@ final class PlayerStore: ObservableObject {
         await startArtistSync(on: platform)?.value
     }
 
+    private func artistCacheKey(for mode: PlatformMode) -> String {
+        mode == .SPOTIFY ? "cache_sp_artists" : "cache_ytm_artists"
+    }
+
     @discardableResult
     private func startArtistSync(on mode: PlatformMode) -> Task<Void, Never>? {
         guard mode == .SPOTIFY ? spotifySignedIn : ytmSignedIn else { return nil }
@@ -1532,11 +1546,18 @@ final class PlayerStore: ObservableObject {
                 let cards = try await (mode == .SPOTIFY ? spotify.followedArtists() : ytm.subscribedArtists())
                 try Task.checkCancellation()
                 artistSyncTime[mode] = Date()
-                providerArtists[mode] = cards.map { SavedArtist(platform: mode, card: $0) }
+                let updated = cards.map { SavedArtist(platform: mode, card: $0) }
+                if providerArtists[mode] != updated {
+                    providerArtists[mode] = updated
+                    persistAsync(updated, forKey: artistCacheKey(for: mode))
+                }
                 artistSyncFailures.remove(mode)
             } catch {
                 guard !Task.isCancelled else { return }
-                artistSyncFailures.insert(mode)
+                // Silent fallback: keep showing cached artists if we already have them
+                if (providerArtists[mode] ?? []).isEmpty {
+                    artistSyncFailures.insert(mode)
+                }
             }
             artistSyncTasks[mode] = nil
         }
@@ -1551,6 +1572,7 @@ final class PlayerStore: ObservableObject {
         if mode == .SPOTIFY { spotifyUserID = nil }
         artistSyncTasks.removeValue(forKey: mode)?.cancel()
         providerArtists[mode] = nil
+        defaults.removeObject(forKey: artistCacheKey(for: mode))
         artistSyncFailures.remove(mode)
     }
 
@@ -1591,6 +1613,7 @@ final class PlayerStore: ObservableObject {
         var artists = (providerArtists[mode] ?? []).filter { $0.id != artist.id }
         if following { artists.insert(artist, at: 0) }
         providerArtists[mode] = artists
+        persistAsync(artists, forKey: artistCacheKey(for: mode))
         if following { try local.revealProviderArtist(artist) } else { try local.removeArtist(artist) }
     }
 
@@ -1672,19 +1695,33 @@ final class PlayerStore: ObservableObject {
                 let remoteLib = ytm.isSignedIn ? await ytm.library() : YtmLibraryResponse()
                 guard libraryRequests[mode] == request, !Task.isCancelled else { return }
                 let mergedLiked = Self.mergeLikedTracks(remote: remoteLib.liked, local: localLikedYt, unlikedIds: localUnlikedIds)
-                let merged = YtmLibraryResponse(liked: mergedLiked, playlists: remoteLib.playlists)
-                if let d = try? JSONEncoder().encode(merged) { defaults.set(d, forKey: "cache_ytm_lib") }
+                // Guard against transient empty API responses wiping cached playlists
+                let preservedPlaylists: [CardItem] = {
+                    if ytm.isSignedIn && remoteLib.playlists.isEmpty && remoteLib.liked.isEmpty && !ytmLibrary.playlists.isEmpty {
+                        return ytmLibrary.playlists
+                    }
+                    return remoteLib.playlists
+                }()
+                let merged = YtmLibraryResponse(liked: mergedLiked, playlists: preservedPlaylists)
+                persistAsync(merged, forKey: "cache_ytm_lib")
                 ytmLibrary = merged
             } else {
                 let remoteLib = spotify.isSignedIn ? await spotify.library() : SpotifyLibraryResponse()
                 guard libraryRequests[mode] == request, !Task.isCancelled else { return }
                 let mergedLiked = Self.mergeLikedTracks(remote: remoteLib.likedTracks, local: localLikedSp, unlikedIds: localUnlikedIds)
+                // Guard against transient Spotify rate-limit/empty responses wiping user's playlists
+                let preservedPlaylists: [CardItem] = {
+                    if spotify.isSignedIn && remoteLib.playlists.isEmpty && remoteLib.likedTracks.isEmpty && !spotifyLibrary.playlists.isEmpty {
+                        return spotifyLibrary.playlists
+                    }
+                    return remoteLib.playlists
+                }()
                 let merged = SpotifyLibraryResponse(
                     likedTotal: max(remoteLib.likedTotal, mergedLiked.count),
                     likedTracks: mergedLiked,
-                    playlists: remoteLib.playlists
+                    playlists: preservedPlaylists
                 )
-                if let d = try? JSONEncoder().encode(merged) { defaults.set(d, forKey: "cache_sp_lib") }
+                persistAsync(merged, forKey: "cache_sp_lib")
                 spotifyLibrary = merged
             }
             libraryLoadTime[mode] = Date()

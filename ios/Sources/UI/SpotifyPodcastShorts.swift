@@ -683,8 +683,13 @@ struct PodcastShortVideo: View {
 
                     if embedControls.readyVideoMode != true {
                         ZStack {
+                            Color.black
                             if let art = episode.videoArtwork ?? episode.artwork {
                                 AsyncArtworkView(urlString: art, cornerRadius: 0, fallbackIcon: "video")
+                                    .aspectRatio(16.0 / 9.0, contentMode: .fit)
+                                    .frame(maxWidth: .infinity)
+                                    .clipped()
+                                    .opacity(0.45)
                             }
                             if embedControls.videoFailed {
                                 Label("Chạm để thử lại", systemImage: "arrow.clockwise")
@@ -702,9 +707,16 @@ struct PodcastShortVideo: View {
                     Button("Thử lại") { loadAttempt += 1 }.frame(minHeight: 44).foregroundStyle(.white)
                 }
             } else {
-                AsyncArtworkView(urlString: episode.videoArtwork ?? episode.artwork ?? episode.show?.artwork,
-                                 cornerRadius: 0, fallbackIcon: "video")
-                    .overlay { ProgressView().tint(.white).accessibilityLabel("Đang tải video") }
+                ZStack {
+                    Color.black
+                    AsyncArtworkView(urlString: episode.videoArtwork ?? episode.artwork ?? episode.show?.artwork,
+                                     cornerRadius: 0, fallbackIcon: "video")
+                        .aspectRatio(16.0 / 9.0, contentMode: .fit)
+                        .frame(maxWidth: .infinity)
+                        .clipped()
+                        .opacity(0.45)
+                    ProgressView().tint(.white).accessibilityLabel("Đang tải video")
+                }
             }
         }
         .overlay {

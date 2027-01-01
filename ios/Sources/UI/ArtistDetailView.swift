@@ -1375,6 +1375,18 @@ struct PlaylistTrackPreviewFeedView: View {
             clearToast()
             prefetchColors(around: idx)
         }
+        .task(id: currentIndex, priority: .utility) {
+            // Lightweight URL-only prefetch for the next 2 video podcast episodes (zero AVPlayer/RAM overhead)
+            let start = currentIndex + 1
+            let end = min(items.count - 1, currentIndex + 2)
+            guard start <= end else { return }
+            for idx in start...end {
+                guard !Task.isCancelled else { return }
+                if let ep = items[idx].episode, ep.hasVideo {
+                    _ = try? await store.spotifyPodcasts.shortVideoURL(for: ep)
+                }
+            }
+        }
         .overlay(alignment: .bottom) {
             if let msg = localToast {
                 Text(msg)
@@ -1436,7 +1448,7 @@ struct PlaylistTrackPreviewFeedView: View {
                 }
             )
         } else if let episode = item.episode, episode.hasVideo {
-            // Video podcast: directly embed Spotify Podcast Short video with live captions
+            // Video podcast: directly embed Spotify Podcast Short video in a clean 16:9 stage (never zoomed full-height while loading)
             ZStack {
                 Color.black
                 if isCurrent {
@@ -1451,10 +1463,15 @@ struct PlaylistTrackPreviewFeedView: View {
                         allowTapToPause: false,
                         onEnd: { _ in }
                     )
+                    .aspectRatio(16.0 / 9.0, contentMode: .fit)
+                    .frame(maxWidth: .infinity)
                     .allowsHitTesting(false)
                     .id(episode.id)
                 } else {
                     AsyncArtworkView(urlString: episode.videoArtwork ?? episode.artwork, cornerRadius: 0, fallbackIcon: "video")
+                        .aspectRatio(16.0 / 9.0, contentMode: .fit)
+                        .frame(maxWidth: .infinity)
+                        .clipped()
                 }
 
                 LinearGradient(
