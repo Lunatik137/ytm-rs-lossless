@@ -760,7 +760,7 @@ struct PodcastPlaybackLayout<Media: View, Transport: View>: View {
                 guard !minimized, !videoFullscreen else { return }
                 if !alwaysAllow && swipeMode == nil {
                     guard selectedTab == .player, playerAtTop else { return }
-                    if exclusions.frames.contains(where: { $0.contains(value.startLocation) }) { return }
+                    if exclusions.frames.contains(value.startLocation) { return }
                 }
                 let canDismiss = alwaysAllow || (selectedTab == .player && playerAtTop)
                 let direction = PlayerSurfaceSwipe.podcastDirection(locked: swipeMode, translation: value.translation,
