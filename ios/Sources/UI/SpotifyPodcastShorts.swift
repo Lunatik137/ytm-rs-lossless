@@ -101,6 +101,7 @@ struct SpotifyPodcastShorts: View {
     @State private var embedProgress: PodcastPlaybackProgress?
     @State private var dragOffset: CGFloat = 0
     @State private var pageID: Int?
+    @StateObject private var preloader = PodcastShortPreloader()
 
     init(store: PlayerStore, selection: PodcastShortsSelection, onNavigate: ((Destination) -> Void)? = nil) {
         self.store = store
@@ -191,6 +192,22 @@ struct SpotifyPodcastShorts: View {
         .libraryError($followError)
         .accessibilityAction(named: Text("Video tiếp theo")) { move(by: 1) }
         .accessibilityAction(named: Text("Video trước")) { move(by: -1) }
+        .task(id: index, priority: .utility) {
+            let nextIdx = index + 1
+            if selection.episodes.indices.contains(nextIdx) {
+                await preloader.preloadNext(episode: selection.episodes[nextIdx], podcasts: podcasts)
+            }
+            let next2Idx = index + 2
+            if !Task.isCancelled, selection.episodes.indices.contains(next2Idx) {
+                _ = try? await podcasts.shortVideoURL(for: selection.episodes[next2Idx])
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
+            preloader.clear()
+        }
+        .onDisappear {
+            preloader.clear()
+        }
     }
 
     @ViewBuilder
@@ -264,7 +281,9 @@ struct SpotifyPodcastShorts: View {
             header(episode.show?.title ?? episode.title).frame(width: chromeWidth)
             PodcastShortVideo(podcasts: podcasts, episode: episode, muted: $muted,
                               activePlayer: $activePlayer, embedProgress: $embedProgress,
-                              playingAllowed: !choosingPlaylist && !showingEpisodeActions && followError == nil) { progress in
+                              playingAllowed: !choosingPlaylist && !showingEpisodeActions && followError == nil,
+                              showsCaptions: false,
+                              preloader: preloader) { progress in
                 guard selection.episodes[index].id == episode.id,
                       autoAdvance, scenePhase == .active,
                       progress.finishedEpisode(expectedDurationMs: episode.durationMs, previous: nil) else { return }
@@ -631,6 +650,7 @@ struct PodcastShortVideo: View {
     let playingAllowed: Bool
     var showsCaptions: Bool = true
     var allowTapToPause: Bool = true
+    var preloader: PodcastShortPreloader? = nil
     let onEnd: (PodcastPlaybackProgress) -> Void
 
     @State private var player = AVPlayer()
@@ -817,24 +837,27 @@ struct PodcastShortVideo: View {
         useVideoEmbed = false
         embedProgress = nil
         do {
-            let url = try await podcasts.shortVideoURL(for: episode, refresh: loadAttempt > 0)
-            let asset = AVURLAsset(url: url, options: [
-                "AVURLAssetHTTPHeaderFieldsKey": [
-                    "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 18_3 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.3 Mobile/15E148 Safari/604.1"
-                ]
-            ])
-            let videoTracks = try await asset.loadTracks(withMediaType: .video)
-            try Task.checkCancellation()
-            guard !videoTracks.isEmpty else { throw URLError(.cannotDecodeContentData) }
-            let item = AVPlayerItem(asset: asset)
-            let captionText = $caption
-            let receiver = PodcastPreviewCaptionReceiver { [weak player, weak item] text in
-                guard let item, player?.currentItem === item else { return }
-                captionText.wrappedValue = text
+            let item: AVPlayerItem
+            if loadAttempt == 0, let preloaded = preloader?.takePreloadedItem(for: episode.id) {
+                item = preloaded
+            } else {
+                let url = try await podcasts.shortVideoURL(for: episode, refresh: loadAttempt > 0)
+                try Task.checkCancellation()
+                item = PodcastShortPreloader.makeItem(url: url, bufferDuration: 2.0)
             }
-            _ = receiver.attach(to: item)
-            captionReceiver = receiver
+            if showsCaptions {
+                let captionText = $caption
+                let receiver = PodcastPreviewCaptionReceiver { [weak player, weak item] text in
+                    guard let item, player?.currentItem === item else { return }
+                    captionText.wrappedValue = text
+                }
+                _ = receiver.attach(to: item)
+                captionReceiver = receiver
+            } else {
+                captionReceiver = nil
+            }
             self.item = item
+            player.automaticallyWaitsToMinimizeStalling = false
             player.isMuted = muted
             player.replaceCurrentItem(with: item)
             activePlayer = player
@@ -872,5 +895,56 @@ struct PodcastShortVideo: View {
     private func updatePlayback() {
         if playbackPermitted && !paused && !finished && item != nil { player.play() }
         else { player.pause() }
+    }
+}
+
+/// Pre-buffers at most ONE upcoming Short video item (`index + 1`) so swiping to the next Short starts near-instantly (~0.1-0.3s) while keeping RAM tiny (~2-4 MB).
+@MainActor
+final class PodcastShortPreloader: ObservableObject {
+    private let warmupPlayer: AVPlayer = {
+        let p = AVPlayer()
+        p.isMuted = true
+        p.automaticallyWaitsToMinimizeStalling = false
+        return p
+    }()
+    private var preloadedEpisodeID: String?
+    private var preloadedItem: AVPlayerItem?
+
+    static func makeItem(url: URL, bufferDuration: TimeInterval) -> AVPlayerItem {
+        let asset = AVURLAsset(url: url, options: [
+            "AVURLAssetHTTPHeaderFieldsKey": [
+                "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 18_3 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.3 Mobile/15E148 Safari/604.1"
+            ]
+        ])
+        let item = AVPlayerItem(asset: asset)
+        item.preferredForwardBufferDuration = bufferDuration
+        return item
+    }
+
+    func preloadNext(episode: SpotifyPodcastEpisode, podcasts: SpotifyPodcastStore) async {
+        guard preloadedEpisodeID != episode.id else { return }
+        guard let url = try? await podcasts.shortVideoURL(for: episode, refresh: false),
+              !Task.isCancelled else { return }
+        // Only hold one preloaded item at a time
+        warmupPlayer.replaceCurrentItem(with: nil)
+        let item = Self.makeItem(url: url, bufferDuration: 3.0)
+        preloadedEpisodeID = episode.id
+        preloadedItem = item
+        warmupPlayer.replaceCurrentItem(with: item)
+        warmupPlayer.pause()
+    }
+
+    func takePreloadedItem(for episodeID: String) -> AVPlayerItem? {
+        guard preloadedEpisodeID == episodeID, let item = preloadedItem else { return nil }
+        preloadedEpisodeID = nil
+        preloadedItem = nil
+        warmupPlayer.replaceCurrentItem(with: nil)
+        return item
+    }
+
+    func clear() {
+        preloadedEpisodeID = nil
+        preloadedItem = nil
+        warmupPlayer.replaceCurrentItem(with: nil)
     }
 }

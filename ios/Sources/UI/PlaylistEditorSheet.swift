@@ -89,7 +89,7 @@ struct PlaylistEditorSheet: View {
                     }
                 }
                 .font(.subheadline.bold())
-                .foregroundStyle(AppColors.spotifyGreen)
+                .foregroundStyle(AppColors.providerAccent(mode))
                 .frame(minHeight: 44)
             }
             .padding(.horizontal, 18)
@@ -164,18 +164,20 @@ struct PlaylistEditorSheet: View {
             }
 
             Button(action: save) {
+                let accent = AppColors.providerAccent(mode)
+                let onAccent: Color = mode == .SPOTIFY ? .black : .white
                 Group {
                     if saving {
-                        ProgressView().tint(.black)
+                        ProgressView().tint(onAccent)
                     } else {
                         Text("Xong")
                             .font(.headline.bold())
-                            .foregroundStyle(.black)
+                            .foregroundStyle(onAccent)
                     }
                 }
                 .padding(.horizontal, 32)
                 .frame(minHeight: 48)
-                .background(AppColors.spotifyGreen, in: Capsule())
+                .background(accent, in: Capsule())
             }
             .buttonStyle(.plain)
             .padding(.vertical, 14)
@@ -247,7 +249,7 @@ struct PlaylistEditorSheet: View {
                 Spacer(minLength: 8)
                 Image(systemName: checked ? "checkmark.circle.fill" : "plus.circle")
                     .font(.system(size: 24, weight: .regular))
-                    .foregroundStyle(checked ? AppColors.spotifyGreen : Color.white.opacity(0.68))
+                    .foregroundStyle(checked ? AppColors.providerAccent(mode) : Color.white.opacity(0.68))
                     .accessibilityHidden(true)
             }
             .padding(.horizontal, 18)
@@ -467,7 +469,7 @@ struct PlaylistForm: View {
                     Text("Tên và thông tin chi tiết").font(.headline).multilineTextAlignment(.center)
                     Spacer()
                     Button("Lưu", action: save)
-                        .foregroundStyle(AppColors.spotifyGreen)
+                        .foregroundStyle(AppColors.providerAccent(platform))
                         .disabled(!changed || draft.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }.font(.subheadline.bold()).frame(minHeight: 44)
                 HStack(spacing: 14) {

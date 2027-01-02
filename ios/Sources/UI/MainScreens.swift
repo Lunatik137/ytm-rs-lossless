@@ -195,7 +195,11 @@ struct HomeScreen: View {
                 }
 
                 if store.platform == .YOUTUBE {
-                    let moods = ["Tất cả", "Thư giãn", "Nạp năng lượng", "Tập thể dục", "Tập trung", "Đi làm"]
+                    let moods = [
+                        "Tất cả", "Nạp năng lượng", "Thư giãn", "Tập thể dục",
+                        "Trên đường đi làm", "Tiệc tùng", "Vui tươi",
+                        "Lãng mạn", "Buồn", "Dễ ngủ", "Tập trung"
+                    ]
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 8) {
                             ForEach(moods, id: \.self) { mood in
@@ -410,22 +414,53 @@ struct SearchScreen: View {
                     .transition(.opacity)
             }
             searchBar
-            if store.searchActive && !isYouTube && store.searchSubmitted {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 8) {
-                        ForEach(SpotifySearchScope.allCases, id: \.self) { choice in
-                            Button { scope = choice } label: {
-                                Text(choice.rawValue).font(.subheadline.weight(.medium))
-                                    .padding(.horizontal, 14).frame(minHeight: 34)
-                                    .foregroundColor(scope == choice ? .black : .white)
-                                    .background(scope == choice ? AppColors.spotifyGreen : Color.white.opacity(0.09),
-                                                in: Capsule())
+            if store.searchActive && store.searchSubmitted {
+                if isYouTube && !store.ytmSearchChips.isEmpty {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach(store.ytmSearchChips) { chip in
+                                Button {
+                                    dismissKeyboard()
+                                    store.selectYtmSearchChip(chip)
+                                } label: {
+                                    Text(chip.label)
+                                        .font(.subheadline.weight(chip.isSelected ? .semibold : .medium))
+                                        .padding(.horizontal, 13)
+                                        .frame(minHeight: 34)
+                                        .foregroundColor(chip.isSelected ? .black : .white)
+                                        .background(
+                                            chip.isSelected ? Color.white : Color.white.opacity(0.08),
+                                            in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                        )
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                                .stroke(chip.isSelected ? Color.clear : Color.white.opacity(0.14), lineWidth: 1)
+                                        )
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityAddTraits(chip.isSelected ? .isSelected : [])
                             }
-                            .buttonStyle(.plain)
-                            .accessibilityAddTraits(scope == choice ? .isSelected : [])
                         }
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 6)
                     }
-                    .padding(.horizontal, 16).padding(.vertical, 6)
+                } else if !isYouTube {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach(SpotifySearchScope.allCases, id: \.self) { choice in
+                                Button { scope = choice } label: {
+                                    Text(choice.rawValue).font(.subheadline.weight(.medium))
+                                        .padding(.horizontal, 14).frame(minHeight: 34)
+                                        .foregroundColor(scope == choice ? (store.platform == .SPOTIFY ? .black : .white) : .white)
+                                        .background(scope == choice ? AppColors.providerAccent(store.platform) : Color.white.opacity(0.09),
+                                                    in: Capsule())
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityAddTraits(scope == choice ? .isSelected : [])
+                            }
+                        }
+                        .padding(.horizontal, 16).padding(.vertical, 6)
+                    }
                 }
             }
             ZStack {
@@ -566,7 +601,13 @@ struct SearchScreen: View {
                                 .padding(20)
                         }
                         if store.searchSubmitted {
-                            if !isYouTube && scope != .all {
+                            if isYouTube {
+                                if let page = store.ytmSearchPage {
+                                    ytmSubmittedResults(page)
+                                } else if store.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                    searchHint("Nhập từ khóa để tìm kiếm")
+                                }
+                            } else if scope != .all {
                                 if let results = store.searchResults {
                                     if scope == .music {
                                         submittedResults(results.musicOnly)
@@ -588,6 +629,7 @@ struct SearchScreen: View {
                 .padding(.bottom, 12)
             }
             .onChange(of: scope) { _ in proxy.scrollTo("searchTop", anchor: .top) }
+            .onChange(of: store.selectedYtmSearchParams) { _ in proxy.scrollTo("searchTop", anchor: .top) }
             .onChange(of: store.searchSubmitted) { submitted in
                 if submitted { proxy.scrollTo("searchTop", anchor: .top) }
             }
@@ -631,6 +673,293 @@ struct SearchScreen: View {
                 if episode.hasVideo { store.playPodcast(episode) }
                 else { store.openPodcastEpisode(episode) }
             }
+        }
+    }
+
+    @ViewBuilder
+    private func ytmSubmittedResults(_ page: YtmSearchPage) -> some View {
+        if page.topCard == nil && page.rows.isEmpty {
+            if !store.loadingSearch {
+                searchHint("Không tìm thấy kết quả phù hợp")
+            }
+        }
+        if let top = page.topCard {
+            ytmTopCardView(top, allRows: page.rows)
+                .padding(.horizontal, 16)
+                .padding(.top, 4)
+                .padding(.bottom, 6)
+        }
+        ForEach(page.rows) { row in
+            ytmResultRowView(row, allRows: page.rows)
+        }
+        if page.continuation != nil {
+            HStack {
+                Spacer()
+                if store.loadingYtmMore {
+                    ProgressView()
+                        .tint(store.accentColor)
+                        .padding(.vertical, 14)
+                } else {
+                    Color.clear
+                        .frame(height: 24)
+                        .onAppear {
+                            store.loadMoreYtmSearchResults()
+                        }
+                }
+                Spacer()
+            }
+        }
+    }
+
+    private func ytmTopCardView(_ top: YtmSearchTopCard, allRows: [YtmSearchRow]) -> some View {
+        let row = top.row
+        let playing = row.track.map { store.currentTrack?.id == $0.id } ?? false
+        return VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 12) {
+                Button {
+                    dismissKeyboard()
+                    store.openYtmSearchRow(row, from: [row] + allRows)
+                } label: {
+                    HStack(spacing: 12) {
+                        ytmSearchThumb(row, isTopCard: true)
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(row.title)
+                                .font(.system(size: 16, weight: .bold))
+                                .foregroundColor(playing ? store.accentColor : .white)
+                                .lineLimit(2)
+                                .multilineTextAlignment(.leading)
+                            if !row.subtitle.isEmpty {
+                                Text(row.subtitle)
+                                    .font(.system(size: 13))
+                                    .foregroundColor(AppColors.textSecondary)
+                                    .lineLimit(1)
+                            }
+                        }
+                        Spacer(minLength: 4)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+
+                if let tr = row.track {
+                    Button {
+                        dismissKeyboard()
+                        store.detailTrack = tr
+                    } label: {
+                        Image(systemName: "ellipsis")
+                            .rotationEffect(.degrees(90))
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundColor(.white.opacity(0.85))
+                            .frame(width: 32, height: 36)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+
+            HStack(spacing: 10) {
+                Button {
+                    dismissKeyboard()
+                    store.openYtmSearchRow(row, from: [row] + allRows)
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "play.fill")
+                            .font(.system(size: 13, weight: .bold))
+                        Text(top.primaryLabel)
+                            .font(.system(size: 14.5, weight: .semibold))
+                    }
+                    .foregroundColor(.black)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 40)
+                    .background(Color.white, in: Capsule())
+                }
+                .buttonStyle(.plain)
+
+                Button {
+                    dismissKeyboard()
+                    if let tr = row.track {
+                        store.detailTrack = tr
+                    } else if let card = row.card {
+                        store.openSearchHit(card)
+                    }
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "text.badge.plus")
+                            .font(.system(size: 14, weight: .semibold))
+                        Text(top.secondaryLabel)
+                            .font(.system(size: 14.5, weight: .semibold))
+                    }
+                    .foregroundColor(.white)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 40)
+                    .background(Color.white.opacity(0.08), in: Capsule())
+                    .overlay(Capsule().stroke(Color.white.opacity(0.22), lineWidth: 1))
+                }
+                .buttonStyle(.plain)
+            }
+
+            if !top.relatedRows.isEmpty {
+                Divider()
+                    .background(Color.white.opacity(0.1))
+                if let header = top.relatedHeader, !header.isEmpty {
+                    Text(header.uppercased())
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundColor(AppColors.textSecondary)
+                        .tracking(0.4)
+                }
+                VStack(spacing: 10) {
+                    ForEach(top.relatedRows) { sub in
+                        ytmRelatedRowView(sub, siblings: top.relatedRows)
+                    }
+                }
+            }
+        }
+        .padding(14)
+        .background(Color.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .stroke(Color.white.opacity(0.08), lineWidth: 1)
+        )
+    }
+
+    private func ytmRelatedRowView(_ row: YtmSearchRow, siblings: [YtmSearchRow]) -> some View {
+        let playing = row.track.map { store.currentTrack?.id == $0.id } ?? false
+        return HStack(spacing: 10) {
+            Button {
+                dismissKeyboard()
+                store.openYtmSearchRow(row, from: siblings)
+            } label: {
+                HStack(spacing: 10) {
+                    AsyncArtworkView(urlString: row.track?.artworkURL ?? row.thumb, cornerRadius: 6, fallbackURLString: row.track?.youtubeThumbnailURL)
+                        .frame(width: 64, height: 36)
+                        .clipped()
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(row.title)
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundColor(playing ? store.accentColor : .white)
+                            .lineLimit(1)
+                        HStack(spacing: 6) {
+                            if let badge = row.badgeText, !badge.isEmpty {
+                                Text(badge)
+                                    .font(.system(size: 9.5, weight: .bold))
+                                    .foregroundColor(.white.opacity(0.9))
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 2)
+                                    .background(Color.white.opacity(0.16), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+                            }
+                            Text(row.subtitle)
+                                .font(.system(size: 12))
+                                .foregroundColor(AppColors.textSecondary)
+                                .lineLimit(1)
+                        }
+                    }
+                    Spacer(minLength: 4)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if let tr = row.track {
+                Button {
+                    dismissKeyboard()
+                    store.detailTrack = tr
+                } label: {
+                    Image(systemName: "ellipsis")
+                        .rotationEffect(.degrees(90))
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundColor(.white.opacity(0.75))
+                        .frame(width: 28, height: 32)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+        }
+    }
+
+    private func ytmResultRowView(_ row: YtmSearchRow, allRows: [YtmSearchRow]) -> some View {
+        let playing = row.track.map { store.currentTrack?.id == $0.id } ?? false
+        return HStack(spacing: 12) {
+            Button {
+                dismissKeyboard()
+                store.openYtmSearchRow(row, from: allRows)
+            } label: {
+                HStack(spacing: 12) {
+                    ytmSearchThumb(row, isTopCard: false)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(row.title)
+                            .font(.system(size: 14.5, weight: .semibold))
+                            .foregroundColor(playing ? store.accentColor : .white)
+                            .lineLimit(2)
+                            .multilineTextAlignment(.leading)
+                        if !row.subtitle.isEmpty {
+                            Text(row.subtitle)
+                                .font(.system(size: 12.5))
+                                .foregroundColor(AppColors.textSecondary)
+                                .lineLimit(1)
+                        }
+                    }
+                    Spacer(minLength: 4)
+                }
+                .padding(.vertical, 6)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if let tr = row.track {
+                let isDownloaded = store.downloadedTracks.contains { $0.id == tr.id }
+                let progress = store.downloadProgress[tr.id]
+                Button {
+                    dismissKeyboard()
+                    store.downloadTrack(tr)
+                } label: {
+                    if let progress {
+                        ProgressView(value: progress)
+                            .progressViewStyle(.circular)
+                            .tint(store.accentColor)
+                            .scaleEffect(0.72)
+                            .frame(width: 30, height: 34)
+                    } else {
+                        Image(systemName: isDownloaded ? "checkmark.circle.fill" : "arrow.down.circle")
+                            .font(.system(size: 17))
+                            .foregroundColor(isDownloaded ? store.accentColor : AppColors.textSecondary)
+                            .frame(width: 30, height: 34)
+                            .contentShape(Rectangle())
+                    }
+                }
+                .buttonStyle(.plain)
+
+                Button {
+                    dismissKeyboard()
+                    store.detailTrack = tr
+                } label: {
+                    Image(systemName: "ellipsis")
+                        .rotationEffect(.degrees(90))
+                        .font(.system(size: 14.5, weight: .semibold))
+                        .foregroundColor(.white.opacity(0.78))
+                        .frame(width: 28, height: 34)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(.leading, 16)
+        .padding(.trailing, 10)
+    }
+
+    @ViewBuilder
+    private func ytmSearchThumb(_ row: YtmSearchRow, isTopCard: Bool) -> some View {
+        let url = row.track?.artworkURL ?? row.thumb
+        let fallback = row.track?.youtubeThumbnailURL
+        if row.isWideThumb {
+            AsyncArtworkView(urlString: url, cornerRadius: 6, fallbackURLString: fallback)
+                .frame(width: isTopCard ? 76 : 72, height: isTopCard ? 44 : 42)
+                .clipped()
+        } else if row.isRoundThumb {
+            AsyncArtworkView(urlString: url, cornerRadius: isTopCard ? 28 : 26, fallbackURLString: fallback)
+                .frame(width: isTopCard ? 56 : 52, height: isTopCard ? 56 : 52)
+        } else {
+            AsyncArtworkView(urlString: url, cornerRadius: 6, fallbackURLString: fallback)
+                .frame(width: isTopCard ? 56 : 52, height: isTopCard ? 56 : 52)
         }
     }
 
@@ -691,7 +1020,7 @@ struct SearchScreen: View {
             if !isYouTube, let limit, tracks.count > limit {
                 Spacer()
                 Button("Xem tất cả") { scope = .tracks }
-                    .font(.subheadline).foregroundStyle(AppColors.spotifyGreen).padding(.trailing, 16)
+                    .font(.subheadline).foregroundStyle(AppColors.providerAccent(store.platform)).padding(.trailing, 16)
             }
         }
         ForEach(Array(tracks.enumerated().dropFirst(offset).prefix(limit ?? tracks.count)), id: \.offset) { idx, t in
@@ -776,45 +1105,100 @@ struct SearchScreen: View {
                 }
             }
         }
-        completionTerms
-        if !store.suggest.spotifyHits.isEmpty {
-            ForEach(Array(store.suggest.spotifyHits.enumerated()), id: \.offset) { _, hit in
-                topResult(hit)
+        if isYouTube && !store.suggest.hits.isEmpty {
+            let leadTerms = Array(store.suggest.suggestions.prefix(2))
+            let tailTerms = Array(store.suggest.suggestions.dropFirst(2))
+            ForEach(leadTerms) { term in
+                suggestionRow(
+                    text: term.text,
+                    isHistory: term.forget != nil,
+                    isCompletion: true,
+                    onFill: {
+                        editingQuery = true
+                        searchFieldFocused = true
+                        store.fillSearchQuery(term.text)
+                    }
+                ) {
+                    submitQuery(term.text)
+                }
             }
-        }
-        if !store.suggest.hits.isEmpty {
-            SectionHeaderView(title: "Kết quả hàng đầu")
             ForEach(store.suggest.hits, id: \.uniqueKey) { hit in
                 searchHitRow(hit) { store.openSearchHit(hit) }
+            }
+            ForEach(tailTerms) { term in
+                suggestionRow(
+                    text: term.text,
+                    isHistory: term.forget != nil,
+                    isCompletion: true,
+                    onFill: {
+                        editingQuery = true
+                        searchFieldFocused = true
+                        store.fillSearchQuery(term.text)
+                    }
+                ) {
+                    submitQuery(term.text)
+                }
+            }
+        } else {
+            completionTerms
+            if !store.suggest.spotifyHits.isEmpty {
+                ForEach(Array(store.suggest.spotifyHits.enumerated()), id: \.offset) { _, hit in
+                    topResult(hit)
+                }
+            }
+            if !store.suggest.hits.isEmpty {
+                SectionHeaderView(title: "Kết quả hàng đầu")
+                ForEach(store.suggest.hits, id: \.uniqueKey) { hit in
+                    searchHitRow(hit) { store.openSearchHit(hit) }
+                }
             }
         }
     }
 
     private func searchHitRow(_ hit: CardItem, action: @escaping () -> Void) -> some View {
-        Button {
-            dismissKeyboard()
-            action()
-        } label: {
-            HStack(spacing: 12) {
-                AsyncArtworkView(urlString: hit.track?.artworkURL ?? hit.thumb, cornerRadius: hit.round ? 24 : 8, fallbackURLString: hit.track?.youtubeThumbnailURL)
-                    .frame(width: 48, height: 48)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(hit.title)
-                        .font(.system(size: 14.5, weight: .semibold))
-                        .foregroundColor(.white)
-                        .lineLimit(1)
-                    Text(hit.track.map { "Bài hát · \($0.artist)" } ?? hit.subtitle)
-                        .font(.system(size: 12.5))
-                        .foregroundColor(AppColors.textSecondary)
-                        .lineLimit(1)
+        HStack(spacing: 8) {
+            Button {
+                dismissKeyboard()
+                action()
+            } label: {
+                HStack(spacing: 12) {
+                    AsyncArtworkView(urlString: hit.track?.artworkURL ?? hit.thumb, cornerRadius: hit.round ? 24 : 6, fallbackURLString: hit.track?.youtubeThumbnailURL)
+                        .frame(width: 48, height: 48)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(hit.title)
+                            .font(.system(size: 14.5, weight: .semibold))
+                            .foregroundColor(.white)
+                            .lineLimit(2)
+                            .multilineTextAlignment(.leading)
+                        Text(isYouTube ? hit.subtitle : (hit.track.map { "Bài hát · \($0.artist)" } ?? hit.subtitle))
+                            .font(.system(size: 12.5))
+                            .foregroundColor(AppColors.textSecondary)
+                            .lineLimit(1)
+                    }
+                    Spacer()
                 }
-                Spacer()
+                .padding(.vertical, 6)
+                .contentShape(Rectangle())
             }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 6)
-            .contentShape(Rectangle())
+            .buttonStyle(.plain)
+
+            if isYouTube, let tr = hit.track {
+                Button {
+                    dismissKeyboard()
+                    store.detailTrack = tr
+                } label: {
+                    Image(systemName: "ellipsis")
+                        .rotationEffect(.degrees(90))
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundColor(.white.opacity(0.75))
+                        .frame(width: 30, height: 36)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
         }
-        .buttonStyle(.plain)
+        .padding(.leading, 16)
+        .padding(.trailing, isYouTube ? 10 : 16)
     }
 
     private var completionTerms: some View {
@@ -1527,7 +1911,7 @@ struct ErrorBannerView: View {
 }
 
 struct QueueRowReorder {
-    let update: (CGFloat) -> Void
+    let update: (_ translation: CGFloat, _ globalY: CGFloat?) -> Void
     let finish: (CGFloat) -> Void
     let cancel: () -> Void
 
@@ -1544,8 +1928,9 @@ struct QueueRowReorder {
                 switch value {
                 case .first(true):
                     UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-                    update(0)
-                case .second(true, let drag): update(drag?.translation.height ?? 0)
+                    update(0, nil)
+                case .second(true, let drag):
+                    update(drag?.translation.height ?? 0, drag?.location.y)
                 default: break
                 }
             }
@@ -1615,9 +2000,9 @@ struct QueueCardLongPress: UIViewRepresentable {
             case .began:
                 startY = y
                 UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-                reorder.update(0)
+                reorder.update(0, y)
             case .changed:
-                reorder.update(y - startY)
+                reorder.update(y - startY, y)
             case .ended:
                 reorder.finish(y - startY)
             case .cancelled, .failed:
@@ -1850,7 +2235,7 @@ private struct SpotifyPodcastSearchResults: View {
             }
             if scope != .all {
                 if waiting || loading {
-                    ProgressView().tint(AppColors.spotifyGreen).frame(maxWidth: .infinity).padding()
+                    ProgressView().tint(AppColors.providerAccent(store.platform)).frame(maxWidth: .infinity).padding()
                 } else if failed && !empty {
                     Button("Tải thêm") { retry += 1 }
                 } else if failed {
@@ -1902,7 +2287,7 @@ private struct SpotifyPodcastSearchResults: View {
             Text(title).font(.headline).accessibilityAddTraits(.isHeader)
             Spacer()
             if scope == .all {
-                Button("Xem tất cả") { scope = target }.font(.subheadline).foregroundStyle(AppColors.spotifyGreen)
+                Button("Xem tất cả") { scope = target }.font(.subheadline).foregroundStyle(AppColors.providerAccent(store.platform))
             }
         }.padding(.vertical, 8)
     }

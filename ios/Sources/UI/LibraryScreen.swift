@@ -620,7 +620,7 @@ struct LibraryScreen: View {
                         Image(systemName: "pin.fill")
                             .font(.caption)
                             .rotationEffect(.degrees(42))
-                            .foregroundStyle(AppColors.spotifyGreen)
+                            .foregroundStyle(AppColors.providerAccent(store.platform))
                         Text("Danh sách phát · \(count) bài hát")
                             .font(.subheadline)
                             .foregroundStyle(.secondary)
@@ -650,7 +650,7 @@ struct LibraryScreen: View {
                 grid: true,
                 title: "Bài hát đã thích",
                 subtitle: "Danh sách phát · \(count) bài hát",
-                pinColor: AppColors.spotifyGreen
+                pinColor: AppColors.providerAccent(store.platform)
             ) { width in
                 LikedSongsHeartIcon(size: width, cornerRadius: 10, heartSize: width * 0.38, filled: true)
             }

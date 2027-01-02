@@ -1,5 +1,6 @@
 import SwiftUI
 import UIKit
+import AVFoundation
 
 struct NowPlayingView: View {
     @ObservedObject var store: PlayerStore
@@ -14,6 +15,11 @@ struct NowPlayingView: View {
     @State private var surfaceSwipeMode: PlayerSurfaceSwipe?
     @State private var pageMotion = PlayerPageMotion()
     @State private var queueLift: QueueLift?
+    @State private var queueViewportFrame: CGRect = .zero
+    @State private var queueAutoScrollDelta: CGFloat = 0
+    @State private var queueAutoScrollDirection: Int = 0
+    @State private var queueRawTranslation: CGFloat = 0
+    @State private var queueAutoScrollTask: Task<Void, Never>?
     private let queueRowHeight: CGFloat = 64
     private let queueRowSpacing: CGFloat = 4
     private var queueRowStride: CGFloat { queueRowHeight + queueRowSpacing }
@@ -281,26 +287,64 @@ struct NowPlayingView: View {
         let mixP = store.isMixing ? store.mixProgress.map { min(max($0, 0), 1) } : nil
         ScrollView(showsIndicators: false) {
             VStack(spacing: 18) {
-                ZStack {
-                    AsyncArtworkView(urlString: track?.artworkURL, cornerRadius: 20, fallbackURLString: track?.youtubeThumbnailURL)
-                    if let p = mixP, let prevThumb = store.previousTrackThumb, !prevThumb.isEmpty {
-                        let fadeOut = Double(max(min(cos(p * Float.pi / 2.0), 1.0), 0.0))
-                        if fadeOut > 0.01 {
-                            AsyncArtworkView(urlString: prevThumb, cornerRadius: 20, fallbackIcon: "music.note")
-                                .opacity(fadeOut)
+                if store.youtubeVideoMode && store.canToggleYouTubeVideo {
+                    YouTubeMusicVideoSurface(store: store, track: track)
+                        .aspectRatio(16.0 / 9.0, contentMode: .fit)
+                        .frame(maxWidth: .infinity)
+                        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                        .shadow(color: .black.opacity(0.55), radius: 20, y: 10)
+                        .padding(.top, 14)
+                        .padding(.horizontal, 16)
+                        .background {
+                            GeometryReader { geometry in
+                                Color.clear.preference(key: PlayerScrollTopKey.self,
+                                                       value: geometry.frame(in: .named("playerScroll")).minY >= -4)
+                            }
+                        }
+                } else {
+                    ZStack {
+                        AsyncArtworkView(urlString: track?.artworkURL, cornerRadius: 20, fallbackURLString: track?.youtubeThumbnailURL)
+                        if let p = mixP, let prevThumb = store.previousTrackThumb, !prevThumb.isEmpty {
+                            let fadeOut = Double(max(min(cos(p * Float.pi / 2.0), 1.0), 0.0))
+                            if fadeOut > 0.01 {
+                                AsyncArtworkView(urlString: prevThumb, cornerRadius: 20, fallbackIcon: "music.note")
+                                    .opacity(fadeOut)
+                            }
+                        }
+                    }
+                    .frame(maxWidth: 330)
+                    .aspectRatio(1, contentMode: .fit)
+                    .shadow(color: .black.opacity(0.55), radius: 24, y: 12)
+                    .padding(.top, 14)
+                    .padding(.horizontal, 28)
+                    .background {
+                        GeometryReader { geometry in
+                            Color.clear.preference(key: PlayerScrollTopKey.self,
+                                                   value: geometry.frame(in: .named("playerScroll")).minY >= -4)
                         }
                     }
                 }
-                .frame(maxWidth: 330)
-                .aspectRatio(1, contentMode: .fit)
-                .shadow(color: .black.opacity(0.55), radius: 24, y: 12)
-                .padding(.top, 14)
-                .padding(.horizontal, 28)
-                .background {
-                    GeometryReader { geometry in
-                        Color.clear.preference(key: PlayerScrollTopKey.self,
-                                               value: geometry.frame(in: .named("playerScroll")).minY >= -4)
+
+                if store.canToggleYouTubeVideo {
+                    Button {
+                        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.22)) {
+                            store.toggleYouTubeVideoMode()
+                        }
+                    } label: {
+                        Label(
+                            store.youtubeVideoMode ? "Chuyển sang phát âm thanh" : "Chuyển sang phát video",
+                            systemImage: store.youtubeVideoMode ? "headphones" : "play.rectangle"
+                        )
+                        .font(.subheadline.weight(.medium))
+                        .padding(.horizontal, 13)
+                        .frame(minHeight: 42)
+                        .foregroundStyle(.white)
+                        .background(palette.secondary.opacity(0.85), in: Capsule())
+                        .overlay { Capsule().strokeBorder(.white.opacity(0.85)) }
                     }
+                    .buttonStyle(.plain)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 24)
                 }
 
                 if let t = track {
@@ -619,20 +663,33 @@ struct NowPlayingView: View {
                     .padding(.horizontal, 20)
             }
 
-            ScrollView {
-                LazyVStack(spacing: queueRowSpacing) {
-                    ForEach(queue.indices, id: \.self) { index in
-                        queueRow(queue[index], index: index, accent: accent)
+            ScrollViewReader { proxy in
+                ScrollView {
+                    LazyVStack(spacing: queueRowSpacing) {
+                        ForEach(queue.indices, id: \.self) { index in
+                            queueRow(queue[index], index: index, accent: accent, scrollProxy: proxy)
+                                .id(index)
+                        }
+                    }
+                    .padding(.vertical, 8)
+                }
+                .scrollDisabled(queueLift != nil)
+                .background {
+                    GeometryReader { geo in
+                        Color.clear
+                            .onAppear { queueViewportFrame = geo.frame(in: .global) }
+                            .onChange(of: geo.frame(in: .global)) { queueViewportFrame = $0 }
                     }
                 }
-                .padding(.vertical, 8)
+                .onDisappear {
+                    stopQueueAutoScroll()
+                    queueLift = nil
+                }
             }
-            .scrollDisabled(queueLift != nil)
-            .onDisappear { queueLift = nil }
         }
     }
 
-    private func queueRow(_ track: TrackItem, index: Int, accent: Color) -> some View {
+    private func queueRow(_ track: TrackItem, index: Int, accent: Color, scrollProxy: ScrollViewProxy) -> some View {
         let revision = store.queueVersion
         let lift = queueLift.flatMap { $0.revision == revision ? $0 : nil }
         let isLifted = lift?.source == index
@@ -646,7 +703,9 @@ struct NowPlayingView: View {
             downloadProgress: store.downloadProgress[track.id],
             onDownload: { store.downloadTrack(track) },
             queueReorder: QueueRowReorder(
-                update: { updateQueueLift(index: index, revision: revision, translation: $0) },
+                update: { translation, globalY in
+                    updateQueueLift(index: index, revision: revision, translation: translation, globalY: globalY, scrollProxy: scrollProxy)
+                },
                 finish: { finishQueueLift(index: index, translation: $0) },
                 cancel: { cancelQueueLift(index: index) }
             ),
@@ -676,20 +735,82 @@ struct NowPlayingView: View {
         }
     }
 
-    private func updateQueueLift(index: Int, revision: UInt64, translation: CGFloat) {
+    private func updateQueueLift(index: Int, revision: UInt64, translation: CGFloat,
+                                 globalY: CGFloat?, scrollProxy: ScrollViewProxy) {
         guard store.queue.indices.contains(index), store.queueVersion == revision else { return }
         if let queueLift, queueLift.source != index || queueLift.revision != revision { return }
-        queueLift = QueueLift(source: index, revision: revision, translation: translation,
+        if queueLift == nil {
+            queueAutoScrollDelta = 0
+            queueAutoScrollDirection = 0
+        }
+        queueRawTranslation = translation
+        let effectiveTranslation = translation + queueAutoScrollDelta
+        queueLift = QueueLift(source: index, revision: revision, translation: effectiveTranslation,
                               stride: queueRowStride, count: store.queue.count)
+
+        guard let y = globalY, queueViewportFrame.height > 120 else {
+            stopQueueAutoScroll(keepDelta: true)
+            return
+        }
+        let edgeZone: CGFloat = 76
+        let direction: Int
+        if y < queueViewportFrame.minY + edgeZone {
+            direction = -1
+        } else if y > queueViewportFrame.maxY - edgeZone {
+            direction = 1
+        } else {
+            direction = 0
+        }
+
+        guard direction != queueAutoScrollDirection else { return }
+        queueAutoScrollTask?.cancel()
+        queueAutoScrollTask = nil
+        queueAutoScrollDirection = direction
+        guard direction != 0 else { return }
+
+        queueAutoScrollTask = Task { @MainActor in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 110_000_000)
+                guard !Task.isCancelled,
+                      let current = queueLift,
+                      current.source == index,
+                      current.revision == revision,
+                      store.queueVersion == revision else { return }
+
+                let nextDest = max(0, min(store.queue.count - 1, current.destination + direction))
+                guard nextDest != current.destination else { return }
+
+                queueAutoScrollDelta += CGFloat(direction) * queueRowStride
+                let updatedTranslation = queueRawTranslation + queueAutoScrollDelta
+                queueLift = QueueLift(source: index, revision: revision, translation: updatedTranslation,
+                                      stride: queueRowStride, count: store.queue.count)
+                UISelectionFeedbackGenerator().selectionChanged()
+                withAnimation(reduceMotion ? nil : .easeOut(duration: 0.14)) {
+                    scrollProxy.scrollTo(nextDest, anchor: direction < 0 ? .top : .bottom)
+                }
+            }
+        }
+    }
+
+    private func stopQueueAutoScroll(keepDelta: Bool = false) {
+        queueAutoScrollTask?.cancel()
+        queueAutoScrollTask = nil
+        queueAutoScrollDirection = 0
+        if !keepDelta {
+            queueAutoScrollDelta = 0
+            queueRawTranslation = 0
+        }
     }
 
     private func finishQueueLift(index: Int, translation: CGFloat) {
+        let totalTranslation = translation + queueAutoScrollDelta
+        stopQueueAutoScroll()
         guard let lift = queueLift, lift.source == index else { return }
         guard store.queueVersion == lift.revision else {
             queueLift = nil
             return
         }
-        let final = QueueLift(source: index, revision: lift.revision, translation: translation,
+        let final = QueueLift(source: index, revision: lift.revision, translation: totalTranslation,
                               stride: queueRowStride, count: store.queue.count)
         var transaction = Transaction(animation: nil)
         transaction.disablesAnimations = true
@@ -700,6 +821,7 @@ struct NowPlayingView: View {
     }
 
     private func cancelQueueLift(index: Int) {
+        stopQueueAutoScroll()
         if queueLift?.source == index { queueLift = nil }
     }
 
@@ -1087,17 +1209,18 @@ struct TrackActionsSheet: View {
                 dismiss()
             } label: {
                 let liked = store.isLiked(track)
+                let likeAccent = AppColors.providerAccent(track.libraryPlatform)
                 HStack(spacing: 14) {
                     LikedSongsHeartIcon(size: 26, cornerRadius: 5, heartSize: 12, filled: true)
                         .frame(width: 28, height: 28)
                     Text(liked ? "Đã lưu trong Bài hát đã thích" : "Thêm vào Bài hát đã thích")
                         .font(.body.weight(.medium))
-                        .foregroundStyle(liked ? AppColors.spotifyGreen : .primary)
+                        .foregroundStyle(liked ? likeAccent : .primary)
                     Spacer(minLength: 0)
                     if liked {
                         Image(systemName: "checkmark.circle.fill")
                             .font(.body)
-                            .foregroundStyle(AppColors.spotifyGreen)
+                            .foregroundStyle(likeAccent)
                     }
                 }
                 .frame(minHeight: 48)
@@ -1253,4 +1376,131 @@ func formatTimeMs(_ ms: Int64) -> String {
     let m = totalSec / 60
     let s = totalSec % 60
     return String(format: "%d:%02d", m, s)
+}
+
+/// Synced 16:9 YouTube Music video surface (muted, driven by AudioPlayerEngine's clock so toggling Video ↔ Audio causes zero audio gap).
+private struct YouTubeMusicVideoSurface: View {
+    @ObservedObject var store: PlayerStore
+    let track: TrackItem?
+
+    @State private var videoPlayer: AVPlayer = {
+        let p = AVPlayer()
+        p.isMuted = true
+        p.automaticallyWaitsToMinimizeStalling = false
+        return p
+    }()
+    @State private var loadedURL: URL?
+
+    var body: some View {
+        ZStack {
+            Color.black
+            AsyncArtworkView(urlString: track?.artworkURL, cornerRadius: 0, fallbackURLString: track?.youtubeThumbnailURL)
+                .opacity(loadedURL != nil ? 0.25 : 0.65)
+
+            if loadedURL != nil {
+                PodcastVideoSurface(player: videoPlayer, gravity: .resizeAspect, allowsPictureInPicture: true)
+                    .allowsHitTesting(false)
+            }
+
+            if store.youtubeVideoLoading {
+                ProgressView()
+                    .tint(.white)
+                    .scaleEffect(1.1)
+            } else if let err = store.youtubeVideoError {
+                VStack(spacing: 8) {
+                    Text(err)
+                        .font(.footnote.weight(.semibold))
+                        .foregroundStyle(.white)
+                    Button("Thử lại") {
+                        store.loadYouTubeVideoForCurrentTrack()
+                    }
+                    .font(.caption.bold())
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 6)
+                    .background(Color.white.opacity(0.18), in: Capsule())
+                }
+                .padding(12)
+                .background(Color.black.opacity(0.65), in: RoundedRectangle(cornerRadius: 12))
+            }
+        }
+        .contentShape(Rectangle())
+        .onTapGesture {
+            store.togglePlayPause()
+        }
+        .onAppear {
+            loadIfNeeded()
+        }
+        .onChange(of: store.youtubeVideoURL) { _ in
+            loadIfNeeded()
+        }
+        .onChange(of: store.isPlaying) { playing in
+            syncPlaybackState(playing: playing)
+        }
+        .task(id: loadedURL) {
+            guard loadedURL != nil else { return }
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 800_000_000)
+                guard !Task.isCancelled else { return }
+                syncDrift()
+            }
+        }
+        .onDisappear {
+            videoPlayer.pause()
+            videoPlayer.replaceCurrentItem(with: nil)
+            loadedURL = nil
+        }
+    }
+
+    private func loadIfNeeded() {
+        guard let url = store.youtubeVideoURL else {
+            videoPlayer.pause()
+            videoPlayer.replaceCurrentItem(with: nil)
+            loadedURL = nil
+            return
+        }
+        guard loadedURL != url else {
+            syncPlaybackState(playing: store.isPlaying)
+            return
+        }
+        loadedURL = url
+        let asset = AVURLAsset(url: url, options: [
+            "AVURLAssetHTTPHeaderFieldsKey": store.youtubeVideoHeaders
+        ])
+        let item = AVPlayerItem(asset: asset)
+        item.preferredForwardBufferDuration = 3.0
+        videoPlayer.replaceCurrentItem(with: item)
+        let targetSec = Double(store.playbackClock.positionMs) / 1000.0
+        if targetSec > 0.5 {
+            videoPlayer.seek(to: CMTime(seconds: targetSec, preferredTimescale: 600),
+                             toleranceBefore: CMTime(seconds: 0.25, preferredTimescale: 600),
+                             toleranceAfter: CMTime(seconds: 0.25, preferredTimescale: 600))
+        }
+        syncPlaybackState(playing: store.isPlaying)
+    }
+
+    private func syncPlaybackState(playing: Bool) {
+        guard loadedURL != nil else { return }
+        if playing && store.nowPlayingOpen {
+            videoPlayer.rate = Float(store.settings.playbackSpeed)
+        } else {
+            videoPlayer.pause()
+        }
+    }
+
+    private func syncDrift() {
+        guard loadedURL != nil, store.nowPlayingOpen else { return }
+        let audioSec = Double(store.playbackClock.positionMs) / 1000.0
+        let videoSec = videoPlayer.currentTime().seconds
+        if videoSec.isFinite && abs(audioSec - videoSec) > 0.65 {
+            videoPlayer.seek(to: CMTime(seconds: audioSec, preferredTimescale: 600),
+                             toleranceBefore: CMTime(seconds: 0.2, preferredTimescale: 600),
+                             toleranceAfter: CMTime(seconds: 0.2, preferredTimescale: 600))
+        }
+        if store.isPlaying && videoPlayer.rate == 0 {
+            videoPlayer.rate = Float(store.settings.playbackSpeed)
+        } else if !store.isPlaying && videoPlayer.rate != 0 {
+            videoPlayer.pause()
+        }
+    }
 }

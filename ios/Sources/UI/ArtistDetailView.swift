@@ -75,7 +75,7 @@ struct ArtistDetailView: View {
                         if store.loadingCollection && detail.tracks.isEmpty {
                             HStack {
                                 Spacer()
-                                ProgressView().tint(AppColors.spotifyGreen).padding(28)
+                                ProgressView().tint(AppColors.providerAccent(detail.platform)).padding(28)
                                 Spacer()
                             }
                         }
@@ -323,9 +323,9 @@ struct ArtistDetailView: View {
                     VStack(spacing: 3) {
                         Image(systemName: "shuffle")
                             .font(.system(size: 20, weight: .semibold))
-                            .foregroundStyle(store.shuffleEnabled ? AppColors.spotifyGreen : AppColors.textSecondary)
+                            .foregroundStyle(store.shuffleEnabled ? AppColors.providerAccent(detail.platform) : AppColors.textSecondary)
                         Circle()
-                            .fill(store.shuffleEnabled ? AppColors.spotifyGreen : .clear)
+                            .fill(store.shuffleEnabled ? AppColors.providerAccent(detail.platform) : .clear)
                             .frame(width: 4, height: 4)
                             .scaleEffect(store.shuffleEnabled ? 1.0 : 0.2)
                     }
@@ -348,10 +348,10 @@ struct ArtistDetailView: View {
                 } label: {
                     Image(systemName: isPlayingThisArtist ? "pause.fill" : "play.fill")
                         .font(.system(size: 22, weight: .bold))
-                        .foregroundStyle(.black)
+                        .foregroundStyle(detail.platform == .SPOTIFY ? .black : .white)
                         .offset(x: isPlayingThisArtist ? 0 : 1.5)
                         .frame(width: 52, height: 52)
-                        .background(AppColors.spotifyGreen, in: Circle())
+                        .background(AppColors.providerAccent(detail.platform), in: Circle())
                         .animation(reduceMotion ? nil : .spring(response: 0.26, dampingFraction: 0.8), value: isPlayingThisArtist)
                 }
                 .buttonStyle(ArtistPressButtonStyle(scale: 0.92))
@@ -378,7 +378,7 @@ struct ArtistDetailView: View {
                     HStack(spacing: 12) {
                         Text("\(index + 1)")
                             .font(.subheadline.monospacedDigit())
-                            .foregroundStyle(isCurrent ? AppColors.spotifyGreen : .white.opacity(0.85))
+                            .foregroundStyle(isCurrent ? AppColors.providerAccent(detail.platform) : .white.opacity(0.85))
                             .frame(width: 20, alignment: .center)
 
                         AsyncArtworkView(urlString: track.artworkURL, cornerRadius: 4, fallbackURLString: track.youtubeThumbnailURL)
@@ -387,7 +387,7 @@ struct ArtistDetailView: View {
                         VStack(alignment: .leading, spacing: 3) {
                             Text(track.title)
                                 .font(.system(size: 15, weight: .medium))
-                                .foregroundStyle(isCurrent ? AppColors.spotifyGreen : .white)
+                                .foregroundStyle(isCurrent ? AppColors.providerAccent(detail.platform) : .white)
                                 .lineLimit(1)
 
                             HStack(spacing: 5) {
@@ -418,7 +418,7 @@ struct ArtistDetailView: View {
                         CircularDownloadButton(
                             isDownloaded: downloaded,
                             progress: store.downloadProgress[track.id],
-                            accent: AppColors.spotifyGreen,
+                            accent: AppColors.providerAccent(detail.platform),
                             size: 28
                         ) {
                             store.downloadTrack(track)
@@ -1675,7 +1675,7 @@ struct PlaylistTrackPreviewFeedView: View {
                             Button(action: onToggleSave) {
                                 Image(systemName: isSaved ? "checkmark.circle.fill" : "plus.circle")
                                     .font(.system(size: 23))
-                                    .foregroundStyle(isSaved ? AppColors.spotifyGreen : Color.white.opacity(0.85))
+                                    .foregroundStyle(isSaved ? AppColors.providerAccent(store.platform) : Color.white.opacity(0.85))
                             }
                             .buttonStyle(.plain)
                         }
@@ -2193,7 +2193,7 @@ private struct ArtistTrackPreviewFeedView: View {
                         } label: {
                             Image(systemName: saved ? "checkmark.circle.fill" : "plus.circle")
                                 .font(.system(size: 23, weight: .regular))
-                                .foregroundStyle(saved ? AppColors.spotifyGreen : .white)
+                                .foregroundStyle(saved ? AppColors.providerAccent(track.libraryPlatform) : .white)
                                 .frame(width: 40, height: 40)
                                 .contentShape(Rectangle())
                         }

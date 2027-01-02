@@ -421,9 +421,11 @@ struct RootView: View {
                 miniPlayerBar(track: cur, accent: accent, height: playerHeight)
                     .padding(.horizontal, 12)
                     .transition(.identity)
+                    .zIndex(2)
             }
 
             bottomNavBar(accent: accent)
+                .zIndex(1)
         }
     }
 

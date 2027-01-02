@@ -169,6 +169,8 @@ struct PlaylistPrimaryPlaybackControls: View {
     }
 
     var body: some View {
+        let accent = AppColors.providerAccent(store.platform)
+        let onAccent: Color = store.platform == .SPOTIFY ? .black : .white
         HStack(spacing: 14) {
             Button {
                 store.toggleShuffle()
@@ -176,9 +178,9 @@ struct PlaylistPrimaryPlaybackControls: View {
                 VStack(spacing: 3) {
                     Image(systemName: "shuffle")
                         .font(.system(size: 19, weight: .semibold))
-                        .foregroundStyle(store.shuffleEnabled ? AppColors.spotifyGreen : Color.white.opacity(0.75))
+                        .foregroundStyle(store.shuffleEnabled ? accent : Color.white.opacity(0.75))
                     Circle()
-                        .fill(store.shuffleEnabled ? AppColors.spotifyGreen : Color.clear)
+                        .fill(store.shuffleEnabled ? accent : Color.clear)
                         .frame(width: 4, height: 4)
                 }
                 .frame(width: 38, height: 44)
@@ -199,11 +201,11 @@ struct PlaylistPrimaryPlaybackControls: View {
             } label: {
                 Image(systemName: isPlayingThisCollection ? "pause.fill" : "play.fill")
                     .font(.system(size: 21, weight: .bold))
-                    .foregroundStyle(.black)
+                    .foregroundStyle(onAccent)
                     .offset(x: isPlayingThisCollection ? 0 : 1.5)
                     .frame(width: 52, height: 52)
-                    .background(AppColors.spotifyGreen, in: Circle())
-                    .shadow(color: AppColors.spotifyGreen.opacity(0.28), radius: 10, y: 4)
+                    .background(accent, in: Circle())
+                    .shadow(color: accent.opacity(0.28), radius: 10, y: 4)
             }
             .buttonStyle(.plain)
             .accessibilityLabel(isPlayingThisCollection ? "Tạm dừng" : "Phát danh sách")
@@ -531,9 +533,9 @@ struct PlaylistDetailPage<Artwork: View, Controls: View, Content: View>: View {
                             HStack(spacing: 7) {
                                 Text(creatorInitial)
                                     .font(.system(size: 11, weight: .bold))
-                                    .foregroundStyle(.black)
+                                    .foregroundStyle(store.platform == .SPOTIFY ? .black : .white)
                                     .frame(width: 20, height: 20)
-                                    .background(AppColors.spotifyGreen, in: Circle())
+                                    .background(AppColors.providerAccent(store.platform), in: Circle())
                                 Text(subtitle)
                                     .font(.subheadline.weight(.semibold))
                                     .foregroundStyle(.white)
@@ -569,9 +571,9 @@ struct PlaylistDetailPage<Artwork: View, Controls: View, Content: View>: View {
                     HStack(spacing: 8) {
                         Text(creatorInitial)
                             .font(.system(size: 12, weight: .bold))
-                            .foregroundStyle(.black)
+                            .foregroundStyle(store.platform == .SPOTIFY ? .black : .white)
                             .frame(width: 22, height: 22)
-                            .background(AppColors.spotifyGreen, in: Circle())
+                            .background(AppColors.providerAccent(store.platform), in: Circle())
                         Text(subtitle)
                             .font(.system(size: 14, weight: .semibold))
                             .foregroundStyle(.white)
@@ -709,7 +711,7 @@ struct PlaylistItemsEditor: View {
                     Group {
                         if saving { ProgressView() } else { Text("Lưu") }
                     }
-                    .foregroundStyle(AppColors.spotifyGreen)
+                    .foregroundStyle(AppColors.providerAccent(store.platform))
                     .frame(minWidth: 60, minHeight: 44).playerGlass(cornerRadius: 22, interactive: true)
                 }
                 .disabled(items.map(\.id) == original.map(\.id))
@@ -775,7 +777,7 @@ struct PlaylistItemsEditor: View {
                     else { items.removeAll { $0.id == item.id } }
                 } label: {
                     Image(systemName: selecting ? (selected.contains(item.id) ? "checkmark.circle.fill" : "circle") : "minus.circle")
-                        .foregroundColor(selected.contains(item.id) ? AppColors.spotifyGreen : .secondary)
+                        .foregroundColor(selected.contains(item.id) ? AppColors.providerAccent(store.platform) : .secondary)
                         .frame(width: 36, height: 44)
                 }
                 .accessibilityLabel(selecting ? (selected.contains(item.id) ? "Bỏ chọn" : "Chọn") : "Xóa khỏi danh sách")

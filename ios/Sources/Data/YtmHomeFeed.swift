@@ -24,7 +24,9 @@ enum YtmHomeFeed {
         "music videos": "Video âm nhạc", "similar to": "Tương tự",
         "forgotten favorites": "Bài yêu thích đã lâu chưa nghe", "from your library": "Từ thư viện của bạn",
         "relax": "Thư giãn", "energize": "Nạp năng lượng", "workout": "Tập thể dục",
-        "focus": "Tập trung", "commute": "Đi làm", "trên đường đi làm": "Đi làm"
+        "focus": "Tập trung", "commute": "Trên đường đi làm", "đi làm": "Trên đường đi làm",
+        "party": "Tiệc tùng", "feel good": "Vui tươi", "romance": "Lãng mạn",
+        "sad": "Buồn", "sleep": "Dễ ngủ"
     ]
 
     static func label(_ text: String) -> String {

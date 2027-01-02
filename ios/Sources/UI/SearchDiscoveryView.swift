@@ -2,6 +2,8 @@ import SwiftUI
 
 struct SearchDiscoveryView: View {
     @ObservedObject var store: PlayerStore
+    @State private var showYtmNewReleases = false
+    @State private var showYtmCharts = false
 
     private let topics = [
         Topic(title: "Nhạc Việt", query: "Nhạc Việt mới", icon: "music.note", color: 0x8E3163, cover: "07c446a3f88bbf7cd5dc159e"),
@@ -46,6 +48,7 @@ struct SearchDiscoveryView: View {
                     CardShelfRow(cards: Array(shelf.cards.prefix(8))) { store.openCard($0) }
                 }
             }
+            .padding(.top, 10)
             .padding(.bottom, 12)
         }
         .refreshable {
@@ -100,11 +103,23 @@ struct SearchDiscoveryView: View {
                 columns: Array(repeating: GridItem(.flexible(), spacing: 10), count: 3),
                 spacing: 10
             ) {
-                youtubeShortcut("Nhạc mới", kind: .newReleases, query: "Nhạc Việt mới")
-                youtubeShortcut("Bảng xếp hạng", kind: .charts, query: "Bảng xếp hạng nhạc Việt")
-                youtubeShortcut("Tâm trạng", kind: .moods, query: "Tuyển tập nhạc theo tâm trạng")
+                youtubeShortcut("Bản phát hành mới", kind: .newReleases) {
+                    showYtmNewReleases = true
+                }
+                youtubeShortcut("Bảng xếp hạng", kind: .charts) {
+                    showYtmCharts = true
+                }
+                youtubeShortcut("Tâm trạng và thể loại", kind: .moods) {
+                    store.selectTab(.GENRES)
+                }
             }
             .padding(.horizontal, 16)
+            .fullScreenCover(isPresented: $showYtmNewReleases) {
+                YtmNewReleasesView(store: store)
+            }
+            .fullScreenCover(isPresented: $showYtmCharts) {
+                YtmChartsView(store: store)
+            }
 
             let videos = store.discoveryVideos
             if !videos.isEmpty {
@@ -173,16 +188,17 @@ struct SearchDiscoveryView: View {
         }
     }
 
-    private func youtubeShortcut(_ title: String, kind: YouTubeShortcutIcon, query: String) -> some View {
-        Button {
-            store.submitSearch(query)
-        } label: {
+    private func youtubeShortcut(_ title: String, kind: YouTubeShortcutIcon, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
             VStack(alignment: .leading, spacing: 10) {
                 youtubeShortcutGlyph(kind)
                     .foregroundStyle(Color.white.opacity(0.92))
                     .accessibilityHidden(true)
                 Text(title)
                     .font(.subheadline.weight(.semibold))
+                    .lineLimit(2)
+                    .minimumScaleFactor(0.82)
+                    .multilineTextAlignment(.leading)
                     .foregroundStyle(.white)
                     .lineLimit(2)
                     .multilineTextAlignment(.leading)

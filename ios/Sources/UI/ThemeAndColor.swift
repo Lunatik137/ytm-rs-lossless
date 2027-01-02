@@ -92,16 +92,15 @@ extension View {
                 LinearGradient(
                     stops: [
                         .init(color: Color.black.opacity(0), location: 0),
-                        .init(color: Color.black.opacity(0.55), location: 0.28),
-                        .init(color: Color.black.opacity(0.86), location: 0.56),
-                        .init(color: Color.black.opacity(0.96), location: 0.80),
+                        .init(color: Color.black.opacity(0.76), location: 0.26),
+                        .init(color: Color.black.opacity(0.94), location: 0.54),
                         .init(color: Color.black.opacity(0.99), location: 1)
                     ],
                     startPoint: .top,
                     endPoint: .bottom
                 )
             }
-            .padding(.top, -42)
+            .padding(.top, -14)
             .ignoresSafeArea(.container, edges: [.horizontal, .bottom])
             .allowsHitTesting(false)
         }

@@ -79,6 +79,7 @@ final class PlayerStore: ObservableObject {
 
     private var displayedYtmMood = "Tất cả"
     private var ytmHomeUpdatedAt: Date?
+    private var ytmMoodCache: [String: (home: YtmHomeResponse, at: Date)] = [:]
     @Published var ytmHome: YtmHomeResponse = YtmHomeResponse()
     @Published private(set) var spotifyUserID: String?
     @Published var spotifyHome: SpotifyHomeResponse = SpotifyHomeResponse()
@@ -118,6 +119,11 @@ final class PlayerStore: ObservableObject {
     @Published var searchQuery: String = ""
     @Published var suggest: SuggestResponse = SuggestResponse()
     @Published var searchResults: SearchResponse? = nil
+    @Published var ytmSearchPage: YtmSearchPage? = nil
+    @Published private(set) var ytmSearchChips: [YtmSearchChip] = []
+    @Published private(set) var selectedYtmSearchParams: String? = nil
+    @Published private(set) var loadingYtmMore = false
+    private var ytmSearchCache: [String: YtmSearchPage] = [:]
     @Published var recentSearchEntriesYt: [RecentSearchEntry] = []
     @Published var recentSearchEntriesSp: [RecentSearchEntry] = []
     @Published private(set) var recentlyPlayedYouTubeTracks: [TrackItem] = []
@@ -297,6 +303,12 @@ final class PlayerStore: ObservableObject {
     private var recoveryPositionMs: Int64?
     private var resolvingRecovery = false
     @Published private(set) var playbackError: String?
+    @Published var youtubeVideoMode: Bool = false
+    @Published private(set) var youtubeVideoURL: URL? = nil
+    @Published private(set) var youtubeVideoHeaders: [String: String] = [:]
+    @Published private(set) var youtubeVideoLoading: Bool = false
+    @Published private(set) var youtubeVideoError: String? = nil
+    private var youtubeVideoTask: Task<Void, Never>? = nil
     private var activePrepareToken: MixPrepareToken? = nil
     private var activePlan: AutoMixPlan? = nil
     private var preparedNextIdx: Int = -1
@@ -473,6 +485,7 @@ final class PlayerStore: ObservableObject {
         if let data = defaults.data(forKey: "cache_ytm_home_vi"),
            let home = try? JSONDecoder().decode(YtmHomeResponse.self, from: data) {
             ytmHome = home
+            ytmMoodCache["Tất cả"] = (home, Date())
         }
         defaults.removeObject(forKey: "cache_sp_home")
         defaults.removeObject(forKey: "cache_sp_genres")
@@ -1074,6 +1087,10 @@ final class PlayerStore: ObservableObject {
         if loadingCollection { loadingCollection = false }
         if suggest.catalog != nil || suggest.hasAnyContent { suggest = SuggestResponse() }
         if searchResults != nil { searchResults = nil }
+        if ytmSearchPage != nil { ytmSearchPage = nil }
+        if !ytmSearchChips.isEmpty { ytmSearchChips = [] }
+        if selectedYtmSearchParams != nil { selectedYtmSearchParams = nil }
+        if loadingYtmMore { loadingYtmMore = false }
         if collectionDetail != nil { collectionDetail = nil }
         if personalPlaylistID != nil { personalPlaylistID = nil }
         if likedSongsOpen { likedSongsOpen = false }
@@ -1119,7 +1136,11 @@ final class PlayerStore: ObservableObject {
         guard force || discoveryVideos.isEmpty,
               let videos = try? await ytm.searchVideos("MV nhạc Việt mới nhất"),
               !Task.isCancelled else { return }
-        discoveryVideos = Array(videos.prefix(8))
+        discoveryVideos = Array(videos.prefix(8)).map { v in
+            var item = v
+            item.youtubeVideoOnly = true
+            return item
+        }
     }
 
     private func restoredLogin(_ provider: LoginProvider) -> String? {
@@ -1225,6 +1246,7 @@ final class PlayerStore: ObservableObject {
         defaults.removeObject(forKey: "cache_ytm_home_vi")
         homeRequests[.YOUTUBE] = nil
         ytmHome = YtmHomeResponse()
+        ytmMoodCache.removeAll()
         selectedYtmMood = "Tất cả"
         displayedYtmMood = selectedYtmMood
         ytmHomeUpdatedAt = nil
@@ -1355,7 +1377,14 @@ final class PlayerStore: ObservableObject {
     func selectYtmMood(_ mood: String) {
         guard selectedYtmMood != mood else { return }
         selectedYtmMood = mood
-        loadHome(on: .YOUTUBE)
+        if let cached = ytmMoodCache[mood] {
+            displayedYtmMood = mood
+            ytmHome = cached.home
+            if Date().timeIntervalSince(cached.at) < 600 {
+                return
+            }
+        }
+        loadHome(on: .YOUTUBE, force: true)
     }
 
     func selectSpotifyFilter(_ filter: String) {
@@ -1478,7 +1507,7 @@ final class PlayerStore: ObservableObject {
                 if mode == .YOUTUBE {
                     let previous = displayedYtmMood == mood ? ytmHome.shelves : []
                     let res = try await ytm.home(mood: mood, previous: previous) { page in
-                        guard onVisible != nil, self.homeRequests[mode] == request, !Task.isCancelled else { return }
+                        guard self.homeRequests[mode] == request, !Task.isCancelled else { return }
                         self.displayedYtmMood = mood
                         self.ytmHome = page
                         onVisible?()
@@ -1486,6 +1515,7 @@ final class PlayerStore: ObservableObject {
                     guard homeRequests[mode] == request, !Task.isCancelled else { return }
                     displayedYtmMood = mood
                     ytmHomeUpdatedAt = Date()
+                    ytmMoodCache[mood] = (res, Date())
                     if mood == "Tất cả", let data = try? JSONEncoder().encode(res) {
                         defaults.set(data, forKey: "cache_ytm_home_vi")
                     }
@@ -1729,6 +1759,55 @@ final class PlayerStore: ObservableObject {
     }
 
     // MARK: - Collections & Search
+
+    var canToggleYouTubeVideo: Bool {
+        guard let track = currentTrack else { return false }
+        return !track.isSpotify && (track.youtubeVideoID != nil || activeAudio?.resolvedVideoId != nil)
+    }
+
+    func toggleYouTubeVideoMode() {
+        guard canToggleYouTubeVideo else { return }
+        youtubeVideoMode.toggle()
+        if youtubeVideoMode {
+            if youtubeVideoURL == nil {
+                loadYouTubeVideoForCurrentTrack()
+            }
+        } else {
+            youtubeVideoTask?.cancel()
+            youtubeVideoTask = nil
+            youtubeVideoLoading = false
+        }
+    }
+
+    func loadYouTubeVideoForCurrentTrack() {
+        guard let track = currentTrack,
+              let vid = activeAudio?.resolvedVideoId ?? track.youtubeVideoID else { return }
+        youtubeVideoTask?.cancel()
+        youtubeVideoLoading = true
+        youtubeVideoError = nil
+        let targetId = track.id
+        youtubeVideoTask = Task {
+            do {
+                let res = try await ytm.resolveVideoStream(videoId: vid)
+                guard !Task.isCancelled, currentTrack?.id == targetId else { return }
+                youtubeVideoURL = res.url
+                youtubeVideoHeaders = res.headers
+                youtubeVideoLoading = false
+            } catch {
+                guard !Task.isCancelled, currentTrack?.id == targetId else { return }
+                youtubeVideoLoading = false
+                youtubeVideoError = "Video không khả dụng cho bài này"
+            }
+        }
+    }
+
+    func fetchYtmCharts(countryCode: String = "VN") async throws -> YtmChartsData {
+        try await ytm.fetchChartsPage(countryCode: countryCode)
+    }
+
+    func fetchYtmNewReleases() async throws -> YtmNewReleasesData {
+        try await ytm.fetchNewReleasesPage()
+    }
 
     func openCard(_ card: CardItem) {
         if let tr = card.track {
@@ -2097,6 +2176,10 @@ final class PlayerStore: ObservableObject {
         searchQuery = q
         loadingSearch = false
         searchResults = nil
+        ytmSearchPage = nil
+        ytmSearchChips = []
+        selectedYtmSearchParams = nil
+        loadingYtmMore = false
         searchError = nil
         usingLocalSearch = false
 
@@ -2160,7 +2243,7 @@ final class PlayerStore: ObservableObject {
     }
 
     func retrySearch() {
-        if searchSubmitted || searchResults != nil {
+        if searchSubmitted || searchResults != nil || ytmSearchPage != nil {
             submitSearch(searchQuery)
         } else {
             onSearchQueryChanged(searchQuery)
@@ -2171,13 +2254,6 @@ final class PlayerStore: ObservableObject {
         let q = (query ?? searchQuery).trimmingCharacters(in: .whitespacesAndNewlines)
         guard !q.isEmpty else { return }
         if platform == .SPOTIFY && searchSubmitted && searchQuery == q && loadingSearch { return }
-        let matchOptions: String.CompareOptions = [.caseInsensitive, .diacriticInsensitive]
-        let sameQuery = q.compare(searchQuery.trimmingCharacters(in: .whitespacesAndNewlines), options: matchOptions) == .orderedSame
-        let instantHits = sameQuery ? suggest.hits : suggest.hits.filter {
-            [$0.title, $0.subtitle, "\($0.title) \($0.subtitle)"].contains {
-                $0.range(of: q, options: matchOptions) != nil
-            }
-        }
         let mode = platform
         if mode != .SPOTIFY || q != searchQuery.trimmingCharacters(in: .whitespacesAndNewlines) {
             suggestTask?.cancel()
@@ -2191,13 +2267,17 @@ final class PlayerStore: ObservableObject {
         if mode == .SPOTIFY {
             if searchResults?.query != q { searchResults = suggest.catalog?.query == q ? suggest.catalog : nil }
         } else {
-            searchResults = instantHits.isEmpty ? nil : SearchResponse(
-                query: q,
-                tracks: instantHits.compactMap(\.track),
-                albums: instantHits.filter { $0.kind == "album" },
-                artists: instantHits.filter { $0.kind == "artist" },
-                playlists: instantHits.filter { $0.kind == "playlist" }
-            )
+            searchResults = nil
+            selectedYtmSearchParams = nil
+            loadingYtmMore = false
+            let cacheKey = "\(q.lowercased())|all"
+            if let cached = ytmSearchCache[cacheKey] {
+                ytmSearchPage = cached
+                ytmSearchChips = cached.chips
+            } else {
+                ytmSearchPage = nil
+                ytmSearchChips = []
+            }
         }
         suggest = SuggestResponse()
         searchError = nil
@@ -2205,17 +2285,31 @@ final class PlayerStore: ObservableObject {
 
         searchTask = Task {
             do {
-                let res = mode == .YOUTUBE
-                    ? try await ytm.searchResults(q)
-                    : try await SpotifyRequestCooldown.$intent.withValue(.search) {
-                        try await submittedSpotifySearch(q)
+                if mode == .YOUTUBE {
+                    let page = try await ytm.searchYtmNative(q)
+                    guard !Task.isCancelled else { return }
+                    if platform == mode && searchQuery.trimmingCharacters(in: .whitespacesAndNewlines) == q && searchSubmitted {
+                        let updated = Self.recordSearchQuery(recentSearchEntriesYt, query: q)
+                        persistRecentEntries(mode: mode, entries: updated)
+                        recentSearchEntriesYt = updated
+                        ytmSearchPage = page
+                        ytmSearchChips = page.chips
+                        selectedYtmSearchParams = nil
+                        ytmSearchCache["\(q.lowercased())|all"] = page
+                        if ytmSearchCache.count > 24 { ytmSearchCache.removeAll() }
+                        usingLocalSearch = false
+                        loadingSearch = false
                     }
+                    return
+                }
+                let res = try await SpotifyRequestCooldown.$intent.withValue(.search) {
+                    try await submittedSpotifySearch(q)
+                }
                 guard !Task.isCancelled else { return }
                 if platform == mode && searchQuery.trimmingCharacters(in: .whitespacesAndNewlines) == q && searchSubmitted {
-                    let current = mode == .SPOTIFY ? recentSearchEntriesSp : recentSearchEntriesYt
-                    let updated = Self.recordSearchQuery(current, query: q)
+                    let updated = Self.recordSearchQuery(recentSearchEntriesSp, query: q)
                     persistRecentEntries(mode: mode, entries: updated)
-                    if mode == .SPOTIFY { recentSearchEntriesSp = updated } else { recentSearchEntriesYt = updated }
+                    recentSearchEntriesSp = updated
                     searchResults = res
                     usingLocalSearch = false
                     loadingSearch = false
@@ -2234,6 +2328,102 @@ final class PlayerStore: ObservableObject {
                     }
                 }
             }
+        }
+    }
+
+    func selectYtmSearchChip(_ chip: YtmSearchChip) {
+        guard platform == .YOUTUBE, searchSubmitted else { return }
+        let q = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else { return }
+
+        let targetParams: String? = (selectedYtmSearchParams == chip.params) ? nil : chip.params
+        selectedYtmSearchParams = targetParams
+        ytmSearchChips = ytmSearchChips.map {
+            YtmSearchChip(label: $0.label, params: $0.params, isSelected: targetParams != nil && $0.params == targetParams)
+        }
+
+        let cacheKey = "\(q.lowercased())|\(targetParams ?? "all")"
+        if let cached = ytmSearchCache[cacheKey] {
+            searchTask?.cancel()
+            loadingSearch = false
+            loadingYtmMore = false
+            searchError = nil
+            ytmSearchPage = cached
+            return
+        }
+
+        searchTask?.cancel()
+        loadingSearch = true
+        loadingYtmMore = false
+        searchError = nil
+
+        searchTask = Task {
+            do {
+                let page = try await ytm.searchYtmNative(q, params: targetParams)
+                guard !Task.isCancelled else { return }
+                if platform == .YOUTUBE && searchQuery.trimmingCharacters(in: .whitespacesAndNewlines) == q && searchSubmitted {
+                    ytmSearchPage = page
+                    if targetParams == nil && !page.chips.isEmpty {
+                        ytmSearchChips = page.chips
+                    }
+                    ytmSearchCache[cacheKey] = page
+                    loadingSearch = false
+                }
+            } catch {
+                if Task.isCancelled { return }
+                if platform == .YOUTUBE && searchQuery.trimmingCharacters(in: .whitespacesAndNewlines) == q && searchSubmitted {
+                    loadingSearch = false
+                    if !(error is CancellationError) {
+                        searchError = error.localizedDescription
+                    }
+                }
+            }
+        }
+    }
+
+    func loadMoreYtmSearchResults() {
+        guard platform == .YOUTUBE, searchSubmitted, !loadingSearch, !loadingYtmMore,
+              let page = ytmSearchPage, let cont = page.continuation, !cont.isEmpty else { return }
+        let q = page.query
+        let params = selectedYtmSearchParams
+        loadingYtmMore = true
+        Task {
+            defer { loadingYtmMore = false }
+            do {
+                let more = try await ytm.searchYtmNative(q, params: params, continuation: cont)
+                guard !Task.isCancelled, platform == .YOUTUBE, searchSubmitted,
+                      ytmSearchPage?.query == q, selectedYtmSearchParams == params else { return }
+                var seen = Set(page.rows.map(\.id))
+                if let topId = page.topCard?.row.id { seen.insert(topId) }
+                let appended = more.rows.filter { seen.insert($0.id).inserted }
+                let merged = YtmSearchPage(
+                    query: page.query,
+                    selectedParams: page.selectedParams,
+                    chips: page.chips,
+                    topCard: page.topCard,
+                    rows: page.rows + appended,
+                    continuation: more.continuation
+                )
+                ytmSearchPage = merged
+                ytmSearchCache["\(q.lowercased())|\(params ?? "all")"] = merged
+            } catch {
+                // Keep existing rows silently on pagination error
+            }
+        }
+    }
+
+    func openYtmSearchRow(_ row: YtmSearchRow, from rows: [YtmSearchRow] = []) {
+        if let tr = row.track {
+            let playable = rows.compactMap(\.track)
+            if let idx = playable.firstIndex(where: { $0.id == tr.id }) {
+                playFromSearch(playable, startIndex: idx)
+            } else {
+                playFromSearch([tr], startIndex: 0)
+            }
+            return
+        }
+        if let card = row.card {
+            openSearchHit(card)
         }
     }
 
@@ -2497,6 +2687,11 @@ final class PlayerStore: ObservableObject {
     private func recoverPlayback(after failedSource: AudioSourceId?, message: String) {
         guard let track = currentTrack else { return }
         resolver.invalidateCache(for: track.id)
+        if failedSource == .YOUTUBE, activeAudio?.isHls != true {
+            if let vid = activeAudio?.resolvedVideoId ?? track.youtubeVideoID {
+                ytm.markPreferHls(videoId: vid)
+            }
+        }
         let resumeAt = max(positionMs, recoveryPositionMs ?? 0)
         let youtubeOnly = track.requiresExactYouTubeVideo || settings.qualityMode == .YTM_ONLY
         if let failedSource,
@@ -2525,6 +2720,16 @@ final class PlayerStore: ObservableObject {
         if retry == nil {
             playbackRecovery = PlaybackRecovery()
             recoveryPositionMs = nil
+            let defaultVideo = (track.youtubeVideoOnly == true) && !track.isSpotify
+            youtubeVideoMode = defaultVideo
+            youtubeVideoURL = nil
+            youtubeVideoHeaders = [:]
+            youtubeVideoError = nil
+            youtubeVideoTask?.cancel()
+            youtubeVideoTask = nil
+            if defaultVideo {
+                loadYouTubeVideoForCurrentTrack()
+            }
         }
         resolvingRecovery = retry != nil
         playbackError = nil

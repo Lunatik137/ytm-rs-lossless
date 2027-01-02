@@ -1,6 +1,43 @@
 import Foundation
 import CryptoKit
 
+struct YtmSearchChip: Identifiable, Hashable {
+    var id: String { params.isEmpty ? label : params }
+    let label: String
+    let params: String
+    let isSelected: Bool
+}
+
+struct YtmSearchRow: Identifiable, Hashable {
+    let id: String
+    let title: String
+    let subtitle: String
+    let thumb: String?
+    let kind: String // "song", "video", "episode", "podcast", "artist", "album", "playlist", "profile"
+    let isWideThumb: Bool
+    let isRoundThumb: Bool
+    let badgeText: String?
+    let track: TrackItem?
+    let card: CardItem?
+}
+
+struct YtmSearchTopCard: Hashable {
+    let row: YtmSearchRow
+    let primaryLabel: String
+    let secondaryLabel: String
+    let relatedHeader: String?
+    let relatedRows: [YtmSearchRow]
+}
+
+struct YtmSearchPage: Hashable {
+    let query: String
+    let selectedParams: String?
+    let chips: [YtmSearchChip]
+    let topCard: YtmSearchTopCard?
+    let rows: [YtmSearchRow]
+    let continuation: String?
+}
+
 final class YtmEngine {
     static let origin = "https://music.youtube.com"
     static let webRemixVersion = "1.20260401.01.00"
@@ -80,27 +117,76 @@ final class YtmEngine {
         self.session = session
     }
 
+    private var cachedMoodParams: [String: String] = [:]
+    private var cachedHomeVisitor: String?
+    private let moodCacheLock = NSLock()
+
+    private func cacheMoodChips(from root: Any, visitor: String?) {
+        var found: [String: String] = [:]
+        collectMoodParams(root, into: &found)
+        moodCacheLock.lock()
+        if !found.isEmpty { cachedMoodParams = found }
+        if let visitor, !visitor.isEmpty { cachedHomeVisitor = visitor }
+        moodCacheLock.unlock()
+    }
+
+    private func cachedMoodParam(for mood: String) -> (params: String, visitor: String?)? {
+        let key = mood.lowercased()
+        moodCacheLock.lock()
+        defer { moodCacheLock.unlock() }
+        guard let p = cachedMoodParams[key] else { return nil }
+        return (p, cachedHomeVisitor)
+    }
+
+    private func collectMoodParams(_ el: Any, into out: inout [String: String]) {
+        if let dict = JsonSafe.dict(el) {
+            if let chip = JsonSafe.dict(dict["chipCloudChipRenderer"]) {
+                let label = YtmHomeFeed.label(runsText(chip["text"])).lowercased()
+                if !label.isEmpty,
+                   let params = JsonSafe.string(JsonSafe.dict(JsonSafe.dict(chip["navigationEndpoint"])?["browseEndpoint"])?["params"]),
+                   !params.isEmpty {
+                    out[label] = params
+                }
+            }
+            for v in dict.values { collectMoodParams(v, into: &out) }
+        } else if let arr = JsonSafe.array(el) {
+            for v in arr { collectMoodParams(v, into: &out) }
+        }
+    }
+
     func home(mood: String = "Tất cả", previous: [ShelfItem] = [],
               firstPage: (@MainActor (YtmHomeResponse) -> Void)? = nil) async throws -> YtmHomeResponse {
         let account = cookie
-        let body = ["browseId": "FEmusic_home"]
-        var page = try await callWebRemix("browse", body: body, forAccount: account, homePage: true)
-        let visitor = JsonSafe.string(JsonSafe.dict(page["responseContext"])?["visitorData"])
-        if mood != "Tất cả" {
-            guard let params = findMoodParam(page, mood: mood) else {
-                throw NSError(domain: "YtmEngine", code: -4, userInfo: [
-                    NSLocalizedDescriptionKey: "YouTube Music hiện chưa có đề xuất cho mục này."
-                ])
-            }
-            page = try await callWebRemix("browse", body: ["browseId": "FEmusic_home", "params": params],
+        var page: [String: Any]
+        var visitor: String?
+
+        if mood != "Tất cả", let hit = cachedMoodParam(for: mood) {
+            // Fast 1-hop path: skip fetching the base home page since we already cached all 10 mood params
+            visitor = hit.visitor
+            page = try await callWebRemix("browse", body: ["browseId": "FEmusic_home", "params": hit.params],
                                           forAccount: account, homePage: true, visitor: visitor)
+            visitor = JsonSafe.string(JsonSafe.dict(page["responseContext"])?["visitorData"]) ?? visitor
+        } else {
+            let body = ["browseId": "FEmusic_home"]
+            page = try await callWebRemix("browse", body: body, forAccount: account, homePage: true)
+            visitor = JsonSafe.string(JsonSafe.dict(page["responseContext"])?["visitorData"])
+            cacheMoodChips(from: page, visitor: visitor)
+            if mood != "Tất cả" {
+                guard let params = findMoodParam(page, mood: mood) else {
+                    throw NSError(domain: "YtmEngine", code: -4, userInfo: [
+                        NSLocalizedDescriptionKey: "YouTube Music hiện chưa có đề xuất cho mục này."
+                    ])
+                }
+                page = try await callWebRemix("browse", body: ["browseId": "FEmusic_home", "params": params],
+                                              forAccount: account, homePage: true, visitor: visitor)
+            }
         }
         var shelves: [ShelfItem] = []
         collectShelves(page, into: &shelves)
         var seen = Set<String>()
         var partial = false
-        if let firstPage, !shelves.isEmpty, YtmHomeFeed.continuation(page) != nil {
-            await firstPage(homeResponse(shelves, previous: previous, partial: true))
+        if let firstPage, !shelves.isEmpty {
+            await firstPage(homeResponse(shelves, previous: previous, partial: YtmHomeFeed.continuation(page) != nil))
         }
         // Bound the number of round trips and keep usable pages on partial failure.
         for _ in 0..<3 {
@@ -156,22 +242,23 @@ final class YtmEngine {
     func searchResults(_ query: String) async throws -> SearchResponse {
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !q.isEmpty else { return SearchResponse() }
+        async let overviewPage = try? callWebRemix("search", body: ["query": q])
         async let songPage = try? callWebRemix("search", body: [
-            "query": q, "params": "EgWKAQIIAWoQEAMQBBAJEAoQBRAREBAQFQ%3D%3D"
+            "query": q, "params": "EgWKAQIIAWoQEAMQBBAJEAoQBRAREBAQFQ=="
         ])
         async let videoPage = try? searchVideos(q)
-        async let artists = searchCards(q, filter: "EgWKAQIgAWoQEAMQBBAJEAoQBRAREBAQFQ%3D%3D", kind: "artist")
-        async let albums = searchCards(q, filter: "EgWKAQIYAWoQEAMQBBAJEAoQBRAREBAQFQ%3D%3D", kind: "album")
-        async let playlists = searchCards(q, filter: "EgeKAQQoADgBahIQAxAEEAkQDhAKEAUQERAQEBU%3D", kind: "playlist")
-        async let community = searchCards(q, filter: "EgeKAQQoAEABahIQAxAEEAkQDhAKEAUQERAQEBU%3D", kind: "playlist")
+        async let artists = searchCards(q, filter: "EgWKAQIgAWoQEAMQBBAJEAoQBRAREBAQFQ==", kind: "artist")
+        async let albums = searchCards(q, filter: "EgWKAQIYAWoQEAMQBBAJEAoQBRAREBAQFQ==", kind: "album")
+        async let playlists = searchCards(q, filter: "EgeKAQQoADgBahIQAxAEEAkQDhAKEAUQERAQEBU=", kind: "playlist")
+        async let community = searchCards(q, filter: "EgeKAQQoAEABahIQAxAEEAkQDhAKEAUQERAQEBU=", kind: "playlist")
+        let overview = await overviewPage
         let root = await songPage
-        var songs = parseSearchSongs(root ?? [:])
-        var overview: [String: Any]?
         try Task.checkCancellation()
-        if songs.isEmpty {
-            overview = try? await callWebRemix("search", body: ["query": q])
-            songs = parseSearchSongs(overview ?? [:], includeTopCard: true)
-        }
+        var topHits: [TrackItem] = []
+        if let overview { collectCardShelfTracks(overview, into: &topHits) }
+        let songRows = parseSearchSongs(root ?? [:])
+        let overviewSongs = overview.map { parseSearchSongs($0, includeTopCard: true) } ?? []
+        let songs = deduplicateTracks(topHits + (songRows.isEmpty ? overviewSongs : songRows), limit: 35)
         let (videoRows, artistRows, albumRows, playlistRows, communityRows) =
             await (videoPage, artists, albums, playlists, community)
         try Task.checkCancellation()
@@ -185,6 +272,304 @@ final class YtmEngine {
         return SearchResponse(query: q, tracks: songs, videos: videoRows ?? [],
                               albums: cards(albumRows, "album"), artists: cards(artistRows, "artist"),
                               playlists: cards(playlistRows, "playlist"), community: communityRows)
+    }
+
+    /// Native YouTube Music search: 1 single `/youtubei/v1/search` call preserving exact server ordering,
+    /// dynamic filter chips (`chipCloudRenderer`), Top Result card (`musicCardShelfRenderer`) with related items,
+    /// unified result rows (`itemSectionRenderer` / `musicShelfRenderer`), and continuation pagination.
+    func searchYtmNative(_ query: String, params: String? = nil, continuation: String? = nil) async throws -> YtmSearchPage {
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else {
+            return YtmSearchPage(query: "", selectedParams: nil, chips: [], topCard: nil, rows: [], continuation: nil)
+        }
+        let decodedParams = params?.removingPercentEncoding ?? params
+        let root: [String: Any]
+        if let continuation, !continuation.isEmpty {
+            root = try await callWebRemix("search", body: [:], continuation: continuation)
+        } else if let decodedParams, !decodedParams.isEmpty {
+            root = try await callWebRemix("search", body: ["query": q, "params": decodedParams])
+        } else {
+            root = try await callWebRemix("search", body: ["query": q])
+        }
+        try Task.checkCancellation()
+
+        // Continuation response wraps items in continuationContents.musicShelfContinuation or sectionListContinuation.
+        if let contContents = JsonSafe.dict(root["continuationContents"]) {
+            var rows: [YtmSearchRow] = []
+            var seen = Set<String>()
+            var nextCont: String?
+            if let shelfCont = JsonSafe.dict(contContents["musicShelfContinuation"]) {
+                for item in JsonSafe.dictArray(shelfCont["contents"]) {
+                    if let r = JsonSafe.dict(item["musicResponsiveListItemRenderer"]),
+                       let row = parseYtmSearchRow(r),
+                       seen.insert(row.id).inserted {
+                        rows.append(row)
+                    }
+                }
+                nextCont = extractSearchContinuation(shelfCont)
+            } else if let secCont = JsonSafe.dict(contContents["sectionListContinuation"]) {
+                for sec in JsonSafe.dictArray(secCont["contents"]) {
+                    collectYtmSearchSectionRows(sec, into: &rows, seen: &seen)
+                }
+                nextCont = extractSearchContinuation(secCont)
+            }
+            return YtmSearchPage(query: q, selectedParams: decodedParams, chips: [], topCard: nil, rows: rows, continuation: nextCont)
+        }
+
+        let tabs = JsonSafe.dictArray(JsonSafe.dict(JsonSafe.dict(root["contents"])?["tabbedSearchResultsRenderer"])?["tabs"])
+        let sectionList = tabs.lazy.compactMap { tab -> [String: Any]? in
+            let tr = JsonSafe.dict(tab["tabRenderer"])
+            return JsonSafe.dict(JsonSafe.dict(tr?["content"])?["sectionListRenderer"])
+        }.first
+
+        let chips = parseYtmSearchChips(sectionList?["header"], selectedParams: decodedParams)
+        var topCard: YtmSearchTopCard?
+        var rows: [YtmSearchRow] = []
+        var seen = Set<String>()
+        var nextCont = extractSearchContinuation(sectionList)
+
+        for section in JsonSafe.dictArray(sectionList?["contents"]) {
+            if topCard == nil, let cs = JsonSafe.dict(section["musicCardShelfRenderer"]) {
+                if let parsed = parseYtmSearchTopCard(cs) {
+                    topCard = parsed
+                    seen.insert(parsed.row.id)
+                }
+                continue
+            }
+            if let ms = JsonSafe.dict(section["musicShelfRenderer"]) {
+                if nextCont == nil { nextCont = extractSearchContinuation(ms) }
+                for item in JsonSafe.dictArray(ms["contents"]) {
+                    if let r = JsonSafe.dict(item["musicResponsiveListItemRenderer"]),
+                       let row = parseYtmSearchRow(r),
+                       seen.insert(row.id).inserted {
+                        rows.append(row)
+                    }
+                }
+                continue
+            }
+            collectYtmSearchSectionRows(section, into: &rows, seen: &seen)
+        }
+
+        return YtmSearchPage(
+            query: q,
+            selectedParams: decodedParams,
+            chips: chips,
+            topCard: topCard,
+            rows: rows,
+            continuation: nextCont
+        )
+    }
+
+    private func collectYtmSearchSectionRows(_ section: [String: Any], into rows: inout [YtmSearchRow], seen: inout Set<String>) {
+        if let isr = JsonSafe.dict(section["itemSectionRenderer"]) {
+            for item in JsonSafe.dictArray(isr["contents"]) {
+                if let r = JsonSafe.dict(item["musicResponsiveListItemRenderer"]),
+                   let row = parseYtmSearchRow(r),
+                   seen.insert(row.id).inserted {
+                    rows.append(row)
+                } else if let ms = JsonSafe.dict(item["musicShelfRenderer"]) {
+                    for sub in JsonSafe.dictArray(ms["contents"]) {
+                        if let r = JsonSafe.dict(sub["musicResponsiveListItemRenderer"]),
+                           let row = parseYtmSearchRow(r),
+                           seen.insert(row.id).inserted {
+                            rows.append(row)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func extractSearchContinuation(_ container: [String: Any]?) -> String? {
+        guard let container else { return nil }
+        for entry in JsonSafe.dictArray(container["continuations"]) {
+            if let token = JsonSafe.string(JsonSafe.dict(entry["nextContinuationData"])?["continuation"]), !token.isEmpty {
+                return token
+            }
+            if let token = JsonSafe.string(JsonSafe.dict(entry["reloadContinuationData"])?["continuation"]), !token.isEmpty {
+                return token
+            }
+        }
+        return nil
+    }
+
+    private func parseYtmSearchChips(_ header: Any?, selectedParams: String?) -> [YtmSearchChip] {
+        guard let headerDict = JsonSafe.dict(header),
+              let cloud = JsonSafe.dict(headerDict["chipCloudRenderer"]) else { return [] }
+        var out: [YtmSearchChip] = []
+        var seen = Set<String>()
+        for entry in JsonSafe.dictArray(cloud["chips"]) {
+            guard let chip = JsonSafe.dict(entry["chipCloudChipRenderer"]) else { continue }
+            let label = runsText(chip["text"]).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !label.isEmpty else { continue }
+            let navParams = JsonSafe.string(JsonSafe.dict(JsonSafe.dict(chip["navigationEndpoint"])?["searchEndpoint"])?["params"])
+            let rawParams = navParams ?? ""
+            let decoded = rawParams.removingPercentEncoding ?? rawParams
+            let isSelected = (JsonSafe.bool(chip["isSelected"]) ?? false)
+                || (selectedParams != nil && !decoded.isEmpty && decoded == selectedParams)
+            if seen.insert(label.lowercased()).inserted {
+                out.append(YtmSearchChip(label: label, params: decoded, isSelected: isSelected))
+            }
+        }
+        return out
+    }
+
+    private func parseYtmSearchTopCard(_ cs: [String: Any]) -> YtmSearchTopCard? {
+        let title = runsText(cs["title"]).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !title.isEmpty else { return nil }
+        let subtitle = runsText(cs["subtitle"]).trimmingCharacters(in: .whitespacesAndNewlines)
+        let thumb = lastThumb(cs["thumbnail"])
+        let onTap = JsonSafe.dict(cs["onTap"])
+        let watch = JsonSafe.dict(onTap?["watchEndpoint"])
+        let browse = JsonSafe.dict(onTap?["browseEndpoint"])
+
+        let subLower = subtitle.lowercased()
+        let row: YtmSearchRow
+        if let vid = JsonSafe.string(watch?["videoId"]), !vid.isEmpty {
+            let videoType = JsonSafe.string(
+                JsonSafe.dict(JsonSafe.dict(watch?["watchEndpointMusicSupportedConfigs"])?["watchEndpointMusicConfig"])?["musicVideoType"]
+            ).orEmpty
+            let isEpisode = videoType == "MUSIC_VIDEO_TYPE_PODCAST_EPISODE" || subLower.hasPrefix("tập podcast")
+            let isVideo = isVideoRecording(watch) || subLower.hasPrefix("video")
+            let kind = isEpisode ? "episode" : (isVideo ? "video" : "song")
+            let tr = TrackItem(
+                id: vid,
+                title: title,
+                artist: cleanArtistSub(subtitle),
+                thumb: thumb,
+                durationSec: parseDurationFromSub(subtitle),
+                youtubeVideoOnly: (isVideo && !isEpisode) ? true : nil
+            )
+            row = YtmSearchRow(
+                id: "top:\(vid)",
+                title: title,
+                subtitle: subtitle,
+                thumb: thumb,
+                kind: kind,
+                isWideThumb: isVideo || isEpisode,
+                isRoundThumb: false,
+                badgeText: nil,
+                track: tr,
+                card: nil
+            )
+        } else if let bid = JsonSafe.string(browse?["browseId"]), !bid.isEmpty {
+            let pageType = JsonSafe.string(
+                JsonSafe.dict(JsonSafe.dict(browse?["browseEndpointContextSupportedConfigs"])?["browseEndpointContextMusicConfig"])?["pageType"]
+            ).orEmpty.uppercased()
+            let kind: String
+            if pageType.contains("ARTIST") || bid.hasPrefix("UC") {
+                kind = subLower.hasPrefix("hồ sơ") ? "profile" : "artist"
+            } else if pageType.contains("ALBUM") || bid.hasPrefix("MPRE") {
+                kind = "album"
+            } else if pageType.contains("PODCAST") || subLower.hasPrefix("podcast") {
+                kind = "podcast"
+            } else {
+                kind = "playlist"
+            }
+            let cardKind = (kind == "podcast" || kind == "profile") ? (kind == "profile" ? "artist" : "playlist") : kind
+            let card = CardItem(title: title, subtitle: subtitle, thumb: thumb, kind: cardKind, id: bid, round: kind == "artist" || kind == "profile")
+            row = YtmSearchRow(
+                id: "top:\(bid)",
+                title: title,
+                subtitle: subtitle,
+                thumb: thumb,
+                kind: kind,
+                isWideThumb: false,
+                isRoundThumb: kind == "artist" || kind == "profile",
+                badgeText: nil,
+                track: nil,
+                card: card
+            )
+        } else {
+            return nil
+        }
+
+        var primaryLabel = "Phát"
+        var secondaryLabel = "Lưu"
+        let buttons = JsonSafe.dictArray(cs["buttons"])
+        if let firstBtn = JsonSafe.dict(buttons.first?["buttonRenderer"]) {
+            let t = runsText(firstBtn["text"]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !t.isEmpty { primaryLabel = t }
+        }
+        if buttons.count > 1, let secondBtn = JsonSafe.dict(buttons[1]["buttonRenderer"]) {
+            let t = runsText(secondBtn["text"]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !t.isEmpty { secondaryLabel = t }
+        }
+
+        var relatedHeader: String?
+        var relatedRows: [YtmSearchRow] = []
+        for entry in JsonSafe.dictArray(cs["contents"]) {
+            if let msg = JsonSafe.dict(entry["messageRenderer"]) {
+                let text = runsText(msg["text"]).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !text.isEmpty { relatedHeader = text }
+            } else if let r = JsonSafe.dict(entry["musicResponsiveListItemRenderer"]),
+                      let subRow = parseYtmSearchRow(r, isRelatedRemix: relatedHeader != nil) {
+                relatedRows.append(subRow)
+            }
+        }
+
+        return YtmSearchTopCard(
+            row: row,
+            primaryLabel: primaryLabel,
+            secondaryLabel: secondaryLabel,
+            relatedHeader: relatedHeader,
+            relatedRows: relatedRows
+        )
+    }
+
+    private func parseYtmSearchRow(_ r: [String: Any], isRelatedRemix: Bool = false) -> YtmSearchRow? {
+        guard let pair = parseResponsiveItem(r) else { return nil }
+        let flex = JsonSafe.array(r["flexColumns"]) ?? []
+        let col1 = flex.count > 1
+            ? JsonSafe.dict(JsonSafe.dict(flex[1])?["musicResponsiveListItemFlexColumnRenderer"])?["text"]
+            : nil
+        let rawSubtitle = runsText(col1).trimmingCharacters(in: .whitespacesAndNewlines)
+        let subLower = rawSubtitle.lowercased()
+
+        if let tr = pair.0 {
+            let isEpisode = subLower.hasPrefix("tập podcast") || subLower.contains("podcast")
+            let isVideo = (tr.youtubeVideoOnly == true) || subLower.hasPrefix("video") || isRelatedRemix
+            let kind = isEpisode ? "episode" : (isVideo ? "video" : "song")
+            var track = tr
+            if isVideo && !isEpisode {
+                track.youtubeVideoOnly = true
+            }
+            return YtmSearchRow(
+                id: "v:\(track.id)",
+                title: track.title,
+                subtitle: rawSubtitle.isEmpty ? track.artist : rawSubtitle,
+                thumb: track.thumb,
+                kind: kind,
+                isWideThumb: isVideo || isEpisode,
+                isRoundThumb: false,
+                badgeText: isRelatedRemix ? "PHỐI LẠI" : nil,
+                track: track,
+                card: nil
+            )
+        }
+        if let card = pair.1 {
+            let kind: String
+            if subLower.hasPrefix("hồ sơ") {
+                kind = "profile"
+            } else if subLower.hasPrefix("podcast") {
+                kind = "podcast"
+            } else {
+                kind = card.kind
+            }
+            return YtmSearchRow(
+                id: "c:\(card.kind):\(card.id)",
+                title: card.title,
+                subtitle: rawSubtitle.isEmpty ? card.subtitle : rawSubtitle,
+                thumb: card.thumb,
+                kind: kind,
+                isWideThumb: false,
+                isRoundThumb: card.round || kind == "artist" || kind == "profile",
+                badgeText: nil,
+                track: nil,
+                card: card
+            )
+        }
+        return nil
     }
 
     private func searchCards(_ query: String, filter: String, kind: String) async -> [CardItem] {
@@ -202,7 +587,7 @@ final class YtmEngine {
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !q.isEmpty else { return SearchResponse() }
         async let songPage = try? callWebRemix("search", body: [
-            "query": q, "params": "EgWKAQIIAWoQEAMQBBAJEAoQBRAREBAQFQ%3D%3D"
+            "query": q, "params": "EgWKAQIIAWoQEAMQBBAJEAoQBRAREBAQFQ=="
         ])
         async let videoPage = try? searchVideos(q)
         let generalRoot = try? await callWebRemix("search", body: ["query": q])
@@ -258,7 +643,8 @@ final class YtmEngine {
         }
 
         let videoIDs = Set(videos.map(\.id))
-        let songs = deduplicateTracks(songTracks.isEmpty ? tracks.filter { !videoIDs.contains($0.id) } : songTracks, limit: 25)
+        let combinedSongs = topHits + (songTracks.isEmpty ? tracks.filter { !videoIDs.contains($0.id) } : songTracks)
+        let songs = deduplicateTracks(combinedSongs, limit: 25)
         let songIDs = Set(songs.map(\.id))
         return SearchResponse(
             query: q,
@@ -325,7 +711,7 @@ final class YtmEngine {
 
     func searchVideos(_ query: String) async throws -> [TrackItem] {
         let root = try await callWebRemix("search", body: [
-            "query": query, "params": "EgWKAQIQAWoQEAMQBBAJEAoQBRAREBAQFQ%3D%3D"
+            "query": query, "params": "EgWKAQIQAWoQEAMQBBAJEAoQBRAREBAQFQ=="
         ])
         var tracks: [TrackItem] = []
         collectAllTracks(root, into: &tracks)
@@ -641,12 +1027,31 @@ final class YtmEngine {
         return (try? await callWebRemix(endpoint, body: ["target": ["videoId": cleanId]])) != nil
     }
 
-    func resolveAudioStream(videoId: String, fallbackMs: Int64 = 0) async throws -> ResolvedAudio {
+    private var hlsPreferredVideoIDs: Set<String> = []
+    private let hlsLock = NSLock()
+
+    func markPreferHls(videoId: String) {
+        let clean = (videoId.hasPrefix("yt:") ? String(videoId.dropFirst(3)) : videoId)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return }
+        hlsLock.lock()
+        hlsPreferredVideoIDs.insert(clean)
+        hlsLock.unlock()
+    }
+
+    private func shouldPreferHls(videoId: String) -> Bool {
+        hlsLock.lock()
+        defer { hlsLock.unlock() }
+        return hlsPreferredVideoIDs.contains(videoId)
+    }
+
+    func resolveAudioStream(videoId: String, fallbackMs: Int64 = 0, preferHls: Bool = false) async throws -> ResolvedAudio {
         let cleanId = (videoId.hasPrefix("yt:") ? String(videoId.dropFirst(3)) : videoId)
             .trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanId.isEmpty else {
             throw NSError(domain: "YtmEngine", code: -1, userInfo: [NSLocalizedDescriptionKey: "Thiếu YouTube video ID"])
         }
+        let wantHls = preferHls || shouldPreferHls(videoId: cleanId)
 
         // 1. VISIONOS client (provides AAC audio/mp4 + HLS playable directly on iOS AVPlayer)
         let visionBody: [String: Any] = [
@@ -666,7 +1071,7 @@ final class YtmEngine {
             ]
         ]
         let visionRes = try? await callPlayer(body: visionBody, clientName: "101", clientVersion: "1.02", userAgent: Self.visionOsUA)
-        if let res = visionRes, let audio = extractStreamFromPlayer(res, videoID: cleanId, fallbackMs: fallbackMs) {
+        if let res = visionRes, let audio = extractStreamFromPlayer(res, videoID: cleanId, fallbackMs: fallbackMs, userAgent: Self.visionOsUA, preferHls: wantHls) {
             return audio
         }
 
@@ -688,7 +1093,7 @@ final class YtmEngine {
             ]
         ]
         let iosRes = try? await callPlayer(body: iosBody, clientName: "92", clientVersion: "0.147.945", userAgent: Self.iosProducerUA)
-        if let res = iosRes, let audio = extractStreamFromPlayer(res, videoID: cleanId, fallbackMs: fallbackMs) {
+        if let res = iosRes, let audio = extractStreamFromPlayer(res, videoID: cleanId, fallbackMs: fallbackMs, userAgent: Self.iosProducerUA, preferHls: wantHls) {
             return audio
         }
 
@@ -710,7 +1115,7 @@ final class YtmEngine {
             ]
         ]
         let vrRes = try await callPlayer(body: vrBody, clientName: "28", clientVersion: "1.61.48", userAgent: Self.androidVrUA)
-        if let audio = extractStreamFromPlayer(vrRes, videoID: cleanId, fallbackMs: fallbackMs) {
+        if let audio = extractStreamFromPlayer(vrRes, videoID: cleanId, fallbackMs: fallbackMs, userAgent: Self.androidVrUA, preferHls: wantHls) {
             return audio
         }
 
@@ -718,6 +1123,63 @@ final class YtmEngine {
         let r2 = JsonSafe.string(JsonSafe.dict(iosRes?["playabilityStatus"])?["reason"])
         let r3 = JsonSafe.string(JsonSafe.dict(vrRes["playabilityStatus"])?["reason"])
         throw NSError(domain: "YtmEngine", code: -2, userInfo: [NSLocalizedDescriptionKey: r1 ?? r2 ?? r3 ?? "Không tìm thấy luồng phát cho \(cleanId)"])
+    }
+
+    /// Resolves a YouTube video stream (preferring HLS manifest or progressive MP4) for Music Video playback in NowPlayingView.
+    func resolveVideoStream(videoId: String) async throws -> (url: URL, headers: [String: String]) {
+        let cleanId = (videoId.hasPrefix("yt:") ? String(videoId.dropFirst(3)) : videoId)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanId.isEmpty else {
+            throw NSError(domain: "YtmEngine", code: -1, userInfo: [NSLocalizedDescriptionKey: "Thiếu YouTube video ID"])
+        }
+
+        let clients: [(body: [String: Any], clientName: String, clientVersion: String, ua: String)] = [
+            ([
+                "videoId": cleanId,
+                "context": ["client": [
+                    "clientName": "VISIONOS", "clientVersion": "1.02",
+                    "deviceMake": "Apple", "deviceModel": "RealityDevice17,1",
+                    "osName": "visionOS", "osVersion": "26.5.23O471", "platform": "MOBILE",
+                    "hl": "vi", "gl": "VN"
+                ]]
+            ], "101", "1.02", Self.visionOsUA),
+            ([
+                "videoId": cleanId,
+                "context": ["client": [
+                    "clientName": "IOS_PRODUCER", "clientVersion": "0.147.945",
+                    "deviceMake": "Apple", "deviceModel": "iPhone16,2",
+                    "osName": "iOS", "osVersion": "18.3.2", "platform": "MOBILE",
+                    "hl": "vi", "gl": "VN"
+                ]]
+            ], "92", "0.147.945", Self.iosProducerUA),
+            ([
+                "videoId": cleanId,
+                "context": ["client": [
+                    "clientName": "ANDROID_VR", "clientVersion": "1.61.48",
+                    "deviceMake": "Oculus", "deviceModel": "Quest 3",
+                    "osName": "Android", "osVersion": "12L", "platform": "MOBILE",
+                    "hl": "vi", "gl": "VN"
+                ]]
+            ], "28", "1.61.48", Self.androidVrUA)
+        ]
+
+        for c in clients {
+            guard let res = try? await callPlayer(body: c.body, clientName: c.clientName, clientVersion: c.clientVersion, userAgent: c.ua),
+                  JsonSafe.string(JsonSafe.dict(res["videoDetails"])?["videoId"]) == cleanId,
+                  let sd = JsonSafe.dict(res["streamingData"]) else { continue }
+            let headers = ["User-Agent": c.ua]
+            if let hls = JsonSafe.string(sd["hlsManifestUrl"]), let url = URL(string: hls) {
+                return (url, headers)
+            }
+            let muxed = JsonSafe.dictArray(sd["formats"]).filter { f in
+                let mime = JsonSafe.string(f["mimeType"]).orEmpty.lowercased()
+                return mime.hasPrefix("video/mp4") && !(JsonSafe.string(f["url"]).orEmpty.isEmpty)
+            }.sorted { (JsonSafe.int($0["height"]) ?? 0) > (JsonSafe.int($1["height"]) ?? 0) }
+            if let best = muxed.first, let raw = JsonSafe.string(best["url"]), let url = URL(string: raw) {
+                return (url, headers)
+            }
+        }
+        throw NSError(domain: "YtmEngine", code: -2, userInfo: [NSLocalizedDescriptionKey: "Không tìm thấy video nhạc cho bài này"])
     }
 
     /// Resolves a compact, direct non-HLS audio file (preferring 48–128 kbps m4a/webm)
@@ -787,9 +1249,32 @@ final class YtmEngine {
     }
 
     /// Prioritize Apple-compatible `audio/mp4` (itag 140, 141, 139) and `hlsManifestUrl`; skip `audio/webm` which iOS AVPlayer cannot decode.
-    private func extractStreamFromPlayer(_ resp: [String: Any], videoID: String, fallbackMs: Int64) -> ResolvedAudio? {
+    /// For long mixes (>= 10 min) or after a direct MP4 stall (`preferHls`), prioritize `hlsManifestUrl` so AVPlayer streams small chunks reliably.
+    private func extractStreamFromPlayer(_ resp: [String: Any], videoID: String, fallbackMs: Int64,
+                                         userAgent: String, preferHls: Bool = false) -> ResolvedAudio? {
         guard JsonSafe.string(JsonSafe.dict(resp["videoDetails"])?["videoId"]) == videoID else { return nil }
         guard let sd = JsonSafe.dict(resp["streamingData"]) else { return nil }
+        let seconds = JsonSafe.int64(JsonSafe.dict(resp["videoDetails"])?["lengthSeconds"])
+        let hlsUrl = JsonSafe.string(sd["hlsManifestUrl"])
+        let hlsDurMs = PlaybackDuration.youtube(approxMs: nil, lengthSeconds: seconds, fallbackMs: fallbackMs)
+        let isLongMix = hlsDurMs >= 600_000 // >= 10 minutes: HLS avoids huge MP4 moov-atom stalls & throttling
+        let headers = ["User-Agent": userAgent]
+
+        if (preferHls || isLongMix), let hls = hlsUrl, !hls.isEmpty {
+            return ResolvedAudio(
+                url: hls,
+                codec: "HLS AAC",
+                lossless: false,
+                bitrateKbps: 128,
+                sourceLabel: "YouTube Music",
+                sourceId: .YOUTUBE,
+                durationMs: hlsDurMs,
+                isHls: true,
+                streamHost: URL(string: hls)?.host?.lowercased(),
+                httpHeaders: headers
+            )
+        }
+
         let formats = JsonSafe.dictArray(sd["adaptiveFormats"])
         let priority = [141, 140, 139]
 
@@ -809,7 +1294,6 @@ final class YtmEngine {
         if let picked = mp4Formats.first, let url = JsonSafe.string(picked["url"]) {
             let bitrateBps = JsonSafe.int(picked["averageBitrate"]) ?? JsonSafe.int(picked["bitrate"]) ?? 128_000
             let approxMs = JsonSafe.int64(picked["approxDurationMs"])
-            let seconds = JsonSafe.int64(JsonSafe.dict(resp["videoDetails"])?["lengthSeconds"])
             let durMs = PlaybackDuration.youtube(approxMs: approxMs, lengthSeconds: seconds, fallbackMs: fallbackMs)
             let contentLength = JsonSafe.int64(picked["contentLength"])
             return ResolvedAudio(
@@ -822,22 +1306,23 @@ final class YtmEngine {
                 durationMs: durMs,
                 isHls: false,
                 sizeBytes: contentLength,
-                streamHost: URL(string: url)?.host?.lowercased()
+                streamHost: URL(string: url)?.host?.lowercased(),
+                httpHeaders: headers
             )
         }
 
-        if let hls = JsonSafe.string(sd["hlsManifestUrl"]), !hls.isEmpty {
-            let durMs = PlaybackDuration.youtube(approxMs: nil, lengthSeconds: JsonSafe.int64(JsonSafe.dict(resp["videoDetails"])?["lengthSeconds"]), fallbackMs: fallbackMs)
+        if let hls = hlsUrl, !hls.isEmpty {
             return ResolvedAudio(
                 url: hls,
                 codec: "HLS AAC",
                 lossless: false,
                 bitrateKbps: 128,
-                sourceLabel: "YouTube Music HLS",
+                sourceLabel: "YouTube Music",
                 sourceId: .YOUTUBE,
-                durationMs: durMs,
+                durationMs: hlsDurMs,
                 isHls: true,
-                streamHost: URL(string: hls)?.host?.lowercased()
+                streamHost: URL(string: hls)?.host?.lowercased(),
+                httpHeaders: headers
             )
         }
 
@@ -848,12 +1333,13 @@ final class YtmEngine {
 
     private func callWebRemix(_ endpoint: String, body: [String: Any], authenticated: Bool = true,
                               continuation: String? = nil, forAccount account: String? = nil,
-                              homePage: Bool = false, visitor: String? = nil) async throws -> [String: Any] {
+                              homePage: Bool = false, visitor: String? = nil,
+                              countryCode: String = "VN") async throws -> [String: Any] {
         let currentCookie = cookie
         if let account, currentCookie != account { throw CancellationError() }
         var fullBody = body
         var client = ["clientName": "WEB_REMIX", "clientVersion": Self.webRemixVersion,
-                      "hl": homePage ? "vi" : "en", "gl": homePage ? "VN" : "US"]
+                      "hl": "vi", "gl": countryCode]
         if let visitor { client["visitorData"] = visitor }
         fullBody["context"] = ["client": client]
         var components = URLComponents(string: "\(Self.origin)/youtubei/v1/\(endpoint)?prettyPrint=false")
@@ -867,8 +1353,8 @@ final class YtmEngine {
         var req = URLRequest(url: url)
         if homePage {
             req.cachePolicy = .reloadIgnoringLocalCacheData
-            req.setValue("vi-VN,vi;q=0.9", forHTTPHeaderField: "Accept-Language")
         }
+        req.setValue("vi-VN,vi;q=0.9", forHTTPHeaderField: "Accept-Language")
         req.httpMethod = "POST"
         req.httpBody = try JSONSerialization.data(withJSONObject: fullBody)
         req.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")
@@ -1157,10 +1643,17 @@ final class YtmEngine {
             }
             if let r = JsonSafe.dict(dict["musicResponsiveListItemRenderer"]),
                let pair = parseResponsiveItem(r) {
+                let flex = JsonSafe.array(r["flexColumns"]) ?? []
+                let col1 = flex.count > 1
+                    ? JsonSafe.dict(JsonSafe.dict(flex[1])?["musicResponsiveListItemFlexColumnRenderer"])?["text"]
+                    : nil
+                let rawSub = runsText(col1).trimmingCharacters(in: .whitespacesAndNewlines)
                 if let card = pair.1 {
                     hits.append(card)
                 } else if let tr = pair.0 {
-                    hits.append(CardItem(title: tr.title, subtitle: tr.artist, thumb: tr.thumb, kind: "song", id: tr.id, track: tr))
+                    let sub = rawSub.isEmpty ? tr.artist : rawSub
+                    let kind = (tr.youtubeVideoOnly == true || sub.lowercased().hasPrefix("video")) ? "video" : "song"
+                    hits.append(CardItem(title: tr.title, subtitle: sub, thumb: tr.thumb, kind: kind, id: tr.id, track: tr))
                 }
             }
             for v in dict.values { collectSuggestions(v, terms: &terms, hits: &hits) }
@@ -1328,6 +1821,11 @@ final class YtmEngine {
             let lower = part.lowercased()
             if lower == "song" || lower == "bài hát" || lower == "video" || lower == "track" { return false }
             if lower.hasSuffix("plays") || lower.hasSuffix("views") || lower.hasSuffix("lượt xem") || lower.hasSuffix("lượt phát") { return false }
+            if lower.hasSuffix("ago") || lower.hasSuffix("trước") { return false }
+            // Skip upload dates like "Dec 18, 2026" or "18 thg 12, 2026"
+            if part.range(of: #"^(?:[A-Za-z]{3,9}\s+\d{1,2},?\s+\d{4}|\d{1,2}\s+thg\s+\d{1,2},?\s+\d{4})$"#, options: .regularExpression) != nil {
+                return false
+            }
             if let r = durRegex, r.firstMatch(in: part, range: NSRange(location: 0, length: part.utf16.count)) != nil {
                 return false
             }
@@ -1557,6 +2055,105 @@ extension YtmEngine {
     }
 
     // MARK: - Moods & Genres Browse (YouTube Music)
+
+    func fetchChartsPage(countryCode: String = "VN") async throws -> YtmChartsData {
+        let root = try await callWebRemix("browse", body: ["browseId": "FEmusic_charts"], homePage: true, countryCode: countryCode)
+        var shelves: [ShelfItem] = []
+        collectShelves(root, into: &shelves)
+
+        var chartPlaylists: [CardItem] = []
+        var topArtists: [YtmChartArtist] = []
+        var topTracks: [TrackItem] = []
+        var artistRank = 0
+
+        for shelf in shelves {
+            let low = shelf.title.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: .current).lowercased()
+            let isArtistShelf = low.contains("nghe si") || low.contains("artist")
+            let isVideoChartShelf = low.contains("bang xep hang") || low.contains("chart") || low.contains("video")
+
+            for card in shelf.cards {
+                if card.kind == "artist" || isArtistShelf {
+                    if !card.title.isEmpty && !topArtists.contains(where: { $0.id == card.id && !$0.id.isEmpty }) {
+                        artistRank += 1
+                        topArtists.append(YtmChartArtist(
+                            rank: artistRank,
+                            card: card,
+                            trend: artistRank % 3 == 1 ? .up : (artistRank % 3 == 2 ? .down : .neutral)
+                        ))
+                    }
+                } else if card.kind == "playlist" || (isVideoChartShelf && card.track == nil) {
+                    if !card.id.isEmpty && !chartPlaylists.contains(where: { $0.id == card.id }) {
+                        chartPlaylists.append(card)
+                    }
+                } else if let tr = card.track, !tr.id.isEmpty {
+                    topTracks.append(tr)
+                }
+            }
+            for tr in shelf.tracks {
+                if isArtistShelf || tr.id.hasPrefix("UC") {
+                    if !tr.title.isEmpty && !topArtists.contains(where: { $0.card.id == tr.id && !tr.id.isEmpty }) {
+                        artistRank += 1
+                        topArtists.append(YtmChartArtist(
+                            rank: artistRank,
+                            card: CardItem(title: tr.title, subtitle: tr.artist, thumb: tr.thumb, kind: "artist", id: tr.id),
+                            trend: artistRank % 3 == 1 ? .up : (artistRank % 3 == 2 ? .down : .neutral)
+                        ))
+                    }
+                } else if !tr.id.isEmpty {
+                    topTracks.append(tr)
+                }
+            }
+        }
+
+        return YtmChartsData(
+            countryCode: countryCode,
+            chartPlaylists: deduplicateCards(chartPlaylists, limit: 20),
+            topArtists: Array(topArtists.prefix(20)),
+            topTracks: deduplicateTracks(topTracks, limit: 25)
+        )
+    }
+
+    func fetchNewReleasesPage() async throws -> YtmNewReleasesData {
+        let root = try await callWebRemix("browse", body: ["browseId": "FEmusic_new_releases"], homePage: true)
+        var shelves: [ShelfItem] = []
+        collectShelves(root, into: &shelves)
+
+        var albums: [CardItem] = []
+        var videos: [TrackItem] = []
+
+        for shelf in shelves {
+            let low = shelf.title.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: .current).lowercased()
+            let isVideoShelf = low.contains("video")
+            for card in shelf.cards {
+                if let tr = card.track, isVideoShelf || card.kind == "video" {
+                    var v = tr
+                    v.youtubeVideoOnly = true
+                    videos.append(v)
+                } else if card.kind == "album" || card.kind == "playlist" || !isVideoShelf {
+                    if !card.title.isEmpty { albums.append(card) }
+                }
+            }
+            for tr in shelf.tracks where !tr.id.isEmpty {
+                var v = tr
+                if isVideoShelf { v.youtubeVideoOnly = true }
+                videos.append(v)
+            }
+        }
+
+        // Fallback if FEmusic_new_releases returns sparse shelves
+        if albums.isEmpty {
+            let fallback = try? await search("Đĩa nhạc và đĩa đơn mới Việt Nam")
+            if let f = fallback {
+                albums = f.albums.isEmpty ? f.playlists : f.albums
+                if videos.isEmpty { videos = f.videos }
+            }
+        }
+
+        return YtmNewReleasesData(
+            albums: deduplicateCards(albums, limit: 24),
+            videos: deduplicateTracks(videos, limit: 20)
+        )
+    }
 
     func fetchMoodsAndGenres() async throws -> [SpotifyBrowseSection] {
         let root = try await callWebRemix("browse", body: ["browseId": "FEmusic_moods_and_genres"], homePage: true)

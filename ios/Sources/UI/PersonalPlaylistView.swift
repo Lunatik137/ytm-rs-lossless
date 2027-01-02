@@ -225,10 +225,10 @@ struct PersonalPlaylistView: View {
                     } label: {
                         Image(systemName: "play.fill")
                             .font(.system(size: 21, weight: .bold))
-                            .foregroundStyle(.black)
+                            .foregroundStyle(store.platform == .SPOTIFY ? .black : .white)
                             .offset(x: 1.5)
                             .frame(width: 52, height: 52)
-                            .background(AppColors.spotifyGreen, in: Circle())
+                            .background(AppColors.providerAccent(store.platform), in: Circle())
                     }
                     .buttonStyle(.plain)
                 }
