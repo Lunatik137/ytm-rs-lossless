@@ -12,8 +12,16 @@ struct YtmChartArtist: Identifiable, Hashable {
     var id: String { "\(rank):\(card.id):\(card.title)" }
 }
 
+struct YtmChartCountry: Identifiable, Hashable {
+    let code: String
+    let name: String
+    let isPinned: Bool
+    var id: String { code }
+}
+
 struct YtmChartsData: Hashable {
     let countryCode: String
+    let countries: [YtmChartCountry]
     let chartPlaylists: [CardItem]
     let topArtists: [YtmChartArtist]
     let topTracks: [TrackItem]
@@ -31,28 +39,22 @@ struct YtmChartsView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    private struct CountryOption: Identifiable, Hashable {
-        let code: String
-        let name: String
-        var id: String { code }
-    }
-
-    private let countries: [CountryOption] = [
-        CountryOption(code: "VN", name: "Việt Nam"),
-        CountryOption(code: "ZZ", name: "Toàn cầu"),
-        CountryOption(code: "US", name: "Hoa Kỳ"),
-        CountryOption(code: "KR", name: "Hàn Quốc"),
-        CountryOption(code: "JP", name: "Nhật Bản"),
+    @State private var countries: [YtmChartCountry] = [
+        YtmChartCountry(code: "VN", name: "Việt Nam", isPinned: true),
+        YtmChartCountry(code: "ZZ", name: "Toàn cầu", isPinned: true),
     ]
-
     @State private var selectedCountry = "VN"
+    @State private var showingCountryPicker = false
+    @State private var cache: [String: YtmChartsData] = [:]
     @State private var data: YtmChartsData?
     @State private var loading = true
+    @State private var switchingCountry = false
     @State private var errorMessage: String?
     @State private var menuArtist: YtmChartArtist?
 
     private var selectedCountryName: String {
-        countries.first(where: { $0.code == selectedCountry })?.name ?? "Việt Nam"
+        countries.first(where: { $0.code == selectedCountry })?.name
+            ?? (selectedCountry == "ZZ" ? "Toàn cầu" : "Việt Nam")
     }
 
     var body: some View {
@@ -70,7 +72,7 @@ struct YtmChartsView: View {
                 .accessibilityLabel("Quay lại")
 
                 Text("Bảng xếp hạng")
-                    .font(.system(size: 19, weight: .bold))
+                    .font(.headline.bold())
                     .foregroundColor(.white)
                     .lineLimit(1)
 
@@ -83,39 +85,37 @@ struct YtmChartsView: View {
                 VStack(alignment: .leading, spacing: 22) {
                     VStack(alignment: .leading, spacing: 14) {
                         Text("Bảng xếp hạng")
-                            .font(.system(size: 32, weight: .heavy))
+                            .font(.largeTitle.bold())
                             .foregroundColor(.white)
 
-                        Menu {
-                            ForEach(countries) { c in
-                                Button {
-                                    if selectedCountry != c.code {
-                                        selectedCountry = c.code
-                                    }
-                                } label: {
-                                    if c.code == selectedCountry {
-                                        Label(c.name, systemImage: "checkmark")
-                                    } else {
-                                        Text(c.name)
-                                    }
+                        HStack(spacing: 12) {
+                            Button {
+                                showingCountryPicker = true
+                            } label: {
+                                HStack(spacing: 10) {
+                                    Text(selectedCountryName)
+                                        .font(.system(size: 15, weight: .semibold))
+                                        .foregroundColor(.white)
+                                    Image(systemName: "chevron.down")
+                                        .font(.system(size: 12.5, weight: .bold))
+                                        .foregroundColor(.white.opacity(0.85))
                                 }
+                                .padding(.horizontal, 16)
+                                .frame(height: 38)
+                                .background(
+                                    Capsule()
+                                        .fill(Color.white.opacity(0.08))
+                                        .overlay(Capsule().stroke(Color.white.opacity(0.18), lineWidth: 1))
+                                )
                             }
-                        } label: {
-                            HStack(spacing: 10) {
-                                Text(selectedCountryName)
-                                    .font(.system(size: 15, weight: .semibold))
-                                    .foregroundColor(.white)
-                                Image(systemName: "chevron.down")
-                                    .font(.system(size: 12.5, weight: .bold))
-                                    .foregroundColor(.white.opacity(0.85))
+                            .buttonStyle(.plain)
+
+                            if switchingCountry {
+                                ProgressView()
+                                    .tint(.white)
+                                    .scaleEffect(0.82)
+                                    .transition(.opacity)
                             }
-                            .padding(.horizontal, 16)
-                            .frame(height: 38)
-                            .background(
-                                Capsule()
-                                    .fill(Color.white.opacity(0.08))
-                                    .overlay(Capsule().stroke(Color.white.opacity(0.18), lineWidth: 1))
-                            )
                         }
                     }
                     .padding(.horizontal, 16)
@@ -139,7 +139,7 @@ struct YtmChartsView: View {
                         if !charts.chartPlaylists.isEmpty {
                             VStack(alignment: .leading, spacing: 12) {
                                 Text("Bảng xếp hạng video")
-                                    .font(.system(size: 21, weight: .bold))
+                                    .font(.system(size: 18, weight: .bold))
                                     .foregroundColor(.white)
                                     .padding(.horizontal, 16)
 
@@ -154,7 +154,7 @@ struct YtmChartsView: View {
                                                     AsyncArtworkView(urlString: card.thumb, cornerRadius: 8)
                                                         .frame(width: 168, height: 168)
                                                     Text(card.title)
-                                                        .font(.system(size: 14.5, weight: .semibold))
+                                                        .font(.system(size: 14, weight: .semibold))
                                                         .foregroundColor(.white)
                                                         .lineLimit(2)
                                                         .multilineTextAlignment(.leading)
@@ -177,7 +177,7 @@ struct YtmChartsView: View {
                         if !charts.topArtists.isEmpty {
                             VStack(alignment: .leading, spacing: 12) {
                                 Text("Nghệ sĩ hàng đầu")
-                                    .font(.system(size: 21, weight: .bold))
+                                    .font(.system(size: 18, weight: .bold))
                                     .foregroundColor(.white)
                                     .padding(.horizontal, 16)
 
@@ -199,7 +199,7 @@ struct YtmChartsView: View {
                         if !charts.topTracks.isEmpty {
                             VStack(alignment: .leading, spacing: 12) {
                                 Text("Thịnh hành")
-                                    .font(.system(size: 21, weight: .bold))
+                                    .font(.system(size: 18, weight: .bold))
                                     .foregroundColor(.white)
                                     .padding(.horizontal, 16)
 
@@ -252,6 +252,9 @@ struct YtmChartsView: View {
         .preferredColorScheme(.dark)
         .task(id: selectedCountry) {
             await loadCharts()
+        }
+        .sheet(isPresented: $showingCountryPicker) {
+            countryPickerSheet
         }
         .confirmationDialog(
             menuArtist?.card.title ?? "",
@@ -331,13 +334,106 @@ struct YtmChartsView: View {
         }
     }
 
+    private var countryPickerSheet: some View {
+        let pinned = countries.filter(\.isPinned)
+        let others = countries.filter { !$0.isPinned }
+        return VStack(spacing: 0) {
+            HStack {
+                Text("Chọn quốc gia")
+                    .font(.system(size: 19, weight: .bold))
+                    .foregroundColor(.white)
+                Spacer()
+                Button { showingCountryPicker = false } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundColor(.white.opacity(0.85))
+                        .frame(width: 36, height: 36)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Đóng")
+            }
+            .padding(.horizontal, 20)
+            .padding(.vertical, 14)
+
+            Divider()
+                .background(Color.white.opacity(0.12))
+
+            ScrollView(showsIndicators: false) {
+                LazyVStack(alignment: .leading, spacing: 0) {
+                    ForEach(pinned) { c in
+                        countryPickerRow(c)
+                    }
+                    if !pinned.isEmpty && !others.isEmpty {
+                        Divider()
+                            .background(Color.white.opacity(0.12))
+                            .padding(.vertical, 6)
+                            .padding(.horizontal, 16)
+                    }
+                    ForEach(others) { c in
+                        countryPickerRow(c)
+                    }
+                }
+                .padding(.vertical, 8)
+            }
+        }
+        .background(Color(hex: 0x1A1A1D).ignoresSafeArea())
+        .preferredColorScheme(.dark)
+        .presentationDetents([.large, .fraction(0.82)])
+        .presentationDragIndicator(.hidden)
+    }
+
+    private func countryPickerRow(_ c: YtmChartCountry) -> some View {
+        let isSelected = c.code == selectedCountry
+        return Button {
+            showingCountryPicker = false
+            if selectedCountry != c.code {
+                selectedCountry = c.code
+            }
+        } label: {
+            HStack(spacing: 16) {
+                Image(systemName: "checkmark")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundColor(.white)
+                    .opacity(isSelected ? 1 : 0)
+                    .frame(width: 24)
+                Text(c.name)
+                    .font(.system(size: 16.5, weight: isSelected ? .semibold : .regular))
+                    .foregroundColor(.white)
+                Spacer()
+            }
+            .padding(.horizontal, 20)
+            .frame(height: 52)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
     private func loadCharts() async {
-        loading = true
+        let target = selectedCountry
+        if let cached = cache[target] {
+            errorMessage = nil
+            loading = false
+            switchingCountry = false
+            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.18)) {
+                data = cached
+            }
+            return
+        }
+        if data == nil {
+            loading = true
+        } else {
+            switchingCountry = true
+        }
         errorMessage = nil
         do {
-            let fetched = try await store.fetchYtmCharts(countryCode: selectedCountry)
-            guard !Task.isCancelled else { return }
-            withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) {
+            let fetched = try await store.fetchYtmCharts(countryCode: target)
+            guard !Task.isCancelled, selectedCountry == target else { return }
+            cache[target] = fetched
+            if !fetched.countries.isEmpty && countries.count <= 2 {
+                countries = fetched.countries
+            }
+            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.20)) {
                 data = fetched
             }
         } catch {
@@ -345,6 +441,7 @@ struct YtmChartsView: View {
             errorMessage = "Không tải được bảng xếp hạng. Vui lòng thử lại."
         }
         loading = false
+        switchingCountry = false
     }
 }
 
@@ -374,7 +471,7 @@ struct YtmNewReleasesView: View {
                 .accessibilityLabel("Quay lại")
 
                 Text("Bản phát hành mới")
-                    .font(.system(size: 19, weight: .bold))
+                    .font(.headline.bold())
                     .foregroundColor(.white)
                     .lineLimit(1)
 
@@ -386,7 +483,7 @@ struct YtmNewReleasesView: View {
             ScrollView(showsIndicators: false) {
                 VStack(alignment: .leading, spacing: 24) {
                     Text("Bản\nphát hành mới")
-                        .font(.system(size: 34, weight: .heavy))
+                        .font(.largeTitle.bold())
                         .foregroundColor(.white)
                         .lineSpacing(2)
                         .padding(.horizontal, 16)
@@ -411,7 +508,7 @@ struct YtmNewReleasesView: View {
                             VStack(alignment: .leading, spacing: 14) {
                                 HStack {
                                     Text("Đĩa nhạc và đĩa đơn")
-                                        .font(.system(size: 21, weight: .bold))
+                                        .font(.system(size: 18, weight: .bold))
                                         .foregroundColor(.white)
                                     Spacer()
                                     Image(systemName: "chevron.right")
@@ -434,7 +531,7 @@ struct YtmNewReleasesView: View {
                                                     AsyncArtworkView(urlString: card.thumb, cornerRadius: 8)
                                                         .frame(width: 168, height: 168)
                                                     Text(card.title)
-                                                        .font(.system(size: 14.5, weight: .bold))
+                                                        .font(.system(size: 14, weight: .semibold))
                                                         .foregroundColor(.white)
                                                         .lineLimit(1)
                                                     Text(card.subtitle.isEmpty ? "Đĩa đơn" : card.subtitle)
@@ -458,7 +555,7 @@ struct YtmNewReleasesView: View {
                             VStack(alignment: .leading, spacing: 14) {
                                 HStack {
                                     Text("Video nhạc")
-                                        .font(.system(size: 21, weight: .bold))
+                                        .font(.system(size: 18, weight: .bold))
                                         .foregroundColor(.white)
                                     Spacer()
                                     Image(systemName: "chevron.right")
@@ -486,7 +583,7 @@ struct YtmNewReleasesView: View {
                                                             .padding(10)
                                                     }
                                                     Text(video.title)
-                                                        .font(.system(size: 15, weight: .bold))
+                                                        .font(.system(size: 14, weight: .semibold))
                                                         .foregroundColor(.white)
                                                         .lineLimit(1)
                                                     Text(video.artist)

@@ -610,7 +610,7 @@ struct LibraryScreen: View {
             store.openLikedSongs()
         } label: {
             HStack(spacing: 14) {
-                LikedSongsHeartIcon(size: 56, cornerRadius: 8, heartSize: 22, filled: true)
+                LikedSongsHeartIcon(size: 56, cornerRadius: 8, heartSize: 22, filled: true, platform: store.platform)
                 VStack(alignment: .leading, spacing: 4) {
                     Text("Bài hát đã thích")
                         .font(.headline)
@@ -652,7 +652,7 @@ struct LibraryScreen: View {
                 subtitle: "Danh sách phát · \(count) bài hát",
                 pinColor: AppColors.providerAccent(store.platform)
             ) { width in
-                LikedSongsHeartIcon(size: width, cornerRadius: 10, heartSize: width * 0.38, filled: true)
+                LikedSongsHeartIcon(size: width, cornerRadius: 10, heartSize: width * 0.38, filled: true, platform: store.platform)
             }
             .contentShape(Rectangle())
         }

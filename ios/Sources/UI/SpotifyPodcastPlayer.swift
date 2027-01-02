@@ -281,12 +281,15 @@ private struct PodcastEpisodePlayback: View {
                             }
                         }
                     }
-                    .opacity(!showsVideo || controls.readyVideoMode == true ? 1 : 0)
+                    .opacity((!showsVideo && controls.activeVideo == nil) || (showsVideo && controls.readyVideoMode == true) ? 1 : 0)
                     if showsVideo, let native = controls.activeVideo {
                         PodcastVideoSurface(player: native.player, gravity: .resizeAspect,
                                             allowsPictureInPicture: !shortsVisible && store.podcastShorts == nil,
                                             pipHandle: native.pip)
                             .allowsHitTesting(false)
+                    } else if !showsVideo && controls.activeVideo != nil {
+                        AsyncArtworkView(urlString: episode.artwork ?? episode.show?.artwork, cornerRadius: 0, fallbackIcon: "mic",
+                                         fallbackURLString: episode.videoArtwork)
                     }
                 }
 
@@ -421,6 +424,7 @@ struct PodcastPlaybackLayout<Media: View, Transport: View>: View {
     @State private var swipeMode: PlayerSurfaceSwipe?
     @State private var selectedTab = PodcastPlaybackTab.player
     @State private var showCompactPlayer = false
+    @State private var scrollToTopToken = 0
     @State private var showEmbedControls = false
     @State private var videoFullscreen = false
     @State private var subtitlesEnabled = false
@@ -468,9 +472,23 @@ struct PodcastPlaybackLayout<Media: View, Transport: View>: View {
         GeometryReader { bounds in
             VStack(spacing: 0) {
                 if !videoFullscreen && !minimized {
-                    header.padding(.horizontal, 16).padding(.vertical, 6)
-                        .contentShape(Rectangle())
-                        .simultaneousGesture(headerDismissSwipe)
+                    let showingCompactBar = selectedTab == .player && showCompactPlayer
+                    ZStack {
+                        if showingCompactBar {
+                            compactPlayer {
+                                scrollToTopToken &+= 1
+                            }
+                            .transition(reduceMotion ? .identity : .opacity.combined(with: .move(edge: .top)))
+                        } else {
+                            header.padding(.horizontal, 16).padding(.vertical, 6)
+                                .transition(reduceMotion ? .identity : .opacity)
+                        }
+                    }
+                    .frame(height: 58)
+                    .clipped()
+                    .contentShape(Rectangle())
+                    .simultaneousGesture(dismissSwipe(alwaysAllow: true))
+                    .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: showingCompactBar)
                 }
                 HStack(spacing: 0) {
                     pages(fullSize: bounds.size)
@@ -735,14 +753,18 @@ struct PodcastPlaybackLayout<Media: View, Transport: View>: View {
         }
     }
 
-    // Only the fixed header owns vertical dismissal. Both directions in the page belong to its ScrollView.
-    private var headerDismissSwipe: some Gesture {
+    private func dismissSwipe(alwaysAllow: Bool) -> some Gesture {
         DragGesture(minimumDistance: 10, coordinateSpace: .global)
             .updating($dismissActive) { _, active, _ in active = true }
             .onChanged { value in
                 guard !minimized, !videoFullscreen else { return }
+                if !alwaysAllow && swipeMode == nil {
+                    guard selectedTab == .player, playerAtTop else { return }
+                    if exclusions.frames.contains(where: { $0.contains(value.startLocation) }) { return }
+                }
+                let canDismiss = alwaysAllow || (selectedTab == .player && playerAtTop)
                 let direction = PlayerSurfaceSwipe.podcastDirection(locked: swipeMode, translation: value.translation,
-                                                                    atTop: true)
+                                                                    atTop: canDismiss)
                 if direction != swipeMode { swipeMode = direction }
                 if direction == .dismiss && !reduceMotion {
                     dismissMotion.track(max(0, value.translation.height))
@@ -810,20 +832,22 @@ struct PodcastPlaybackLayout<Media: View, Transport: View>: View {
                 .background(DisableScrollBounce())
             }
             .scrollDisabled(videoFullscreen || minimized || swipeMode == .dismiss)
+            .simultaneousGesture(dismissSwipe(alwaysAllow: false))
             .coordinateSpace(name: "podcastPlayerScroll")
             .onPreferenceChange(PodcastAtTopKey.self) { playerAtTop = $0 }
             .onChange(of: minimized) { small in
                 if small && !playerAtTop { reader.scrollTo("podcastPlayerTop", anchor: .top) }
             }
-            .onPreferenceChange(PodcastCompactPlayerKey.self) { hidden in
-                withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) {
-                    showCompactPlayer = hidden
+            .onChange(of: scrollToTopToken) { _ in
+                withAnimation(reduceMotion ? nil : .easeOut(duration: 0.26)) {
+                    reader.scrollTo("podcastPlayerTop", anchor: .top)
                 }
             }
-            .overlay(alignment: .top) {
-                if !minimized && selectedTab == .player && !videoFullscreen && showCompactPlayer {
-                    compactPlayer { reader.scrollTo("podcastPlayerTop", anchor: .top) }
-                        .transition(.move(edge: .top).combined(with: .opacity))
+            .onPreferenceChange(PodcastCompactPlayerKey.self) { hidden in
+                if showCompactPlayer != hidden {
+                    withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) {
+                        showCompactPlayer = hidden
+                    }
                 }
             }
             .clipped()
@@ -1657,7 +1681,7 @@ private struct PodcastRoutePicker: UIViewRepresentable {
 }
 
 @MainActor
-private enum PodcastOrientationController {
+enum PodcastOrientationController {
     static func setLandscape(_ landscape: Bool) {
         let scenes = UIApplication.shared.connectedScenes
             .compactMap { $0 as? UIWindowScene }

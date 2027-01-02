@@ -58,19 +58,20 @@ struct RootView: View {
     var body: some View {
         GeometryReader { bounds in
             let height = max(bounds.size.height + bounds.safeAreaInsets.bottom, 1)
-            ZStack {
+            ZStack(alignment: .bottom) {
                 mainInterface(playerHeight: height)
                     .allowsHitTesting(!store.nowPlayingOpen && !podcastExpanded)
                     .accessibilityHidden(store.nowPlayingOpen || podcastExpanded || store.playlistEditorTarget != nil)
-                    .overlay(alignment: .bottom) {
-                        podcastPlayer
-                            .frame(height: store.podcastMinimized ? MiniPlayerSurface.height : nil)
-                            .clipShape(RoundedRectangle(cornerRadius: store.podcastMinimized ? 14 : 0))
-                            .padding(.horizontal, store.podcastMinimized ? 12 : 0)
-                            .padding(.bottom, store.podcastMinimized ? 64 : 0)
-                            .opacity(keyboardVisible && store.podcastMinimized ? 0 : 1)
-                            .animation(reduceMotion ? nil : PodcastDismissOffset.animation, value: store.podcastMinimized)
-                    }
+
+                if store.podcastPlaybackEpisode != nil {
+                    podcastPlayer
+                        .frame(height: store.podcastMinimized ? MiniPlayerSurface.height : nil)
+                        .frame(maxWidth: .infinity, maxHeight: store.podcastMinimized ? nil : .infinity)
+                        .padding(.horizontal, store.podcastMinimized ? 12 : 0)
+                        .padding(.bottom, store.podcastMinimized ? 64 : 0)
+                        .opacity(keyboardVisible && store.podcastMinimized ? 0 : 1)
+                        .animation(reduceMotion ? nil : PodcastDismissOffset.animation, value: store.podcastMinimized)
+                }
 
                 if playerMounted {
                     NowPlayingView(store: store, onDismissDrag: { distance in
@@ -340,13 +341,13 @@ struct RootView: View {
 
             if store.showingSpotifyHistory {
                 SpotifyRecentScreen(store: store, podcasts: store.spotifyPodcasts, library: store.spotifyPersonalLibrary)
-                    .modifier(PodcastBackSwipe { store.showingSpotifyHistory = false })
+                    .modifier(DetailBackSwipe { store.showingSpotifyHistory = false })
                     .transition(reduceMotion ? .identity : .move(edge: .trailing))
                     .zIndex(0.5)
             }
             if let show = store.podcastShow {
                 SpotifyPodcastShowScreen(store: store, show: show, podcasts: store.spotifyPodcasts)
-                    .modifier(PodcastBackSwipe(close: store.closeCollection))
+                    .modifier(DetailBackSwipe(close: store.closeCollection))
                     .id(show.id)
                     .allowsHitTesting(store.podcastEpisode == nil)
                     .accessibilityHidden(store.podcastEpisode != nil)
@@ -354,12 +355,14 @@ struct RootView: View {
                     .zIndex(1)
             } else if store.likedSongsOpen {
                 LikedSongsView(store: store)
+                    .modifier(DetailBackSwipe(close: store.closeCollection))
                     .allowsHitTesting(store.podcastEpisode == nil)
                     .accessibilityHidden(store.podcastEpisode != nil)
                     .transition(reduceMotion ? .identity : .move(edge: .trailing))
                     .zIndex(1)
             } else if let id = store.personalPlaylistID {
                 PersonalPlaylistView(store: store, library: store.personalLibrary, playlistID: id)
+                    .modifier(DetailBackSwipe(close: store.closeCollection))
                     .id(id)
                     .allowsHitTesting(store.podcastEpisode == nil)
                     .accessibilityHidden(store.podcastEpisode != nil)
@@ -367,12 +370,13 @@ struct RootView: View {
                     .zIndex(1)
             } else if let detail = store.collectionDetail {
                 CollectionDetailView(store: store, detail: detail)
+                    .modifier(DetailBackSwipe(close: store.closeCollection))
                     .transition(reduceMotion ? .identity : .move(edge: .trailing))
                     .zIndex(1)
             }
             if let episode = store.podcastEpisode {
                 SpotifyPodcastEpisodeScreen(store: store, podcasts: store.spotifyPodcasts, episode: episode)
-                    .modifier(PodcastBackSwipe(close: store.closePodcastEpisode))
+                    .modifier(DetailBackSwipe(close: store.closePodcastEpisode))
                     .id(episode.id)
                     .transition(reduceMotion ? .identity : .move(edge: .trailing))
                     .zIndex(2)
@@ -592,26 +596,72 @@ private struct FrozenTabContainer<Content: View>: View, Equatable {
     }
 }
 
-private struct PodcastBackSwipe: ViewModifier {
+private struct DetailBackSwipe: ViewModifier {
     let close: () -> Void
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @GestureState(resetTransaction: Transaction(animation: .spring(response: 0.28, dampingFraction: 0.94)))
-    private var drag = PodcastBackGesture()
+    @State private var gesture = PodcastBackGesture()
+    @State private var dragOffset: CGFloat = 0
+    @State private var dismissing = false
+    @GestureState private var active = false
 
     func body(content: Content) -> some View {
         content
             .contentShape(Rectangle())
-            .offset(x: reduceMotion ? 0 : drag.offset)
+            .shadow(color: dragOffset > 1 ? .black.opacity(0.32) : .clear, radius: 14, x: -6, y: 0)
+            .offset(x: reduceMotion ? 0 : dragOffset)
             .simultaneousGesture(
                 DragGesture(minimumDistance: 14, coordinateSpace: .global)
-                    .updating($drag) { swipe, state, _ in
-                        state.update(swipe.translation)
+                    .updating($active) { _, isActive, _ in isActive = true }
+                    .onChanged { swipe in
+                        guard !dismissing else { return }
+                        gesture.update(swipe.translation)
+                        dragOffset = gesture.offset
                     }
                     .onEnded { swipe in
-                        guard drag.shouldClose(swipe.translation, projected: swipe.predictedEndTranslation.width) else { return }
-                        close()
+                        guard !dismissing else { return }
+                        let shouldClose = gesture.shouldClose(
+                            swipe.translation,
+                            projected: swipe.predictedEndTranslation.width
+                        )
+                        gesture = PodcastBackGesture()
+                        if shouldClose {
+                            if reduceMotion {
+                                close()
+                                return
+                            }
+                            dismissing = true
+                            let screenWidth = max(UIScreen.main.bounds.width, 320)
+                            let targetOffset = screenWidth + 24
+                            let progress = min(max(dragOffset / screenWidth, 0), 1)
+                            let remaining = max(0.13, Double(1 - progress) * 0.24)
+                            // Glide smoothly off-screen using local @State only (zero snap-back, zero store re-render mid-flight),
+                            // then remove the view without a duplicate transition once off-screen.
+                            withAnimation(.easeOut(duration: remaining)) {
+                                dragOffset = targetOffset
+                            }
+                            Task { @MainActor in
+                                try? await Task.sleep(nanoseconds: UInt64((remaining + 0.015) * 1_000_000_000))
+                                var tx = Transaction(animation: nil)
+                                tx.disablesAnimations = true
+                                withTransaction(tx) {
+                                    close()
+                                }
+                            }
+                        } else {
+                            withAnimation(.spring(response: 0.26, dampingFraction: 0.92)) {
+                                dragOffset = 0
+                            }
+                        }
                     }
             )
+            .onChange(of: active) { isActive in
+                if !isActive && !dismissing && dragOffset > 0 {
+                    gesture = PodcastBackGesture()
+                    withAnimation(.spring(response: 0.26, dampingFraction: 0.92)) {
+                        dragOffset = 0
+                    }
+                }
+            }
             .accessibilityAction(.escape) { close() }
     }
 }

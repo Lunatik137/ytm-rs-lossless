@@ -98,19 +98,92 @@ struct TopPlatformHeader: View {
 struct HomeScreen: View {
     @ObservedObject var store: PlayerStore
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Namespace private var ytmMoodNamespace
     @State private var podcastScrollTrigger = 0
+    @State private var moodSlideDirection: CGFloat = 1
+
+    private static let ytmMoods = [
+        "Tất cả", "Nạp năng lượng", "Thư giãn", "Tập thể dục",
+        "Trên đường đi làm", "Tiệc tùng", "Vui tươi",
+        "Lãng mạn", "Buồn", "Dễ ngủ", "Tập trung"
+    ]
 
     var body: some View {
         VStack(spacing: 5) {
-            if store.platform == .SPOTIFY { spotifyFilters }
-            switch store.platform == .SPOTIFY ? store.selectedSpotifyFilter : "" {
-            case "Podcast", "Đang theo dõi":
-                SpotifyPodcastScreen(store: store, podcasts: store.spotifyPodcasts)
-            case "Tất cả":
-                SpotifyAllHome(store: store, podcasts: store.spotifyPodcasts)
-            default:
-                GeometryReader { bounds in
-                    homeContent(width: bounds.size.width)
+            if store.platform == .SPOTIFY {
+                spotifyFilters
+            } else {
+                ytmMoodBar
+            }
+            ZStack {
+                switch store.platform == .SPOTIFY ? store.selectedSpotifyFilter : "" {
+                case "Podcast", "Đang theo dõi":
+                    SpotifyPodcastScreen(store: store, podcasts: store.spotifyPodcasts)
+                        .transition(reduceMotion ? .identity : .opacity)
+                case "Tất cả":
+                    SpotifyAllHome(store: store, podcasts: store.spotifyPodcasts)
+                        .transition(reduceMotion ? .identity : .opacity)
+                default:
+                    GeometryReader { bounds in
+                        homeContent(width: bounds.size.width)
+                    }
+                    .transition(reduceMotion ? .identity : .opacity)
+                }
+            }
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.22), value: store.selectedSpotifyFilter)
+        }
+    }
+
+    private var ytmMoodBar: some View {
+        let accent = store.accentColor
+        let current = store.selectedYtmMood
+        return ScrollViewReader { proxy in
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(Self.ytmMoods, id: \.self) { mood in
+                        let sel = current == mood
+                        Button {
+                            guard current != mood else { return }
+                            let oldIdx = Self.ytmMoods.firstIndex(of: current) ?? 0
+                            let newIdx = Self.ytmMoods.firstIndex(of: mood) ?? 0
+                            moodSlideDirection = newIdx >= oldIdx ? 1 : -1
+                            withAnimation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.86)) {
+                                store.selectYtmMood(mood)
+                            }
+                        } label: {
+                            Text(mood)
+                                .font(.system(size: 13, weight: sel ? .bold : .medium))
+                                .foregroundColor(sel ? .white : AppColors.textSecondary)
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 7)
+                                .background {
+                                    if sel {
+                                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                            .fill(accent.opacity(0.35))
+                                            .overlay(
+                                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                                    .stroke(accent.opacity(0.55), lineWidth: 0.8)
+                                            )
+                                            .matchedGeometryEffect(id: "ytmMoodSelection", in: ytmMoodNamespace)
+                                            .allowsHitTesting(false)
+                                    } else {
+                                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                            .fill(Color.white.opacity(0.09))
+                                    }
+                                }
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .id(mood)
+                        .accessibilityAddTraits(sel ? .isSelected : [])
+                    }
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 4)
+            }
+            .onChange(of: current) { target in
+                withAnimation(reduceMotion ? nil : .easeOut(duration: 0.24)) {
+                    proxy.scrollTo(target, anchor: .center)
                 }
             }
         }
@@ -187,88 +260,97 @@ struct HomeScreen: View {
 
     private func homeContent(width: CGFloat) -> some View {
         let accent = store.accentColor
-        return ScrollView(showsIndicators: false) {
-            LazyVStack(alignment: .leading, spacing: 14) {
-                if let err = store.error, store.platform != .SPOTIFY || (store.spotifyHome.shelves.isEmpty && store.spotifyHome.recommendedTracks.isEmpty) {
-                    ErrorBannerView(message: err) { store.refreshAll() }
-                        .padding(.horizontal, 16)
-                }
+        let ytmMoodTransition: AnyTransition = reduceMotion
+            ? .identity
+            : .asymmetric(
+                insertion: .opacity.combined(with: .offset(x: moodSlideDirection * 22)),
+                removal: .opacity.combined(with: .offset(x: -moodSlideDirection * 14))
+            )
 
-                if store.platform == .YOUTUBE {
-                    let moods = [
-                        "Tất cả", "Nạp năng lượng", "Thư giãn", "Tập thể dục",
-                        "Trên đường đi làm", "Tiệc tùng", "Vui tươi",
-                        "Lãng mạn", "Buồn", "Dễ ngủ", "Tập trung"
-                    ]
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 8) {
-                            ForEach(moods, id: \.self) { mood in
-                                let sel = store.selectedYtmMood == mood
-                                Button { store.selectYtmMood(mood) } label: {
-                                    Text(mood)
-                                        .font(.system(size: 13, weight: sel ? .bold : .medium))
-                                        .foregroundColor(sel ? .white : AppColors.textSecondary)
-                                        .padding(.horizontal, 14)
-                                        .padding(.vertical, 7)
-                                        .background(sel ? accent.opacity(0.35) : Color.white.opacity(0.10), in: RoundedRectangle(cornerRadius: 10))
+        return Group {
+            if store.platform == .YOUTUBE {
+                ZStack {
+                    ScrollView(showsIndicators: false) {
+                        LazyVStack(alignment: .leading, spacing: 14) {
+                            if let err = store.error {
+                                ErrorBannerView(message: err) { store.refreshAll() }
+                                    .padding(.horizontal, 16)
+                            }
+
+                            if store.loadingHome && store.ytmHome.shelves.isEmpty && store.ytmHome.quickPicks.isEmpty {
+                                loadingSpinner(accent: accent)
+                                    .transition(.opacity)
+                            }
+
+                            if !store.ytmHome.quickPicks.isEmpty {
+                                quickTracks("Phát nhanh", tracks: store.ytmHome.quickPicks, columns: 3)
+                            }
+                            ForEach(store.ytmHome.shelves, id: \.title) { shelf in
+                                let showTracks = !shelf.tracks.isEmpty && shelf.title != "Phát nhanh"
+                                if showTracks {
+                                    trackShelf(shelf.title, tracks: shelf.tracks, width: width, accent: accent)
+                                }
+                                if !shelf.cards.isEmpty {
+                                    if !showTracks { SectionHeaderView(title: shelf.title) }
+                                    CardShelfRow(cards: shelf.cards, artworkSize: min(190, max(124, width * 0.43))) { store.openCard($0) }
                                 }
                             }
                         }
-                        .padding(.horizontal, 16)
+                        .padding(.top, 4)
+                        .padding(.bottom, 12)
+                        .animation(reduceMotion ? nil : .easeOut(duration: 0.20), value: store.ytmHome.shelves.isEmpty)
                     }
-
-                    if store.loadingHome && store.ytmHome.shelves.isEmpty && store.ytmHome.quickPicks.isEmpty {
-                        loadingSpinner(accent: accent)
-                    }
-
-                    if !store.ytmHome.quickPicks.isEmpty {
-                        quickTracks("Phát nhanh", tracks: store.ytmHome.quickPicks, columns: 3)
-                    }
-                    ForEach(store.ytmHome.shelves, id: \.title) { shelf in
-                        let showTracks = !shelf.tracks.isEmpty && shelf.title != "Phát nhanh"
-                        if showTracks {
-                            trackShelf(shelf.title, tracks: shelf.tracks, width: width, accent: accent)
-                        }
-                        if !shelf.cards.isEmpty {
-                            if !showTracks { SectionHeaderView(title: shelf.title) }
-                            CardShelfRow(cards: shelf.cards, artworkSize: min(190, max(124, width * 0.43))) { store.openCard($0) }
-                        }
-                    }
-                } else {
-                    let spHome = store.spotifyHome
-                    if store.loadingHome && spHome.shelves.isEmpty && spHome.recommendedTracks.isEmpty {
-                        loadingSpinner(accent: AppColors.spotifyGreen)
-                    }
-
-                    if !spHome.recommendedTracks.isEmpty {
-                        switch store.selectedSpotifyFilter {
-                        case "Nhạc":
-                            let tracks = Array(spHome.recommendedTracks.prefix(10))
-                            SectionHeaderView(title: "Gợi ý hôm nay")
-                            ForEach(Array(tracks.enumerated()), id: \.element.id) { index, track in
-                                trackRow(track, queue: tracks, idx: index, accent: AppColors.spotifyGreen)
-                            }
-                        default:
-                            EmptyView()
-                        }
-                    }
-
-                    ForEach(spHome.shelves) { shelf in
-                        let cards = store.selectedSpotifyFilter == "Playlist"
-                            ? shelf.cards.filter { $0.kind == "playlist" }
-                            : shelf.cards
-                        if !cards.isEmpty {
-                            SectionHeaderView(title: shelf.title)
-                            CardShelfRow(cards: cards, artworkSize: min(166, max(116, width * 0.37))) { store.openCard($0) }
-                        }
+                    .id(store.selectedYtmMood)
+                    .transition(ytmMoodTransition)
+                    .refreshable {
+                        await store.refreshHomePage()
                     }
                 }
+                .clipped()
+                .animation(reduceMotion ? nil : .easeOut(duration: 0.24), value: store.selectedYtmMood)
+            } else {
+                ScrollView(showsIndicators: false) {
+                    LazyVStack(alignment: .leading, spacing: 14) {
+                        if let err = store.error, store.spotifyHome.shelves.isEmpty && store.spotifyHome.recommendedTracks.isEmpty {
+                            ErrorBannerView(message: err) { store.refreshAll() }
+                                .padding(.horizontal, 16)
+                        }
+
+                        let spHome = store.spotifyHome
+                        if store.loadingHome && spHome.shelves.isEmpty && spHome.recommendedTracks.isEmpty {
+                            loadingSpinner(accent: AppColors.spotifyGreen)
+                        }
+
+                        if !spHome.recommendedTracks.isEmpty {
+                            switch store.selectedSpotifyFilter {
+                            case "Nhạc":
+                                let tracks = Array(spHome.recommendedTracks.prefix(10))
+                                SectionHeaderView(title: "Gợi ý hôm nay")
+                                ForEach(Array(tracks.enumerated()), id: \.element.id) { index, track in
+                                    trackRow(track, queue: tracks, idx: index, accent: AppColors.spotifyGreen)
+                                }
+                            default:
+                                EmptyView()
+                            }
+                        }
+
+                        ForEach(spHome.shelves) { shelf in
+                            let cards = store.selectedSpotifyFilter == "Playlist"
+                                ? shelf.cards.filter { $0.kind == "playlist" }
+                                : shelf.cards
+                            if !cards.isEmpty {
+                                SectionHeaderView(title: shelf.title)
+                                CardShelfRow(cards: cards, artworkSize: min(166, max(116, width * 0.37))) { store.openCard($0) }
+                            }
+                        }
+                    }
+                    .padding(.top, 4)
+                    .padding(.bottom, 12)
+                }
+                .refreshable {
+                    await store.refreshHomePage()
+                }
             }
-            .padding(.top, 4)
-            .padding(.bottom, 12)
-        }
-        .refreshable {
-            await store.refreshHomePage()
         }
     }
 

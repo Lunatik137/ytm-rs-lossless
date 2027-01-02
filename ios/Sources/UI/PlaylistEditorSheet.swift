@@ -114,7 +114,7 @@ struct PlaylistEditorSheet: View {
                         badge: "Mặc định",
                         checked: liked
                     ) {
-                        LikedSongsHeartIcon(size: 48, cornerRadius: 6, heartSize: 20, filled: true)
+                        LikedSongsHeartIcon(size: 48, cornerRadius: 6, heartSize: 20, filled: true, platform: store.platform)
                     } action: {
                         liked.toggle()
                     }

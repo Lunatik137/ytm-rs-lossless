@@ -14,7 +14,7 @@ final class YtmHomeFeedTests: XCTestCase {
         XCTAssertEqual(rows.first?.tracks, [song])
         XCTAssertEqual(rows.last?.cards.map(\.title), ["Today's Hits"])
         XCTAssertEqual(rows.last?.cards.first?.subtitle, "Huy Vo • 8.3M lượt xem")
-        XCTAssertEqual(YtmHomeFeed.label("Trên đường đi làm"), "Đi làm")
+        XCTAssertEqual(YtmHomeFeed.label("Trên đường đi làm"), "Trên đường đi làm")
     }
 
     func testRefreshReplacesContentsWithoutReorderingReturningSections() {

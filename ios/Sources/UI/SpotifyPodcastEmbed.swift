@@ -202,16 +202,30 @@ struct SpotifyPodcastEmbed: UIViewRepresentable {
         guard SpotifyPodcastPayload.id(episode.id, type: "episode") == episode.id else { return }
         let uri = "spotify:episode:" + episode.id
         let retryCount = controls?.retryCount ?? 0
-        if coordinator.uri != uri || coordinator.preferVideo != preferVideo || coordinator.retryCount != retryCount {
-            let height = controls?.videoOptions.height ?? 0
+        let height = controls?.videoOptions.height ?? 0
+        let sameEpisode = coordinator.uri == uri && coordinator.retryCount == retryCount
+        if sameEpisode && coordinator.preferVideo != preferVideo && coordinator.height == height,
+           let activeNative = coordinator.native, activeNative.active {
+            // Fast path: native AVPlayer is already playing this episode.
+            // Flip mode without tearing down AVPlayer or reloading WKWebView (0ms gap, zero pause).
+            coordinator.preferVideo = preferVideo
+            if let controls, controls.readyVideoMode != preferVideo {
+                Task { @MainActor in
+                    controls.readyVideoMode = preferVideo
+                    controls.videoFailed = false
+                }
+            }
+        } else if coordinator.uri != uri || coordinator.preferVideo != preferVideo || coordinator.retryCount != retryCount {
             let changingMode = coordinator.uri == uri && (coordinator.preferVideo != preferVideo || coordinator.height != height)
+            let wasPlayingBeforeSwitch = changingMode && !coordinator.paused
             coordinator.height = height
             coordinator.captionTask?.cancel()
             coordinator.captionURL = nil
             coordinator.releaseNative()
             coordinator.retryCount = retryCount
             let position = changingMode ? coordinator.positionMs : max(startPositionMs, 0)
-            let autoplay = changingMode ? !coordinator.paused : autoplayOnLoad
+            let autoplay = changingMode ? wasPlayingBeforeSwitch : autoplayOnLoad
+            coordinator.autoResumeOnSwitch = wasPlayingBeforeSwitch
             coordinator.uri = uri
             coordinator.preferVideo = preferVideo
             coordinator.playingAllowed = playingAllowed
@@ -660,8 +674,10 @@ struct SpotifyPodcastEmbed: UIViewRepresentable {
             controls.native = session
             session.onReady = { [weak self, weak session, weak webView] in
                 guard let self, let session, self.native === session, let webView,
-                      let controls = self.controls, self.playingAllowed, !self.paused,
+                      let controls = self.controls, self.playingAllowed, (!self.paused || self.autoResumeOnSwitch),
                       !controls.intermission, UIApplication.shared.applicationState == .active else { return }
+                self.autoResumeOnSwitch = false
+                self.paused = false
                 controls.objectWillChange.send()
                 session.start(muted: true)
                 webView.evaluateJavaScript("window.setPlaybackAllowed?.(false);")
@@ -669,7 +685,7 @@ struct SpotifyPodcastEmbed: UIViewRepresentable {
                     guard let self, let session, self.native === session, session.active else { return }
                     session.player.isMuted = self.muted
                 }
-                controls.readyVideoMode = true
+                controls.readyVideoMode = self.preferVideo
                 controls.videoFailed = false
             }
             session.onProgress = { [weak self, weak session] update in
@@ -688,13 +704,14 @@ struct SpotifyPodcastEmbed: UIViewRepresentable {
                     webView?.evaluateJavaScript("window.setPlaybackAllowed?.(\(self.playingAllowed)); window.podcast?.seek(\(self.positionMs / 1000)); \(play)")
                 }
             }
-            session.follow(position: positionMs, playing: playingAllowed && !paused)
+            session.follow(position: positionMs, playing: playingAllowed && (!paused || autoResumeOnSwitch))
         }
 
         var uri: String?
         var retryCount = 0
         var height = 0
         var preferVideo = false
+        var autoResumeOnSwitch = false
         var playingAllowed = true
         var muted = false
         var positionMs = 0
@@ -767,6 +784,9 @@ struct SpotifyPodcastEmbed: UIViewRepresentable {
             if body["ready"] as? Bool == true {
                 controls?.videoFailed = false
                 message.webView?.evaluateJavaScript("window.setPodcastOptions?.(\(muted));")
+                if autoResumeOnSwitch && playingAllowed {
+                    message.webView?.evaluateJavaScript("window.podcast?.resume();")
+                }
                 controls?.readyVideoMode = preferVideo
                 return
             }

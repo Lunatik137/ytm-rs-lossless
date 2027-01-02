@@ -838,12 +838,17 @@ struct PodcastShortVideo: View {
         embedProgress = nil
         do {
             let item: AVPlayerItem
-            if loadAttempt == 0, let preloaded = preloader?.takePreloadedItem(for: episode.id) {
-                item = preloaded
+            if loadAttempt == 0, let preloaded = preloader?.takePreloadedPlayer(for: episode.id) {
+                player.pause()
+                player.replaceCurrentItem(with: nil)
+                player = preloaded.player
+                item = preloaded.item
             } else {
                 let url = try await podcasts.shortVideoURL(for: episode, refresh: loadAttempt > 0)
                 try Task.checkCancellation()
                 item = PodcastShortPreloader.makeItem(url: url, bufferDuration: 2.0)
+                player.automaticallyWaitsToMinimizeStalling = false
+                player.replaceCurrentItem(with: item)
             }
             if showsCaptions {
                 let captionText = $caption
@@ -857,9 +862,7 @@ struct PodcastShortVideo: View {
                 captionReceiver = nil
             }
             self.item = item
-            player.automaticallyWaitsToMinimizeStalling = false
             player.isMuted = muted
-            player.replaceCurrentItem(with: item)
             activePlayer = player
             updatePlayback()
         } catch {
@@ -898,15 +901,12 @@ struct PodcastShortVideo: View {
     }
 }
 
-/// Pre-buffers at most ONE upcoming Short video item (`index + 1`) so swiping to the next Short starts near-instantly (~0.1-0.3s) while keeping RAM tiny (~2-4 MB).
+/// Pre-buffers at most ONE upcoming Short video (`index + 1`) on its own dedicated `AVPlayer`
+/// and hands off the ENTIRE `(AVPlayer, AVPlayerItem)` pair — never re-attaching an `AVPlayerItem`
+/// to a second `AVPlayer` (which throws `NSInvalidArgumentException` in AVFoundation).
 @MainActor
 final class PodcastShortPreloader: ObservableObject {
-    private let warmupPlayer: AVPlayer = {
-        let p = AVPlayer()
-        p.isMuted = true
-        p.automaticallyWaitsToMinimizeStalling = false
-        return p
-    }()
+    private var warmupPlayer: AVPlayer?
     private var preloadedEpisodeID: String?
     private var preloadedItem: AVPlayerItem?
 
@@ -925,26 +925,31 @@ final class PodcastShortPreloader: ObservableObject {
         guard preloadedEpisodeID != episode.id else { return }
         guard let url = try? await podcasts.shortVideoURL(for: episode, refresh: false),
               !Task.isCancelled else { return }
-        // Only hold one preloaded item at a time
-        warmupPlayer.replaceCurrentItem(with: nil)
+        // Release any previous unused preloaded player before creating a fresh one
+        clear()
         let item = Self.makeItem(url: url, bufferDuration: 3.0)
+        let p = AVPlayer(playerItem: item)
+        p.isMuted = true
+        p.automaticallyWaitsToMinimizeStalling = false
+        p.pause()
         preloadedEpisodeID = episode.id
         preloadedItem = item
-        warmupPlayer.replaceCurrentItem(with: item)
-        warmupPlayer.pause()
+        warmupPlayer = p
     }
 
-    func takePreloadedItem(for episodeID: String) -> AVPlayerItem? {
-        guard preloadedEpisodeID == episodeID, let item = preloadedItem else { return nil }
+    func takePreloadedPlayer(for episodeID: String) -> (player: AVPlayer, item: AVPlayerItem)? {
+        guard preloadedEpisodeID == episodeID, let p = warmupPlayer, let item = preloadedItem else { return nil }
         preloadedEpisodeID = nil
         preloadedItem = nil
-        warmupPlayer.replaceCurrentItem(with: nil)
-        return item
+        warmupPlayer = nil
+        return (p, item)
     }
 
     func clear() {
+        warmupPlayer?.pause()
+        warmupPlayer?.replaceCurrentItem(with: nil)
+        warmupPlayer = nil
         preloadedEpisodeID = nil
         preloadedItem = nil
-        warmupPlayer.replaceCurrentItem(with: nil)
     }
 }

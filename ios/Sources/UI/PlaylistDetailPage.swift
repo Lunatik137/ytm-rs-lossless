@@ -27,23 +27,36 @@ extension PersonalPlaylist {
 
 let playlistDetailSurface = Color(hex: 0x121212)
 
-/// Iconic purple-to-lavender gradient square with a centered white heart (Liked Songs).
+/// Iconic Liked Songs square: purple-to-pink gradient with thumbs-up on YouTube Music,
+/// purple-to-lavender gradient with heart on Spotify.
 struct LikedSongsHeartIcon: View {
     var size: CGFloat = 56
     var cornerRadius: CGFloat = 8
     var heartSize: CGFloat = 22
     var filled: Bool = true
+    var platform: PlatformMode = .SPOTIFY
 
     var body: some View {
         ZStack {
-            LinearGradient(
-                colors: [Color(hex: 0x450AF5), Color(hex: 0x8E8EE5), Color(hex: 0xC4EFD9)],
-                startPoint: .topLeading,
-                endPoint: .bottomTrailing
-            )
-            Image(systemName: filled ? "heart.fill" : "heart")
-                .font(.system(size: heartSize, weight: .bold))
-                .foregroundStyle(.white)
+            if platform == .YOUTUBE {
+                LinearGradient(
+                    colors: [Color(hex: 0x8B7EFF), Color(hex: 0xBD6CE8), Color(hex: 0xF362AF)],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+                Image(systemName: filled ? "hand.thumbsup.fill" : "hand.thumbsup")
+                    .font(.system(size: heartSize, weight: .bold))
+                    .foregroundStyle(.white)
+            } else {
+                LinearGradient(
+                    colors: [Color(hex: 0x450AF5), Color(hex: 0x8E8EE5), Color(hex: 0xC4EFD9)],
+                    startPoint: .topLeading,
+                    endPoint: .bottomTrailing
+                )
+                Image(systemName: filled ? "heart.fill" : "heart")
+                    .font(.system(size: heartSize, weight: .bold))
+                    .foregroundStyle(.white)
+            }
         }
         .frame(width: size, height: size)
         .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))

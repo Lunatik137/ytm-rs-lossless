@@ -10,6 +10,8 @@ struct NowPlayingView: View {
     @Namespace private var navigationSelection
     @State private var innerTab: NowPlayingInnerTab = .PLAYER
     @State private var showSleepSheet: Bool = false
+    @State private var ytmVideoFullscreen: Bool = false
+    @State private var ytmSubtitlesEnabled: Bool = false
     @State private var playerScrollAtTop = true
     @GestureState private var surfaceSwipeActive = false
     @State private var surfaceSwipeMode: PlayerSurfaceSwipe?
@@ -32,29 +34,57 @@ struct NowPlayingView: View {
         let accent = activePalette.accent
 
         ZStack {
-            if s.themePreset == .AMOLED && !s.kawarpMesh {
+            if ytmVideoFullscreen && store.youtubeVideoMode && store.canToggleYouTubeVideo {
                 Color.black.ignoresSafeArea()
+                YouTubeMusicVideoSurface(
+                    store: store,
+                    track: track,
+                    isFullscreen: $ytmVideoFullscreen,
+                    subtitlesEnabled: $ytmSubtitlesEnabled
+                )
+                .id("ytm-video-\(track?.id ?? "")")
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .ignoresSafeArea()
+                .transition(.opacity)
             } else {
-                KawarpMeshBackground(palette: activePalette, animate: s.kawarpMesh && !reduceMotion, isVisible: store.nowPlayingOpen)
-            }
+                if s.themePreset == .AMOLED && !s.kawarpMesh {
+                    Color.black.ignoresSafeArea()
+                } else {
+                    KawarpMeshBackground(palette: activePalette, animate: s.kawarpMesh && !reduceMotion, isVisible: store.nowPlayingOpen)
+                }
 
-            GeometryReader { bounds in
-                withPageSwipe(width: bounds.size.width) {
-                    VStack(spacing: 0) {
-                        headerBar
-                            .contentShape(Rectangle())
-                            .simultaneousGesture(surfaceSwipe(alwaysAllowDismiss: true))
+                GeometryReader { bounds in
+                    withPageSwipe(width: bounds.size.width) {
+                        VStack(spacing: 0) {
+                            headerBar
+                                .contentShape(Rectangle())
+                                .simultaneousGesture(surfaceSwipe(alwaysAllowDismiss: true))
 
-                        if let error = store.playbackError {
-                            ErrorBannerView(message: error, onRetry: store.togglePlayPause)
-                                .padding(.horizontal, 16)
+                            if let error = store.playbackError {
+                                ErrorBannerView(message: error, onRetry: store.togglePlayPause)
+                                    .padding(.horizontal, 16)
+                            }
+                            playerPages(track: track, palette: activePalette)
                         }
-                        playerPages(track: track, palette: activePalette)
+                    }
+                    .safeAreaInset(edge: .bottom, spacing: 0) {
+                        bottomTabs(palette: activePalette)
                     }
                 }
-                .safeAreaInset(edge: .bottom, spacing: 0) {
-                    bottomTabs(palette: activePalette)
-                }
+            }
+        }
+        .statusBarHidden(ytmVideoFullscreen)
+        .onChange(of: ytmVideoFullscreen) { full in
+            PodcastOrientationController.setLandscape(full)
+        }
+        .onChange(of: store.youtubeVideoMode) { isVideo in
+            if !isVideo && ytmVideoFullscreen {
+                ytmVideoFullscreen = false
+            }
+        }
+        .onChange(of: store.nowPlayingOpen) { open in
+            if !open && ytmVideoFullscreen {
+                ytmVideoFullscreen = false
             }
         }
         .preferredColorScheme(.dark)
@@ -73,6 +103,10 @@ struct NowPlayingView: View {
         }
         .onDisappear {
             UIApplication.shared.isIdleTimerDisabled = false
+            if ytmVideoFullscreen {
+                ytmVideoFullscreen = false
+                PodcastOrientationController.setLandscape(false)
+            }
         }
         .sheet(isPresented: $store.sourceSheetOpen) {
             SourceSwitcherSheet(store: store)
@@ -288,13 +322,17 @@ struct NowPlayingView: View {
         ScrollView(showsIndicators: false) {
             VStack(spacing: 18) {
                 if store.youtubeVideoMode && store.canToggleYouTubeVideo {
-                    YouTubeMusicVideoSurface(store: store, track: track)
+                    YouTubeMusicVideoSurface(
+                        store: store,
+                        track: track,
+                        isFullscreen: $ytmVideoFullscreen,
+                        subtitlesEnabled: $ytmSubtitlesEnabled
+                    )
+                        .id("ytm-video-\(track?.id ?? "")")
                         .aspectRatio(16.0 / 9.0, contentMode: .fit)
                         .frame(maxWidth: .infinity)
-                        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-                        .shadow(color: .black.opacity(0.55), radius: 20, y: 10)
-                        .padding(.top, 14)
-                        .padding(.horizontal, 16)
+                        .padding(.top, 4)
+                        .transition(.opacity)
                         .background {
                             GeometryReader { geometry in
                                 Color.clear.preference(key: PlayerScrollTopKey.self,
@@ -304,6 +342,7 @@ struct NowPlayingView: View {
                 } else {
                     ZStack {
                         AsyncArtworkView(urlString: track?.artworkURL, cornerRadius: 20, fallbackURLString: track?.youtubeThumbnailURL)
+                            .id("ytm-art-\(track?.id ?? "")")
                         if let p = mixP, let prevThumb = store.previousTrackThumb, !prevThumb.isEmpty {
                             let fadeOut = Double(max(min(cos(p * Float.pi / 2.0), 1.0), 0.0))
                             if fadeOut > 0.01 {
@@ -317,6 +356,7 @@ struct NowPlayingView: View {
                     .shadow(color: .black.opacity(0.55), radius: 24, y: 12)
                     .padding(.top, 14)
                     .padding(.horizontal, 28)
+                    .transition(.opacity)
                     .background {
                         GeometryReader { geometry in
                             Color.clear.preference(key: PlayerScrollTopKey.self,
@@ -1211,7 +1251,7 @@ struct TrackActionsSheet: View {
                 let liked = store.isLiked(track)
                 let likeAccent = AppColors.providerAccent(track.libraryPlatform)
                 HStack(spacing: 14) {
-                    LikedSongsHeartIcon(size: 26, cornerRadius: 5, heartSize: 12, filled: true)
+                    LikedSongsHeartIcon(size: 26, cornerRadius: 5, heartSize: 12, filled: true, platform: store.platform)
                         .frame(width: 28, height: 28)
                     Text(liked ? "Đã lưu trong Bài hát đã thích" : "Thêm vào Bài hát đã thích")
                         .font(.body.weight(.medium))
@@ -1378,31 +1418,35 @@ func formatTimeMs(_ ms: Int64) -> String {
     return String(format: "%d:%02d", m, s)
 }
 
-/// Synced 16:9 YouTube Music video surface (muted, driven by AudioPlayerEngine's clock so toggling Video ↔ Audio causes zero audio gap).
+/// Synced 16:9 edge-to-edge YouTube Music video surface backed by `store.ytmVideoPlayer`
+/// with Spotify-style video toolbar, synced lyrics captions, and landscape fullscreen mode.
 private struct YouTubeMusicVideoSurface: View {
     @ObservedObject var store: PlayerStore
     let track: TrackItem?
+    @Binding var isFullscreen: Bool
+    @Binding var subtitlesEnabled: Bool
 
-    @State private var videoPlayer: AVPlayer = {
-        let p = AVPlayer()
-        p.isMuted = true
-        p.automaticallyWaitsToMinimizeStalling = false
-        return p
-    }()
-    @State private var loadedURL: URL?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var toolsVisible = false
+    @State private var interaction = 0
+    @State private var feedback: String?
+    @State private var scrubbing = false
+    @State private var scrubValue: Double = 0
 
     var body: some View {
+        let visible = toolsVisible || !store.isPlaying || scrubbing
         ZStack {
             Color.black
             AsyncArtworkView(urlString: track?.artworkURL, cornerRadius: 0, fallbackURLString: track?.youtubeThumbnailURL)
-                .opacity(loadedURL != nil ? 0.25 : 0.65)
+                .opacity(store.youtubeVideoReady ? 0.0 : 0.65)
 
-            if loadedURL != nil {
-                PodcastVideoSurface(player: videoPlayer, gravity: .resizeAspect, allowsPictureInPicture: true)
+            if store.youtubeVideoURL != nil {
+                PodcastVideoSurface(player: store.ytmVideoPlayer, gravity: .resizeAspect, allowsPictureInPicture: false)
+                    .opacity(store.youtubeVideoReady ? 1.0 : 0.01)
                     .allowsHitTesting(false)
             }
 
-            if store.youtubeVideoLoading {
+            if store.youtubeVideoLoading || (store.youtubeVideoURL != nil && !store.youtubeVideoReady && store.youtubeVideoError == nil) {
                 ProgressView()
                     .tint(.white)
                     .scaleEffect(1.1)
@@ -1412,6 +1456,8 @@ private struct YouTubeMusicVideoSurface: View {
                         .font(.footnote.weight(.semibold))
                         .foregroundStyle(.white)
                     Button("Thử lại") {
+                        store.resetYouTubeVideoPlayer()
+                        store.youtubeVideoMode = true
                         store.loadYouTubeVideoForCurrentTrack()
                     }
                     .font(.caption.bold())
@@ -1423,84 +1469,307 @@ private struct YouTubeMusicVideoSurface: View {
                 .padding(12)
                 .background(Color.black.opacity(0.65), in: RoundedRectangle(cornerRadius: 12))
             }
+
+            // Tap surface: first tap shows toolbar; second tap while visible toggles play/pause (identical to Spotify Podcast)
+            Button {
+                if !visible {
+                    revealTools()
+                    return
+                }
+                let willPlay = !store.isPlaying
+                feedback = willPlay ? "play.fill" : "pause.fill"
+                revealTools()
+                store.togglePlayPause()
+            } label: {
+                Color.clear.contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if let feedback {
+                Image(systemName: feedback)
+                    .font(.title.bold())
+                    .foregroundStyle(.white)
+                    .shadow(radius: 4)
+                    .allowsHitTesting(false)
+                    .transition(.opacity)
+            }
+
+            // Synced lyrics subtitle overlay (matches Spotify PodcastCaptionOverlay)
+            if subtitlesEnabled {
+                VStack {
+                    Spacer()
+                    TimelineView(.periodic(from: .now, by: 0.15)) { _ in
+                        let lineText = activeLyricText(atMs: store.positionMs)
+                        if !lineText.isEmpty {
+                            PodcastCaptionOverlay(text: lineText)
+                        }
+                    }
+                }
+                .padding(.horizontal, isFullscreen ? 40 : 12)
+                .padding(.bottom, visible ? (isFullscreen ? 96 : 52) : 12)
+                .allowsHitTesting(false)
+            }
+
+            if visible {
+                if isFullscreen {
+                    fullscreenControls
+                        .transition(.opacity)
+                } else {
+                    inlineControls
+                        .transition(.opacity)
+                }
+            }
         }
-        .contentShape(Rectangle())
-        .onTapGesture {
-            store.togglePlayPause()
-        }
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: visible)
         .onAppear {
-            loadIfNeeded()
+            if let url = store.youtubeVideoURL {
+                store.attachYouTubeVideoItemIfNeeded(url: url)
+                store.syncYouTubeVideoPlayback()
+            }
         }
-        .onChange(of: store.youtubeVideoURL) { _ in
-            loadIfNeeded()
+        .onChange(of: store.youtubeVideoURL) { url in
+            if let url {
+                store.attachYouTubeVideoItemIfNeeded(url: url)
+                store.syncYouTubeVideoPlayback()
+            }
         }
-        .onChange(of: store.isPlaying) { playing in
-            syncPlaybackState(playing: playing)
+        .onChange(of: store.isPlaying) { _ in
+            store.syncYouTubeVideoPlayback()
         }
-        .task(id: loadedURL) {
-            guard loadedURL != nil else { return }
+        .onChange(of: store.nowPlayingOpen) { _ in
+            store.syncYouTubeVideoPlayback()
+        }
+        .task(id: store.youtubeVideoURL) {
+            guard store.youtubeVideoURL != nil else { return }
             while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 800_000_000)
+                try? await Task.sleep(nanoseconds: 350_000_000)
                 guard !Task.isCancelled else { return }
-                syncDrift()
+                pollItemAndSync()
+            }
+        }
+        .task(id: interaction) {
+            guard interaction > 0 else { return }
+            try? await Task.sleep(for: .milliseconds(450))
+            if !Task.isCancelled { feedback = nil }
+            try? await Task.sleep(for: .milliseconds(2750))
+            if !Task.isCancelled && !scrubbing {
+                toolsVisible = false
             }
         }
         .onDisappear {
-            videoPlayer.pause()
-            videoPlayer.replaceCurrentItem(with: nil)
-            loadedURL = nil
+            toolsVisible = false
+            feedback = nil
+            // Pause only — keep AVPlayerItem buffered in store.ytmVideoPlayer for instant toggle back!
+            store.ytmVideoPlayer.pause()
         }
     }
 
-    private func loadIfNeeded() {
-        guard let url = store.youtubeVideoURL else {
-            videoPlayer.pause()
-            videoPlayer.replaceCurrentItem(with: nil)
-            loadedURL = nil
+    private var inlineControls: some View {
+        VStack {
+            HStack(spacing: 4) {
+                Spacer()
+                Button {
+                    revealTools()
+                    subtitlesEnabled.toggle()
+                } label: {
+                    videoIcon(subtitlesEnabled ? "captions.bubble.fill" : "captions.bubble")
+                }
+                .accessibilityLabel(subtitlesEnabled ? "Tắt phụ đề" : "Bật phụ đề")
+
+                Button {
+                    revealTools()
+                    store.probeCurrentTrackSources(force: false)
+                    store.sourceSheetOpen = true
+                } label: {
+                    videoIcon("gearshape")
+                }
+                .accessibilityLabel("Nguồn phát & chất lượng")
+            }
+            Spacer()
+            HStack(spacing: 4) {
+                Spacer()
+                Button {
+                    revealTools()
+                    withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.22)) {
+                        isFullscreen = true
+                    }
+                } label: {
+                    videoIcon("arrow.up.left.and.arrow.down.right")
+                }
+                .accessibilityLabel("Phóng to video")
+            }
+        }
+        .buttonStyle(.plain)
+        .padding(.trailing, 8)
+        .padding(.vertical, 6)
+    }
+
+    private var fullscreenControls: some View {
+        let durMs = max(store.durationMs, 1)
+        let posMs = scrubbing ? Int64(scrubValue) : store.positionMs
+        return ZStack {
+            LinearGradient(
+                colors: [.black.opacity(0.62), .clear, .clear, .black.opacity(0.76)],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+            .allowsHitTesting(false)
+
+            VStack(spacing: 0) {
+                // Top bar
+                HStack(spacing: 12) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(track?.title ?? "")
+                            .font(.system(size: 15.5, weight: .bold))
+                            .foregroundColor(.white)
+                            .lineLimit(1)
+                        if let artist = track?.artist, !artist.isEmpty {
+                            Text(artist)
+                                .font(.system(size: 12.5))
+                                .foregroundColor(.white.opacity(0.78))
+                                .lineLimit(1)
+                        }
+                    }
+                    Spacer()
+                    Button {
+                        revealTools()
+                        subtitlesEnabled.toggle()
+                    } label: {
+                        videoIcon(subtitlesEnabled ? "captions.bubble.fill" : "captions.bubble")
+                    }
+                    Button {
+                        revealTools()
+                        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.22)) {
+                            isFullscreen = false
+                        }
+                    } label: {
+                        videoIcon("arrow.down.right.and.arrow.up.left")
+                    }
+                    .accessibilityLabel("Thu nhỏ video")
+                }
+                .padding(.horizontal, 24)
+                .padding(.top, 14)
+
+                Spacer()
+
+                // Center transport controls
+                HStack(spacing: 42) {
+                    Button {
+                        revealTools()
+                        store.prevTrack()
+                    } label: {
+                        Image(systemName: "backward.end.fill")
+                            .font(.system(size: 26, weight: .semibold))
+                            .foregroundColor(.white)
+                            .frame(width: 48, height: 48)
+                    }
+
+                    Button {
+                        revealTools()
+                        store.togglePlayPause()
+                    } label: {
+                        Image(systemName: store.isPlaying ? "pause.fill" : "play.fill")
+                            .font(.system(size: 36, weight: .bold))
+                            .foregroundColor(.white)
+                            .frame(width: 64, height: 64)
+                            .background(Color.white.opacity(0.18), in: Circle())
+                    }
+
+                    Button {
+                        revealTools()
+                        store.nextTrack()
+                    } label: {
+                        Image(systemName: "forward.end.fill")
+                            .font(.system(size: 26, weight: .semibold))
+                            .foregroundColor(.white)
+                            .frame(width: 48, height: 48)
+                    }
+                }
+
+                Spacer()
+
+                // Bottom scrubber
+                VStack(spacing: 6) {
+                    Slider(
+                        value: Binding(
+                            get: { Double(posMs) },
+                            set: { scrubValue = $0 }
+                        ),
+                        in: 0...Double(durMs),
+                        onEditingChanged: { editing in
+                            scrubbing = editing
+                            revealTools()
+                            if !editing {
+                                store.seekToMs(Int64(scrubValue))
+                            }
+                        }
+                    )
+                    .tint(.white)
+
+                    HStack {
+                        Text(formatClock(posMs))
+                            .font(.caption.monospacedDigit().weight(.semibold))
+                            .foregroundColor(.white.opacity(0.85))
+                        Spacer()
+                        Text("-\(formatClock(max(durMs - posMs, 0)))")
+                            .font(.caption.monospacedDigit().weight(.semibold))
+                            .foregroundColor(.white.opacity(0.85))
+                    }
+                }
+                .padding(.horizontal, 28)
+                .padding(.bottom, 18)
+            }
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func videoIcon(_ name: String) -> some View {
+        Image(systemName: name)
+            .font(.system(size: 16, weight: .semibold))
+            .foregroundColor(.white)
+            .frame(width: 40, height: 40)
+            .background(Color.black.opacity(0.45), in: Circle())
+            .contentShape(Rectangle())
+    }
+
+    private func revealTools() {
+        toolsVisible = true
+        interaction &+= 1
+    }
+
+    private func activeLyricText(atMs ms: Int64) -> String {
+        let lines = store.lyrics.lines
+        guard !lines.isEmpty else { return "" }
+        if let active = lines.last(where: { $0.startMs <= ms && ($0.endMs >= ms || $0.endMs <= $0.startMs) }) {
+            return active.text
+        }
+        return ""
+    }
+
+    private func formatClock(_ ms: Int64) -> String {
+        let totalSec = max(0, Int(ms / 1000))
+        let mins = totalSec / 60
+        let secs = totalSec % 60
+        return String(format: "%d:%02d", mins, secs)
+    }
+
+    private func pollItemAndSync() {
+        guard let item = store.ytmVideoPlayer.currentItem else { return }
+        switch item.status {
+        case .failed:
+            store.fallbackYouTubeVideoToSecondary()
             return
-        }
-        guard loadedURL != url else {
-            syncPlaybackState(playing: store.isPlaying)
+        case .readyToPlay:
+            if !store.youtubeVideoReady {
+                withAnimation(.easeOut(duration: 0.16)) {
+                    store.markYouTubeVideoReady()
+                }
+            }
+            store.syncYouTubeVideoPlayback()
+        case .unknown:
             return
-        }
-        loadedURL = url
-        let asset = AVURLAsset(url: url, options: [
-            "AVURLAssetHTTPHeaderFieldsKey": store.youtubeVideoHeaders
-        ])
-        let item = AVPlayerItem(asset: asset)
-        item.preferredForwardBufferDuration = 3.0
-        videoPlayer.replaceCurrentItem(with: item)
-        let targetSec = Double(store.positionMs) / 1000.0
-        if targetSec > 0.5 {
-            videoPlayer.seek(to: CMTime(seconds: targetSec, preferredTimescale: 600),
-                             toleranceBefore: CMTime(seconds: 0.25, preferredTimescale: 600),
-                             toleranceAfter: CMTime(seconds: 0.25, preferredTimescale: 600))
-        }
-        syncPlaybackState(playing: store.isPlaying)
-    }
-
-    private func syncPlaybackState(playing: Bool) {
-        guard loadedURL != nil else { return }
-        if playing && store.nowPlayingOpen {
-            videoPlayer.rate = Float(store.settings.playbackSpeed)
-        } else {
-            videoPlayer.pause()
-        }
-    }
-
-    private func syncDrift() {
-        guard loadedURL != nil, store.nowPlayingOpen else { return }
-        let audioSec = Double(store.positionMs) / 1000.0
-        let videoSec = videoPlayer.currentTime().seconds
-        if videoSec.isFinite && abs(audioSec - videoSec) > 0.65 {
-            videoPlayer.seek(to: CMTime(seconds: audioSec, preferredTimescale: 600),
-                             toleranceBefore: CMTime(seconds: 0.2, preferredTimescale: 600),
-                             toleranceAfter: CMTime(seconds: 0.2, preferredTimescale: 600))
-        }
-        if store.isPlaying && videoPlayer.rate == 0 {
-            videoPlayer.rate = Float(store.settings.playbackSpeed)
-        } else if !store.isPlaying && videoPlayer.rate != 0 {
-            videoPlayer.pause()
+        @unknown default:
+            return
         }
     }
 }

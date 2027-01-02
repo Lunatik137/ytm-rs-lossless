@@ -27,13 +27,68 @@ enum ArtworkURL {
             let scaled = url.absoluteString.replacingOccurrences(of: "mosaic.scdn.co/" + path[1] + "/", with: "mosaic.scdn.co/" + size + "/")
             return [URL(string: scaled), url].compactMap { $0 }
         }
-        guard url.host == "i.scdn.co", path.count == 3, path[1] == "image",
-              path[2].hasPrefix("ab67616d0000"), path[2].count > 16,
-              ["4851", "1e02", "b273", "82c1"].contains(String(path[2].dropFirst(12).prefix(4))),
-              path[2].dropFirst(16).allSatisfy({ $0.isHexDigit }) else { return [url] }
-        let suffix = String(path[2].dropFirst(16))
-        let sizes = pixels >= 544 ? ["82c1", "b273"] : [pixels <= 64 ? "4851" : pixels <= 300 ? "1e02" : "b273"]
-        return sizes.compactMap { URL(string: "https://i.scdn.co/image/ab67616d0000" + $0 + suffix) } + [url]
+        guard url.host == "i.scdn.co", path.count == 3, path[1] == "image", path[2].count > 16 else { return [url] }
+        let id = path[2]
+        let prefix = String(id.prefix(12))
+        let sizeCode = String(id.dropFirst(12).prefix(4))
+        let suffix = String(id.dropFirst(16))
+        guard suffix.allSatisfy({ $0.isHexDigit }) else { return [url] }
+
+        if prefix == "ab67616d0000", ["4851", "1e02", "b273", "82c1"].contains(sizeCode) {
+            let sizes = pixels >= 544 ? ["82c1", "b273"] : [pixels <= 64 ? "4851" : pixels <= 300 ? "1e02" : "b273"]
+            return sizes.compactMap { URL(string: "https://i.scdn.co/image/ab67616d0000" + $0 + suffix) } + [url]
+        }
+        if prefix == "ab6761610000", ["f174", "5174", "e5eb"].contains(sizeCode), pixels > 320 {
+            return [URL(string: "https://i.scdn.co/image/ab6761610000e5eb" + suffix), url].compactMap { $0 }
+        }
+        if prefix == "ab6765630000", ["5f69", "ba8a"].contains(sizeCode), pixels > 320 {
+            return [URL(string: "https://i.scdn.co/image/ab6765630000ba8a" + suffix), url].compactMap { $0 }
+        }
+        return [url]
+    }
+
+    static func youtubeVariants(_ url: URL, pixels: Int) -> [URL] {
+        guard url.scheme == "https", let host = url.host?.lowercased() else { return [url] }
+        let raw = url.absoluteString
+
+        // Adaptive upscaling for YouTube Music artwork (lh3.googleusercontent.com / yt3.ggpht.com)
+        if (host.contains("googleusercontent.com") || host.contains("ggpht.com")),
+           let eq = raw.lastIndex(of: "=") {
+            let tail = String(raw[raw.index(after: eq)...])
+            if !tail.contains("/") {
+                let targetPx: Int
+                if pixels <= 200 { targetPx = 256 }
+                else if pixels <= 360 { targetPx = 360 }
+                else if pixels <= 660 { targetPx = 640 }
+                else { targetPx = 1080 }
+                let parts = tail.split(separator: "-").map(String.init)
+                let squareCrop = (parts.contains("p") || parts.contains("c")) && (
+                    parts.contains(where: { $0.hasPrefix("s") && Int($0.dropFirst()) != nil }) ||
+                    {
+                        let w = parts.compactMap { $0.hasPrefix("w") ? Int($0.dropFirst()) : nil }.first
+                        let h = parts.compactMap { $0.hasPrefix("h") ? Int($0.dropFirst()) : nil }.first
+                        return w != nil && w == h
+                    }()
+                )
+                let cropFlag = squareCrop ? "-p" : ""
+                if let scaled = URL(string: "\(raw[..<eq])=w\(targetPx)-h\(targetPx)\(cropFlag)-l90-rj"), scaled != url {
+                    return [scaled, url]
+                }
+            }
+            return [url]
+        }
+
+        // High-res YouTube video thumbnails ONLY for large hero surfaces (avoids 404 probes on small list rows)
+        if pixels >= 544, (host == "i.ytimg.com" || host == "img.youtube.com") {
+            let parts = url.pathComponents
+            if parts.count >= 4, (parts[1] == "vi" || parts[1] == "vi_webp"), parts[2].count == 11 {
+                let vid = parts[2]
+                let maxRes = URL(string: "https://i.ytimg.com/vi/\(vid)/maxresdefault.jpg")
+                let sdRes = URL(string: "https://i.ytimg.com/vi/\(vid)/sddefault.jpg")
+                return [maxRes, sdRes, url].compactMap { $0 }
+            }
+        }
+        return [url]
     }
 
     static func candidates(primary: String?, fallback: String?) -> [URL] {
@@ -67,8 +122,10 @@ actor ArtworkLoader {
     func image(from candidates: [URL], maximumPixels: Int) async -> UIImage? {
         guard !Task.isCancelled else { return nil }
         var seen = Set<URL>()
-        let candidates = candidates.flatMap { ArtworkURL.spotifyVariants($0, pixels: maximumPixels) }
-            .filter { seen.insert($0).inserted }
+        let candidates = candidates.flatMap { url -> [URL] in
+            let sp = ArtworkURL.spotifyVariants(url, pixels: maximumPixels)
+            return sp.flatMap { ArtworkURL.youtubeVariants($0, pixels: maximumPixels) }
+        }.filter { seen.insert($0).inserted }
         for url in candidates {
             if let cached = decoded.object(forKey: "\(maximumPixels)|\(url.absoluteString)" as NSString) { return cached }
         }

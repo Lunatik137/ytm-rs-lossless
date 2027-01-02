@@ -305,9 +305,18 @@ final class PlayerStore: ObservableObject {
     @Published private(set) var playbackError: String?
     @Published var youtubeVideoMode: Bool = false
     @Published private(set) var youtubeVideoURL: URL? = nil
+    @Published private(set) var youtubeVideoFallbackURL: URL? = nil
     @Published private(set) var youtubeVideoHeaders: [String: String] = [:]
     @Published private(set) var youtubeVideoLoading: Bool = false
     @Published private(set) var youtubeVideoError: String? = nil
+    @Published private(set) var youtubeVideoReady: Bool = false
+    let ytmVideoPlayer: AVPlayer = {
+        let p = AVPlayer()
+        p.isMuted = true
+        p.automaticallyWaitsToMinimizeStalling = true
+        return p
+    }()
+    private var ytmLoadedVideoURL: URL? = nil
     private var youtubeVideoTask: Task<Void, Never>? = nil
     private var activePrepareToken: MixPrepareToken? = nil
     private var activePlan: AutoMixPlan? = nil
@@ -1769,35 +1778,119 @@ final class PlayerStore: ObservableObject {
         guard canToggleYouTubeVideo else { return }
         youtubeVideoMode.toggle()
         if youtubeVideoMode {
-            if youtubeVideoURL == nil {
+            if let url = youtubeVideoURL {
+                attachYouTubeVideoItemIfNeeded(url: url)
+                syncYouTubeVideoPlayback()
+            } else {
                 loadYouTubeVideoForCurrentTrack()
             }
         } else {
+            // Keep AVPlayerItem buffered in memory while detaching AVPlayerLayer & pausing (0 GPU, 0ms resume on toggle back).
+            ytmVideoPlayer.pause()
             youtubeVideoTask?.cancel()
             youtubeVideoTask = nil
             youtubeVideoLoading = false
         }
     }
 
+    func attachYouTubeVideoItemIfNeeded(url: URL) {
+        guard ytmLoadedVideoURL != url else { return }
+        ytmLoadedVideoURL = url
+        youtubeVideoReady = false
+        let asset = AVURLAsset(url: url, options: [
+            "AVURLAssetHTTPHeaderFieldsKey": youtubeVideoHeaders
+        ])
+        let item = AVPlayerItem(asset: asset)
+        item.preferredForwardBufferDuration = 3.0
+        ytmVideoPlayer.replaceCurrentItem(with: item)
+    }
+
+    func syncYouTubeVideoPlayback() {
+        guard youtubeVideoMode, ytmLoadedVideoURL != nil else {
+            ytmVideoPlayer.pause()
+            return
+        }
+        if isPlaying && nowPlayingOpen {
+            let audioSec = Double(positionMs) / 1000.0
+            let videoSec = ytmVideoPlayer.currentTime().seconds
+            if videoSec.isFinite && abs(audioSec - videoSec) > 0.75 {
+                ytmVideoPlayer.seek(to: CMTime(seconds: audioSec, preferredTimescale: 600),
+                                    toleranceBefore: CMTime(seconds: 0.25, preferredTimescale: 600),
+                                    toleranceAfter: CMTime(seconds: 0.25, preferredTimescale: 600))
+            }
+            ytmVideoPlayer.play()
+            let speed = Float(settings.playbackSpeed)
+            if ytmVideoPlayer.timeControlStatus == .playing && abs(ytmVideoPlayer.rate - speed) > 0.01 {
+                ytmVideoPlayer.rate = speed
+            }
+        } else {
+            ytmVideoPlayer.pause()
+        }
+    }
+
+    func markYouTubeVideoReady() {
+        if !youtubeVideoReady {
+            youtubeVideoReady = true
+        }
+    }
+
+    func resetYouTubeVideoPlayer() {
+        ytmVideoPlayer.pause()
+        ytmVideoPlayer.replaceCurrentItem(with: nil)
+        ytmLoadedVideoURL = nil
+        youtubeVideoReady = false
+        youtubeVideoURL = nil
+        youtubeVideoFallbackURL = nil
+        youtubeVideoHeaders = [:]
+        youtubeVideoError = nil
+        youtubeVideoTask?.cancel()
+        youtubeVideoTask = nil
+    }
+
     func loadYouTubeVideoForCurrentTrack() {
         guard let track = currentTrack,
-              let vid = activeAudio?.resolvedVideoId ?? track.youtubeVideoID else { return }
+              let vid = track.youtubeVideoID ?? activeAudio?.resolvedVideoId else { return }
         youtubeVideoTask?.cancel()
         youtubeVideoLoading = true
         youtubeVideoError = nil
         let targetId = track.id
+        let preferCounterpart = (track.youtubeVideoOnly != true)
         youtubeVideoTask = Task {
             do {
-                let res = try await ytm.resolveVideoStream(videoId: vid)
+                var videoIdToResolve = vid
+                if preferCounterpart, let mvId = await ytm.findCounterpartMusicVideo(videoId: vid) {
+                    videoIdToResolve = mvId
+                }
+                let res = try await ytm.resolveVideoStream(videoId: videoIdToResolve)
                 guard !Task.isCancelled, currentTrack?.id == targetId else { return }
-                youtubeVideoURL = res.url
                 youtubeVideoHeaders = res.headers
+                youtubeVideoFallbackURL = res.fallbackURL
+                youtubeVideoURL = res.url
                 youtubeVideoLoading = false
+                if youtubeVideoMode {
+                    attachYouTubeVideoItemIfNeeded(url: res.url)
+                    syncYouTubeVideoPlayback()
+                }
             } catch {
                 guard !Task.isCancelled, currentTrack?.id == targetId else { return }
                 youtubeVideoLoading = false
                 youtubeVideoError = "Video không khả dụng cho bài này"
             }
+        }
+    }
+
+    func fallbackYouTubeVideoToSecondary() {
+        if let fallback = youtubeVideoFallbackURL {
+            youtubeVideoFallbackURL = nil
+            youtubeVideoError = nil
+            youtubeVideoURL = fallback
+            if youtubeVideoMode {
+                attachYouTubeVideoItemIfNeeded(url: fallback)
+                syncYouTubeVideoPlayback()
+            }
+        } else {
+            youtubeVideoLoading = false
+            youtubeVideoError = "Không thể phát video cho bài này"
         }
     }
 
@@ -2721,12 +2814,8 @@ final class PlayerStore: ObservableObject {
             playbackRecovery = PlaybackRecovery()
             recoveryPositionMs = nil
             let defaultVideo = (track.youtubeVideoOnly == true) && !track.isSpotify
+            resetYouTubeVideoPlayer()
             youtubeVideoMode = defaultVideo
-            youtubeVideoURL = nil
-            youtubeVideoHeaders = [:]
-            youtubeVideoError = nil
-            youtubeVideoTask?.cancel()
-            youtubeVideoTask = nil
             if defaultVideo {
                 loadYouTubeVideoForCurrentTrack()
             }

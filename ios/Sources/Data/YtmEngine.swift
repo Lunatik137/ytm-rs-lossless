@@ -42,6 +42,9 @@ final class YtmEngine {
     static let origin = "https://music.youtube.com"
     static let webRemixVersion = "1.20260401.01.00"
     static let consentCookie = "SOCS=CAISAiAD"
+    static let iosMusicVersion = "7.29"
+    static let iosMusicUA =
+        "com.google.ios.youtubemusic/7.29 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X; vi_VN)"
     static let visionOsUA =
         "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15"
     static let iosProducerUA =
@@ -274,22 +277,29 @@ final class YtmEngine {
                               playlists: cards(playlistRows, "playlist"), community: communityRows)
     }
 
-    /// Native YouTube Music search: 1 single `/youtubei/v1/search` call preserving exact server ordering,
-    /// dynamic filter chips (`chipCloudRenderer`), Top Result card (`musicCardShelfRenderer`) with related items,
-    /// unified result rows (`itemSectionRenderer` / `musicShelfRenderer`), and continuation pagination.
+    /// Native YouTube Music search using `IOS_MUSIC` (identical mobile ranking, dynamic filter chip order,
+    /// Top Result card + related remixes, and filtered tabs as the official YouTube Music iOS app),
+    /// with automatic fallback to `WEB_REMIX`.
     func searchYtmNative(_ query: String, params: String? = nil, continuation: String? = nil) async throws -> YtmSearchPage {
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !q.isEmpty else {
             return YtmSearchPage(query: "", selectedParams: nil, chips: [], topCard: nil, rows: [], continuation: nil)
         }
         let decodedParams = params?.removingPercentEncoding ?? params
-        let root: [String: Any]
+        let body: [String: Any]
         if let continuation, !continuation.isEmpty {
-            root = try await callWebRemix("search", body: [:], continuation: continuation)
+            body = [:]
         } else if let decodedParams, !decodedParams.isEmpty {
-            root = try await callWebRemix("search", body: ["query": q, "params": decodedParams])
+            body = ["query": q, "params": decodedParams]
         } else {
-            root = try await callWebRemix("search", body: ["query": q])
+            body = ["query": q]
+        }
+
+        let root: [String: Any]
+        if let iosRoot = try? await callIosMusic("search", body: body, continuation: continuation) {
+            root = iosRoot
+        } else {
+            root = try await callWebRemix("search", body: body, continuation: continuation)
         }
         try Task.checkCancellation()
 
@@ -300,16 +310,14 @@ final class YtmEngine {
             var nextCont: String?
             if let shelfCont = JsonSafe.dict(contContents["musicShelfContinuation"]) {
                 for item in JsonSafe.dictArray(shelfCont["contents"]) {
-                    if let r = JsonSafe.dict(item["musicResponsiveListItemRenderer"]),
-                       let row = parseYtmSearchRow(r),
-                       seen.insert(row.id).inserted {
+                    if let row = parseAnyYtmSearchItem(item), seen.insert(row.id).inserted {
                         rows.append(row)
                     }
                 }
                 nextCont = extractSearchContinuation(shelfCont)
             } else if let secCont = JsonSafe.dict(contContents["sectionListContinuation"]) {
                 for sec in JsonSafe.dictArray(secCont["contents"]) {
-                    collectYtmSearchSectionRows(sec, into: &rows, seen: &seen)
+                    collectYtmSearchSectionRows(sec, topCard: nil, into: &rows, seen: &seen)
                 }
                 nextCont = extractSearchContinuation(secCont)
             }
@@ -339,15 +347,18 @@ final class YtmEngine {
             if let ms = JsonSafe.dict(section["musicShelfRenderer"]) {
                 if nextCont == nil { nextCont = extractSearchContinuation(ms) }
                 for item in JsonSafe.dictArray(ms["contents"]) {
-                    if let r = JsonSafe.dict(item["musicResponsiveListItemRenderer"]),
-                       let row = parseYtmSearchRow(r),
-                       seen.insert(row.id).inserted {
+                    if let row = parseAnyYtmSearchItem(item), seen.insert(row.id).inserted {
                         rows.append(row)
                     }
                 }
                 continue
             }
-            collectYtmSearchSectionRows(section, into: &rows, seen: &seen)
+            var capturedTop: YtmSearchTopCard?
+            collectYtmSearchSectionRows(section, topCard: topCard == nil ? { capturedTop = $0 } : nil, into: &rows, seen: &seen)
+            if topCard == nil, let capturedTop {
+                topCard = capturedTop
+                seen.insert(capturedTop.row.id)
+            }
         }
 
         return YtmSearchPage(
@@ -360,24 +371,292 @@ final class YtmEngine {
         )
     }
 
-    private func collectYtmSearchSectionRows(_ section: [String: Any], into rows: inout [YtmSearchRow], seen: inout Set<String>) {
+    private func callIosMusic(_ endpoint: String, body: [String: Any], continuation: String? = nil) async throws -> [String: Any] {
+        var fullBody = body
+        fullBody["context"] = [
+            "client": [
+                "clientName": "IOS_MUSIC",
+                "clientVersion": Self.iosMusicVersion,
+                "deviceMake": "Apple",
+                "deviceModel": "iPhone16,2",
+                "osName": "iOS",
+                "osVersion": "18.3.2",
+                "hl": "vi",
+                "gl": "VN"
+            ]
+        ]
+        var components = URLComponents(string: "\(Self.origin)/youtubei/v1/\(endpoint)?prettyPrint=false")
+        if let continuation, !continuation.isEmpty {
+            components?.queryItems?.append(URLQueryItem(name: "ctoken", value: continuation))
+            components?.queryItems?.append(URLQueryItem(name: "continuation", value: continuation))
+        }
+        guard let url = components?.url else {
+            throw NSError(domain: "YtmEngine", code: -1, userInfo: [NSLocalizedDescriptionKey: "Invalid IOS_MUSIC URL"])
+        }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.httpBody = try JSONSerialization.data(withJSONObject: fullBody)
+        req.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")
+        req.setValue("vi-VN,vi;q=0.9", forHTTPHeaderField: "Accept-Language")
+        req.setValue("26", forHTTPHeaderField: "X-YouTube-Client-Name")
+        req.setValue(Self.iosMusicVersion, forHTTPHeaderField: "X-YouTube-Client-Version")
+        req.setValue(Self.iosMusicUA, forHTTPHeaderField: "User-Agent")
+        if let ck = cookie, let sapisid = extractSapisid(ck) {
+            req.setValue(ck, forHTTPHeaderField: "Cookie")
+            req.setValue(sapisidHash(sapisid), forHTTPHeaderField: "Authorization")
+            req.setValue(Self.origin, forHTTPHeaderField: "X-Origin")
+        }
+        let (data, resp) = try await session.data(for: req)
+        if let http = resp as? HTTPURLResponse, http.statusCode >= 400 {
+            throw NSError(domain: "YtmEngine", code: http.statusCode, userInfo: [NSLocalizedDescriptionKey: "IOS_MUSIC HTTP \(http.statusCode)"])
+        }
+        guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw URLError(.cannotParseResponse)
+        }
+        return json
+    }
+
+    private func collectYtmSearchSectionRows(
+        _ section: [String: Any],
+        topCard: ((YtmSearchTopCard) -> Void)?,
+        into rows: inout [YtmSearchRow],
+        seen: inout Set<String>
+    ) {
         if let isr = JsonSafe.dict(section["itemSectionRenderer"]) {
             for item in JsonSafe.dictArray(isr["contents"]) {
-                if let r = JsonSafe.dict(item["musicResponsiveListItemRenderer"]),
-                   let row = parseYtmSearchRow(r),
-                   seen.insert(row.id).inserted {
+                if let topCard,
+                   let el = JsonSafe.dict(item["elementRenderer"]),
+                   let parsedTop = parseIosMusicTopCard(el) {
+                    topCard(parsedTop)
+                    continue
+                }
+                if let row = parseAnyYtmSearchItem(item), seen.insert(row.id).inserted {
                     rows.append(row)
                 } else if let ms = JsonSafe.dict(item["musicShelfRenderer"]) {
                     for sub in JsonSafe.dictArray(ms["contents"]) {
-                        if let r = JsonSafe.dict(sub["musicResponsiveListItemRenderer"]),
-                           let row = parseYtmSearchRow(r),
-                           seen.insert(row.id).inserted {
+                        if let row = parseAnyYtmSearchItem(sub), seen.insert(row.id).inserted {
                             rows.append(row)
                         }
                     }
                 }
             }
         }
+    }
+
+    private func parseAnyYtmSearchItem(_ item: [String: Any]) -> YtmSearchRow? {
+        if let el = JsonSafe.dict(item["elementRenderer"]),
+           let row = parseIosMusicElementRow(el) {
+            return row
+        }
+        if let tc = JsonSafe.dict(item["musicTwoColumnItemRenderer"]),
+           let row = parseTwoColumnSearchRow(tc) {
+            return row
+        }
+        if let r = JsonSafe.dict(item["musicResponsiveListItemRenderer"]),
+           let row = parseYtmSearchRow(r) {
+            return row
+        }
+        return nil
+    }
+
+    private func iosModelDict(_ elementRenderer: [String: Any]) -> [String: Any]? {
+        let newEl = JsonSafe.dict(elementRenderer["newElement"])
+        let comp = JsonSafe.dict(JsonSafe.dict(newEl?["type"])?["componentType"])
+        return JsonSafe.dict(comp?["model"])
+    }
+
+    private func iosElementThumb(_ container: [String: Any]?) -> String? {
+        let sources = JsonSafe.dictArray(JsonSafe.dict(JsonSafe.dict(container?["thumbnail"])?["image"])?["sources"])
+        return sources.reversed().compactMap { ArtworkURL.remote(JsonSafe.string($0["url"])) }.first?.absoluteString
+    }
+
+    private func parseIosMusicTopCard(_ elementRenderer: [String: Any]) -> YtmSearchTopCard? {
+        guard let model = iosModelDict(elementRenderer),
+              let cardShelf = JsonSafe.dict(model["musicTopResultCardShelfModel"]),
+              let shelfData = JsonSafe.dict(cardShelf["shelfData"]) else { return nil }
+        let cardItems = JsonSafe.dictArray(shelfData["cardItems"])
+        guard let headerData = JsonSafe.dict(cardItems.first?["headerData"]),
+              let topRow = parseIosMusicItemData(headerData, idPrefix: "top") else { return nil }
+
+        var primaryLabel = "Phát"
+        var secondaryLabel = "Lưu"
+        let actionBtns = JsonSafe.dictArray(JsonSafe.dict(headerData["actionButtonsData"])?["actionButtons"])
+        for btn in actionBtns {
+            if let play = JsonSafe.dict(btn["playButtonData"]),
+               let txt = JsonSafe.string(JsonSafe.dict(play["startCommand"])?["text"]), !txt.isEmpty {
+                primaryLabel = txt
+            } else if let circle = JsonSafe.dict(btn["circleButtonData"]),
+                      let txt = JsonSafe.string(circle["text"]), !txt.isEmpty {
+                secondaryLabel = txt
+            }
+        }
+
+        var relatedRows: [YtmSearchRow] = []
+        for item in cardItems.dropFirst() {
+            if let listData = JsonSafe.dict(item["listItemData"]),
+               let row = parseIosMusicItemData(listData, idPrefix: "rel", defaultWide: true) {
+                relatedRows.append(row)
+            }
+        }
+        let relatedHeader: String? = relatedRows.isEmpty ? nil : "Khám phá thêm trên YouTube"
+        return YtmSearchTopCard(
+            row: topRow,
+            primaryLabel: primaryLabel,
+            secondaryLabel: secondaryLabel,
+            relatedHeader: relatedHeader,
+            relatedRows: relatedRows
+        )
+    }
+
+    private func parseIosMusicElementRow(_ elementRenderer: [String: Any]) -> YtmSearchRow? {
+        guard let model = iosModelDict(elementRenderer),
+              let wrapper = JsonSafe.dict(model["musicListItemWrapperModel"]),
+              let data = JsonSafe.dict(wrapper["musicListItemData"]) else { return nil }
+        return parseIosMusicItemData(data, idPrefix: "ios")
+    }
+
+    private func parseIosMusicItemData(_ data: [String: Any], idPrefix: String, defaultWide: Bool = false) -> YtmSearchRow? {
+        let title = (JsonSafe.string(data["title"]) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !title.isEmpty else { return nil }
+        let subtitle = (JsonSafe.string(data["subtitle"]) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let subLower = subtitle.lowercased()
+        let thumb = iosElementThumb(data)
+        let aspect = (JsonSafe.string(data["thumbnailAspectRatio"]) ?? "").uppercased()
+        let badge = JsonSafe.string(JsonSafe.dict(data["subcategoryBadge"])?["textContent"])
+        let cmd = JsonSafe.dict(JsonSafe.dict(data["onTap"])?["innertubeCommand"])
+        return buildYtmSearchRow(
+            idPrefix: idPrefix,
+            title: title,
+            subtitle: subtitle,
+            subLower: subLower,
+            thumb: thumb,
+            aspectRatio: aspect,
+            badgeText: badge,
+            defaultWide: defaultWide,
+            command: cmd
+        )
+    }
+
+    private func parseTwoColumnSearchRow(_ tc: [String: Any]) -> YtmSearchRow? {
+        let title = runsText(tc["title"]).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !title.isEmpty else { return nil }
+        let subtitle = runsText(tc["subtitle"]).trimmingCharacters(in: .whitespacesAndNewlines)
+        let subLower = subtitle.lowercased()
+        let thumb = lastThumb(tc["thumbnail"])
+        let aspect = (JsonSafe.string(tc["thumbnailAspectRatio"]) ?? "").uppercased()
+        let nav = JsonSafe.dict(tc["navigationEndpoint"])
+        return buildYtmSearchRow(
+            idPrefix: "tc",
+            title: title,
+            subtitle: subtitle,
+            subLower: subLower,
+            thumb: thumb,
+            aspectRatio: aspect,
+            badgeText: nil,
+            defaultWide: false,
+            command: nav
+        )
+    }
+
+    private func buildYtmSearchRow(
+        idPrefix: String,
+        title: String,
+        subtitle: String,
+        subLower: String,
+        thumb: String?,
+        aspectRatio: String,
+        badgeText: String?,
+        defaultWide: Bool,
+        command: [String: Any]?
+    ) -> YtmSearchRow? {
+        let watch = JsonSafe.dict(command?["watchEndpoint"])
+        let browse = JsonSafe.dict(command?["browseEndpoint"])
+        let is16x9 = aspectRatio.contains("16_9") || defaultWide
+
+        if let vid = JsonSafe.string(watch?["videoId"]), !vid.isEmpty {
+            let videoType = JsonSafe.string(
+                JsonSafe.dict(JsonSafe.dict(watch?["watchEndpointMusicSupportedConfigs"])?["watchEndpointMusicConfig"])?["musicVideoType"]
+            ).orEmpty
+            let isEpisode = videoType == "MUSIC_VIDEO_TYPE_PODCAST_EPISODE" || subLower.hasPrefix("tập podcast")
+            let isVideo = isVideoRecording(watch) || subLower.hasPrefix("video") || badgeText != nil
+            let kind = isEpisode ? "episode" : (isVideo ? "video" : "song")
+            let tr = TrackItem(
+                id: vid,
+                title: title,
+                artist: cleanArtistSub(subtitle),
+                thumb: thumb,
+                durationSec: parseDurationFromSub(subtitle),
+                youtubeVideoOnly: (isVideo && !isEpisode) ? true : nil
+            )
+            return YtmSearchRow(
+                id: "\(idPrefix):v:\(vid)",
+                title: title,
+                subtitle: subtitle,
+                thumb: thumb,
+                kind: kind,
+                isWideThumb: is16x9 || isVideo || isEpisode,
+                isRoundThumb: false,
+                badgeText: badgeText,
+                track: tr,
+                card: nil
+            )
+        }
+
+        if let bid = JsonSafe.string(browse?["browseId"]), !bid.isEmpty {
+            // IOS_MUSIC encodes podcast episodes as browseId "MPED<11-char-videoId>" (playable directly via videoId!)
+            if bid.hasPrefix("MPED"), bid.count == 15 {
+                let vid = String(bid.dropFirst(4))
+                let tr = TrackItem(
+                    id: vid,
+                    title: title,
+                    artist: cleanArtistSub(subtitle),
+                    thumb: thumb,
+                    durationSec: parseDurationFromSub(subtitle),
+                    youtubeVideoOnly: nil
+                )
+                return YtmSearchRow(
+                    id: "\(idPrefix):ep:\(vid)",
+                    title: title,
+                    subtitle: subtitle,
+                    thumb: thumb,
+                    kind: "episode",
+                    isWideThumb: true,
+                    isRoundThumb: false,
+                    badgeText: badgeText,
+                    track: tr,
+                    card: nil
+                )
+            }
+            let pageType = JsonSafe.string(
+                JsonSafe.dict(JsonSafe.dict(browse?["browseEndpointContextSupportedConfigs"])?["browseEndpointContextMusicConfig"])?["pageType"]
+            ).orEmpty.uppercased()
+            let kind: String
+            if pageType.contains("ARTIST") || bid.hasPrefix("UC") {
+                kind = subLower.hasPrefix("hồ sơ") ? "profile" : "artist"
+            } else if pageType.contains("ALBUM") || bid.hasPrefix("MPRE") {
+                kind = "album"
+            } else if pageType.contains("PODCAST") || subLower.hasPrefix("podcast") {
+                kind = "podcast"
+            } else {
+                kind = "playlist"
+            }
+            let cardKind = (kind == "podcast" || kind == "profile") ? (kind == "profile" ? "artist" : "playlist") : kind
+            let round = kind == "artist" || kind == "profile"
+            let card = CardItem(title: title, subtitle: subtitle, thumb: thumb, kind: cardKind, id: bid, round: round)
+            return YtmSearchRow(
+                id: "\(idPrefix):c:\(cardKind):\(bid)",
+                title: title,
+                subtitle: subtitle,
+                thumb: thumb,
+                kind: kind,
+                isWideThumb: false,
+                isRoundThumb: round,
+                badgeText: badgeText,
+                track: nil,
+                card: card
+            )
+        }
+        return nil
     }
 
     private func extractSearchContinuation(_ container: [String: Any]?) -> String? {
@@ -1125,24 +1404,51 @@ final class YtmEngine {
         throw NSError(domain: "YtmEngine", code: -2, userInfo: [NSLocalizedDescriptionKey: r1 ?? r2 ?? r3 ?? "Không tìm thấy luồng phát cho \(cleanId)"])
     }
 
-    /// Resolves a YouTube video stream (preferring HLS manifest or progressive MP4) for Music Video playback in NowPlayingView.
-    func resolveVideoStream(videoId: String) async throws -> (url: URL, headers: [String: String]) {
+    /// Looks up YouTube Music's official paired Music Video `videoId` for an Art Track (Song), if available.
+    func findCounterpartMusicVideo(videoId: String) async -> String? {
+        let cleanId = (videoId.hasPrefix("yt:") ? String(videoId.dropFirst(3)) : videoId)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanId.isEmpty else { return nil }
+        guard let next = try? await callWebRemix("next", body: ["videoId": cleanId, "playlistId": "RDAMVM" + cleanId]) else {
+            return nil
+        }
+        return extractCounterpartVideoId(next, excluding: cleanId)
+    }
+
+    private func extractCounterpartVideoId(_ el: Any, excluding originalId: String) -> String? {
+        if let dict = JsonSafe.dict(el) {
+            if let wrapper = JsonSafe.dict(dict["playlistPanelVideoWrapperRenderer"]),
+               let primary = JsonSafe.dict(JsonSafe.dict(wrapper["primaryRenderer"])?["playlistPanelVideoRenderer"]),
+               JsonSafe.string(primary["videoId"]) == originalId {
+                for entry in JsonSafe.dictArray(wrapper["counterpart"]) {
+                    if let cp = JsonSafe.dict(JsonSafe.dict(entry["counterpartRenderer"])?["playlistPanelVideoRenderer"]),
+                       let cpId = JsonSafe.string(cp["videoId"]), !cpId.isEmpty, cpId != originalId {
+                        return cpId
+                    }
+                }
+            }
+            for v in dict.values {
+                if let hit = extractCounterpartVideoId(v, excluding: originalId) { return hit }
+            }
+        } else if let arr = JsonSafe.array(el) {
+            for v in arr {
+                if let hit = extractCounterpartVideoId(v, excluding: originalId) { return hit }
+            }
+        }
+        return nil
+    }
+
+    /// Resolves a YouTube video stream (direct H.264 MP4 from adaptiveFormats for fast muted playback,
+    /// with HLS manifest as fallback) for Music Video playback in NowPlayingView.
+    func resolveVideoStream(videoId: String) async throws -> (url: URL, fallbackURL: URL?, headers: [String: String]) {
         let cleanId = (videoId.hasPrefix("yt:") ? String(videoId.dropFirst(3)) : videoId)
             .trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanId.isEmpty else {
             throw NSError(domain: "YtmEngine", code: -1, userInfo: [NSLocalizedDescriptionKey: "Thiếu YouTube video ID"])
         }
 
+        // Order IOS_PRODUCER first because it reliably returns status=OK with both HLS and H.264 MP4 adaptiveFormats.
         let clients: [(body: [String: Any], clientName: String, clientVersion: String, ua: String)] = [
-            ([
-                "videoId": cleanId,
-                "context": ["client": [
-                    "clientName": "VISIONOS", "clientVersion": "1.02",
-                    "deviceMake": "Apple", "deviceModel": "RealityDevice17,1",
-                    "osName": "visionOS", "osVersion": "26.5.23O471", "platform": "MOBILE",
-                    "hl": "vi", "gl": "VN"
-                ]]
-            ], "101", "1.02", Self.visionOsUA),
             ([
                 "videoId": cleanId,
                 "context": ["client": [
@@ -1152,6 +1458,15 @@ final class YtmEngine {
                     "hl": "vi", "gl": "VN"
                 ]]
             ], "92", "0.147.945", Self.iosProducerUA),
+            ([
+                "videoId": cleanId,
+                "context": ["client": [
+                    "clientName": "VISIONOS", "clientVersion": "1.02",
+                    "deviceMake": "Apple", "deviceModel": "RealityDevice17,1",
+                    "osName": "visionOS", "osVersion": "26.5.23O471", "platform": "MOBILE",
+                    "hl": "vi", "gl": "VN"
+                ]]
+            ], "101", "1.02", Self.visionOsUA),
             ([
                 "videoId": cleanId,
                 "context": ["client": [
@@ -1168,15 +1483,33 @@ final class YtmEngine {
                   JsonSafe.string(JsonSafe.dict(res["videoDetails"])?["videoId"]) == cleanId,
                   let sd = JsonSafe.dict(res["streamingData"]) else { continue }
             let headers = ["User-Agent": c.ua]
-            if let hls = JsonSafe.string(sd["hlsManifestUrl"]), let url = URL(string: hls) {
-                return (url, headers)
+
+            let hlsURL = JsonSafe.string(sd["hlsManifestUrl"]).flatMap(URL.init(string:))
+
+            // Prefer 720p/480p H.264 (avc1) MP4 from adaptiveFormats (instant start, hardware-decoded on iOS, muted video surface needs no audio track).
+            let adaptiveAvc = JsonSafe.dictArray(sd["adaptiveFormats"]).filter { f in
+                let mime = JsonSafe.string(f["mimeType"]).orEmpty.lowercased()
+                return mime.hasPrefix("video/mp4") && mime.contains("avc1") && !(JsonSafe.string(f["url"]).orEmpty.isEmpty)
             }
-            let muxed = JsonSafe.dictArray(sd["formats"]).filter { f in
+            let preferredAdaptive = adaptiveAvc.sorted { a, b in
+                let ha = JsonSafe.int(a["height"]) ?? 0
+                let hb = JsonSafe.int(b["height"]) ?? 0
+                let scoreA = ha <= 720 ? ha : (720 - (ha - 720) / 4)
+                let scoreB = hb <= 720 ? hb : (720 - (hb - 720) / 4)
+                return scoreA > scoreB
+            }.first.flatMap { JsonSafe.string($0["url"]) }.flatMap(URL.init(string:))
+
+            let muxedURL = JsonSafe.dictArray(sd["formats"]).filter { f in
                 let mime = JsonSafe.string(f["mimeType"]).orEmpty.lowercased()
                 return mime.hasPrefix("video/mp4") && !(JsonSafe.string(f["url"]).orEmpty.isEmpty)
             }.sorted { (JsonSafe.int($0["height"]) ?? 0) > (JsonSafe.int($1["height"]) ?? 0) }
-            if let best = muxed.first, let raw = JsonSafe.string(best["url"]), let url = URL(string: raw) {
-                return (url, headers)
+                .first.flatMap { JsonSafe.string($0["url"]) }.flatMap(URL.init(string:))
+
+            if let mp4 = preferredAdaptive ?? muxedURL {
+                return (mp4, hlsURL, headers)
+            }
+            if let hls = hlsURL {
+                return (hls, nil, headers)
             }
         }
         throw NSError(domain: "YtmEngine", code: -2, userInfo: [NSLocalizedDescriptionKey: "Không tìm thấy video nhạc cho bài này"])
@@ -2057,7 +2390,14 @@ extension YtmEngine {
     // MARK: - Moods & Genres Browse (YouTube Music)
 
     func fetchChartsPage(countryCode: String = "VN") async throws -> YtmChartsData {
-        let root = try await callWebRemix("browse", body: ["browseId": "FEmusic_charts"], homePage: true, countryCode: countryCode)
+        let code = countryCode.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        let effectiveCode = code.isEmpty ? "VN" : code
+        let body: [String: Any] = [
+            "browseId": "FEmusic_charts",
+            "formData": ["selectedValues": [effectiveCode]]
+        ]
+        let root = try await callWebRemix("browse", body: body, homePage: true, countryCode: "VN")
+        let countries = parseChartCountries(root, activeCode: effectiveCode)
         var shelves: [ShelfItem] = []
         collectShelves(root, into: &shelves)
 
@@ -2106,11 +2446,79 @@ extension YtmEngine {
         }
 
         return YtmChartsData(
-            countryCode: countryCode,
+            countryCode: effectiveCode,
+            countries: countries,
             chartPlaylists: deduplicateCards(chartPlaylists, limit: 20),
             topArtists: Array(topArtists.prefix(20)),
             topTracks: deduplicateTracks(topTracks, limit: 25)
         )
+    }
+
+    private func parseChartCountries(_ root: [String: Any], activeCode: String) -> [YtmChartCountry] {
+        guard let menu = findMultiSelectMenu(root) else { return [] }
+        var out: [YtmChartCountry] = []
+        var seenCodes = Set<String>()
+        var seenDivider = false
+        for opt in JsonSafe.dictArray(menu["options"]) {
+            if opt["musicMenuDividerRenderer"] != nil {
+                seenDivider = true
+                continue
+            }
+            guard let item = JsonSafe.dict(opt["musicMultiSelectMenuItemRenderer"]) else { continue }
+            let name = runsText(item["title"]).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !name.isEmpty else {
+                seenDivider = true
+                continue
+            }
+            var code: String?
+            if let key = JsonSafe.string(item["formItemEntityKey"]) {
+                code = decodeChartCountryCode(from: key)
+            }
+            if code == nil {
+                let cmds = JsonSafe.dictArray(JsonSafe.dict(JsonSafe.dict(item["selectedCommand"])?["commandExecutorCommand"])?["commands"])
+                for cmd in cmds {
+                    if let mut = JsonSafe.dict(cmd["musicCheckboxFormItemMutatedCommand"]),
+                       JsonSafe.bool(mut["newCheckedState"]) == true,
+                       let key = JsonSafe.string(mut["formItemEntityKey"]),
+                       let parsed = decodeChartCountryCode(from: key) {
+                        code = parsed
+                        break
+                    }
+                }
+            }
+            let resolvedCode = code ?? (out.isEmpty ? activeCode : nil)
+            if let resolvedCode, seenCodes.insert(resolvedCode).inserted {
+                out.append(YtmChartCountry(code: resolvedCode, name: name, isPinned: !seenDivider))
+            }
+        }
+        return out
+    }
+
+    private func findMultiSelectMenu(_ el: Any) -> [String: Any]? {
+        if let dict = JsonSafe.dict(el) {
+            if let menu = JsonSafe.dict(dict["musicMultiSelectMenuRenderer"]) {
+                return menu
+            }
+            for v in dict.values {
+                if let hit = findMultiSelectMenu(v) { return hit }
+            }
+        } else if let arr = JsonSafe.array(el) {
+            for v in arr {
+                if let hit = findMultiSelectMenu(v) { return hit }
+            }
+        }
+        return nil
+    }
+
+    private func decodeChartCountryCode(from rawKey: String) -> String? {
+        let decodedKey = rawKey.removingPercentEncoding ?? rawKey
+        guard let data = Data(base64Encoded: decodedKey),
+              let text = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1),
+              let range = text.range(of: #"explore_charts_country_menu_\d+([A-Z]{2})"#, options: .regularExpression) else {
+            return nil
+        }
+        let code = String(text[range].suffix(2))
+        return code.count == 2 ? code : nil
     }
 
     func fetchNewReleasesPage() async throws -> YtmNewReleasesData {
