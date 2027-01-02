@@ -1505,11 +1505,13 @@ final class YtmEngine {
             }.sorted { (JsonSafe.int($0["height"]) ?? 0) > (JsonSafe.int($1["height"]) ?? 0) }
                 .first.flatMap { JsonSafe.string($0["url"]) }.flatMap(URL.init(string:))
 
-            if let mp4 = preferredAdaptive ?? muxedURL {
-                return (mp4, hlsURL, headers)
-            }
+            // Prefer native HLS manifest first (Apple-native chunked H.264 720p/480p, unthrottled, instant start even on 60+ min mixes).
+            // Fall back to muxed progressive MP4 or adaptive H.264 MP4 only if HLS is unavailable.
             if let hls = hlsURL {
-                return (hls, nil, headers)
+                return (hls, muxedURL ?? preferredAdaptive, headers)
+            }
+            if let mp4 = muxedURL ?? preferredAdaptive {
+                return (mp4, nil, headers)
             }
         }
         throw NSError(domain: "YtmEngine", code: -2, userInfo: [NSLocalizedDescriptionKey: "Không tìm thấy video nhạc cho bài này"])

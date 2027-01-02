@@ -10,7 +10,7 @@ struct NowPlayingView: View {
     @Namespace private var navigationSelection
     @State private var innerTab: NowPlayingInnerTab = .PLAYER
     @State private var showSleepSheet: Bool = false
-    @State private var ytmVideoFullscreen: Bool = false
+    @State private var ytmVideoMode: VideoDisplayMode = .inline
     @State private var ytmSubtitlesEnabled: Bool = false
     @State private var playerScrollAtTop = true
     @GestureState private var surfaceSwipeActive = false
@@ -34,17 +34,16 @@ struct NowPlayingView: View {
         let accent = activePalette.accent
 
         ZStack {
-            if ytmVideoFullscreen && store.youtubeVideoMode && store.canToggleYouTubeVideo {
+            if ytmVideoMode != .inline && store.youtubeVideoMode && store.canToggleYouTubeVideo {
                 Color.black.ignoresSafeArea()
                 YouTubeMusicVideoSurface(
                     store: store,
                     track: track,
-                    isFullscreen: $ytmVideoFullscreen,
+                    videoMode: $ytmVideoMode,
                     subtitlesEnabled: $ytmSubtitlesEnabled
                 )
-                .id("ytm-video-\(track?.id ?? "")")
+                .id("ytm-video-full-\(track?.id ?? "")")
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .ignoresSafeArea()
                 .transition(.opacity)
             } else {
                 if s.themePreset == .AMOLED && !s.kawarpMesh {
@@ -73,18 +72,18 @@ struct NowPlayingView: View {
                 }
             }
         }
-        .statusBarHidden(ytmVideoFullscreen)
-        .onChange(of: ytmVideoFullscreen) { full in
-            PodcastOrientationController.setLandscape(full)
+        .statusBarHidden(ytmVideoMode == .landscapeFullscreen)
+        .onChange(of: ytmVideoMode) { mode in
+            PodcastOrientationController.setLandscape(mode == .landscapeFullscreen)
         }
         .onChange(of: store.youtubeVideoMode) { isVideo in
-            if !isVideo && ytmVideoFullscreen {
-                ytmVideoFullscreen = false
+            if !isVideo && ytmVideoMode != .inline {
+                ytmVideoMode = .inline
             }
         }
         .onChange(of: store.nowPlayingOpen) { open in
-            if !open && ytmVideoFullscreen {
-                ytmVideoFullscreen = false
+            if !open && ytmVideoMode != .inline {
+                ytmVideoMode = .inline
             }
         }
         .preferredColorScheme(.dark)
@@ -103,8 +102,8 @@ struct NowPlayingView: View {
         }
         .onDisappear {
             UIApplication.shared.isIdleTimerDisabled = false
-            if ytmVideoFullscreen {
-                ytmVideoFullscreen = false
+            if ytmVideoMode != .inline {
+                ytmVideoMode = .inline
                 PodcastOrientationController.setLandscape(false)
             }
         }
@@ -325,7 +324,7 @@ struct NowPlayingView: View {
                     YouTubeMusicVideoSurface(
                         store: store,
                         track: track,
-                        isFullscreen: $ytmVideoFullscreen,
+                        videoMode: $ytmVideoMode,
                         subtitlesEnabled: $ytmSubtitlesEnabled
                     )
                         .id("ytm-video-\(track?.id ?? "")")
@@ -1413,6 +1412,12 @@ private extension TrackItem {
 
 func formatTimeMs(_ ms: Int64) -> String {
     let totalSec = max(Int(ms / 1000), 0)
+    if totalSec >= 3_600 {
+        let h = totalSec / 3_600
+        let m = (totalSec / 60) % 60
+        let s = totalSec % 60
+        return String(format: "%d:%02d:%02d", h, m, s)
+    }
     let m = totalSec / 60
     let s = totalSec % 60
     return String(format: "%d:%02d", m, s)
@@ -1423,8 +1428,11 @@ func formatTimeMs(_ ms: Int64) -> String {
 private struct YouTubeMusicVideoSurface: View {
     @ObservedObject var store: PlayerStore
     let track: TrackItem?
-    @Binding var isFullscreen: Bool
+    @Binding var videoMode: VideoDisplayMode
     @Binding var subtitlesEnabled: Bool
+
+    private var isFullscreen: Bool { videoMode != .inline }
+    private var isLandscape: Bool { videoMode == .landscapeFullscreen }
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var toolsVisible = false
@@ -1437,12 +1445,15 @@ private struct YouTubeMusicVideoSurface: View {
         let visible = toolsVisible || !store.isPlaying || scrubbing
         ZStack {
             Color.black
+                .ignoresSafeArea(edges: isFullscreen ? .all : [])
             AsyncArtworkView(urlString: track?.artworkURL, cornerRadius: 0, fallbackURLString: track?.youtubeThumbnailURL)
                 .opacity(store.youtubeVideoReady ? 0.0 : 0.65)
+                .ignoresSafeArea(edges: isFullscreen ? .all : [])
 
             if store.youtubeVideoURL != nil {
                 PodcastVideoSurface(player: store.ytmVideoPlayer, gravity: .resizeAspect, allowsPictureInPicture: false)
                     .opacity(store.youtubeVideoReady ? 1.0 : 0.01)
+                    .ignoresSafeArea(edges: isFullscreen ? .all : [])
                     .allowsHitTesting(false)
             }
 
@@ -1511,8 +1522,11 @@ private struct YouTubeMusicVideoSurface: View {
             }
 
             if visible {
-                if isFullscreen {
+                if videoMode == .landscapeFullscreen {
                     fullscreenControls
+                        .transition(.opacity)
+                } else if videoMode == .portraitFullscreen {
+                    portraitFullscreenControls
                         .transition(.opacity)
                 } else {
                     inlineControls
@@ -1522,6 +1536,9 @@ private struct YouTubeMusicVideoSurface: View {
         }
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: visible)
         .onAppear {
+            if isFullscreen {
+                revealTools()
+            }
             if let url = store.youtubeVideoURL {
                 store.attachYouTubeVideoItemIfNeeded(url: url)
                 store.syncYouTubeVideoPlayback()
@@ -1559,9 +1576,19 @@ private struct YouTubeMusicVideoSurface: View {
         .onDisappear {
             toolsVisible = false
             feedback = nil
-            // Pause only — keep AVPlayerItem buffered in store.ytmVideoPlayer for instant toggle back!
-            store.ytmVideoPlayer.pause()
+            // Only pause when leaving video mode or closing NowPlaying (not when switching inline <-> fullscreen).
+            if !store.youtubeVideoMode || !store.nowPlayingOpen {
+                store.ytmVideoPlayer.pause()
+            }
         }
+        .simultaneousGesture(
+            DragGesture(minimumDistance: 24)
+                .onEnded { value in
+                    if isFullscreen && value.translation.height > 75 && abs(value.translation.height) > abs(value.translation.width) * 1.4 {
+                        exitFullscreen()
+                    }
+                }
+        )
     }
 
     private var inlineControls: some View {
@@ -1591,12 +1618,22 @@ private struct YouTubeMusicVideoSurface: View {
                 Button {
                     revealTools()
                     withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.22)) {
-                        isFullscreen = true
+                        videoMode = .portraitFullscreen
+                    }
+                } label: {
+                    videoIcon("viewfinder")
+                }
+                .accessibilityLabel("Phóng to dọc")
+
+                Button {
+                    revealTools()
+                    withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.22)) {
+                        videoMode = .landscapeFullscreen
                     }
                 } label: {
                     videoIcon("arrow.up.left.and.arrow.down.right")
                 }
-                .accessibilityLabel("Phóng to video")
+                .accessibilityLabel("Phóng to xoay ngang")
             }
         }
         .buttonStyle(.plain)
@@ -1618,6 +1655,13 @@ private struct YouTubeMusicVideoSurface: View {
             VStack(spacing: 0) {
                 // Top bar
                 HStack(spacing: 12) {
+                    Button {
+                        exitFullscreen()
+                    } label: {
+                        videoIcon("chevron.down")
+                    }
+                    .accessibilityLabel("Thu nhỏ video")
+
                     VStack(alignment: .leading, spacing: 2) {
                         Text(track?.title ?? "")
                             .font(.system(size: 15.5, weight: .bold))
@@ -1638,17 +1682,14 @@ private struct YouTubeMusicVideoSurface: View {
                         videoIcon(subtitlesEnabled ? "captions.bubble.fill" : "captions.bubble")
                     }
                     Button {
-                        revealTools()
-                        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.22)) {
-                            isFullscreen = false
-                        }
+                        exitFullscreen()
                     } label: {
                         videoIcon("arrow.down.right.and.arrow.up.left")
                     }
                     .accessibilityLabel("Thu nhỏ video")
                 }
-                .padding(.horizontal, 24)
-                .padding(.top, 14)
+                .padding(.horizontal, 16)
+                .padding(.top, 10)
 
                 Spacer()
 
@@ -1732,6 +1773,217 @@ private struct YouTubeMusicVideoSurface: View {
             .contentShape(Rectangle())
     }
 
+    private var portraitFullscreenControls: some View {
+        let durMs = max(store.durationMs, 1)
+        let posMs = scrubbing ? Int64(scrubValue) : store.positionMs
+        return ZStack {
+            LinearGradient(
+                colors: [.black.opacity(0.55), .clear, .clear, .black.opacity(0.72)],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+            .allowsHitTesting(false)
+
+            VStack(spacing: 0) {
+                // Top bar: collapse chevron | Artist | options
+                HStack(spacing: 10) {
+                    Button {
+                        exitFullscreen()
+                    } label: {
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 18, weight: .semibold))
+                            .foregroundColor(.white)
+                            .frame(width: 44, height: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .accessibilityLabel("Thu nhỏ video")
+
+                    Spacer()
+
+                    Text(track?.artist ?? "YouTube Music")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundColor(.white)
+                        .lineLimit(1)
+
+                    Spacer()
+
+                    Button {
+                        if let t = track {
+                            revealTools()
+                            store.detailTrack = t
+                        }
+                    } label: {
+                        Image(systemName: "ellipsis")
+                            .font(.system(size: 18, weight: .semibold))
+                            .foregroundColor(.white)
+                            .frame(width: 44, height: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .accessibilityLabel("Tùy chọn bài hát")
+                }
+                .padding(.horizontal, 12)
+                .padding(.top, 8)
+
+                // Upper-right toolbar: captions & source/quality settings
+                HStack(spacing: 6) {
+                    Spacer()
+                    Button {
+                        revealTools()
+                        subtitlesEnabled.toggle()
+                    } label: {
+                        videoIcon(subtitlesEnabled ? "captions.bubble.fill" : "captions.bubble")
+                    }
+                    .accessibilityLabel(subtitlesEnabled ? "Tắt phụ đề" : "Bật phụ đề")
+
+                    Button {
+                        revealTools()
+                        store.probeCurrentTrackSources(force: false)
+                        store.sourceSheetOpen = true
+                    } label: {
+                        videoIcon("gearshape")
+                    }
+                    .accessibilityLabel("Nguồn phát & chất lượng")
+                }
+                .padding(.horizontal, 14)
+                .padding(.top, 6)
+
+                Spacer()
+
+                // Center transport controls
+                HStack(spacing: 42) {
+                    Button {
+                        revealTools()
+                        store.prevTrack()
+                    } label: {
+                        Image(systemName: "backward.end.fill")
+                            .font(.system(size: 26, weight: .semibold))
+                            .foregroundColor(.white)
+                            .frame(width: 48, height: 48)
+                    }
+
+                    Button {
+                        revealTools()
+                        store.togglePlayPause()
+                    } label: {
+                        Image(systemName: store.isPlaying ? "pause.fill" : "play.fill")
+                            .font(.system(size: 36, weight: .bold))
+                            .foregroundColor(.white)
+                            .frame(width: 64, height: 64)
+                            .background(Color.white.opacity(0.18), in: Circle())
+                    }
+
+                    Button {
+                        revealTools()
+                        store.nextTrack()
+                    } label: {
+                        Image(systemName: "forward.end.fill")
+                            .font(.system(size: 26, weight: .semibold))
+                            .foregroundColor(.white)
+                            .frame(width: 48, height: 48)
+                    }
+                }
+
+                Spacer()
+
+                // Lower-right buttons: exit portrait fullscreen & rotate to landscape
+                HStack(spacing: 10) {
+                    Spacer()
+                    Button {
+                        exitFullscreen()
+                    } label: {
+                        videoIcon("arrow.down.right.and.arrow.up.left")
+                    }
+                    .accessibilityLabel("Thu nhỏ video")
+
+                    Button {
+                        revealTools()
+                        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.22)) {
+                            videoMode = .landscapeFullscreen
+                        }
+                    } label: {
+                        videoIcon("arrow.up.left.and.arrow.down.right")
+                    }
+                    .accessibilityLabel("Phóng to xoay ngang")
+                }
+                .padding(.horizontal, 16)
+                .padding(.bottom, 10)
+
+                // Bottom metadata + Save + Scrubber
+                VStack(spacing: 10) {
+                    HStack(spacing: 12) {
+                        AsyncArtworkView(urlString: track?.artworkURL, cornerRadius: 8, fallbackURLString: track?.youtubeThumbnailURL)
+                            .frame(width: 46, height: 46)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(track?.title ?? "")
+                                .font(.system(size: 16, weight: .bold))
+                                .foregroundColor(.white)
+                                .lineLimit(1)
+                            if let artist = track?.artist, !artist.isEmpty {
+                                Text(artist)
+                                    .font(.system(size: 13.5))
+                                    .foregroundColor(.white.opacity(0.78))
+                                    .lineLimit(1)
+                            }
+                        }
+                        Spacer(minLength: 4)
+                        if let t = track {
+                            Button {
+                                revealTools()
+                                store.detailTrack = t
+                            } label: {
+                                Image(systemName: "plus.circle")
+                                    .font(.system(size: 26, weight: .regular))
+                                    .foregroundColor(.white)
+                                    .frame(width: 42, height: 42)
+                                    .contentShape(Rectangle())
+                            }
+                            .accessibilityLabel("Lưu vào danh sách phát")
+                        }
+                    }
+
+                    VStack(spacing: 6) {
+                        Slider(
+                            value: Binding(
+                                get: { Double(posMs) },
+                                set: { scrubValue = $0 }
+                            ),
+                            in: 0...Double(durMs),
+                            onEditingChanged: { editing in
+                                scrubbing = editing
+                                revealTools()
+                                if !editing {
+                                    store.seekToMs(Int64(scrubValue))
+                                }
+                            }
+                        )
+                        .tint(.white)
+
+                        HStack {
+                            Text(formatClock(posMs))
+                                .font(.caption.monospacedDigit().weight(.semibold))
+                                .foregroundColor(.white.opacity(0.85))
+                            Spacer()
+                            Text("-\(formatClock(max(durMs - posMs, 0)))")
+                                .font(.caption.monospacedDigit().weight(.semibold))
+                                .foregroundColor(.white.opacity(0.85))
+                        }
+                    }
+                }
+                .padding(.horizontal, 18)
+                .padding(.bottom, 16)
+            }
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func exitFullscreen() {
+        toolsVisible = false
+        PodcastOrientationController.setLandscape(false)
+        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.22)) {
+            videoMode = .inline
+        }
+    }
+
     private func revealTools() {
         toolsVisible = true
         interaction &+= 1
@@ -1747,10 +1999,7 @@ private struct YouTubeMusicVideoSurface: View {
     }
 
     private func formatClock(_ ms: Int64) -> String {
-        let totalSec = max(0, Int(ms / 1000))
-        let mins = totalSec / 60
-        let secs = totalSec % 60
-        return String(format: "%d:%02d", mins, secs)
+        formatTimeMs(ms)
     }
 
     private func pollItemAndSync() {

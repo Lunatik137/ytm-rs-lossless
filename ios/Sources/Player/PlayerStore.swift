@@ -1802,6 +1802,7 @@ final class PlayerStore: ObservableObject {
         ])
         let item = AVPlayerItem(asset: asset)
         item.preferredForwardBufferDuration = 3.0
+        item.preferredPeakBitRate = 2_500_000
         ytmVideoPlayer.replaceCurrentItem(with: item)
     }
 
@@ -1860,6 +1861,22 @@ final class PlayerStore: ObservableObject {
                 var videoIdToResolve = vid
                 if preferCounterpart, let mvId = await ytm.findCounterpartMusicVideo(videoId: vid) {
                     videoIdToResolve = mvId
+                }
+                // Fast path: if audio is already playing from this video's HLS master manifest, reuse it directly (0 extra API calls!)
+                if let active = activeAudio,
+                   active.isHls,
+                   active.resolvedVideoId == videoIdToResolve,
+                   let hlsURL = URL(string: active.url) {
+                    guard !Task.isCancelled, currentTrack?.id == targetId else { return }
+                    youtubeVideoHeaders = active.httpHeaders
+                    youtubeVideoFallbackURL = nil
+                    youtubeVideoURL = hlsURL
+                    youtubeVideoLoading = false
+                    if youtubeVideoMode {
+                        attachYouTubeVideoItemIfNeeded(url: hlsURL)
+                        syncYouTubeVideoPlayback()
+                    }
+                    return
                 }
                 let res = try await ytm.resolveVideoStream(videoId: videoIdToResolve)
                 guard !Task.isCancelled, currentTrack?.id == targetId else { return }
