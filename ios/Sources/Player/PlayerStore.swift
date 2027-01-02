@@ -1384,7 +1384,7 @@ final class PlayerStore: ObservableObject {
                 return
             }
         }
-        loadHome(on: .YOUTUBE, force: true)
+        loadHome(force: true, on: .YOUTUBE)
     }
 
     func selectSpotifyFilter(_ filter: String) {

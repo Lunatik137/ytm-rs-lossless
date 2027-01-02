@@ -1470,7 +1470,7 @@ private struct YouTubeMusicVideoSurface: View {
         let item = AVPlayerItem(asset: asset)
         item.preferredForwardBufferDuration = 3.0
         videoPlayer.replaceCurrentItem(with: item)
-        let targetSec = Double(store.playbackClock.positionMs) / 1000.0
+        let targetSec = Double(store.positionMs) / 1000.0
         if targetSec > 0.5 {
             videoPlayer.seek(to: CMTime(seconds: targetSec, preferredTimescale: 600),
                              toleranceBefore: CMTime(seconds: 0.25, preferredTimescale: 600),
@@ -1490,7 +1490,7 @@ private struct YouTubeMusicVideoSurface: View {
 
     private func syncDrift() {
         guard loadedURL != nil, store.nowPlayingOpen else { return }
-        let audioSec = Double(store.playbackClock.positionMs) / 1000.0
+        let audioSec = Double(store.positionMs) / 1000.0
         let videoSec = videoPlayer.currentTime().seconds
         if videoSec.isFinite && abs(audioSec - videoSec) > 0.65 {
             videoPlayer.seek(to: CMTime(seconds: audioSec, preferredTimescale: 600),

@@ -132,7 +132,7 @@ struct PodcastQueueContent: View {
         return PodcastQueueRow(
             onPlay: { if lift == nil { onSelect(episode) } },
             reorder: QueueRowReorder(
-                update: { updateLift(index: index, distance: $0) },
+                update: { d, _ in updateLift(index: index, distance: d) },
                 finish: { finishLift(index: index, distance: $0) },
                 cancel: { if lift?.source == index { lift = nil } }
             ),

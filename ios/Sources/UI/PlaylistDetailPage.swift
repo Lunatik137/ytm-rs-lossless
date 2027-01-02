@@ -505,6 +505,7 @@ struct PlaylistDetailPage<Artwork: View, Controls: View, Content: View>: View {
 
     private var playlistHeader: some View {
         let creatorInitial = subtitle.trimmingCharacters(in: .whitespacesAndNewlines).first.map { String($0).uppercased() } ?? "S"
+        let activePlatform = PlatformMode(rawValue: UserDefaults.standard.string(forKey: "catalog_platform") ?? "") ?? .YOUTUBE
         return VStack(alignment: .leading, spacing: 12) {
             if isEmptyPlaylist {
                 // Horizontal compact header when the playlist is empty
@@ -533,9 +534,9 @@ struct PlaylistDetailPage<Artwork: View, Controls: View, Content: View>: View {
                             HStack(spacing: 7) {
                                 Text(creatorInitial)
                                     .font(.system(size: 11, weight: .bold))
-                                    .foregroundStyle(store.platform == .SPOTIFY ? .black : .white)
+                                    .foregroundStyle(activePlatform == .SPOTIFY ? .black : .white)
                                     .frame(width: 20, height: 20)
-                                    .background(AppColors.providerAccent(store.platform), in: Circle())
+                                    .background(AppColors.providerAccent(activePlatform), in: Circle())
                                 Text(subtitle)
                                     .font(.subheadline.weight(.semibold))
                                     .foregroundStyle(.white)
@@ -571,9 +572,9 @@ struct PlaylistDetailPage<Artwork: View, Controls: View, Content: View>: View {
                     HStack(spacing: 8) {
                         Text(creatorInitial)
                             .font(.system(size: 12, weight: .bold))
-                            .foregroundStyle(store.platform == .SPOTIFY ? .black : .white)
+                            .foregroundStyle(activePlatform == .SPOTIFY ? .black : .white)
                             .frame(width: 22, height: 22)
-                            .background(AppColors.providerAccent(store.platform), in: Circle())
+                            .background(AppColors.providerAccent(activePlatform), in: Circle())
                         Text(subtitle)
                             .font(.system(size: 14, weight: .semibold))
                             .foregroundStyle(.white)
