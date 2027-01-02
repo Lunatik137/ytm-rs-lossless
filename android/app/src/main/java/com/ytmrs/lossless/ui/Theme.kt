@@ -6,6 +6,8 @@ import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.graphics.luminance
 import com.ytmrs.lossless.data.PlatformMode
 import com.ytmrs.lossless.data.ThemePreset
 
@@ -25,23 +27,38 @@ object AppColors {
     val SolidChrome = Color(0xFF0B0C10)
 }
 
+// Keep small labels legible on tinted cards even with very dark artwork.
+internal fun readableTint(source: Color, surface: Color): Color {
+    val minLuminance = 4.5f * (surface.luminance() + .05f) - .05f
+    if (source.luminance() >= minLuminance) return source
+    var lo = 0f
+    var hi = 1f
+    repeat(8) {
+        val mid = (lo + hi) / 2f
+        if (lerp(source, Color.White, mid).luminance() < minLuminance) lo = mid else hi = mid
+    }
+    return lerp(source, Color.White, hi)
+}
+
+internal val flowAccent: Color
+    @Composable get() {
+        val scheme = MaterialTheme.colorScheme
+        return androidx.compose.runtime.remember(scheme.primary, scheme.surface) {
+            readableTint(lerp(scheme.primary, Color.White, .17f), scheme.surface)
+        }
+    }
+
 @Composable
 fun YtmRsTheme(
     platform: PlatformMode,
     preset: ThemePreset = ThemePreset.KAWARP,
     dynamicPrimary: Color? = null,
+    dynamicSecondary: Color? = null,
     content: @Composable () -> Unit
 ) {
     val isSp = platform == PlatformMode.SPOTIFY
-    val fallbackAccent = when (preset) {
-        ThemePreset.OCEAN -> Color(0xFF38BDF8)
-        ThemePreset.SUNSET -> Color(0xFFFF7A59)
-        ThemePreset.SPOTIFY_DARK -> AppColors.SpotifyGreen
-        ThemePreset.DEFAULT -> Color(0xFFFF5366)
-        ThemePreset.AMOLED -> Color(0xFFCEB5FF)
-        ThemePreset.KAWARP -> if (isSp) AppColors.SpotifyGreen else AppColors.YtmAccent
-    }
-    val accent = dynamicPrimary?.let { androidx.compose.ui.graphics.lerp(fallbackAccent, it, 0.45f) } ?: fallbackAccent
+    val base = basePaletteFor(platform, preset)
+    val accent = dynamicPrimary ?: base.primary
     val bg = when (preset) {
         ThemePreset.AMOLED -> Color.Black
         ThemePreset.OCEAN -> Color(0xFF07131D)
@@ -60,6 +77,7 @@ fun YtmRsTheme(
     }
     val scheme = darkColorScheme(
         primary = accent,
+        secondary = dynamicSecondary ?: base.secondary,
         onPrimary = Color.White,
         background = bg,
         surface = surface,

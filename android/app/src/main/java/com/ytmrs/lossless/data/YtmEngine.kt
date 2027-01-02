@@ -227,16 +227,37 @@ class YtmEngine(private val http: OkHttpClient) {
                 thumb = lastThumb(video["thumbnail"]), durationSec = parseDurationFromSub(runsText(video["lengthText"])))
         }
 
+    internal fun publicTerms(payload: String): List<SuggestTerm> {
+        val results = json.parseToJsonElement(payload).arrOrNull?.getOrNull(1)?.arrOrNull ?: return emptyList()
+        return results.mapNotNull { (it as? JsonPrimitive)?.takeIf { p -> p.isString }?.content?.trim() }
+            .filter { it.isNotEmpty() }.distinctBy { it.lowercase() }.take(8).map { SuggestTerm(text = it) }
+    }
+
     suspend fun suggestions(query: String): SuggestResponse = withContext(Dispatchers.IO) {
         val q = query.trim()
         if (q.isEmpty()) return@withContext SuggestResponse()
-        val root = callWebRemix(
-            "music/get_search_suggestions",
-            buildJsonObject { put("input", q) }
-        )
+        val body = buildJsonObject { put("input", q) }
         val terms = mutableListOf<SuggestTerm>()
         val hits = mutableListOf<CardItem>()
-        collectSuggestions(root, terms, hits)
+        for (signed in listOf(isSignedIn, false).distinct()) {
+            ensureActive()
+            val root = runCatching { callWebRemix("music/get_search_suggestions", body, signedIn = signed) }
+                .onFailure { ensureActive() }.getOrNull() ?: continue
+            collectSuggestions(root, terms, hits)
+            if (terms.isNotEmpty() || hits.isNotEmpty()) break
+        }
+        if (terms.isEmpty() && hits.isEmpty()) {
+            ensureActive()
+            val encoded = java.net.URLEncoder.encode(q, "UTF-8")
+            val req = Request.Builder().url("https://suggestqueries-clients6.youtube.com/complete/search?client=firefox&ds=yt&hl=vi&q=$encoded").build()
+            runCatching {
+                val call = http.newCall(req)
+                call.timeout().timeout(2, java.util.concurrent.TimeUnit.SECONDS)
+                call.execute().use { response ->
+                    if (response.isSuccessful) terms.addAll(publicTerms(response.body?.string().orEmpty()))
+                }
+            }.onFailure { ensureActive() }
+        }
         SuggestResponse(
             suggestions = terms.distinctBy { it.text.lowercase() }.take(8),
             hits = hits.take(6)

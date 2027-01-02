@@ -54,6 +54,7 @@ import com.ytmrs.lossless.player.downloadKey
 @Composable
 fun PlatformTopBar(state: AppUiState, vm: PlayerViewModel) {
     val isSp = state.platform == PlatformMode.SPOTIFY
+
     val signedIn = if (isSp) state.spotifySignedIn else state.ytmSignedIn
     val animPalette = rememberAnimatedPalette(state.artworkPalette)
 
@@ -169,6 +170,7 @@ fun HomeScreen(
     bottomPadding: androidx.compose.ui.unit.Dp = 156.dp
 ) {
     val isSp = state.platform == PlatformMode.SPOTIFY
+    val ytHome = remember(state.ytmHome) { state.ytmHome.withDistinctPicks() }
     val accent = rememberAnimatedPalette(state.artworkPalette).primary
     val downloadedIds = remember(state.downloadedTracks) { state.downloadedTracks.map { it.id }.toSet() }
     val allShelfCards = remember(state.spotifyHome, state.spotifyLibrary) {
@@ -238,10 +240,17 @@ fun HomeScreen(
         return
     }
 
+    var showFlow by androidx.compose.runtime.saveable.rememberSaveable(state.platform) { mutableStateOf(false) }
+    if (showFlow) {
+        FlowScreen(state, vm, bottomPadding) { showFlow = false }
+        return
+    }
+
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(bottom = bottomPadding)
     ) {
+        item { FlowBanner { showFlow = true } }
         if (state.error != null) {
             item {
                 ErrorBanner(state.error) { vm.refreshAll() }
@@ -367,7 +376,7 @@ fun HomeScreen(
             }
 
             // Quick Picks in authentic YT Music 4-row horizontally swipeable columns
-            if (state.ytmHome.quickPicks.isNotEmpty()) {
+            if (ytHome.quickPicks.isNotEmpty()) {
                 item {
                     Row(
                         modifier = Modifier
@@ -387,7 +396,7 @@ fun HomeScreen(
                             color = Color.Transparent,
                             border = BorderStroke(1.dp, Color.White.copy(alpha = 0.28f)),
                             modifier = Modifier.clip(RoundedCornerShape(50)).clickable {
-                                vm.playQueue(state.ytmHome.quickPicks, 0)
+                                vm.playQueue(ytHome.quickPicks, 0)
                             }
                         ) {
                             Text(
@@ -401,8 +410,8 @@ fun HomeScreen(
                     }
                 }
                 item {
-                    val columns = remember(state.ytmHome.quickPicks) {
-                        state.ytmHome.quickPicks.chunked(4)
+                    val columns = remember(ytHome.quickPicks) {
+                        ytHome.quickPicks.chunked(4)
                     }
                     LazyRow(
                         contentPadding = PaddingValues(horizontal = 16.dp),
@@ -421,7 +430,7 @@ fun HomeScreen(
                                         color = if (active) Color.White.copy(alpha = 0.12f) else Color.Transparent,
                                         modifier = Modifier
                                             .fillMaxWidth()
-                                            .clip(RoundedCornerShape(10.dp)).clickable { vm.playQueue(state.ytmHome.quickPicks, globalIdx) }
+                                            .clip(RoundedCornerShape(10.dp)).clickable { vm.playQueue(ytHome.quickPicks, globalIdx) }
                                     ) {
                                         Row(
                                             modifier = Modifier.padding(horizontal = 4.dp, vertical = 6.dp),
@@ -467,7 +476,7 @@ fun HomeScreen(
                 }
             }
 
-            state.ytmHome.shelves.forEach { shelf ->
+            ytHome.shelves.forEach { shelf ->
                 if (shelf.cards.isNotEmpty()) {
                     item { SectionHeader(shelf.title) }
                     item { CardShelfRow(shelf.cards, cardSizeDp = 148) { c -> vm.openCard(c) } }

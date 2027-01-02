@@ -34,6 +34,8 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withTimeoutOrNull
 import androidx.annotation.OptIn
 import androidx.media3.common.util.UnstableApi
@@ -269,6 +271,53 @@ data class AppUiState(
 @OptIn(UnstableApi::class)
 class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     private val prefs = app.getSharedPreferences("ytm_rs_android", Context.MODE_PRIVATE)
+    internal val flowStore = FlowStore(app)
+    private val character = SongCharacter()
+    private val _songHint = MutableStateFlow<SongHint?>(null)
+    internal val songHint = _songHint.asStateFlow()
+    private var lastReading = 0L
+
+    private fun refreshStage(st: AppUiState) {
+        val track = st.currentTrack?.takeIf { st.podcastActiveEpisode == null }
+        val base = st.settings.songStages[track?.id] ?: st.settings.flowStage
+        StageBus.watching = track?.id?.takeIf { base.enabled || StageBus.screenOpen }
+        val stamp = StageBus.timestamp
+        if (stamp != lastReading && track != null && st.isPlaying && !st.isResolving &&
+            StageBus.readingFor == track.id && System.nanoTime()-stamp in 0L..1500000000L) {
+            lastReading = stamp
+            val beat = st.activeAudio?.url?.let { AudioPcmAnalyzer.cachedHead(it,st.settings.onnxRhythmAnalysis) }
+            _songHint.value = character.observe(track,stamp,StageBus.reading,beat)
+        } else if (_songHint.value?.id != track?.id) {
+            _songHint.value = character.observe(track,0L,0L,null)
+        }
+        val suggestion = _songHint.value
+        StageBus.config = if (base.enabled && base.autoStyle && suggestion != null && suggestion.id == track?.id)
+            suggestion.preset else base
+    }
+    private val queries = QueryCache<SearchResponse>(36, 120_000)
+    private val suggestions = QueryCache<SuggestResponse>(32, 45_000)
+
+    private fun invalidateQueries() {
+        queries.clear()
+        suggestions.clear()
+        searchJob?.cancel()
+        suggestJob?.cancel()
+        _ui.update { it.copy(loadingSearch=false, searchResults=null, suggest=SuggestResponse()) }
+    }
+
+    internal suspend fun flowSearch(mode: PlatformMode, term: String): SearchResponse {
+        return try {
+            withTimeoutOrNull(6500L) {
+                queries.get("flow/$mode/${term.trim().lowercase()}", { it.tracks.isNotEmpty() }) {
+                    if (mode == PlatformMode.SPOTIFY) spotify.search(term) else ytm.search(term, songsOnly = true)
+                }
+            } ?: SearchResponse()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            SearchResponse()
+        }
+    }
     private val cacheJson = Json { ignoreUnknownKeys = true; isLenient = true; encodeDefaults = true }
 
     private val http = OkHttpClient.Builder()
@@ -341,6 +390,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     private var suggestJob: Job? = null
     private var searchJob: Job? = null
     private var collectionJob: Job? = null
+    private var libraryJob: Job? = null
     private var searchSubmitted = false
     private var playJob: Job? = null
     private var retriedStreamVersion = -1L
@@ -365,6 +415,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     private var manualSeek: Triple<Long, Long, Long>? = null
     private var manualOutroVersion: Long? = null
     private var suggestionsStart: Int? = null
+    private var flowExclusions: List<TrackItem>? = null
     private var radioAttempts = 0
     private var radioJob: Job? = null
     private var radioVersion = -1L
@@ -724,6 +775,8 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             while (isActive) {
                 val st = _ui.value
+                flowStore.observe(st)
+                refreshStage(st)
                 val mc = controller
                 val tickMs = when {
                     clipEndMs != null -> 30L
@@ -1319,7 +1372,8 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         val st = _ui.value
         val seed = st.currentTrack ?: return
         if (!st.settings.autoplay || st.sleepAfterCurrentTrack || st.repeat != QueueRepeat.OFF ||
-            st.queueIndex != st.queue.lastIndex) return
+            st.queueIndex < st.queue.lastIndex - (if (flowExclusions != null) 2 else 0)) return
+        val daily = flowExclusions
         val time = android.os.SystemClock.elapsedRealtime()
         if (radioVersion != st.queueVersion) radioAttempts = 0
         if (radioVersion == st.queueVersion && (radioJob?.isActive == true || time < radioRetryAt || radioAttempts >= 4)) return
@@ -1330,7 +1384,19 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         radioRetryAt = time + 30_000L
         radioJob = viewModelScope.launch {
             val queued = st.queue.mapTo(HashSet()) { it.id }
-            val results = recommendations(seed, queued)
+            val raw = recommendations(seed, queued)
+            val results = if (daily == null) raw else {
+                val mode = if (seed.isSpotify) PlatformMode.SPOTIFY else PlatformMode.YOUTUBE
+                val taste = flowStore.read(mode)
+                val excluded = daily + st.queue
+                val batch = taste.continueRadio(raw, excluded, st.likedIds, queued.size)
+                if (batch.size >= 6) batch else {
+                    val terms = taste.queries(queued.size + radioAttempts, 0)
+                    val extra = terms.getOrNull((radioAttempts - 1) % terms.size)
+                        ?.let { flowSearch(mode, it).tracks }.orEmpty()
+                    taste.continueRadio(raw + extra, excluded, st.likedIds, queued.size)
+                }
+            }
             val now = _ui.value
             if (isActive && radioVersion == st.queueVersion) _ui.update { it.copy(loadingRecommendations = false) }
             if (!isActive || now.queueVersion != st.queueVersion || !now.settings.autoplay || now.repeat != QueueRepeat.OFF ||
@@ -1397,6 +1463,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
             st.copy(settings = next, artworkPalette = updatedPalette,
                 loadingRecommendations = next.autoplay && st.loadingRecommendations)
         }
+        refreshStage(_ui.value)
         if (!prev.autoplay && next.autoplay && _ui.value.queue.size == 1) extendRadioQueue()
         if ((prev.dynamicColor != next.dynamicColor && next.dynamicColor) ||
             (prev.themePreset != next.themePreset && next.dynamicColor)
@@ -1464,16 +1531,16 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
 
     private fun refreshArtworkPalette(thumbUrl: String?) {
         val st = _ui.value
+        paletteJob?.cancel()
         val resolvedUrl = YtmEngine.upscaleThumb(thumbUrl, 720)
         if (!st.settings.dynamicColor || resolvedUrl.isNullOrBlank()) {
             _ui.update { it.copy(artworkPalette = basePaletteFor(it.platform, it.settings.themePreset)) }
             return
         }
-        paletteJob?.cancel()
         paletteJob = viewModelScope.launch {
             val extracted = extractArtworkPalette(getApplication(), resolvedUrl)
-            if (extracted != null && _ui.value.settings.dynamicColor) {
-                _ui.update { it.copy(artworkPalette = extracted) }
+            if (isActive && _ui.value.settings.dynamicColor) {
+                _ui.update { it.copy(artworkPalette = extracted ?: basePaletteFor(it.platform, it.settings.themePreset)) }
             }
         }
     }
@@ -1488,6 +1555,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     fun switchPlatform(to: PlatformMode) {
         if (_ui.value.platform == to) return
         prefs.edit().putString("catalog_platform", to.name).apply()
+        libraryJob?.cancel()
         homeJob?.cancel()
         suggestJob?.cancel()
         searchJob?.cancel()
@@ -1497,6 +1565,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
             val fallbackPal = basePaletteFor(to, it.settings.themePreset)
             it.copy(
                 platform = to,
+                loadingLibrary = false,
                 downloadsOpen = false,
                 loadingHome = false,
                 loadingSearch = false,
@@ -1552,6 +1621,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun onGoogleSignedIn(cookie: String) {
+        invalidateQueries()
         losslessResolver.clearCache()
         ytm.cookie = cookie
         prefs.edit().putString("ytm_cookie", cookie).apply()
@@ -1561,6 +1631,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun signOutGoogle() {
+        invalidateQueries()
         losslessResolver.clearCache()
         ytm.cookie = null
         prefs.edit().remove("ytm_cookie").apply()
@@ -1576,6 +1647,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun onSpotifySignedIn(spDc: String) {
+        invalidateQueries()
         losslessResolver.clearCache()
         resetPodcastAccount()
         spotify.spDc = spDc
@@ -1587,6 +1659,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun signOutSpotify() {
+        invalidateQueries()
         resetPodcastAccount()
         losslessResolver.clearCache()
         spotify.spDc = null
@@ -1663,6 +1736,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun clearAppCache() {
+        invalidateQueries()
         losslessResolver.clearCache()
         prefs.edit()
             .remove("cache_ytm_home")
@@ -1709,19 +1783,23 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
                 _ui.update { st ->
                     when (result) {
                         is YtmHomeResponse -> {
-                            runCatching {
-                                prefs.edit().putString("cache_ytm_home", cacheJson.encodeToString(result)).apply()
-                            }
                             st.copy(ytmHome = result, loadingHome = false)
                         }
                         is SpotifyHomeResponse -> {
-                            runCatching {
-                                prefs.edit().putString("cache_sp_home", cacheJson.encodeToString(result)).apply()
-                            }
                             st.copy(spotifyHome = result, loadingHome = false)
                         }
                         else -> st.copy(loadingHome = false)
                     }
+                }
+                runCatching {
+                    val entry = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+                        when(result) {
+                            is YtmHomeResponse -> "cache_ytm_home" to cacheJson.encodeToString(result)
+                            is SpotifyHomeResponse -> "cache_sp_home" to cacheJson.encodeToString(result)
+                            else -> null
+                        }
+                    }
+                    if (entry != null && isActive) prefs.edit().putString(entry.first,entry.second).apply()
                 }
             }.onFailure { e ->
                 if (!isActive) return@onFailure
@@ -1742,13 +1820,15 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
 
     fun loadLibrary(force: Boolean = true) {
         val mode = _ui.value.platform
-        if (!force && _ui.value.loadingLibrary) return
-        viewModelScope.launch {
+        if (!force && libraryJob?.isActive == true) return
+        libraryJob?.cancel()
+        libraryJob = viewModelScope.launch {
             _ui.update { it.copy(loadingLibrary = true) }
             runCatching {
                 when (mode) {
                     PlatformMode.YOUTUBE -> {
                         val remoteLib = if (ytm.isSignedIn) ytm.library() else YtmLibraryResponse()
+                        ensureActive()
                         val merged = remoteLib.copy(
                             liked = mergeLikedTracks(remoteLib.liked, localLikedYt, localUnlikedIds)
                         )
@@ -1762,6 +1842,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
                     }
                     PlatformMode.SPOTIFY -> {
                         val remoteLib = if (spotify.isSignedIn) spotify.library() else SpotifyLibraryResponse()
+                        ensureActive()
                         val mergedTracks = mergeLikedTracks(remoteLib.likedTracks, localLikedSp, localUnlikedIds)
                         val merged = remoteLib.copy(
                             likedTracks = mergedTracks,
@@ -1777,7 +1858,7 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
                     }
                 }
             }
-            _ui.update { it.copy(loadingLibrary = false) }
+            if (isActive) _ui.update { it.copy(loadingLibrary = false) }
         }
     }
 
@@ -2018,9 +2099,11 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         suggestJob = viewModelScope.launch {
             delay(120)
             runCatching {
-                when (mode) {
-                    PlatformMode.YOUTUBE -> ytm.suggestions(q)
-                    PlatformMode.SPOTIFY -> spotify.suggestions(q)
+                suggestions.get("$mode/${q.trim().lowercase()}", { it.suggestions.isNotEmpty() || it.hits.isNotEmpty() }) {
+                    when (mode) {
+                        PlatformMode.YOUTUBE -> ytm.suggestions(q)
+                        PlatformMode.SPOTIFY -> spotify.suggestions(q)
+                    }
                 }
             }.onSuccess { res ->
                 if (_ui.value.platform == mode && _ui.value.searchQuery == q) {
@@ -2064,9 +2147,11 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         }
         searchJob = viewModelScope.launch {
             runCatching {
-                when (mode) {
-                    PlatformMode.YOUTUBE -> ytm.searchResults(q)
-                    PlatformMode.SPOTIFY -> spotify.search(q)
+                queries.get("search/$mode/${q.lowercase()}", { it.tracks.isNotEmpty() || it.artists.isNotEmpty() }) {
+                    when (mode) {
+                        PlatformMode.YOUTUBE -> ytm.searchResults(q)
+                        PlatformMode.SPOTIFY -> spotify.search(q)
+                    }
                 }
             }.onSuccess { res ->
                 if (_ui.value.platform == mode && _ui.value.searchQuery.trim() == q && searchSubmitted) {
@@ -2118,10 +2203,14 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         openCard(card)
     }
 
-    fun playQueue(tracks: List<TrackItem>, startIndex: Int = 0, keepSuggestions: Boolean = false, afterEnd: Boolean = false) {
+    fun playQueue(tracks: List<TrackItem>, startIndex: Int = 0, keepSuggestions: Boolean = false,
+                  afterEnd: Boolean = false, flowDaily: List<TrackItem>? = null) {
         if (tracks.isEmpty()) return
         awaitingRadioAtEnd = false
-        if (!keepSuggestions) suggestionsStart = null
+        if (!keepSuggestions) {
+            suggestionsStart = null
+            flowExclusions = flowDaily
+        }
         cancelMixState()
         val idx = startIndex.coerceIn(0, tracks.lastIndex)
         _ui.update { it.copy(queue = tracks, queueIndex = idx, queueVersion = it.queueVersion + 1L, loadingRecommendations = false) }
@@ -2271,6 +2360,21 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         suggestionsStart = null
         _ui.update { it.copy(queue = tracks, queueVersion = st.queueVersion + 1, smartQueuePreview = null,
             smartUndoRevision = if (undo) -1 else st.queueVersion + 1) }
+    }
+
+    fun enqueueNext(track: TrackItem) {
+        val st = _ui.value
+        if (st.queueIndex !in st.queue.indices || st.podcastActiveEpisode != null ||
+            st.isMixing || st.shuffleEnabled || st.currentTrack?.id == track.id) return
+        val next = st.queueIndex + 1
+        if (st.queue.getOrNull(next)?.id != track.id) {
+            val tracks = st.queue.toMutableList().apply { add(next, track) }
+            cancelMixState()
+            dismissSmartPreview()
+            suggestionsStart = suggestionsStart?.let { if (it >= next) it + 1 else null }
+            _ui.update { it.copy(queue = tracks, queueVersion = it.queueVersion + 1L) }
+        }
+        showToast("Phát tiếp theo · ${track.title}")
     }
 
     fun moveQueueTrack(from: Int, to: Int) {
@@ -2429,7 +2533,13 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
                 launch {
                     delay(180L)
                     runCatching {
-                        lyricsEngine.fetchAll(track, _ui.value.settings, lyricsPins[track.id])
+                        lyricsEngine.fetchAll(track, _ui.value.settings, lyricsPins[track.id]) { early ->
+                            _ui.update { current ->
+                                if (current.currentTrack?.id == track.id && activePlaySeq == mySeq &&
+                                    current.lyrics.lines.isEmpty() && current.lyrics.plain.isNullOrBlank())
+                                    current.copy(lyrics=early, availableLyrics=listOf(early)) else current
+                            }
+                        }
                     }.onSuccess { bundle ->
                         if (activePlaySeq == mySeq && _ui.value.currentTrack?.id == track.id) {
                             _ui.update {
@@ -2650,10 +2760,11 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         if (st.queue.isEmpty()) return
         val next = if (st.queueIndex < st.queue.lastIndex) st.queueIndex + 1
             else if (st.repeat == QueueRepeat.PLAYLIST) 0 else return
+        if (!afterEnd) flowStore.observe(st, skip = true)
         val queue = if (st.shuffleEnabled) st.queue.toMutableList().apply {
             java.util.Collections.swap(this, next, Random.nextInt(next, size))
         } else st.queue
-        playQueue(queue, next, keepSuggestions = !st.shuffleEnabled, afterEnd = afterEnd)
+        playQueue(queue, next, keepSuggestions = !st.shuffleEnabled, afterEnd = afterEnd, flowDaily = flowExclusions)
     }
 
     fun prevTrack() {
@@ -3340,9 +3451,6 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
                     loadingYtmBrowse = false
                 )
             }
-            if (!isSp && fetched.isNotEmpty()) {
-                fetched.firstOrNull()?.categories?.take(8)?.let { hydrateYtmBrowseArtwork(it) }
-            }
         }
     }
 
@@ -3362,35 +3470,43 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    private val hydratedYtmUris = java.util.Collections.synchronizedSet(HashSet<String>())
+    private val pendingArtwork = mutableSetOf<String>()
+    private val artworkSlots = Semaphore(4)
 
-    fun hydrateYtmBrowseArtwork(categories: List<SpotifyBrowseCategory>) {
-        val pending = categories.filter { it.artworkUrl.isBlank() && it.uri.startsWith("ytm:genre:") && hydratedYtmUris.add(it.uri) }
-        if (pending.isEmpty()) return
-        viewModelScope.launch {
-            for (chunk in pending.chunked(4)) {
-                val updates = HashMap<String, String>()
-                chunk.forEach { cat ->
-                    val thumb = runCatching {
+    fun hydrateBrowseArtwork(categories: List<SpotifyBrowseCategory>) {
+        val pending = categories.filter { it.artworkUrl.isBlank() &&
+            (it.uri.startsWith("ytm:genre:") || it.uri.startsWith("spotify:page:") || it.uri.startsWith("spotify:genre:")) &&
+            pendingArtwork.add(it.uri) }
+        pending.forEach { cat ->
+            viewModelScope.launch {
+                try {
+                    val thumb = artworkSlots.withPermit {
                         if (cat.uri == "ytm:genre:vn_hub|") {
-                            ytm.search("playlist nhạc Việt hot nhất").playlists.firstOrNull()?.thumb
+                            val result = ytm.search("nhạc Việt hot nhất")
+                            result.playlists.firstNotNullOfOrNull { it.thumb?.takeIf(String::isNotBlank) }
+                                ?: result.tracks.firstNotNullOfOrNull { it.thumb?.takeIf(String::isNotBlank) }
                         } else {
-                            val page = ytm.fetchMoodGenrePage(cat.uri, cat.title)
+                            val page = if (cat.uri.startsWith("spotify:")) spotify.fetchBrowsePage(cat.uri, cat.title)
+                                else ytm.fetchMoodGenrePage(cat.uri, cat.title)
                             page.shelves.firstNotNullOfOrNull { s -> s.cards.firstOrNull { !it.thumb.isNullOrBlank() }?.thumb }
                         }
-                    }.getOrNull()
-                    if (!thumb.isNullOrBlank()) updates[cat.uri] = thumb
-                }
-                if (updates.isNotEmpty()) {
+                    }
+                    if (thumb.isNullOrBlank()) return@launch
                     _ui.update { cur ->
-                        val updated = cur.ytmBrowseSections.map { sec ->
+                        fun updateArt(sections: List<SpotifyBrowseSection>) = sections.map { sec ->
                             sec.copy(categories = sec.categories.map { c ->
-                                val art = updates[c.uri]
-                                if (art != null) c.copy(artworkUrl = art) else c
+                                if (c.uri == cat.uri && c.artworkUrl.isBlank()) c.copy(artworkUrl = thumb) else c
                             })
                         }
-                        cur.copy(ytmBrowseSections = updated)
+                        cur.copy(ytmBrowseSections = updateArt(cur.ytmBrowseSections),
+                            spotifyBrowseSections = updateArt(cur.spotifyBrowseSections))
                     }
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    // Keep the category usable with its background color until a later retry.
+                } finally {
+                    pendingArtwork.remove(cat.uri)
                 }
             }
         }

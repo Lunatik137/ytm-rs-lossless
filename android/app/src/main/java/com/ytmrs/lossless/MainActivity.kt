@@ -216,7 +216,8 @@ class MainActivity : ComponentActivity() {
             YtmRsTheme(
                 platform = state.platform,
                 preset = state.settings.themePreset,
-                dynamicPrimary = animPalette.primary.takeIf { state.settings.dynamicColor }
+                dynamicPrimary = animPalette.primary.takeIf { state.settings.dynamicColor },
+                dynamicSecondary = animPalette.secondary.takeIf { state.settings.dynamicColor }
             ) {
                 val accent = animPalette.primary
                 val bottomChromeBg = MaterialTheme.colorScheme.background
@@ -250,7 +251,7 @@ class MainActivity : ComponentActivity() {
                                         MainTab.GENRES -> GenresScreen(state, vm, bottomPadding = dynamicBottomPadding)
                                         MainTab.SEARCH -> SearchScreen(state, vm, bottomPadding = dynamicBottomPadding)
                                         MainTab.LIBRARY -> LibraryScreen(state, vm, bottomPadding = dynamicBottomPadding)
-                                        MainTab.SETTINGS -> SettingsScreen(state, vm)
+                                        MainTab.SETTINGS -> SettingsScreen(state, vm, bottomPadding = dynamicBottomPadding)
                                     }
                                     androidx.compose.animation.AnimatedVisibility(
                                         visible = state.collectionDetail != null,

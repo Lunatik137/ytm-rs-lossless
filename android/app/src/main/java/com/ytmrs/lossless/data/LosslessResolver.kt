@@ -82,8 +82,8 @@ class LosslessResolver(
     private val nct: NctFlow? = null
 ) {
     private val fastHttp = baseHttp.newBuilder()
-        .connectTimeout(3500, TimeUnit.MILLISECONDS)
-        .readTimeout(5000, TimeUnit.MILLISECONDS)
+        .connectTimeout(3000, TimeUnit.MILLISECONDS)
+        .readTimeout(4000, TimeUnit.MILLISECONDS)
         .build()
 
     private val json = Json {
@@ -371,8 +371,7 @@ class LosslessResolver(
                             ) {
                                 val chosen = bestHq ?: ytmAudio ?: collected.firstOrNull()
                                 if (chosen != null) return@coroutineScope finishWith(chosen)
-                                // Do NOT abort early with ytmError while lossless/NCT/HQ sources are still in flight:
-                                // if YouTube failed to match, let remaining pending sources finish (each has HTTP timeouts).
+                                error(ytmError ?: "Không tìm thấy luồng phát")
                             } else if (saavnGraceDeadline == null) {
                                 saavnGraceDeadline = minOf(hqDeadline, now + 250L)
                             }
@@ -519,47 +518,27 @@ class LosslessResolver(
         if (!track.isSpotify && track.id.isNotBlank() && !track.id.startsWith("sp:")) {
             return track.id
         }
-        val primaryQueries = LosslessMatching.buildQueries(track).take(2)
-        val seenCandidates = LinkedHashMap<String, TrackItem>()
-
-        // Tier 1: Exact recording match (check Songs tab first so long videos don't push the official song out).
-        for (query in primaryQueries) {
-            val songsResp = runCatching { ytm.search(query, songsOnly = true) }.getOrNull()
-            val allResp = runCatching { ytm.search(query, songsOnly = false) }.getOrNull()
-            val pool = buildList {
-                if (songsResp != null) addAll(songsResp.tracks)
-                if (allResp != null) {
-                    addAll(allResp.tracks)
-                    addAll(allResp.videos)
-                }
-            }.filter { it.id.isNotBlank() && !it.id.startsWith("sp:") }
-            for (cand in pool) seenCandidates.putIfAbsent(cand.id, cand)
-
-            val exact = pool
+        val candidates = mutableListOf<TrackItem>()
+        for (query in LosslessMatching.youtubeQueries(track)) {
+            val page = try {
+                ytm.search(query)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: java.io.IOException) {
+                if (candidates.isEmpty()) throw e
+                break
+            }
+            val tracks = page.tracks
+                .filter { it.id.isNotBlank() && !it.id.startsWith("sp:") }
+            candidates.addAll(tracks)
+            val match = tracks
                 .map { it to LosslessMatching.scoreMatch(track, it.title, it.artist, it.effectiveDurationSec, it.isrc) }
                 .filter { it.second > 0.0 }
                 .maxByOrNull { it.second }
-            if (exact != null) return exact.first.id
+            if (match != null) return match.first.id
         }
-
-        // Tier 2: Relaxed YouTube fallback (handles multi-artist, acronyms, remix/version suffixes) across already fetched + extra queries.
-        val fallbackQueries = LosslessMatching.buildYouTubeFallbackQueries(track)
-            .filterNot { q -> primaryQueries.any { it.equals(q, ignoreCase = true) } }
-            .take(3)
-        for (query in fallbackQueries) {
-            val resp = runCatching { ytm.search(query, songsOnly = false) }.getOrNull() ?: continue
-            for (cand in (resp.tracks + resp.videos)) {
-                if (cand.id.isNotBlank() && !cand.id.startsWith("sp:")) {
-                    seenCandidates.putIfAbsent(cand.id, cand)
-                }
-            }
-        }
-        val fallbackBest = seenCandidates.values
-            .map { it to LosslessMatching.scoreYouTubeFallback(track, it.title, it.artist, it.effectiveDurationSec) }
-            .filter { it.second > 0.0 }
-            .maxByOrNull { it.second }
-        if (fallbackBest != null) return fallbackBest.first.id
-
+        candidates.map { it to LosslessMatching.youtubeFallback(track, it) }
+            .filter { it.second > 0 }.maxByOrNull { it.second }?.let { return it.first.id }
         error("Không tìm thấy bản thu khớp với «${track.title}» trên YouTube Music")
     }
 
@@ -1257,6 +1236,44 @@ class LosslessResolver(
 }
 
 object LosslessMatching {
+    private val versionTags = Regex("""\b(live|remix|acoustic|karaoke|cover|sped up|slowed|instrumental|nonstop|edit|demo|remaster(?:ed)?|nightcore|lo fi|lofi)\b""")
+
+    private fun core(title: String) = stripFeaturing(cleanTitle(title))
+        .substringBefore(" - ").substringBefore(" (").substringBefore(" [").trim()
+
+    internal fun youtubeQueries(track: TrackItem): List<String> {
+        val primary = firstArtist(track.artist)
+        val base = buildQueries(track)
+        if (base.isEmpty()) return base
+        return (base.take(1) + "${track.title} $primary".trim() +
+            "${core(track.title)} $primary".trim() + base).distinctBy { it.lowercase() }.take(3)
+    }
+
+    // Only for YouTube playback after strict matching has exhausted all searches.
+    internal fun youtubeFallback(target: TrackItem, candidate: TrackItem): Int {
+        val delta = abs(target.effectiveDurationSec - candidate.effectiveDurationSec)
+        if (candidate.effectiveDurationSec !in 45..420 || target.effectiveDurationSec !in 45..420 || delta > 10) return 0
+        val code = recordingCode(target.isrc)
+        val other = recordingCode(candidate.isrc)
+        if (code != null && other != null && code != other) return 0
+        val artist = norm(firstArtist(target.artist))
+        if (artist.isEmpty() || candidate.artist.split(",", ";", "、", " & ", " feat. ", " ft. ", ignoreCase = true)
+                .none { norm(it.trim().replace(topicSuffix, "")) == artist }) return 0
+        val a = recordingTitle(target.title, artist)
+        val b = recordingTitle(candidate.title, artist)
+        fun tags(text: String) = versionTags.findAll(text).map { it.value }.toSet()
+        if (tags(a) != tags(b)) return 0
+        if (a.isNotBlank() && a == b) return 100 - delta
+        if (delta > 4) return 0
+        val words = norm(core(target.title)).split(' ')
+        val short = words.joinToString("") { it.take(1) }
+        val otherCore = norm(core(candidate.title))
+        if (words.size >= 4 && short == otherCore.replace(" ", "")) return 60 - delta
+        if (words.size < 3 || otherCore.length < 10 || words.joinToString(" ") != otherCore) return 0
+        if (a != otherCore && b != otherCore) return 0
+        return 80 - delta
+    }
+
     fun buildQueries(track: TrackItem): List<String> {
         val bare = stripFeaturing(cleanTitle(track.title))
         if (bare.isBlank()) return emptyList()
@@ -1372,91 +1389,6 @@ object LosslessMatching {
 
     private fun firstArtist(a: String): String =
         a.split(",", "&", "feat.", "ft.", " và ").firstOrNull()?.trim().orEmpty()
-
-    fun buildYouTubeFallbackQueries(track: TrackItem): List<String> {
-        val bare = stripFeaturing(cleanTitle(track.title))
-        if (bare.isBlank()) return emptyList()
-        val artists = track.artist
-            .split(',', ';', '、')
-            .map { it.trim() }
-            .filter { it.isNotBlank() }
-        val out = LinkedHashSet<String>()
-        artists.firstOrNull()?.let { out.add("$bare $it") }
-        val core = bare.substringBefore(" - ").substringBefore(" (").trim()
-        if (core.isNotBlank() && !core.equals(bare, ignoreCase = true)) {
-            artists.firstOrNull()?.let { out.add("$core $it") }
-            if (artists.size > 1) out.add("$core ${artists[1]}")
-        }
-        if (artists.size > 1) out.add("$bare ${artists[1]}")
-        out.add(bare)
-        return out.toList()
-    }
-
-    fun scoreYouTubeFallback(
-        target: TrackItem,
-        candTitle: String,
-        candArtist: String,
-        candDurSec: Int
-    ): Double {
-        if (hasYouTubeVersionConflict(target.title, candTitle)) return 0.0
-        val targetDur = target.effectiveDurationSec
-        val candDur = normalizeDurationSec(candDurSec)
-        val durDiff = if (targetDur > 0 && candDur > 0) abs(targetDur - candDur) else null
-        if (targetDur >= 45 && candDur > 0 && (candDur > targetDur * 2 + 30 || candDur - targetDur > 90)) return 0.0
-        if (durDiff != null && durDiff > 45) return 0.0
-
-        val targetArtists = target.artist
-            .split(',', ';', '、', '&')
-            .map { norm(it.trim().replace(topicSuffix, "")) }
-            .filter { it.isNotBlank() }
-        val candArtists = candArtist
-            .split(',', ';', '、', '&')
-            .map { norm(it.trim().replace(topicSuffix, "")) }
-            .filter { it.isNotBlank() }
-        val candTitleNorm = norm(stripFeaturing(cleanTitle(candTitle)))
-        val targetTitleNorm = norm(stripFeaturing(cleanTitle(target.title)))
-        if (targetTitleNorm.isEmpty() || candTitleNorm.isEmpty()) return 0.0
-
-        val artistMatch = targetArtists.any { ta ->
-            candArtists.any { ca -> ca == ta || ca.contains(ta) || ta.contains(ca) } ||
-                candTitleNorm.contains(ta)
-        }
-        val titleExact = candTitleNorm == targetTitleNorm
-        val titleContains = candTitleNorm.contains(targetTitleNorm) || targetTitleNorm.contains(candTitleNorm)
-        val targetCore = norm(stripFeaturing(cleanTitle(target.title.substringBefore(" - ").substringBefore(" ("))))
-        val coreContains = targetCore.length >= 4 && candTitleNorm.contains(targetCore)
-
-        val acronym = targetTitleNorm.split(' ').filter { it.isNotEmpty() }.map { it.first() }.joinToString("")
-        val acronymMatch = acronym.length >= 4 && candTitleNorm.split(' ').any { it == acronym }
-
-        if (!artistMatch) return 0.0
-        val base = when {
-            titleExact -> 0.88
-            titleContains -> 0.76
-            coreContains -> 0.68
-            acronymMatch -> 0.65
-            else -> return 0.0
-        }
-        val durBonus = when (durDiff) {
-            null -> 0.0
-            in 0..5 -> 0.08
-            in 6..15 -> 0.04
-            else -> -0.05
-        }
-        return (base + durBonus).coerceIn(0.0, 0.96)
-    }
-
-    private fun hasYouTubeVersionConflict(targetTitle: String, candTitle: String): Boolean {
-        val t = norm(targetTitle)
-        val c = norm(candTitle)
-        val markers = listOf("remix", "sped up", "speed up", "slowed", "nightcore", "karaoke", "instrumental", "cover", "live", "8d", "bass boosted")
-        for (m in markers) {
-            val inTarget = t.contains(m)
-            val inCand = c.contains(m)
-            if (inCand && !inTarget) return true
-        }
-        return false
-    }
 
     fun norm(s: String): String {
         val nfd = Normalizer.normalize(s, Normalizer.Form.NFD)

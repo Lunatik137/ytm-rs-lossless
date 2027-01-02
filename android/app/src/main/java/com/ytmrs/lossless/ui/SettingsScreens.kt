@@ -201,7 +201,8 @@ private data class SettingsCategory(
 
 private val CATEGORIES = listOf(
     SettingsCategory("playback", "Nghe nhạc", "Phát nhạc & Chất lượng", "Auto Lossless FLAC, tốc độ phát, tự động phát, hẹn giờ", "lossless quality speed autoplay sleep ab loop", Icons.Rounded.PlayCircle),
-    SettingsCategory("sound", "Nghe nhạc", "Âm thanh & Equalizer", "EQ 5 băng tần, Bass Boost, chuẩn hoá âm lượng", "sound eq equalizer bass normalize volume", Icons.Rounded.GraphicEq),
+    SettingsCategory("sound", "Nghe nhạc", "Âm thanh & Equalizer", "Sân khấu, EQ 10 dải, EQ hệ thống và Bass Boost", "sound eq equalizer bass normalize volume stereo vòm tai nghe độ lớn âm sắc không gian chuẩn hóa âm lượng", Icons.Rounded.GraphicEq),
+    SettingsCategory("taste", "Nghe nhạc", "Gu âm nhạc", "Thể loại và nghệ sĩ dùng để gợi ý trong Flow", "flow radio ai sở thích cá nhân hóa", Icons.Rounded.LibraryMusic),
     SettingsCategory("lyrics", "Nghe nhạc", "Lời bài hát (Karaoke)", "Cỡ chữ, word-sync, glow, mờ chiều sâu, độ trễ, dịch tự động", "lyrics karaoke glow blur wave translation offset font", Icons.Rounded.Lyrics),
     SettingsCategory("themes", "Giao diện", "Chủ đề & Đổi màu động", "Đổi màu theo ảnh bìa, nền Mesh Kawarp, 6 preset", "theme color dynamic kawarp amoled mesh", Icons.Rounded.Palette),
     SettingsCategory("appearance", "Giao diện", "Hiển thị & Biểu tượng", "Badge chất lượng, giữ sáng màn hình, icon Warp", "appearance keep screen icon warp badge", Icons.Rounded.Tune),
@@ -210,11 +211,17 @@ private val CATEGORIES = listOf(
 )
 
 @Composable
-fun SettingsScreen(state: AppUiState, vm: PlayerViewModel) {
-    val accent = rememberAnimatedPalette(state.artworkPalette).primary
+fun SettingsScreen(state: AppUiState, vm: PlayerViewModel, bottomPadding: androidx.compose.ui.unit.Dp = 148.dp) {
+    val accent = flowAccent
     val section = state.settingsSection
 
-    if (section != null) {
+    if (section == "taste") {
+        FlowScreen(state, vm, bottomPadding, preferencesOnly = true) { vm.openSettingsSection(null) }
+        return
+    }
+    if (section == "sound") {
+        FlowSound(state.settings, state.currentTrack, vm) { vm.openSettingsSection(null) }
+    } else if (section != null) {
         SettingsDetailView(section, state, vm, accent)
         return
     }
@@ -302,7 +309,7 @@ private fun SettingsDetailView(
 ) {
     val s = state.settings
     val title = CATEGORIES.firstOrNull { it.id == section }?.title ?: "Cài đặt"
-    val bgSolid = if (s.themePreset == ThemePreset.AMOLED) Color.Black else Color(0xFF090A0F)
+    val bgSolid = MaterialTheme.colorScheme.background
 
     Column(
         modifier = Modifier
@@ -500,73 +507,6 @@ private fun SettingsDetailView(
                                     onClick = { vm.setSleepAfterCurrentTrack(!state.sleepAfterCurrentTrack) },
                                     label = { Text("Hết bài này") }
                                 )
-                            }
-                        }
-                    }
-                }
-
-                "sound" -> {
-                    item {
-                        ToggleTile("Chuẩn hoá âm lượng", "Giữ mức âm lượng đồng đều giữa các bài", s.normalizeVolume, accent) { v ->
-                            vm.updateSettings { it.copy(normalizeVolume = v) }
-                        }
-                    }
-                    item {
-                        ToggleTile("Bật Equalizer & Bass Boost", "Bộ chỉnh âm thanh 5 băng tần trực tiếp", s.eqEnabled, accent) { v ->
-                            vm.updateSettings { it.copy(eqEnabled = v) }
-                        }
-                    }
-                    item {
-                        SettingsLabel("Preset Equalizer")
-                        LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            items(EqPreset.entries) { preset ->
-                                FilterChip(
-                                    selected = s.eqPreset == preset,
-                                    onClick = {
-                                        vm.updateSettings {
-                                            it.copy(eqEnabled = true, eqPreset = preset, eqBandsMb = preset.bandMillibels)
-                                        }
-                                    },
-                                    label = { Text(preset.label) }
-                                )
-                            }
-                        }
-                    }
-                    item {
-                        Surface(shape = RoundedCornerShape(14.dp), color = Color.White.copy(alpha = 0.06f)) {
-                            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                Text("5 Băng tần (60Hz · 230Hz · 910Hz · 3.6kHz · 14kHz)", color = AppColors.TextSecondary, fontSize = 12.sp)
-                                val labels = listOf("60 Hz", "230 Hz", "910 Hz", "3.6 kHz", "14 kHz")
-                                s.eqBandsMb.forEachIndexed { idx, mb ->
-                                    Row(verticalAlignment = Alignment.CenterVertically) {
-                                        Text(labels[idx], color = Color.White, fontSize = 12.sp, modifier = Modifier.width(56.dp))
-                                        Slider(
-                                            value = mb.toFloat(),
-                                            onValueChange = { v ->
-                                                vm.updateSettings { cur ->
-                                                    val next = cur.eqBandsMb.toMutableList()
-                                                    next[idx] = v.toInt()
-                                                    cur.copy(eqEnabled = true, eqBandsMb = next)
-                                                }
-                                            },
-                                            valueRange = -1200f..1200f,
-                                            colors = SliderDefaults.colors(thumbColor = accent, activeTrackColor = accent),
-                                            modifier = Modifier.weight(1f)
-                                        )
-                                        Text("${mb / 100} dB", color = accent, fontSize = 11.5.sp, modifier = Modifier.width(44.dp))
-                                    }
-                                }
-                                HorizontalDivider(color = Color.White.copy(alpha = 0.08f))
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    Text("Bass Boost", color = Color.White, fontSize = 12.5.sp, modifier = Modifier.width(76.dp))
-                                    Slider(
-                                        value = s.bassBoostStrength.toFloat(),
-                                        onValueChange = { v -> vm.updateSettings { it.copy(eqEnabled = true, bassBoostStrength = v.toInt()) } },
-                                        valueRange = 0f..1000f,
-                                        colors = SliderDefaults.colors(thumbColor = accent, activeTrackColor = accent),
-                                        modifier = Modifier.weight(1f)
-                                    )
-                                }
                             }
                         }
                     }
@@ -1289,4 +1229,78 @@ fun AppUpdateDialog(
             }
         }
     )
+}
+
+
+@Composable
+internal fun SystemEqualizer(s: AppSettings, vm: PlayerViewModel) {
+    val accent = flowAccent
+    LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(16.dp,16.dp,16.dp,72.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        item { Text("EQ hệ thống áp dụng cho mọi bài và hoạt động cùng hiệu ứng stereo.", color = AppColors.TextSecondary, fontSize = 13.sp) }
+        item {
+            ToggleTile("Chuẩn hoá âm lượng", "Giữ mức âm lượng đồng đều giữa các bài", s.normalizeVolume, accent) { v ->
+                vm.updateSettings { it.copy(normalizeVolume = v) }
+            }
+        }
+        item {
+            ToggleTile("Bật Equalizer & Bass Boost", "Bộ chỉnh âm thanh 5 băng tần trực tiếp", s.eqEnabled, accent) { v ->
+                vm.updateSettings { it.copy(eqEnabled = v) }
+            }
+        }
+        item {
+            SettingsLabel("Preset Equalizer")
+            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                items(EqPreset.entries) { preset ->
+                    FilterChip(
+                        selected = s.eqEnabled && s.eqBandsMb == preset.bandMillibels,
+                        colors = FilterChipDefaults.filterChipColors(selectedContainerColor = accent.copy(.12f), selectedLabelColor = accent),
+                        onClick = {
+                            vm.updateSettings {
+                                it.copy(eqEnabled = true, eqPreset = preset, eqBandsMb = preset.bandMillibels)
+                            }
+                        },
+                        label = { Text(preset.label) }
+                    )
+                }
+            }
+        }
+        item {
+            Surface(shape = RoundedCornerShape(14.dp), color = Color.White.copy(alpha = 0.06f)) {
+                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text("5 Băng tần (60Hz · 230Hz · 910Hz · 3.6kHz · 14kHz)", color = AppColors.TextSecondary, fontSize = 12.sp)
+                    val labels = listOf("60 Hz", "230 Hz", "910 Hz", "3.6 kHz", "14 kHz")
+                    s.eqBandsMb.forEachIndexed { idx, mb ->
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(labels[idx], color = Color.White, fontSize = 12.sp, modifier = Modifier.width(56.dp))
+                            Slider(
+                                value = mb.toFloat(),
+                                onValueChange = { v ->
+                                    vm.updateSettings { cur ->
+                                        val next = cur.eqBandsMb.toMutableList()
+                                        next[idx] = v.toInt()
+                                        cur.copy(eqEnabled = true, eqBandsMb = next)
+                                    }
+                                },
+                                valueRange = -1200f..1200f,
+                                colors = SliderDefaults.colors(thumbColor = accent, activeTrackColor = accent, inactiveTrackColor = accent.copy(.16f)),
+                                modifier = Modifier.weight(1f)
+                            )
+                            Text("${mb / 100} dB", color = accent, fontSize = 11.5.sp, modifier = Modifier.width(44.dp))
+                        }
+                    }
+                    HorizontalDivider(color = Color.White.copy(alpha = 0.08f))
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("Bass Boost", color = Color.White, fontSize = 12.5.sp, modifier = Modifier.width(76.dp))
+                        Slider(
+                            value = s.bassBoostStrength.toFloat(),
+                            onValueChange = { v -> vm.updateSettings { it.copy(eqEnabled = true, bassBoostStrength = v.toInt()) } },
+                            valueRange = 0f..1000f,
+                            colors = SliderDefaults.colors(thumbColor = accent, activeTrackColor = accent, inactiveTrackColor = accent.copy(.16f)),
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                }
+            }
+        }
+    }
 }

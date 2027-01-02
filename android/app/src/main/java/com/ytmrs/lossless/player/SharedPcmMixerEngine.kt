@@ -208,6 +208,7 @@ internal class SharedPcmMixerEngine(
     private val blockB = FloatArray(BLOCK_FRAMES * CHANNELS)
     private val stageScratch = FloatArray(BLOCK_FRAMES * 8 * CHANNELS)
     private val outBlock = FloatArray(BLOCK_FRAMES * CHANNELS)
+    private val flowProcessor = FlowStageProcessor()
     private val outShortBlock = ShortArray(BLOCK_FRAMES * CHANNELS)
     private val silenceScratch = FloatArray(BLOCK_FRAMES * CHANNELS)
     private var microRampGain = 1.0f
@@ -621,6 +622,7 @@ internal class SharedPcmMixerEngine(
                 continue
             }
             if (!lastWasPlaying) {
+                flowProcessor.reset()
                 lastWasPlaying = true
                 microRampGain = 0f
             }
@@ -636,6 +638,15 @@ internal class SharedPcmMixerEngine(
                     if (!runningFlag.get()) break
                 }
                 continue
+            }
+            if (flowProcessor.begin(outputSampleRate, StageBus.config, StageBus.comparing)) {
+                for (i in 0 until produced * CHANNELS step 2) {
+                    flowProcessor.frame(outBlock[i], outBlock[i + 1])
+                    outBlock[i] = flowProcessor.left
+                    outBlock[i + 1] = flowProcessor.right
+                }
+            } else if (StageBus.watching != null) {
+                for (i in 0 until produced * CHANNELS step 2) flowProcessor.measure(outBlock[i], outBlock[i+1])
             }
             val dspElapsedUs = (System.nanoTime() - dspStartNs) / 1_000L
             totalBlocksRendered.incrementAndGet()

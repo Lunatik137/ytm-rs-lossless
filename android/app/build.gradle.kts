@@ -25,13 +25,14 @@ android {
         if (customAppIdSuffix.isNotEmpty()) {
             applicationIdSuffix = customAppIdSuffix
         }
+        manifestPlaceholders["displayName"] = if (customAppIdSuffix == ".flowlab") "Flow Lab" else "Spotube"
         // A validation install is launched explicitly via adb. It must not
         // masquerade as a second copy of the signed app in the launcher.
         manifestPlaceholders["launcherCategory"] = if (customAppIdSuffix == ".playbackvalidation")
             "android.intent.category.DEFAULT" else "android.intent.category.LAUNCHER"
         minSdk = 26
         targetSdk = 35
-        versionCode = 58
+        versionCode = 59
         versionName = "0.6.8"
         check(versionName == cargoVersion) { "Run python scripts/sync-version.py before packaging" }
     }

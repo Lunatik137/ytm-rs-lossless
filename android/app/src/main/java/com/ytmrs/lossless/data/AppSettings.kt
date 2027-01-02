@@ -54,6 +54,8 @@ data class AppSettings(
     // 2. Listening - Sound & EQ
     val normalizeVolume: Boolean = true,
     val eqEnabled: Boolean = false,
+    val flowStage: FlowStage = FlowStage(),
+    val songStages: Map<String, FlowStage> = emptyMap(),
     val eqPreset: EqPreset = EqPreset.FLAT,
     val eqBandsMb: List<Int> = listOf(0, 0, 0, 0, 0),
     val bassBoostStrength: Int = 0, // 0..1000
@@ -91,6 +93,7 @@ data class AppSettings(
     val autoInstallUpdates: Boolean = false
 ) {
     fun clamped(): AppSettings = copy(
+        flowStage = flowStage.bounded(),
         parallelDownloads = parallelDownloads.coerceIn(2, 6),
         pinnedSource = if (qualityMode == AudioQualityMode.YTM_ONLY) null else pinnedSource?.takeIf {
             it != AudioSourceId.AUTO && it != AudioSourceId.YOUTUBE && it != AudioSourceId.OFFLINE
