@@ -1434,7 +1434,7 @@ final class YtmEngine {
             "playlistId": "RDAMVM" + cleanId,
             "enablePersistentPlaylistPanel": true
         ])
-        async let primarySearchTask: YtmNativeSearchPage? = cleanTitle.isEmpty
+        async let primarySearchTask: YtmSearchPage? = cleanTitle.isEmpty
             ? nil
             : (try? searchYtmNative(query, params: videoFilterParams))
 
@@ -1444,7 +1444,7 @@ final class YtmEngine {
         }
 
         guard !cleanTitle.isEmpty else { return nil }
-        let page: YtmNativeSearchPage?
+        let page: YtmSearchPage?
         if let first = await primarySearchTask {
             page = first
         } else if !coreTitle.isEmpty && coreTitle != cleanTitle {
