@@ -310,6 +310,8 @@ final class PlayerStore: ObservableObject {
     @Published private(set) var youtubeVideoLoading: Bool = false
     @Published private(set) var youtubeVideoError: String? = nil
     @Published private(set) var youtubeVideoReady: Bool = false
+    /// Selected YouTube Music video quality height cap: 0 = Tự động, 1080, 720, 480, 360.
+    @Published var ytmVideoQualityHeight: Int = 0
     let ytmVideoPlayer: AVPlayer = {
         let p = AVPlayer()
         p.isMuted = true
@@ -1802,8 +1804,23 @@ final class PlayerStore: ObservableObject {
         ])
         let item = AVPlayerItem(asset: asset)
         item.preferredForwardBufferDuration = 3.0
-        item.preferredPeakBitRate = 2_500_000
+        item.preferredPeakBitRate = Self.peakBitRate(forVideoHeight: ytmVideoQualityHeight)
         ytmVideoPlayer.replaceCurrentItem(with: item)
+    }
+
+    static func peakBitRate(forVideoHeight height: Int) -> Double {
+        switch height {
+        case 360: return 650_000
+        case 480: return 1_200_000
+        case 720: return 2_500_000
+        case 1080: return 6_000_000
+        default: return 0 // Tự động (adaptive HLS)
+        }
+    }
+
+    func setYtmVideoQuality(height: Int) {
+        ytmVideoQualityHeight = height
+        ytmVideoPlayer.currentItem?.preferredPeakBitRate = Self.peakBitRate(forVideoHeight: height)
     }
 
     func syncYouTubeVideoPlayback() {
@@ -1855,11 +1872,20 @@ final class PlayerStore: ObservableObject {
         youtubeVideoLoading = true
         youtubeVideoError = nil
         let targetId = track.id
+        let trackTitle = track.title
+        let trackArtist = track.artist
+        let expectedDurSec = durationMs > 0 ? Int(durationMs / 1000) : track.effectiveDurationSec
         let preferCounterpart = (track.youtubeVideoOnly != true)
         youtubeVideoTask = Task {
             do {
                 var videoIdToResolve = vid
-                if preferCounterpart, let mvId = await ytm.findCounterpartMusicVideo(videoId: vid) {
+                if preferCounterpart,
+                   let mvId = await ytm.findCounterpartMusicVideo(
+                       videoId: vid,
+                       title: trackTitle,
+                       artist: trackArtist,
+                       durationSec: expectedDurSec > 0 ? expectedDurSec : nil
+                   ) {
                     videoIdToResolve = mvId
                 }
                 // Fast path: if audio is already playing from this video's HLS master manifest, reuse it directly (0 extra API calls!)

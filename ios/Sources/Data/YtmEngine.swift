@@ -1404,15 +1404,71 @@ final class YtmEngine {
         throw NSError(domain: "YtmEngine", code: -2, userInfo: [NSLocalizedDescriptionKey: r1 ?? r2 ?? r3 ?? "Không tìm thấy luồng phát cho \(cleanId)"])
     }
 
-    /// Looks up YouTube Music's official paired Music Video `videoId` for an Art Track (Song), if available.
-    func findCounterpartMusicVideo(videoId: String) async -> String? {
+    /// Looks up YouTube Music's official paired Music Video `videoId` for an Art Track (Song).
+    /// 1) Checks `/next` `counterpartRenderer` (instant when signed in with Premium).
+    /// 2) Falls back to 1 `IOS_MUSIC` search for `"\(title) \(artist)"` matching a real Video (`OMV`/`UGC`)
+    ///    with matching title and duration within ±15s so non-Premium users also get the real MV.
+    func findCounterpartMusicVideo(videoId: String, title: String = "", artist: String = "", durationSec: Int? = nil) async -> String? {
         let cleanId = (videoId.hasPrefix("yt:") ? String(videoId.dropFirst(3)) : videoId)
             .trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanId.isEmpty else { return nil }
-        guard let next = try? await callWebRemix("next", body: ["videoId": cleanId, "playlistId": "RDAMVM" + cleanId]) else {
-            return nil
+        if let next = try? await callWebRemix("next", body: [
+            "videoId": cleanId,
+            "playlistId": "RDAMVM" + cleanId,
+            "enablePersistentPlaylistPanel": true
+        ]), let cp = extractCounterpartVideoId(next, excluding: cleanId) {
+            return cp
         }
-        return extractCounterpartVideoId(next, excluding: cleanId)
+
+        let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanTitle.isEmpty else { return nil }
+        let cleanArtist = artist.trimmingCharacters(in: .whitespacesAndNewlines)
+        let query = cleanArtist.isEmpty ? cleanTitle : "\(cleanTitle) \(cleanArtist)"
+        guard let page = try? await searchYtmNative(query) else { return nil }
+
+        func normWords(_ s: String) -> Set<String> {
+            let folded = s.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: .current).lowercased()
+            let parts = folded.components(separatedBy: CharacterSet.alphanumerics.inverted).filter { $0.count >= 2 }
+            return Set(parts)
+        }
+        let targetTitleWords = normWords(cleanTitle)
+        let targetArtistWords = normWords(cleanArtist)
+        let expectedDur = (durationSec ?? 0) > 0 ? durationSec! : 0
+
+        var pool: [(row: YtmSearchRow, isTop: Bool)] = []
+        if let top = page.topCard?.row { pool.append((top, true)) }
+        for r in page.rows.prefix(8) { pool.append((r, false)) }
+
+        var bestId: String?
+        var bestScore = 0
+        for entry in pool {
+            let row = entry.row
+            guard row.kind == "video", let tr = row.track, !tr.id.isEmpty, tr.id != cleanId else { continue }
+            let rowTitleWords = normWords(row.title)
+            let titleOverlap = targetTitleWords.intersection(rowTitleWords).count
+            guard titleOverlap > 0 else { continue }
+
+            let rowArtistWords = normWords(row.subtitle + " " + tr.artist)
+            let artistOverlap = targetArtistWords.intersection(rowArtistWords).count
+
+            let candDur = tr.effectiveDurationSec
+            if expectedDur > 0 && candDur > 0 {
+                let diff = abs(candDur - expectedDur)
+                guard diff <= 15 else { continue }
+                let score = (entry.isTop ? 60 : 0) + titleOverlap * 20 + artistOverlap * 15 + max(0, 15 - diff) * 2
+                if score > bestScore {
+                    bestScore = score
+                    bestId = tr.id
+                }
+            } else if entry.isTop && (artistOverlap > 0 || targetArtistWords.isEmpty) {
+                let score = 50 + titleOverlap * 20 + artistOverlap * 15
+                if score > bestScore {
+                    bestScore = score
+                    bestId = tr.id
+                }
+            }
+        }
+        return bestId
     }
 
     private func extractCounterpartVideoId(_ el: Any, excluding originalId: String) -> String? {

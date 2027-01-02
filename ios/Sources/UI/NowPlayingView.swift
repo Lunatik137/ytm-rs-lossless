@@ -1440,6 +1440,7 @@ private struct YouTubeMusicVideoSurface: View {
     @State private var feedback: String?
     @State private var scrubbing = false
     @State private var scrubValue: Double = 0
+    @State private var showingVideoSettings = false
 
     var body: some View {
         let visible = toolsVisible || !store.isPlaying || scrubbing
@@ -1589,6 +1590,12 @@ private struct YouTubeMusicVideoSurface: View {
                     }
                 }
         )
+        .sheet(isPresented: $showingVideoSettings, onDismiss: revealTools) {
+            YtmVideoSettingsSheet(store: store, subtitlesEnabled: $subtitlesEnabled)
+                .appSheetBackground()
+                .presentationDetents([.height(340), .medium])
+                .presentationDragIndicator(.visible)
+        }
     }
 
     private var inlineControls: some View {
@@ -1605,12 +1612,11 @@ private struct YouTubeMusicVideoSurface: View {
 
                 Button {
                     revealTools()
-                    store.probeCurrentTrackSources(force: false)
-                    store.sourceSheetOpen = true
+                    showingVideoSettings = true
                 } label: {
                     videoIcon("gearshape")
                 }
-                .accessibilityLabel("Nguồn phát & chất lượng")
+                .accessibilityLabel("Cài đặt video")
             }
             Spacer()
             HStack(spacing: 4) {
@@ -1681,6 +1687,13 @@ private struct YouTubeMusicVideoSurface: View {
                     } label: {
                         videoIcon(subtitlesEnabled ? "captions.bubble.fill" : "captions.bubble")
                     }
+                    Button {
+                        revealTools()
+                        showingVideoSettings = true
+                    } label: {
+                        videoIcon("gearshape")
+                    }
+                    .accessibilityLabel("Cài đặt video")
                     Button {
                         exitFullscreen()
                     } label: {
@@ -2020,5 +2033,128 @@ private struct YouTubeMusicVideoSurface: View {
         @unknown default:
             return
         }
+    }
+}
+
+/// Spotify-style Video Settings sheet for YouTube Music video mode (Quality, Captions, Playback Speed).
+private struct YtmVideoSettingsSheet: View {
+    @ObservedObject var store: PlayerStore
+    @Binding var subtitlesEnabled: Bool
+    @Environment(\.dismiss) private var dismiss
+    @State private var section: Section?
+
+    private enum Section: String {
+        case quality = "Chất lượng video"
+        case speed = "Tốc độ phát"
+    }
+
+    private let qualityOptions: [(height: Int, label: String)] = [
+        (0, "Tự động"),
+        (1080, "1080p"),
+        (720, "720p"),
+        (480, "480p"),
+        (360, "360p")
+    ]
+
+    private let speedOptions: [Float] = [0.75, 1.0, 1.25, 1.5, 2.0]
+
+    private var currentQualityLabel: String {
+        qualityOptions.first(where: { $0.height == store.ytmVideoQualityHeight })?.label ?? "Tự động"
+    }
+
+    private var currentSpeedLabel: String {
+        let s = store.settings.playbackSpeed
+        return s == 1.0 ? "1x (Chuẩn)" : String(format: "%gx", s)
+    }
+
+    private func row(_ title: String, symbol: String, value: String? = nil,
+                     checked: Bool = false, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 14) {
+                Image(systemName: symbol)
+                    .font(.system(size: 17, weight: .medium))
+                    .foregroundStyle(.white)
+                    .frame(width: 24)
+                Text(title)
+                    .font(.body.weight(.medium))
+                    .foregroundStyle(.white)
+                    .multilineTextAlignment(.leading)
+                Spacer()
+                if let value {
+                    Text(value)
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                    Image(systemName: "chevron.right")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                } else if checked {
+                    Image(systemName: "checkmark")
+                        .font(.headline)
+                        .foregroundStyle(AppColors.providerAccent(store.platform))
+                }
+            }
+            .padding(.horizontal, 16)
+            .frame(minHeight: 56)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(checked ? .isSelected : [])
+    }
+
+    var body: some View {
+        VStack(spacing: 12) {
+            Text(section?.rawValue ?? "Cài đặt video")
+                .font(.headline)
+                .foregroundStyle(.white)
+                .frame(maxWidth: .infinity, minHeight: 44)
+                .overlay(alignment: .leading) {
+                    Button {
+                        if section == nil { dismiss() } else { section = nil }
+                    } label: {
+                        Image(systemName: section == nil ? "xmark" : "chevron.left")
+                            .font(.system(size: 16, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .frame(width: 44, height: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(section == nil ? "Đóng" : "Quay lại")
+                }
+                .padding(.top, 8)
+
+            ScrollView(showsIndicators: false) {
+                VStack(spacing: 0) {
+                    switch section {
+                    case nil:
+                        row("Chất lượng video", symbol: "slider.horizontal.3", value: currentQualityLabel) {
+                            section = .quality
+                        }
+                        row("Phụ đề (Lời bài hát)", symbol: subtitlesEnabled ? "captions.bubble.fill" : "captions.bubble",
+                            checked: subtitlesEnabled) {
+                            subtitlesEnabled.toggle()
+                        }
+                        row("Tốc độ phát", symbol: "speedometer", value: currentSpeedLabel) {
+                            section = .speed
+                        }
+                    case .quality:
+                        ForEach(qualityOptions, id: \.height) { opt in
+                            row(opt.label, symbol: "tv", checked: store.ytmVideoQualityHeight == opt.height) {
+                                store.setYtmVideoQuality(height: opt.height)
+                                section = nil
+                            }
+                        }
+                    case .speed:
+                        ForEach(speedOptions, id: \.self) { spd in
+                            let label = spd == 1.0 ? "1x (Chuẩn)" : String(format: "%gx", spd)
+                            row(label, symbol: "gauge.medium", checked: abs(store.settings.playbackSpeed - spd) < 0.01) {
+                                store.updateSettings { $0.playbackSpeed = spd }
+                                section = nil
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .preferredColorScheme(.dark)
     }
 }
