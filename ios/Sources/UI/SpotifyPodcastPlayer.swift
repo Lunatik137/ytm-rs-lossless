@@ -914,23 +914,17 @@ struct PodcastPlaybackLayout<Media: View, Transport: View>: View {
                     .accessibilityHidden(true)
                     .transition(.opacity)
             }
+            // Tap anywhere outside buttons: only show/hide the toolbar overlay (never pause/play video)
             Button {
-                let state = playback()
-                revealTools()
-                guard state.shouldToggleOnVideoTap(controlsVisible: visible) else { return }
-                feedback = state.playing ? "pause.fill" : "play.fill"
-                togglePlayback()
+                if toolsVisible {
+                    withAnimation(videoFade) { toolsVisible = false }
+                } else {
+                    revealTools()
+                }
             } label: {
                 Color.clear.contentShape(Rectangle())
             }
-            .accessibilityLabel(playback().playing ? (visible ? "Tạm dừng video" : "Hiện điều khiển video") : "Phát video")
-
-            if let feedback {
-                Image(systemName: feedback)
-                    .font(.title.bold()).foregroundStyle(.white)
-                    .shadow(radius: 4).allowsHitTesting(false).accessibilityHidden(true)
-                    .transition(.opacity)
-            }
+            .accessibilityLabel(visible ? "Ẩn điều khiển video" : "Hiện điều khiển video")
 
             if subtitlesEnabled && transcriptControls?.intermission != true {
                 VStack {
@@ -963,58 +957,77 @@ struct PodcastPlaybackLayout<Media: View, Transport: View>: View {
                     portraitFullscreenOverlay
                         .transition(.opacity)
                 } else {
-                    VStack {
-                        HStack(spacing: 4) {
+                    ZStack {
+                        TimelineView(.periodic(from: .now, by: 0.35)) { _ in
+                            let snapshot = playback()
+                            Button {
+                                revealTools()
+                                togglePlayback()
+                            } label: {
+                                Image(systemName: snapshot.playing ? "pause.fill" : "play.fill")
+                                    .font(.system(size: 24, weight: .bold))
+                                    .foregroundStyle(.white)
+                                    .frame(width: 52, height: 52)
+                                    .background(.black.opacity(0.55), in: Circle())
+                                    .contentShape(Circle())
+                            }
+                            .disabled(!snapshot.ready)
+                            .accessibilityLabel(snapshot.playing ? "Tạm dừng" : "Phát")
+                        }
+
+                        VStack {
+                            HStack(spacing: 4) {
+                                Spacer()
+                                Button {
+                                    revealTools()
+                                    subtitlesEnabled.toggle()
+                                } label: {
+                                    videoIcon(subtitlesEnabled ? "captions.bubble.fill" : "captions.bubble")
+                                }
+                                .accessibilityLabel(subtitlesEnabled ? "Tắt phụ đề" : "Bật phụ đề")
+                                Button {
+                                    revealTools()
+                                    showingVideoSettings = true
+                                } label: {
+                                    videoIcon("gearshape")
+                                }
+                                .accessibilityLabel("Cài đặt video")
+                                if let enterPiP, AVPictureInPictureController.isPictureInPictureSupported() {
+                                    Button { revealTools(); enterPiP() } label: { videoIcon("pip.enter") }
+                                        .accessibilityLabel("Hình trong hình")
+                                }
+                            }
                             Spacer()
-                            Button {
-                                revealTools()
-                                subtitlesEnabled.toggle()
-                            } label: {
-                                videoIcon(subtitlesEnabled ? "captions.bubble.fill" : "captions.bubble")
-                            }
-                            .accessibilityLabel(subtitlesEnabled ? "Tắt phụ đề" : "Bật phụ đề")
-                            Button {
-                                revealTools()
-                                showingVideoSettings = true
-                            } label: {
-                                videoIcon("gearshape")
-                            }
-                            .accessibilityLabel("Cài đặt video")
-                            if let enterPiP, AVPictureInPictureController.isPictureInPictureSupported() {
-                                Button { revealTools(); enterPiP() } label: { videoIcon("pip.enter") }
-                                    .accessibilityLabel("Hình trong hình")
+                            HStack(spacing: 4) {
+                                Spacer()
+                                Button { revealTools(); muted.toggle() } label: {
+                                    videoIcon(muted ? "speaker.slash.fill" : "speaker.wave.2.fill")
+                                }
+                                .accessibilityLabel(muted ? "Bật tiếng video" : "Tắt tiếng video")
+                                Button {
+                                    revealTools()
+                                    withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.22)) {
+                                        videoMode = .portraitFullscreen
+                                    }
+                                } label: {
+                                    videoIcon("viewfinder")
+                                }
+                                .accessibilityLabel("Phóng to dọc")
+                                Button {
+                                    revealTools()
+                                    withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.22)) {
+                                        videoMode = .landscapeFullscreen
+                                    }
+                                } label: {
+                                    videoIcon("arrow.up.left.and.arrow.down.right")
+                                }
+                                .accessibilityLabel("Phóng to xoay ngang")
                             }
                         }
-                        Spacer()
-                        HStack(spacing: 4) {
-                            Spacer()
-                            Button { revealTools(); muted.toggle() } label: {
-                                videoIcon(muted ? "speaker.slash.fill" : "speaker.wave.2.fill")
-                            }
-                            .accessibilityLabel(muted ? "Bật tiếng video" : "Tắt tiếng video")
-                            Button {
-                                revealTools()
-                                withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.22)) {
-                                    videoMode = .portraitFullscreen
-                                }
-                            } label: {
-                                videoIcon("viewfinder")
-                            }
-                            .accessibilityLabel("Phóng to dọc")
-                            Button {
-                                revealTools()
-                                withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.22)) {
-                                    videoMode = .landscapeFullscreen
-                                }
-                            } label: {
-                                videoIcon("arrow.up.left.and.arrow.down.right")
-                            }
-                            .accessibilityLabel("Phóng to xoay ngang")
-                        }
+                        .padding(.trailing, 8)
+                        .padding(.top, 6)
+                        .padding(.bottom, 6)
                     }
-                    .padding(.trailing, 8)
-                    .padding(.top, 6)
-                    .padding(.bottom, 6)
                     .transition(.opacity)
                 }
             }

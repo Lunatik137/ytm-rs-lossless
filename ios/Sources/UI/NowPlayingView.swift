@@ -1443,7 +1443,7 @@ private struct YouTubeMusicVideoSurface: View {
     @State private var showingVideoSettings = false
 
     var body: some View {
-        let visible = toolsVisible || !store.isPlaying || scrubbing
+        let visible = toolsVisible || scrubbing
         ZStack {
             Color.black
                 .ignoresSafeArea(edges: isFullscreen ? .all : [])
@@ -1468,7 +1468,7 @@ private struct YouTubeMusicVideoSurface: View {
                         .font(.footnote.weight(.semibold))
                         .foregroundStyle(.white)
                     Button("Thử lại") {
-                        store.resetYouTubeVideoPlayer()
+                        store.resetYouTubeVideoPlayer(clearCounterpart: false)
                         store.youtubeVideoMode = true
                         store.loadYouTubeVideoForCurrentTrack()
                     }
@@ -1482,29 +1482,20 @@ private struct YouTubeMusicVideoSurface: View {
                 .background(Color.black.opacity(0.65), in: RoundedRectangle(cornerRadius: 12))
             }
 
-            // Tap surface: first tap shows toolbar; second tap while visible toggles play/pause (identical to Spotify Podcast)
+            // Tap anywhere outside buttons: only show/hide the toolbar overlay (never pause/play video)
             Button {
-                if !visible {
+                if toolsVisible {
+                    withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.18)) {
+                        toolsVisible = false
+                    }
+                } else {
                     revealTools()
-                    return
                 }
-                let willPlay = !store.isPlaying
-                feedback = willPlay ? "play.fill" : "pause.fill"
-                revealTools()
-                store.togglePlayPause()
             } label: {
                 Color.clear.contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-
-            if let feedback {
-                Image(systemName: feedback)
-                    .font(.title.bold())
-                    .foregroundStyle(.white)
-                    .shadow(radius: 4)
-                    .allowsHitTesting(false)
-                    .transition(.opacity)
-            }
+            .accessibilityLabel(visible ? "Ẩn điều khiển video" : "Hiện điều khiển video")
 
             // Synced lyrics subtitle overlay (matches Spotify PodcastCaptionOverlay)
             if subtitlesEnabled {
@@ -1599,52 +1590,67 @@ private struct YouTubeMusicVideoSurface: View {
     }
 
     private var inlineControls: some View {
-        VStack {
-            HStack(spacing: 4) {
-                Spacer()
-                Button {
-                    revealTools()
-                    subtitlesEnabled.toggle()
-                } label: {
-                    videoIcon(subtitlesEnabled ? "captions.bubble.fill" : "captions.bubble")
-                }
-                .accessibilityLabel(subtitlesEnabled ? "Tắt phụ đề" : "Bật phụ đề")
-
-                Button {
-                    revealTools()
-                    showingVideoSettings = true
-                } label: {
-                    videoIcon("gearshape")
-                }
-                .accessibilityLabel("Cài đặt video")
+        ZStack {
+            Button {
+                revealTools()
+                store.togglePlayPause()
+            } label: {
+                Image(systemName: store.isPlaying ? "pause.fill" : "play.fill")
+                    .font(.system(size: 24, weight: .bold))
+                    .foregroundColor(.white)
+                    .frame(width: 52, height: 52)
+                    .background(Color.black.opacity(0.48), in: Circle())
+                    .contentShape(Circle())
             }
-            Spacer()
-            HStack(spacing: 4) {
-                Spacer()
-                Button {
-                    revealTools()
-                    withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.22)) {
-                        videoMode = .portraitFullscreen
-                    }
-                } label: {
-                    videoIcon("viewfinder")
-                }
-                .accessibilityLabel("Phóng to dọc")
+            .accessibilityLabel(store.isPlaying ? "Tạm dừng" : "Phát")
 
-                Button {
-                    revealTools()
-                    withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.22)) {
-                        videoMode = .landscapeFullscreen
+            VStack {
+                HStack(spacing: 4) {
+                    Spacer()
+                    Button {
+                        revealTools()
+                        subtitlesEnabled.toggle()
+                    } label: {
+                        videoIcon(subtitlesEnabled ? "captions.bubble.fill" : "captions.bubble")
                     }
-                } label: {
-                    videoIcon("arrow.up.left.and.arrow.down.right")
+                    .accessibilityLabel(subtitlesEnabled ? "Tắt phụ đề" : "Bật phụ đề")
+
+                    Button {
+                        revealTools()
+                        showingVideoSettings = true
+                    } label: {
+                        videoIcon("gearshape")
+                    }
+                    .accessibilityLabel("Cài đặt video")
                 }
-                .accessibilityLabel("Phóng to xoay ngang")
+                Spacer()
+                HStack(spacing: 4) {
+                    Spacer()
+                    Button {
+                        revealTools()
+                        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.22)) {
+                            videoMode = .portraitFullscreen
+                        }
+                    } label: {
+                        videoIcon("viewfinder")
+                    }
+                    .accessibilityLabel("Phóng to dọc")
+
+                    Button {
+                        revealTools()
+                        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.22)) {
+                            videoMode = .landscapeFullscreen
+                        }
+                    } label: {
+                        videoIcon("arrow.up.left.and.arrow.down.right")
+                    }
+                    .accessibilityLabel("Phóng to xoay ngang")
+                }
             }
+            .padding(.trailing, 8)
+            .padding(.vertical, 6)
         }
         .buttonStyle(.plain)
-        .padding(.trailing, 8)
-        .padding(.vertical, 6)
     }
 
     private var fullscreenControls: some View {

@@ -1404,71 +1404,110 @@ final class YtmEngine {
         throw NSError(domain: "YtmEngine", code: -2, userInfo: [NSLocalizedDescriptionKey: r1 ?? r2 ?? r3 ?? "Không tìm thấy luồng phát cho \(cleanId)"])
     }
 
-    /// Looks up YouTube Music's official paired Music Video `videoId` for an Art Track (Song).
-    /// 1) Checks `/next` `counterpartRenderer` (instant when signed in with Premium).
-    /// 2) Falls back to 1 `IOS_MUSIC` search for `"\(title) \(artist)"` matching a real Video (`OMV`/`UGC`)
-    ///    with matching title and duration within ±15s so non-Premium users also get the real MV.
-    func findCounterpartMusicVideo(videoId: String, title: String = "", artist: String = "", durationSec: Int? = nil) async -> String? {
+    /// Looks up a tightly-synced Music Video `videoId` for an Art Track (Song).
+    /// 1) Checks `/next` `counterpartRenderer` (when signed in with Premium).
+    /// 2) Falls back to 1 Video-filtered `IOS_MUSIC` search requiring duration diff `<= maxDurationDiffSec` (default 3s)
+    ///    so songs whose MV has a long intro/outro or no synced MV stay clean audio-only cards.
+    func findCounterpartMusicVideo(
+        videoId: String,
+        title: String = "",
+        artist: String = "",
+        durationSec: Int? = nil,
+        maxDurationDiffSec: Int = 3
+    ) async -> String? {
         let cleanId = (videoId.hasPrefix("yt:") ? String(videoId.dropFirst(3)) : videoId)
             .trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanId.isEmpty else { return nil }
-        if let next = try? await callWebRemix("next", body: [
+
+        let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanArtist = artist.trimmingCharacters(in: .whitespacesAndNewlines)
+        let coreTitle = cleanTitle
+            .replacingOccurrences(of: #"\s*[\(\[]\s*(cùng với|feat\.?|ft\.?|with)\b[^\)\]]*[\)\]]"#,
+                                  with: "", options: [.regularExpression, .caseInsensitive])
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let query = cleanArtist.isEmpty ? cleanTitle : "\(cleanTitle) \(cleanArtist)"
+        let videoFilterParams = "EgWKAQIQAWoQEAMQBBAJEAoQBRAREBAQFQ=="
+
+        // Run /next counterpart lookup and Video-filtered search in parallel to cut cold-start latency in half.
+        async let nextPageTask: [String: Any]? = try? callWebRemix("next", body: [
             "videoId": cleanId,
             "playlistId": "RDAMVM" + cleanId,
             "enablePersistentPlaylistPanel": true
-        ]), let cp = extractCounterpartVideoId(next, excluding: cleanId) {
+        ])
+        async let primarySearchTask: YtmNativeSearchPage? = cleanTitle.isEmpty
+            ? nil
+            : (try? searchYtmNative(query, params: videoFilterParams))
+
+        if let next = await nextPageTask,
+           let cp = extractCounterpartVideoId(next, excluding: cleanId) {
             return cp
         }
 
-        let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanTitle.isEmpty else { return nil }
-        let cleanArtist = artist.trimmingCharacters(in: .whitespacesAndNewlines)
-        let query = cleanArtist.isEmpty ? cleanTitle : "\(cleanTitle) \(cleanArtist)"
-        guard let page = try? await searchYtmNative(query) else { return nil }
+        let page: YtmNativeSearchPage?
+        if let first = await primarySearchTask {
+            page = first
+        } else if !coreTitle.isEmpty && coreTitle != cleanTitle {
+            page = try? await searchYtmNative("\(coreTitle) \(cleanArtist)", params: videoFilterParams)
+        } else {
+            page = nil
+        }
+        guard let page else { return nil }
 
+        func normText(_ s: String) -> String {
+            s.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: .current).lowercased()
+        }
         func normWords(_ s: String) -> Set<String> {
-            let folded = s.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: .current).lowercased()
-            let parts = folded.components(separatedBy: CharacterSet.alphanumerics.inverted).filter { $0.count >= 2 }
+            let parts = normText(s).components(separatedBy: CharacterSet.alphanumerics.inverted).filter { $0.count >= 2 }
             return Set(parts)
         }
-        let targetTitleWords = normWords(cleanTitle)
+        let targetTitleNorm = normText(cleanTitle)
+        let targetTitleWords = normWords(coreTitle.isEmpty ? cleanTitle : coreTitle)
         let targetArtistWords = normWords(cleanArtist)
         let expectedDur = (durationSec ?? 0) > 0 ? durationSec! : 0
-
-        var pool: [(row: YtmSearchRow, isTop: Bool)] = []
-        if let top = page.topCard?.row { pool.append((top, true)) }
-        for r in page.rows.prefix(8) { pool.append((r, false)) }
+        let variantTags = ["remix", "lofi", "slowed", "sped up", "karaoke", "cover", "nightcore", "8d", "mashup"]
 
         var bestId: String?
-        var bestScore = 0
-        for entry in pool {
-            let row = entry.row
-            guard row.kind == "video", let tr = row.track, !tr.id.isEmpty, tr.id != cleanId else { continue }
+        var bestScore = Int.min
+        for (idx, row) in page.rows.prefix(10).enumerated() {
+            guard let tr = row.track, !tr.id.isEmpty, tr.id != cleanId else { continue }
+            let rowTitleNorm = normText(row.title)
             let rowTitleWords = normWords(row.title)
             let titleOverlap = targetTitleWords.intersection(rowTitleWords).count
             guard titleOverlap > 0 else { continue }
 
-            let rowArtistWords = normWords(row.subtitle + " " + tr.artist)
+            let rowArtistWords = normWords(row.title + " " + row.subtitle + " " + tr.artist)
             let artistOverlap = targetArtistWords.intersection(rowArtistWords).count
 
             let candDur = tr.effectiveDurationSec
-            if expectedDur > 0 && candDur > 0 {
+            var durScore = 0
+            if expectedDur > 0 {
+                guard candDur > 0 else { continue }
                 let diff = abs(candDur - expectedDur)
-                guard diff <= 15 else { continue }
-                let score = (entry.isTop ? 60 : 0) + titleOverlap * 20 + artistOverlap * 15 + max(0, 15 - diff) * 2
-                if score > bestScore {
-                    bestScore = score
-                    bestId = tr.id
-                }
-            } else if entry.isTop && (artistOverlap > 0 || targetArtistWords.isEmpty) {
-                let score = 50 + titleOverlap * 20 + artistOverlap * 15
-                if score > bestScore {
-                    bestScore = score
-                    bestId = tr.id
+                guard diff <= maxDurationDiffSec else { continue }
+                durScore = max(0, maxDurationDiffSec - diff) * 10
+            }
+
+            var bonus = 0
+            if rowTitleNorm.contains("official mv") || rowTitleNorm.contains("official music video")
+                || rowTitleNorm.contains("official video") {
+                bonus += 45
+            } else if rowTitleNorm.contains("mv") || rowTitleNorm.contains("live") {
+                bonus += 15
+            }
+            for tag in variantTags {
+                if rowTitleNorm.contains(tag) && !targetTitleNorm.contains(tag) {
+                    bonus -= 60
                 }
             }
+            let rankBonus = max(0, 20 - idx * 3)
+            let score = titleOverlap * 22 + artistOverlap * 16 + durScore + bonus + rankBonus
+            if score > bestScore {
+                bestScore = score
+                bestId = tr.id
+            }
         }
-        return bestId
+        return bestScore >= 20 ? bestId : nil
     }
 
     private func extractCounterpartVideoId(_ el: Any, excluding originalId: String) -> String? {

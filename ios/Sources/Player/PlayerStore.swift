@@ -245,6 +245,14 @@ final class PlayerStore: ObservableObject {
     @Published var nowPlayingOpen: Bool = false {
         didSet {
             playerEngine.highPrecisionTicks = nowPlayingOpen
+            if nowPlayingOpen, matchedYouTubeVideoId == nil,
+               let track = currentTrack, !track.isSpotify, track.youtubeVideoOnly != true,
+               let vid = track.youtubeVideoID {
+                let cached = cachedCounterpart(for: vid)
+                if cached.hit {
+                    matchedYouTubeVideoId = cached.mvId
+                }
+            }
         }
     }
     @Published var sourceSheetOpen: Bool = false
@@ -310,6 +318,16 @@ final class PlayerStore: ObservableObject {
     @Published private(set) var youtubeVideoLoading: Bool = false
     @Published private(set) var youtubeVideoError: String? = nil
     @Published private(set) var youtubeVideoReady: Bool = false
+    /// Tightly-synced counterpart MV `videoId` (within ±3s) for an audio-only YTM song; nil hides the video toggle so it stays a clean audio card.
+    @Published private(set) var matchedYouTubeVideoId: String? = nil
+    private struct CounterpartCacheEntry: Codable {
+        let mvId: String?
+        let cachedAt: TimeInterval
+    }
+    private var ytmCounterpartCache: [String: CounterpartCacheEntry] = [:]
+    private var counterpartRevealDeadline: Date = .distantPast
+    private static let counterpartCacheTTL: TimeInterval = 7 * 24 * 3600
+    private static let counterpartCacheLimit = 400
     /// Selected YouTube Music video quality height cap: 0 = Tự động, 1080, 720, 480, 360.
     @Published var ytmVideoQualityHeight: Int = 0
     let ytmVideoPlayer: AVPlayer = {
@@ -320,6 +338,7 @@ final class PlayerStore: ObservableObject {
     }()
     private var ytmLoadedVideoURL: URL? = nil
     private var youtubeVideoTask: Task<Void, Never>? = nil
+    private var youtubeCounterpartTask: Task<Void, Never>? = nil
     private var activePrepareToken: MixPrepareToken? = nil
     private var activePlan: AutoMixPlan? = nil
     private var preparedNextIdx: Int = -1
@@ -550,6 +569,11 @@ final class PlayerStore: ObservableObject {
         if let data = defaults.data(forKey: "cache_ytm_artists"),
            let artists = try? JSONDecoder().decode([SavedArtist].self, from: data), !artists.isEmpty {
             providerArtists[.YOUTUBE] = artists
+        }
+        if let data = defaults.data(forKey: "cache_ytm_counterpart_v1"),
+           let entries = try? JSONDecoder().decode([String: CounterpartCacheEntry].self, from: data) {
+            let cutoff = Date().timeIntervalSince1970 - Self.counterpartCacheTTL
+            ytmCounterpartCache = entries.filter { $0.value.cachedAt >= cutoff }
         }
     }
 
@@ -1772,8 +1796,11 @@ final class PlayerStore: ObservableObject {
     // MARK: - Collections & Search
 
     var canToggleYouTubeVideo: Bool {
-        guard let track = currentTrack else { return false }
-        return !track.isSpotify && (track.youtubeVideoID != nil || activeAudio?.resolvedVideoId != nil)
+        guard let track = currentTrack, !track.isSpotify else { return false }
+        if track.youtubeVideoOnly == true {
+            return track.youtubeVideoID != nil || activeAudio?.resolvedVideoId != nil
+        }
+        return matchedYouTubeVideoId != nil
     }
 
     func toggleYouTubeVideoMode() {
@@ -1852,11 +1879,16 @@ final class PlayerStore: ObservableObject {
         }
     }
 
-    func resetYouTubeVideoPlayer() {
+    func resetYouTubeVideoPlayer(clearCounterpart: Bool = true) {
         ytmVideoPlayer.pause()
         ytmVideoPlayer.replaceCurrentItem(with: nil)
         ytmLoadedVideoURL = nil
         youtubeVideoReady = false
+        if clearCounterpart {
+            matchedYouTubeVideoId = nil
+            youtubeCounterpartTask?.cancel()
+            youtubeCounterpartTask = nil
+        }
         youtubeVideoURL = nil
         youtubeVideoFallbackURL = nil
         youtubeVideoHeaders = [:]
@@ -1865,29 +1897,79 @@ final class PlayerStore: ObservableObject {
         youtubeVideoTask = nil
     }
 
-    func loadYouTubeVideoForCurrentTrack() {
-        guard let track = currentTrack,
-              let vid = track.youtubeVideoID ?? activeAudio?.resolvedVideoId else { return }
-        youtubeVideoTask?.cancel()
-        youtubeVideoLoading = true
-        youtubeVideoError = nil
+    private func cachedCounterpart(for videoId: String) -> (hit: Bool, mvId: String?) {
+        let key = videoId.hasPrefix("yt:") ? String(videoId.dropFirst(3)) : videoId
+        guard let entry = ytmCounterpartCache[key] else { return (false, nil) }
+        if Date().timeIntervalSince1970 - entry.cachedAt > Self.counterpartCacheTTL {
+            ytmCounterpartCache.removeValue(forKey: key)
+            return (false, nil)
+        }
+        return (true, entry.mvId)
+    }
+
+    private func storeCounterpartCache(videoId: String, mvId: String?) {
+        let key = videoId.hasPrefix("yt:") ? String(videoId.dropFirst(3)) : videoId
+        guard !key.isEmpty else { return }
+        ytmCounterpartCache[key] = CounterpartCacheEntry(mvId: mvId, cachedAt: Date().timeIntervalSince1970)
+        if ytmCounterpartCache.count > Self.counterpartCacheLimit {
+            let sorted = ytmCounterpartCache.sorted { $0.value.cachedAt > $1.value.cachedAt }
+            ytmCounterpartCache = Dictionary(uniqueKeysWithValues: sorted.prefix(Self.counterpartCacheLimit).map { ($0.key, $0.value) })
+        }
+        persistAsync(ytmCounterpartCache, forKey: "cache_ytm_counterpart_v1")
+    }
+
+    private func probeYouTubeCounterpartForCurrentTrack() {
+        youtubeCounterpartTask?.cancel()
+        youtubeCounterpartTask = nil
+        matchedYouTubeVideoId = nil
+        guard let track = currentTrack, !track.isSpotify, track.youtubeVideoOnly != true,
+              let vid = track.youtubeVideoID else { return }
+
+        // 0ms fast path: already cached on disk / prefetched from queue.
+        let cached = cachedCounterpart(for: vid)
+        if cached.hit {
+            matchedYouTubeVideoId = cached.mvId
+            return
+        }
+
         let targetId = track.id
         let trackTitle = track.title
         let trackArtist = track.artist
         let expectedDurSec = durationMs > 0 ? Int(durationMs / 1000) : track.effectiveDurationSec
-        let preferCounterpart = (track.youtubeVideoOnly != true)
+        // Match the ~0.35s sheet presentation window so the button never pops in late and shifts a settled layout.
+        counterpartRevealDeadline = Date().addingTimeInterval(0.38)
+        youtubeCounterpartTask = Task(priority: .userInitiated) {
+            let mvId = await ytm.findCounterpartMusicVideo(
+                videoId: vid,
+                title: trackTitle,
+                artist: trackArtist,
+                durationSec: expectedDurSec > 0 ? expectedDurSec : nil,
+                maxDurationDiffSec: 3
+            )
+            guard !Task.isCancelled else { return }
+            storeCounterpartCache(videoId: vid, mvId: mvId)
+            guard currentTrack?.id == targetId else { return }
+            if !nowPlayingOpen || Date() <= counterpartRevealDeadline || isResolving {
+                matchedYouTubeVideoId = mvId
+            }
+        }
+    }
+
+    func loadYouTubeVideoForCurrentTrack() {
+        guard let track = currentTrack else { return }
+        let resolvedVid: String?
+        if track.youtubeVideoOnly == true {
+            resolvedVid = track.youtubeVideoID ?? activeAudio?.resolvedVideoId
+        } else {
+            resolvedVid = matchedYouTubeVideoId
+        }
+        guard let videoIdToResolve = resolvedVid, !videoIdToResolve.isEmpty else { return }
+        youtubeVideoTask?.cancel()
+        youtubeVideoLoading = true
+        youtubeVideoError = nil
+        let targetId = track.id
         youtubeVideoTask = Task {
             do {
-                var videoIdToResolve = vid
-                if preferCounterpart,
-                   let mvId = await ytm.findCounterpartMusicVideo(
-                       videoId: vid,
-                       title: trackTitle,
-                       artist: trackArtist,
-                       durationSec: expectedDurSec > 0 ? expectedDurSec : nil
-                   ) {
-                    videoIdToResolve = mvId
-                }
                 // Fast path: if audio is already playing from this video's HLS master manifest, reuse it directly (0 extra API calls!)
                 if let active = activeAudio,
                    active.isHls,
@@ -2861,6 +2943,8 @@ final class PlayerStore: ObservableObject {
             youtubeVideoMode = defaultVideo
             if defaultVideo {
                 loadYouTubeVideoForCurrentTrack()
+            } else if !track.isSpotify {
+                probeYouTubeCounterpartForCurrentTrack()
             }
         }
         resolvingRecovery = retry != nil
@@ -3009,13 +3093,34 @@ final class PlayerStore: ObservableObject {
     private func scheduleNextTrackUrlPrefetch(seq: UInt64) {
         prefetchNextTask?.cancel()
         prefetchNextTask = Task(priority: .utility) { [weak self] in
-            try? await Task.sleep(for: .seconds(3))
+            try? await Task.sleep(for: .seconds(2))
             guard !Task.isCancelled, let self, self.activePlaySeq == seq else { return }
             let nextIdx = self.queueIndex + 1
-            guard self.queue.indices.contains(nextIdx) else { return }
-            let nextTrack = self.queue[nextIdx]
-            let currentSettings = self.settings
-            await self.resolver.prefetch(track: nextTrack, settings: currentSettings)
+            if self.queue.indices.contains(nextIdx) {
+                let nextTrack = self.queue[nextIdx]
+                let currentSettings = self.settings
+                await self.resolver.prefetch(track: nextTrack, settings: currentSettings)
+            }
+            // Prefetch synced MV counterpart metadata for the next 2 YouTube Music tracks in queue (0ms button on Next).
+            for offset in 1...2 {
+                guard !Task.isCancelled, self.activePlaySeq == seq else { return }
+                let idx = self.queueIndex + offset
+                guard self.queue.indices.contains(idx) else { break }
+                let upcoming = self.queue[idx]
+                guard !upcoming.isSpotify, upcoming.youtubeVideoOnly != true,
+                      let vid = upcoming.youtubeVideoID else { continue }
+                if self.cachedCounterpart(for: vid).hit { continue }
+                let dur = upcoming.effectiveDurationSec
+                let mvId = await self.ytm.findCounterpartMusicVideo(
+                    videoId: vid,
+                    title: upcoming.title,
+                    artist: upcoming.artist,
+                    durationSec: dur > 0 ? dur : nil,
+                    maxDurationDiffSec: 3
+                )
+                guard !Task.isCancelled else { return }
+                self.storeCounterpartCache(videoId: vid, mvId: mvId)
+            }
         }
     }
 
